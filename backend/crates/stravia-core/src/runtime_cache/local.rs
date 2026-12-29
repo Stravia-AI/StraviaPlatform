@@ -85,6 +85,15 @@ impl LocalCache {
         domain: &'static str,
         key: &str,
     ) -> Option<Arc<T>> {
+        self.lookup(domain, key, true)
+    }
+
+    pub(super) fn lookup<T: Send + Sync + 'static>(
+        &self,
+        domain: &'static str,
+        key: &str,
+        promote: bool,
+    ) -> Option<Arc<T>> {
         let class = CacheClass::for_domain(domain).index();
         let hash = local_hash(domain, key);
         let entry = self.values[class].read().get(&hash).cloned()?;
@@ -107,7 +116,9 @@ impl LocalCache {
             drop(dropped);
             return None;
         }
-        let _ = self.entries[class].get(&hash);
+        if promote {
+            let _ = self.entries[class].get(&hash);
+        }
         Arc::clone(&entry.value).downcast::<T>().ok()
     }
 

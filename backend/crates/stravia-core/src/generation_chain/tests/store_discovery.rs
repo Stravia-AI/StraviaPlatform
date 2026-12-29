@@ -2910,6 +2910,8 @@ async fn materialization_cache_does_not_outlive_the_retention_window() {
         client_history: materialized.client_history.clone(),
         client_item_units: materialized.client_item_units,
         last_client_output_len: materialized.last_client_output_len,
+        memo: Default::default(),
+        client_ranges: None,
         shorter_ancestor_ids: materialized.shorter_ancestor_ids.clone(),
         payload_version: materialized.payload_version,
         expires_at: std::time::Instant::now(),
@@ -5261,6 +5263,128 @@ async fn commit_observation_node(
         })
         .await
         .expect("commit observation node");
+}
+
+#[tokio::test]
+async fn pg18_save_publishes_only_committed_heads_and_retires_the_parent() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let backend = Arc::new(crate::turn_chain::SqlTurnChainStore::postgres(
+        sqlx::PgPool::from_native(db.pool().primary().clone()),
+        crate::history_retention::HistoryRetention::for_tests(),
+    ));
+    let cache = RuntimeCache::tinyufo(16 * 1024 * 1024);
+    let store = GenerationChainStore::from_sql_turn_chain(
+        Arc::clone(&backend),
+        cache.clone(),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("write-through");
+    let cached = |id: &str| {
+        let key = generation_cache_key(&owner.continuation_key(), &TurnNodeId::new(id), None);
+        cache.peek_local::<MaterializedGeneration>("generation.materialized", &key)
+    };
+    let mut parent = ActiveGenerationChain::default();
+    for (id, question) in [("root", "first"), ("root", "duplicate"), ("child", "next")] {
+        let mut response = AiResponse::new(id, "model");
+        response.push_output_text(question);
+        let result = store
+            .save(GenerationChainCommit {
+                principal: owner.clone(),
+                id: id.into(),
+                parent: &parent,
+                request_delta: &responses_request(vec![user_message(question)]),
+                effective_request: None,
+                response,
+                upstream_response_id: None,
+                effective_state: GenerationChainState::default(),
+                marker_references: vec![],
+                redaction_references: vec![],
+            })
+            .await;
+        if question == "duplicate" {
+            assert!(matches!(result, Err(TurnCommitError::AlreadyExists)));
+        } else {
+            result.unwrap();
+        }
+        let head = cached(id).expect("committed head");
+        if id == "root" {
+            assert_eq!(head.client_items.last().unwrap().content.to_text(), "first");
+            let mut request = responses_request(vec![user_message("next")]);
+            crate::router::stamp_previous_response_id(&mut request, id);
+            parent = store
+                .materialize_parent(&owner, &mut request)
+                .await
+                .unwrap();
+        } else {
+            assert!(cached("root").is_none());
+            assert_eq!(head.client_items.last().unwrap().content.to_text(), "next");
+            assert_eq!(head.client_ranges.as_ref().unwrap().len(), 2);
+        }
+    }
+    commit_observation_node(
+        backend.as_ref(),
+        &owner,
+        "external",
+        Some("child"),
+        observation_payload(
+            vec![user_message("external question")],
+            None,
+            None,
+            "external answer",
+        ),
+    )
+    .await;
+    let mut windows = vec![];
+    assert!(
+        store
+            .visit_ancestor_client_items(
+                &owner,
+                &TurnNodeId::new("external"),
+                &mut DiscoveryWorkspace::new(&owner, false),
+                |node, items, input| windows.push((node.to_owned(), items.len(), input)),
+            )
+            .await?
+    );
+    assert_eq!(
+        windows,
+        vec![
+            ("root".into(), 2, 1),
+            ("child".into(), 4, 3),
+            ("external".into(), 6, 5)
+        ]
+    );
+    let cold = GenerationChainStore::from_sql_turn_chain(
+        backend,
+        RuntimeCache::tinyufo(1),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let replay = cold
+        .materialize_generation(&owner, &TurnNodeId::new("child"))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&replay.client_items).unwrap(),
+        serde_json::to_value(&cached("child").unwrap().client_items).unwrap()
+    );
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    assert!(sqlx::query_scalar::<_,bool>("SELECT gc_candidate_at=created_at+$1::bigint*interval '24 hours' FROM turn_nodes WHERE id='child'")
+        .bind(i64::from(crate::history_retention::MIN_RETENTION_DAYS)).fetch_one(&pool).await?);
+    // 即使缓存保留了完整窗口，SQL 已不可见的节点也不能向回调交付任何历史。
+    sqlx::query("UPDATE turn_nodes SET deleting=true WHERE id='child'")
+        .execute(&pool)
+        .await?;
+    assert!(
+        !store
+            .visit_ancestor_client_items(
+                &owner,
+                &TurnNodeId::new("child"),
+                &mut DiscoveryWorkspace::new(&owner, false),
+                |_, _, _| panic!("deleting head was visited")
+            )
+            .await?
+    );
+    drop((cold, store, pool));
+    db.cleanup().await
 }
 
 #[tokio::test]

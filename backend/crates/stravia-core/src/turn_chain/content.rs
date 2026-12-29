@@ -17,9 +17,7 @@ use anyhow::{Context, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 use stravia_runtime_contract::protocol::ir::AiItem;
-use stravia_runtime_contract::protocol::ir::content::{
-    ContentFormat, ContentUnitBody, item_content_units,
-};
+use stravia_runtime_contract::protocol::ir::content::{ContentFormat, item_content_units};
 use stravia_runtime_contract::turn_chain::{TurnNode, TurnNodeId, TurnNodeKind, TurnReadContext};
 
 use crate::content_store::{self, Content, ContentDigest, Slot};
@@ -87,8 +85,74 @@ fn push_pointer_token(path: &mut String, token: &str) {
     }
 }
 
+/// 只在同一条已验证的本地父链上复用正文；不缓存数据库 ID，事务仍需锁定重检。
+#[derive(Default)]
+pub(crate) struct ScalarMemo {
+    system: std::sync::OnceLock<MemoEntry>,
+    tools: std::sync::OnceLock<MemoEntry>,
+}
+
+struct MemoEntry {
+    text: Option<String>,
+    raw: Vec<u8>,
+    digest: ContentDigest,
+}
+
+impl ScalarMemo {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + [self.system.get(), self.tools.get()]
+                .into_iter()
+                .flatten()
+                .map(|e| e.raw.capacity() + e.text.as_ref().map_or(0, String::capacity))
+                .sum::<usize>()
+    }
+}
+
+pub(crate) struct GenerationWrite {
+    pub(crate) parent: Option<std::sync::Arc<ScalarMemo>>,
+    pub(crate) head: std::sync::Arc<ScalarMemo>,
+}
+
+impl GenerationWrite {
+    fn scalar(
+        &self,
+        path: &str,
+        target: &Value,
+    ) -> anyhow::Result<Option<(ContentDigest, Vec<u8>)>> {
+        fn slot<'a>(memo: &'a ScalarMemo, path: &str) -> &'a std::sync::OnceLock<MemoEntry> {
+            match path {
+                "/effective_system" => &memo.system,
+                _ => &memo.tools,
+            }
+        }
+        if !matches!(path, "/effective_system" | "/effective_request/tools") {
+            return Ok(None);
+        }
+        let previous = self.parent.as_deref().and_then(|p| slot(p, path).get());
+        let raw = match previous {
+            Some(entry) if entry.text.is_some() && entry.text.as_deref() == target.as_str() => {
+                entry.raw.clone()
+            }
+            _ => serde_json::to_vec(target)?,
+        };
+        // 按实际字节比较，不能把对象键顺序或浮点表示的变化当成同一份正文。
+        let digest = previous.filter(|e| e.raw == raw).map_or_else(
+            || content_store::content_digest(ContentFormat::Json, &raw),
+            |e| e.digest,
+        );
+        slot(&self.head, path).get_or_init(|| MemoEntry {
+            text: target.as_str().map(str::to_owned),
+            raw: raw.clone(),
+            digest,
+        });
+        Ok(Some((digest, raw)))
+    }
+}
+
 #[derive(Default)]
 struct Extraction {
+    generation: Option<GenerationWrite>,
     slots: Vec<Slot>,
     contents: Vec<Content>,
     index: HashMap<ContentDigest, usize>,
@@ -118,8 +182,22 @@ impl Extraction {
         if target.is_null() {
             return Ok(false);
         }
-        let raw = serde_json::to_vec(&*target)?;
-        let digest = content_store::content_digest(ContentFormat::Json, &raw);
+        let (digest, raw) = match self
+            .generation
+            .as_ref()
+            .map(|g| g.scalar(path, target))
+            .transpose()?
+            .flatten()
+        {
+            Some(cached) => cached,
+            None => {
+                let raw = serde_json::to_vec(&*target)?;
+                (
+                    content_store::content_digest(ContentFormat::Json, &raw),
+                    raw,
+                )
+            }
+        };
         let ordinal = self.intern(digest, ContentFormat::Json, raw);
         self.slots.push(Slot::json(path.to_owned(), ordinal));
         *target = Value::Null;
@@ -145,18 +223,44 @@ enum Pending {
 /// 规则逐个外置。类型化解析失败时整条保持不透明 JSON 单元，原字节原样保留。
 fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> anyhow::Result<()> {
     let mut pending = Vec::new();
-    // 只借用已有 JSON 做类型判定；序列化发生在移出正文之后，避免信封保留原正文容量。
-    if let Ok(item) = AiItem::deserialize(&*target) {
-        for unit in item_content_units(&item) {
-            let Some(body) = target.pointer_mut(&unit.pointer) else {
+    // 只有本进程刚序列化的强类型数组允许走纯文本路径。其他任意 JSON
+    // （包括 vendor 内同名字段）仍需由 IR 判定，损坏条目保持不透明。
+    let typed_text = state.generation.is_some()
+        && path.rsplit_once('/').is_some_and(|(array, _)| {
+            matches!(
+                array,
+                "/client_delta/messages"
+                    | "/client_output"
+                    | "/client_history_mutation/items"
+                    | "/effective_history_mutation/items"
+                    | "/effective_output/items"
+            )
+        })
+        && target.get("content").is_some_and(Value::is_string);
+    let units = if typed_text {
+        vec![("/content".to_owned(), ContentFormat::Text)]
+    } else if let Ok(item) = AiItem::deserialize(&*target) {
+        item_content_units(&item)
+            .into_iter()
+            .map(|u| {
+                let format = u.body.format();
+                (u.pointer, format)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    {
+        for (location, format) in units {
+            let Some(body) = target.pointer_mut(&location) else {
                 continue;
             };
             if body.is_null() {
                 continue;
             }
-            let pointer = format!("{path}{}", unit.pointer);
-            match unit.body {
-                ContentUnitBody::Text(_) => {
+            let pointer = format!("{path}{location}");
+            match format {
+                ContentFormat::Text => {
                     let Value::String(text) = body else {
                         continue;
                     };
@@ -180,7 +284,7 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
                         },
                     );
                 }
-                ContentUnitBody::Json(_) => {
+                ContentFormat::Json => {
                     pending.push(Pending::Json {
                         pointer,
                         raw: serde_json::to_vec(&body.take())?,
@@ -276,8 +380,18 @@ fn walk(target: &mut Value, path: &mut String, state: &mut Extraction) -> anyhow
 
 /// 外置全部正文单元；重复正文共享一个 `Content`，每次出现保留独立槽位，
 /// 因此顺序、重复、转义与 null 都能还原。
-pub(crate) fn encode(mut payload: Value) -> anyhow::Result<Encoded> {
-    let mut state = Extraction::default();
+pub(crate) fn encode(payload: Value) -> anyhow::Result<Encoded> {
+    encode_for_commit(payload, None)
+}
+
+pub(super) fn encode_for_commit(
+    mut payload: Value,
+    generation: Option<GenerationWrite>,
+) -> anyhow::Result<Encoded> {
+    let mut state = Extraction {
+        generation,
+        ..Default::default()
+    };
     walk(&mut payload, &mut String::new(), &mut state)?;
     drop(state.index);
     let payload = content_store::encode_descriptor(&payload, &state.slots)?;

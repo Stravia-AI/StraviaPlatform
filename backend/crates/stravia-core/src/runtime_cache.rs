@@ -62,6 +62,22 @@ impl RuntimeCache {
         }
     }
 
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.backend, Backend::Local(_))
+    }
+
+    /// 增量重放只借用父窗口，不提升其淘汰优先级。
+    pub(crate) fn peek_local<T: Send + Sync + 'static>(
+        &self,
+        domain: &'static str,
+        key: &str,
+    ) -> Option<Arc<T>> {
+        match &self.backend {
+            Backend::Local(cache) => cache.lookup(domain, key, false),
+            Backend::Redis(_) => None,
+        }
+    }
+
     pub fn can_admit<T>(&self, domain: &'static str, key: &str, estimated_bytes: usize) -> bool {
         self.admission_weight::<T>(domain, key, estimated_bytes)
             .is_some()

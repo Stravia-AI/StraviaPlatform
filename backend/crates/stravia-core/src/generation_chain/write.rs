@@ -559,26 +559,24 @@ impl GenerationChainWrite {
         if let Some(guard) = &self.atomic_guard {
             guard.mark_fork_tainted();
         }
-        let result = self
-            .chain
-            .store
-            .save_projected(
-                GenerationChainCommit {
-                    principal: self.principal.clone(),
-                    id: self.id.clone(),
-                    parent: &self.parent,
-                    request_delta: &self.request_delta,
-                    effective_request: Some(&self.request),
-                    response: staged.response,
-                    upstream_response_id: staged.upstream_response_id,
-                    effective_state: staged.effective_state,
-                    marker_references,
-                    redaction_references,
-                },
-                projected,
-                inline_checkpoint,
-            )
-            .await;
+        // 投影重放与 SQL 事务持有较大的异步状态，不将其内嵌到每层交付 Future。
+        let result = Box::pin(self.chain.store.save_projected(
+            GenerationChainCommit {
+                principal: self.principal.clone(),
+                id: self.id.clone(),
+                parent: &self.parent,
+                request_delta: &self.request_delta,
+                effective_request: Some(&self.request),
+                response: staged.response,
+                upstream_response_id: staged.upstream_response_id,
+                effective_state: staged.effective_state,
+                marker_references,
+                redaction_references,
+            },
+            projected,
+            inline_checkpoint,
+        ))
+        .await;
         if let Err(error) = &result
             && let Some(guard) = &self.atomic_guard
         {

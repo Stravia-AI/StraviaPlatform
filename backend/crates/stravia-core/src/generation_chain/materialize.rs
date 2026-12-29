@@ -483,7 +483,9 @@ fn materialize_generation_replay<'a>(
         client_item_units,
         last_client_output_len,
         shorter_ancestor_ids,
-        effective_request,
+        effective_request: effective_request.map(Arc::new),
+        memo: Default::default(),
+        client_ranges: None,
         effective_system,
         upstream_response_id,
         effective_state,
@@ -639,7 +641,7 @@ pub(super) fn materialize_replay_nodes(
 
     struct ReplayedHeadMetadata {
         client_history: Option<ClientHistoryState>,
-        effective_request: Option<EffectiveRequestConfig>,
+        effective_request: Option<Arc<EffectiveRequestConfig>>,
         effective_system: Option<String>,
         upstream_response_id: Option<String>,
         effective_state: GenerationChainState,
@@ -661,6 +663,11 @@ pub(super) fn materialize_replay_nodes(
     let mut client_prefix = None;
     let mut shorter_ancestor_ids = Vec::new();
     let mut node_client_lens: Vec<(String, usize)> = Vec::new();
+    let mut client_ranges = match parent {
+        Some(parent) => parent.client_ranges.clone(),
+        None if client_keep_from == 0 => Some(Vec::new()),
+        None => None,
+    };
     let mut last_head: Option<ReplayedHeadMetadata> = None;
 
     for (index, node) in nodes.into_iter().enumerate() {
@@ -862,6 +869,16 @@ pub(super) fn materialize_replay_nodes(
             apply_history_input(&mut client_items, replace, input);
             last_client_output_len = output.len();
             apply_history_input(&mut client_items, false, Cow::Owned(output));
+            if replace && (parent.is_some() || index > 0) {
+                client_ranges = None;
+            }
+            if let Some(ranges) = &mut client_ranges {
+                ranges.push((
+                    id.to_string(),
+                    client_items.len() - last_client_output_len,
+                    client_items.len(),
+                ));
+            }
             if index != last_idx {
                 node_client_lens.push((id.to_string(), client_items.len()));
             }
@@ -876,10 +893,19 @@ pub(super) fn materialize_replay_nodes(
                 None => None,
             };
             let effective_request = match take_non_null(&mut obj, "effective_request") {
-                Some(raw) => Some(
-                    serde_json::from_value::<EffectiveRequestConfig>(raw)
-                        .map_err(|_| "invalid generation payload".to_string())?,
-                ),
+                Some(raw) => {
+                    let previous = parent.and_then(|p| p.effective_request.as_ref());
+                    if let Some(config) = previous
+                        && serde_json::to_value(config).is_ok_and(|old| old == raw)
+                    {
+                        Some(Arc::clone(config))
+                    } else {
+                        Some(Arc::new(
+                            serde_json::from_value::<EffectiveRequestConfig>(raw)
+                                .map_err(|_| "invalid generation payload".to_string())?,
+                        ))
+                    }
+                }
                 None => None,
             };
             let effective_system = match take_non_null(&mut obj, "effective_system") {
@@ -937,6 +963,8 @@ pub(super) fn materialize_replay_nodes(
         client_items,
         client_item_units,
         last_client_output_len,
+        memo: Default::default(),
+        client_ranges,
         shorter_ancestor_ids,
         effective_request,
         effective_system,
