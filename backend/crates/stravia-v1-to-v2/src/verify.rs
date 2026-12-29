@@ -228,8 +228,8 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
         check.rollback().await?;
         ensure!(matches, "{source} → {target}: folded count mismatch");
     }
-    let aligned:bool=sqlx::query_scalar("SELECT NOT EXISTS(
-        SELECT FROM observation_events e LEFT JOIN v1_history_search_progress p ON p.interaction_id=e.interaction_id
+    let aligned:bool=sqlx::query_scalar("SELECT (SELECT count(*)=0
+        FROM observation_events e LEFT JOIN v1_history_search_progress p ON p.interaction_id=e.interaction_id
         WHERE CASE WHEN e.sequence<=p.last_event_sequence::bigint THEN e.commit_xid<>'3'::xid8 ELSE e.commit_xid<='3'::xid8 END
     ) AND NOT EXISTS(SELECT FROM history_search_interactions WHERE last_commit_xid<>'3'::xid8)").fetch_one(&mut *db).await?;
     ensure!(

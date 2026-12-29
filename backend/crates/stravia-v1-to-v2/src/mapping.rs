@@ -25,7 +25,19 @@ pub async fn timestamps(db: &mut Pg) -> Result<()> {
     $$;".into()).await
 }
 
-pub async fn prepare(db: &mut Pg) -> Result<()> {
+#[cfg(test)]
+mod tests;
+
+// 外层 EXISTS 会按首行成本选计划：无统计的临时表假定大量孤儿，实际全匹配
+// 时会对每行重新扫父表。按全量成本规划，保留原来的 text 等值和 NULL 语义。
+fn orphan_sql(child: &str, key: &str, parent: &str, pk: &str) -> String {
+    format!(
+        "SELECT count(*)<>0 FROM v1_{child} c
+             WHERE NOT EXISTS(SELECT FROM v1_{parent} p WHERE p.{pk}=c.{key})"
+    )
+}
+
+pub async fn prepare(db: &mut Pg, progress: &mut super::Progress<'_>) -> Result<()> {
     timestamps(db).await?;
     exec(db, include_str!("projection.sql").into()).await?;
     for (child, key, parent, pk) in [
@@ -59,17 +71,17 @@ pub async fn prepare(db: &mut Pg) -> Result<()> {
             "id",
         ),
     ] {
-        let orphan: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT EXISTS(SELECT FROM v1_{child} c
-             WHERE NOT EXISTS(SELECT FROM v1_{parent} p WHERE p.{pk}=c.{key}))"
-        )))
-        .fetch_one(&mut *db)
-        .await?;
+        progress.check()?;
+        let orphan: bool =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(orphan_sql(child, key, parent, pk)))
+                .fetch_one(&mut *db)
+                .await?;
         ensure!(!orphan, "orphaned rows in {child}");
     }
+    progress.check()?;
     let mismatched:bool=sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM v1_native_compaction_atomic_checkpoints a
-         JOIN v1_native_compactions c ON c.id=a.record_id WHERE c.principal IS DISTINCT FROM a.principal)")
+        "SELECT count(*)<>0 FROM v1_native_compaction_atomic_checkpoints a
+         JOIN v1_native_compactions c ON c.id=a.record_id WHERE c.principal IS DISTINCT FROM a.principal")
         .fetch_one(&mut *db).await?;
     ensure!(
         !mismatched,
@@ -111,11 +123,16 @@ fn join(table: &str) -> &'static str {
         }
         "models" => "LEFT JOIN v1_worker_text_route_spaces w ON w.route_id=s.id",
         "model_changes" => "LEFT JOIN change_items c ON c.record_id=s.id",
+        "contents" => "LEFT JOIN (SELECT DISTINCT content_id FROM v1_content_gc) gc ON gc.content_id=s.id",
+        "history_markers" => "LEFT JOIN (SELECT DISTINCT reference FROM v1_history_marker_gc) gc ON gc.reference=s.reference",
+        "reversible_redaction_mappings" => "LEFT JOIN (SELECT DISTINCT reference FROM v1_redaction_mapping_gc) gc ON gc.reference=s.reference",
         "turn_nodes" => {
-            "LEFT JOIN v1_turn_node_payloads p USING(node_pk) LEFT JOIN v1_turn_node_retention r USING(node_pk) LEFT JOIN v1_turn_node_atomic_checkpoints a USING(node_pk)"
+            "LEFT JOIN v1_turn_node_payloads p USING(node_pk) LEFT JOIN v1_turn_node_retention r USING(node_pk) LEFT JOIN v1_turn_node_atomic_checkpoints a USING(node_pk)
+             LEFT JOIN (SELECT DISTINCT node_pk FROM v1_turn_node_gc) gc ON gc.node_pk=s.node_pk"
         }
         "native_compactions" => {
-            "LEFT JOIN v1_native_compaction_atomic_checkpoints a ON a.record_id=s.id AND a.principal=s.principal"
+            "LEFT JOIN v1_native_compaction_atomic_checkpoints a ON a.record_id=s.id AND a.principal=s.principal
+             LEFT JOIN (SELECT DISTINCT record_id FROM v1_native_compaction_gc) gc ON gc.record_id=s.id"
         }
         "usage_rollups_15m" => {
             "LEFT JOIN v1_personal_key_owners o ON s.scope='api_key' AND o.api_key_id=s.entity_id"
@@ -142,20 +159,14 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         ("observation_events", "commit_xid") => {
             "CASE WHEN s.sequence::bigint<=p.last_event_sequence::bigint THEN '3'::xid8 ELSE pg_current_xact_id() END"
         }
-        ("contents", "gc_candidate_at") => {
-            "CASE WHEN s.id IN (SELECT content_id FROM v1_content_gc) THEN now() END"
-        }
-        ("turn_nodes", "gc_candidate_at") => {
-            "CASE WHEN s.node_pk IN (SELECT node_pk FROM v1_turn_node_gc) THEN now() END"
-        }
+        // 不用 SELECT 列中的 IN：集合超过 work_mem 后 SubPlan 会逐行重扫。
+        ("contents", "gc_candidate_at") => "CASE WHEN gc.content_id IS NOT NULL THEN now() END",
+        ("turn_nodes", "gc_candidate_at") => "CASE WHEN gc.node_pk IS NOT NULL THEN now() END",
         ("native_compactions", "gc_candidate_at") => {
-            "CASE WHEN s.id IN (SELECT record_id FROM v1_native_compaction_gc) THEN now() END"
+            "CASE WHEN gc.record_id IS NOT NULL THEN now() END"
         }
-        ("history_markers", "gc_candidate_at") => {
-            "CASE WHEN s.reference IN (SELECT reference FROM v1_history_marker_gc) THEN now() END"
-        }
-        ("reversible_redaction_mappings", "gc_candidate_at") => {
-            "CASE WHEN s.reference IN (SELECT reference FROM v1_redaction_mapping_gc) THEN now() END"
+        ("history_markers" | "reversible_redaction_mappings", "gc_candidate_at") => {
+            "CASE WHEN gc.reference IS NOT NULL THEN now() END"
         }
         ("providers", "guarded_allowance_keys") => "coalesce(g.keys,'{}')",
         ("providers", "vendor_recovery_kinds") => "coalesce(r.keys,'{}')",

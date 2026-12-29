@@ -232,10 +232,13 @@ async fn typed_copy_round_trip() -> Result<()> {
        CREATE TABLE provider_account_holds(created_at TEXT,held_at TEXT,amount TEXT,details TEXT);
        INSERT INTO provider_account_holds VALUES('1700000000123456','2024-02-01T01:00:01+01:00','12345678901234567890.001','{\"k\":true}');
        CREATE TABLE admin_sessions(started_at INTEGER); INSERT INTO admin_sessions VALUES(1700000000);
-       CREATE TABLE history_markers(created_at INTEGER,segment_payload BLOB); INSERT INTO history_markers VALUES(-1,X'00FF');").execute(&mut src).await?;
+       CREATE TABLE history_markers(reference TEXT,created_at INTEGER,segment_payload BLOB); INSERT INTO history_markers VALUES('m',-1,X'00FF');").execute(&mut src).await?;
     sqlx::raw_sql("CREATE TEMP TABLE vendor_atomic_cells(id bigint,label text,payload bytea);
         CREATE TEMP TABLE provider_account_holds(created_at timestamptz,held_at timestamptz,amount numeric,details jsonb);
-        CREATE TEMP TABLE admin_sessions(started_at timestamptz); CREATE TEMP TABLE history_markers(created_at timestamptz,segment_payload bytea)").execute(&mut db).await?;
+        CREATE TEMP TABLE admin_sessions(started_at timestamptz);
+        CREATE TEMP TABLE v1_history_marker_gc(reference text);
+        INSERT INTO v1_history_marker_gc VALUES ('m'),('m'),(NULL);
+        CREATE TEMP TABLE history_markers(created_at timestamptz,segment_payload bytea,gc_candidate_at timestamptz)").execute(&mut db).await?;
     let stop = AtomicBool::new(false);
     let (cols, expected) = direct(&mut db, &mut src, "vendor_atomic_cells", true, &stop).await?;
     assert_eq!(
@@ -289,6 +292,14 @@ async fn typed_copy_round_trip() -> Result<()> {
         schema.insert(table.into(), columns);
         mapping::project(&mut db, &schema, table).await?;
     }
+    assert_eq!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT gc_candidate_at IS NOT NULL FROM expected_history_markers"
+        )
+        .fetch_all(&mut db)
+        .await?,
+        [true]
+    );
     assert!(sqlx::query_scalar::<_,bool>("SELECT extract(epoch FROM p.created_at)=1700000000.123456 AND p.held_at='2024-02-01 00:00:01+00'::timestamptz AND amount=12345678901234567890.001 AND details->>'k'='true'
         AND extract(epoch FROM s.started_at)=1700000000 AND extract(epoch FROM m.created_at)=-0.001 AND m.segment_payload=decode('00ff','hex') FROM expected_provider_account_holds p,expected_admin_sessions s,expected_history_markers m").fetch_one(&mut db).await?);
     Ok(())

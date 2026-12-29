@@ -506,7 +506,8 @@ async fn execute(
     progress.emit(Load, 0, None, "Preparing projections")?;
     let mut tx = sqlx::Connection::begin(&mut *db).await?;
     preflight::constraints(&mut tx).await?;
-    mapping::prepare(&mut tx)
+    progress.check()?;
+    mapping::prepare(&mut tx, progress)
         .await
         .context("preparing v1 folds")?;
     let mut plan = Vec::new();
@@ -569,6 +570,7 @@ async fn execute(
             .await
             .with_context(|| format!("projecting {table}"))?;
         if migrate {
+            progress.check()?;
             if matches!(table, "settings" | "projects" | "prompt_admission_epoch") {
                 exec(&mut tx, format!("DELETE FROM {table}")).await?;
             }

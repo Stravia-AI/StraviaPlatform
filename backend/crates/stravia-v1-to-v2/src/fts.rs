@@ -35,11 +35,15 @@ fn quote(out: &mut String, word: &str) {
         out.push(' ');
     }
     out.push('\'');
-    for c in word.chars() {
-        if matches!(c, '\'' | '\\') {
+    if !word.contains(['\'', '\\']) {
+        out.push_str(word);
+    } else {
+        for c in word.chars() {
+            if matches!(c, '\'' | '\\') {
+                out.push(c);
+            }
             out.push(c);
         }
-        out.push(c);
     }
     out.push('\'');
 }
@@ -120,7 +124,7 @@ fn scan(path: PathBuf, tx: Sender<Event>) -> Result<Vec<Value>> {
     db.execute_batch("PRAGMA cache_size=-65536; PRAGMA mmap_size=536870912; CREATE VIRTUAL TABLE temp.vocab USING fts5vocab(main,history_search_segments_fts,instance)")?;
     let mut docs = HashMap::new();
     let mut ids = HashMap::new();
-    let mut interactions = Vec::<Interaction>::new();
+    let mut groups: [Vec<Interaction>; SHARDS] = std::array::from_fn(|_| Vec::new());
     let mut stmt = db.prepare("SELECT id,interaction_id FROM history_search_segments")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -134,15 +138,17 @@ fn scan(path: PathBuf, tx: Sender<Event>) -> Result<Vec<Value>> {
             "interaction_id",
             doc,
         )?)?;
-        let idx = *ids.entry(key.to_owned()).or_insert_with(|| {
-            interactions.push(Interaction {
+        let shard = ids.len() % SHARDS;
+        let (shard, idx) = *ids.entry(key.to_owned()).or_insert_with(|| {
+            let items = &mut groups[shard];
+            items.push(Interaction {
                 id: key.into(),
                 ..Default::default()
             });
-            interactions.len() - 1
+            (shard, items.len() - 1)
         });
-        interactions[idx].n += 1;
-        docs.insert(doc, idx);
+        groups[shard][idx].n += 1;
+        docs.insert(doc, (shard, idx));
     }
     drop(ids);
     let mut files = shards(&path)?;
@@ -196,8 +202,8 @@ fn scan(path: PathBuf, tx: Sender<Event>) -> Result<Vec<Value>> {
         if saturated || positions > 256 {
             continue;
         }
-        if let Some(idx) = docs.get(&doc) {
-            let file = &mut files[idx % SHARDS];
+        if let Some(&(shard, _)) = docs.get(&doc) {
+            let file = &mut files[shard];
             file.write_all(&doc.to_le_bytes())?;
             file.write_all(&pos.min(16383).to_le_bytes())?;
             let term = if first { word.as_bytes() } else { &[] };
@@ -205,65 +211,30 @@ fn scan(path: PathBuf, tx: Sender<Event>) -> Result<Vec<Value>> {
             file.write_all(term)?;
         }
     }
-    let mut done = 0;
-    for (shard, file) in files.into_iter().enumerate() {
-        let mut file = file.into_inner().map_err(|e| e.into_error())?;
-        file.rewind()?;
-        let mut reader = BufReader::with_capacity(128 << 10, file);
-        let mut vectors = HashMap::<i64, String>::new();
-        let mut term = 0;
-        let mut prev = String::new();
-        let mut word = [0; 2047];
-        let mut record = [0; 14];
-        use std::io::BufRead;
-        while !reader.fill_buf()?.is_empty() {
-            if tx.is_closed() {
-                bail!(MigrationError::Cancelled);
+    // 每个交互只属于一个分片。限制同时驻留的向量数，COPY 仍由同一事务串行消费。
+    let mut jobs = files
+        .into_iter()
+        .zip(groups)
+        .filter(|(_, items)| !items.is_empty())
+        .peekable();
+    while jobs.peek().is_some() {
+        std::thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::new();
+            for (file, items) in jobs.by_ref().take(crate::parallelism()) {
+                let docs = &docs;
+                let tx = &tx;
+                workers.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || merge(file, items, docs, tx))?,
+                );
             }
-            reader.read_exact(&mut record)?;
-            let doc = i64::from_le_bytes(record[..8].try_into()?);
-            let pos = u32::from_le_bytes(record[8..12].try_into()?);
-            let n = u16::from_le_bytes(record[12..].try_into()?) as usize;
-            ensure!(n <= word.len(), "invalid FTS shard");
-            let vector = vectors.entry(doc).or_default();
-            if n != 0 {
-                reader.read_exact(&mut word[..n])?;
-                let s = std::str::from_utf8(&word[..n])?;
-                if s != prev {
-                    term += 1;
-                    prev.clear();
-                    prev.push_str(s);
-                }
-                interactions[docs[&doc]].add(term, s)?;
-                quote(vector, s);
-                vector.push(':');
-            } else {
-                vector.push(',');
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("FTS merge worker failed"))??;
             }
-            write!(vector, "{pos}")?;
-        }
-        let mut buf = Vec::new();
-        for (doc, tokens) in vectors {
-            buf.extend(2i16.to_be_bytes());
-            copy::field(&mut buf, Some(&doc.to_be_bytes()))?;
-            copy::field(&mut buf, Some(tokens.as_bytes()))?;
-            if buf.len() >= 1 << 20 {
-                flush(&tx, Batch::Segments, &mut buf, done)?;
-            }
-        }
-        flush(&tx, Batch::Segments, &mut buf, done)?;
-        for item in interactions.iter_mut().skip(shard).step_by(SHARDS) {
-            buf.extend(3i16.to_be_bytes());
-            copy::field(&mut buf, Some(item.id.as_bytes()))?;
-            copy::field(&mut buf, Some(&item.n.to_be_bytes()))?;
-            copy::field(&mut buf, Some(item.words.as_bytes()))?;
-            item.words = String::new();
-            done += item.n as u64;
-            if buf.len() >= 1 << 20 {
-                flush(&tx, Batch::Interactions, &mut buf, done)?;
-            }
-        }
-        flush(&tx, Batch::Interactions, &mut buf, done)?;
+            Ok(())
+        })?;
     }
     let mut warnings = Vec::new();
     for (ids, limit, category) in [
@@ -275,6 +246,74 @@ fn scan(path: PathBuf, tx: Sender<Event>) -> Result<Vec<Value>> {
         }
     }
     Ok(warnings)
+}
+
+fn merge(
+    file: BufWriter<std::fs::File>,
+    mut interactions: Vec<Interaction>,
+    docs: &HashMap<i64, (usize, usize)>,
+    tx: &Sender<Event>,
+) -> Result<()> {
+    let mut file = file.into_inner().map_err(|e| e.into_error())?;
+    file.rewind()?;
+    let mut reader = BufReader::with_capacity(128 << 10, file);
+    let mut vectors = HashMap::<i64, (usize, String)>::new();
+    let mut term = 0;
+    let mut prev = String::new();
+    let mut word = [0; 2047];
+    let mut record = [0; 14];
+    use std::io::BufRead;
+    while !reader.fill_buf()?.is_empty() {
+        if tx.is_closed() {
+            bail!(MigrationError::Cancelled);
+        }
+        reader.read_exact(&mut record)?;
+        let doc = i64::from_le_bytes(record[..8].try_into()?);
+        let pos = u32::from_le_bytes(record[8..12].try_into()?);
+        let n = u16::from_le_bytes(record[12..].try_into()?) as usize;
+        ensure!(n <= word.len(), "invalid FTS shard");
+        let (idx, vector) = vectors
+            .entry(doc)
+            .or_insert_with(|| (docs[&doc].1, String::new()));
+        if n != 0 {
+            reader.read_exact(&mut word[..n])?;
+            let s = std::str::from_utf8(&word[..n])?;
+            if s != prev {
+                term += 1;
+                prev.clear();
+                prev.push_str(s);
+            }
+            interactions[*idx].add(term, s)?;
+            quote(vector, s);
+            vector.push(':');
+        } else {
+            vector.push(',');
+        }
+        write!(vector, "{pos}")?;
+    }
+    let mut buf = Vec::new();
+    for (doc, (_, tokens)) in vectors {
+        buf.extend(2i16.to_be_bytes());
+        copy::field(&mut buf, Some(&doc.to_be_bytes()))?;
+        copy::field(&mut buf, Some(tokens.as_bytes()))?;
+        if buf.len() >= 1 << 20 {
+            flush(tx, Batch::Segments, &mut buf, 0)?;
+        }
+    }
+    flush(tx, Batch::Segments, &mut buf, 0)?;
+    let mut done = 0;
+    for item in interactions {
+        buf.extend(3i16.to_be_bytes());
+        copy::field(&mut buf, Some(item.id.as_bytes()))?;
+        copy::field(&mut buf, Some(&item.n.to_be_bytes()))?;
+        copy::field(&mut buf, Some(item.words.as_bytes()))?;
+        done += item.n as u64;
+        if buf.len() >= 1 << 20 {
+            flush(tx, Batch::Interactions, &mut buf, done)?;
+            done = 0;
+        }
+    }
+    flush(tx, Batch::Interactions, &mut buf, done)
 }
 
 #[cfg(target_os = "linux")]
@@ -378,6 +417,7 @@ pub async fn export(
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     let job = tokio::task::spawn_blocking(move || scan(path, tx));
     let mut cancelled = false;
+    let mut completed = 0;
     while let Some(event) = rx.recv().await {
         let status = match event {
             Event::Scan(n) => progress.emit(MigrationStage::FtsExport, n, None, TABLE),
@@ -392,8 +432,9 @@ pub async fn export(
                 out.send(&buf[..]).await?;
                 out.send(copy::END).await?;
                 out.finish().await?;
-                if n < total {
-                    progress.emit(MigrationStage::FtsExport, n, Some(total), TABLE)
+                completed += n;
+                if completed < total {
+                    progress.emit(MigrationStage::FtsExport, completed, Some(total), TABLE)
                 } else {
                     progress.check()
                 }

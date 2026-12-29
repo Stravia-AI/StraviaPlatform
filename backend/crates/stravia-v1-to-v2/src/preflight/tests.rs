@@ -47,6 +47,51 @@ async fn stage(db: &mut Pg, text: &str) -> Result<Vec<Value>> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PG18"]
+async fn parallel_shards_keep_interactions_and_progress_separate() -> Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let mut sqlite = SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(file.path()),
+    )
+    .await?;
+    sqlx::raw_sql(
+        "CREATE TABLE history_search_segments(id INTEGER PRIMARY KEY, interaction_id TEXT);
+        WITH RECURSIVE docs(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM docs WHERE id<130)
+        INSERT INTO history_search_segments SELECT id,'i'||(id%65) FROM docs;
+        CREATE VIRTUAL TABLE history_search_segments_fts USING fts5(tokens, content='');
+        INSERT INTO history_search_segments_fts(rowid,tokens)
+        SELECT id,interaction_id||' shared shared' FROM history_search_segments;",
+    )
+    .execute(&mut sqlite)
+    .await?;
+    let cluster = LocalPg18Cluster::start()?;
+    let mut db = Pg::connect(cluster.admin_url()).await?;
+    let mut completed = 0;
+    let mut warnings = Vec::new();
+    Source::Sqlite(sqlite)
+        .stage(
+            &mut db,
+            "history_search_segments",
+            &mut Progress::new(&AtomicBool::new(false), |e| {
+                if e.total.is_some() {
+                    assert!(e.completed >= completed);
+                    completed = e.completed;
+                }
+            }),
+            &mut warnings,
+        )
+        .await?;
+    assert_eq!(completed, 130);
+    assert!(warnings.is_empty());
+    let valid: bool = sqlx::query_scalar("SELECT
+        (SELECT count(*)=65 AND bool_and(n=2 AND merged=(interaction_id||' shared')::tsvector) FROM search_words)
+        AND (SELECT count(*)=130 AND bool_and(tokens=(interaction_id||':1 shared:2,3')::tsvector) FROM v1_history_search_segments)")
+        .fetch_one(&mut db).await?;
+    assert!(valid);
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires STRAVIA_TEST_PG_BIN (PG 18)"]
 async fn fts_words_positions_and_vector_limits() -> Result<()> {
     let cluster = LocalPg18Cluster::start()?;

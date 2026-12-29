@@ -1,3 +1,12 @@
+-- 临时表没有自动统计。只采样大表关联键，不读取宽 payload 的统计值。
+ANALYZE v1_turn_nodes(node_pk), v1_turn_node_payloads(node_pk), v1_turn_node_retention(node_pk),
+        v1_turn_node_atomic_checkpoints(node_pk), v1_interaction_observations(id),
+        v1_history_search_progress(interaction_id), v1_observation_events(sequence,interaction_id,rejection_id),
+        v1_rejected_request_observations(id), v1_observation_event_contents(sequence);
+-- 保留标量子查询对重复 owner 的报错，同时避免逐交互全表查找。
+CREATE INDEX ON v1_personal_key_owners(api_key_id);
+ANALYZE v1_personal_key_owners(api_key_id);
+
 CREATE TEMP VIEW guard_keys AS
  SELECT provider_id,array_agg(allowance_key ORDER BY allowance_key) keys FROM v1_provider_allowance_guards GROUP BY provider_id;
 CREATE TEMP VIEW recovery_keys AS
@@ -32,11 +41,13 @@ CREATE TEMP VIEW fold_spend_ledgers AS
 -- 所有子事件跟随交互根（拒绝请求跟随拒绝发生日），而不是自身发生日。
 CREATE TEMP TABLE interaction_days AS SELECT id,pg_temp.ms(started_at)::date partition_day FROM v1_interaction_observations;
 CREATE UNIQUE INDEX ON interaction_days(id);
+ANALYZE interaction_days;
 CREATE TEMP TABLE event_days AS
  SELECT e.sequence,coalesce(i.partition_day,pg_temp.ms(r.occurred_at)::date,pg_temp.ms(e.occurred_at)::date) partition_day
  FROM v1_observation_events e LEFT JOIN interaction_days i ON i.id=e.interaction_id
  LEFT JOIN v1_rejected_request_observations r ON r.id=e.rejection_id;
 CREATE UNIQUE INDEX ON event_days(sequence);
+ANALYZE event_days;
 CREATE TEMP VIEW fold_observation_ephemeral_refs AS
  SELECT principal,'1'::text ref_kind,marker_reference ref_key,run_id,interaction_id,expires_at FROM v1_observation_delivered_markers
  UNION ALL SELECT principal,'2',tool_id,run_id,interaction_id,expires_at FROM v1_observation_pending_tools;
