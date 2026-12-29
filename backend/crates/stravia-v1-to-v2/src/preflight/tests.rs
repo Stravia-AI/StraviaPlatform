@@ -24,24 +24,31 @@ async fn stage(db: &mut Pg, text: &str) -> Result<Vec<Value>> {
     let reference:String=sqlx::query_scalar("WITH terms AS (
         SELECT term,group_concat(offset+1,',' ORDER BY offset) positions FROM temp.vocab GROUP BY term,doc)
         SELECT group_concat(quote(replace(term,char(92),char(92,92)))||':'||positions,' ') FROM terms").fetch_one(&mut sqlite).await?;
-    let mut warnings = Vec::new();
+    let mut source = Source::Sqlite(sqlite);
     let mut completions = 0;
-    Source::Sqlite(sqlite)
-        .stage(
+    let warnings = source
+        .export_fts(
             db,
-            "history_search_segments",
+            crate::Staging::Private,
             &mut Progress::new(&AtomicBool::new(false), |e| {
                 if e.total == Some(e.completed) {
                     completions += 1;
                 }
             }),
-            &mut warnings,
+        )
+        .await?;
+    source
+        .stage(
+            db,
+            "history_search_segments",
+            &mut Progress::new(&AtomicBool::new(false), |_| {}),
+            crate::Staging::Private,
         )
         .await?;
     assert_eq!(completions, 1);
-    let matches:bool=sqlx::query_scalar("SELECT (SELECT pg_typeof(tokens)='tsvector'::regtype AND tokens=$1::tsvector FROM v1_history_search_segments WHERE id='41')
-        AND (SELECT tokens='' FROM v1_history_search_segments WHERE id='42')
-        AND (SELECT n=2 AND merged=strip($1::tsvector) FROM search_words)").bind(reference).fetch_one(db).await?;
+    let matches:bool=sqlx::query_scalar("SELECT (SELECT pg_typeof(tokens)='tsvector'::regtype AND tokens=$1::tsvector FROM _stravia_v1_history_search_segments WHERE id='41')
+        AND (SELECT tokens='' FROM _stravia_v1_history_search_segments WHERE id='42')
+        AND (SELECT n=2 AND merged=strip($1::tsvector) FROM _stravia_v1_search_words)").bind(reference).fetch_one(db).await?;
     assert!(matches);
     Ok(warnings)
 }
@@ -67,25 +74,32 @@ async fn parallel_shards_keep_interactions_and_progress_separate() -> Result<()>
     let cluster = LocalPg18Cluster::start()?;
     let mut db = Pg::connect(cluster.admin_url()).await?;
     let mut completed = 0;
-    let mut warnings = Vec::new();
-    Source::Sqlite(sqlite)
-        .stage(
+    let mut source = Source::Sqlite(sqlite);
+    let warnings = source
+        .export_fts(
             &mut db,
-            "history_search_segments",
+            crate::Staging::Private,
             &mut Progress::new(&AtomicBool::new(false), |e| {
                 if e.total.is_some() {
                     assert!(e.completed >= completed);
                     completed = e.completed;
                 }
             }),
-            &mut warnings,
+        )
+        .await?;
+    source
+        .stage(
+            &mut db,
+            "history_search_segments",
+            &mut Progress::new(&AtomicBool::new(false), |_| {}),
+            crate::Staging::Private,
         )
         .await?;
     assert_eq!(completed, 130);
     assert!(warnings.is_empty());
     let valid: bool = sqlx::query_scalar("SELECT
-        (SELECT count(*)=65 AND bool_and(n=2 AND merged=(interaction_id||' shared')::tsvector) FROM search_words)
-        AND (SELECT count(*)=130 AND bool_and(tokens=(interaction_id||':1 shared:2,3')::tsvector) FROM v1_history_search_segments)")
+        (SELECT count(*)=65 AND bool_and(n=2 AND merged=(interaction_id||' shared')::tsvector) FROM _stravia_v1_search_words)
+        AND (SELECT count(*)=130 AND bool_and(tokens=(interaction_id||':1 shared:2,3')::tsvector) FROM _stravia_v1_history_search_segments)")
         .fetch_one(&mut db).await?;
     assert!(valid);
     Ok(())
@@ -99,20 +113,19 @@ async fn fts_words_positions_and_vector_limits() -> Result<()> {
     stage(&mut db, &"a".repeat(2047)).await?;
     assert_eq!(
         sqlx::query_scalar::<_, String>(
-            "SELECT lexeme FROM v1_history_search_segments, LATERAL unnest(tokens::tsvector)"
+            "SELECT lexeme FROM _stravia_v1_history_search_segments, LATERAL unnest(tokens::tsvector)"
         )
         .fetch_one(&mut db)
         .await?,
         "a".repeat(2047)
     );
-    let clear =
-        "DROP VIEW v1_history_search_segments;DROP TABLE fts_segments,search_words,v1_segment_meta";
+    let clear = "DROP VIEW _stravia_v1_history_search_segments;DROP TABLE _stravia_v1_fts_segments,_stravia_v1_search_words,_stravia_v1_segment_meta";
     sqlx::raw_sql(clear).execute(&mut db).await?;
     let error = stage(&mut db, &"a".repeat(2048)).await.unwrap_err();
     let report = MigrationError::sanitize(error).report();
     assert_eq!(report.details["category"], "token_too_long");
     assert_eq!(report.details["rowid"], 41);
-    sqlx::query("DROP TABLE fts_segments,search_words")
+    sqlx::query("DROP TABLE _stravia_v1_fts_segments,_stravia_v1_search_words")
         .execute(&mut db)
         .await?;
     stage(&mut db, &"a|".repeat(257)).await?;
@@ -128,7 +141,7 @@ async fn fts_words_positions_and_vector_limits() -> Result<()> {
     assert_eq!(warnings[0]["ids"], json!([41]));
     assert_eq!(warnings[1]["category"], "positions_truncated");
     assert_eq!(warnings[1]["ids"], json!([41]));
-    let terms: Vec<(String,Vec<i16>)> = sqlx::query_as("SELECT lexeme, positions FROM v1_history_search_segments, LATERAL unnest(tokens::tsvector) WHERE lexeme NOT LIKE 'w%' OR lexeme='w16384' ORDER BY positions")
+    let terms: Vec<(String,Vec<i16>)> = sqlx::query_as("SELECT lexeme, positions FROM _stravia_v1_history_search_segments, LATERAL unnest(tokens::tsvector) WHERE lexeme NOT LIKE 'w%' OR lexeme='w16384' ORDER BY positions")
         .fetch_all(&mut db).await?;
     assert_eq!(
         terms,
@@ -141,19 +154,19 @@ async fn fts_words_positions_and_vector_limits() -> Result<()> {
         ]
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT n FROM search_words")
+        sqlx::query_scalar::<_, i64>("SELECT n FROM _stravia_v1_search_words")
             .fetch_one(&mut db)
             .await?,
         2
     );
     sqlx::raw_sql(
-        "DROP VIEW v1_history_search_segments; DROP TABLE search_words; CREATE TEMP TABLE v1_history_search_segments(id text,interaction_id text,tokens text);
-        INSERT INTO v1_history_search_segments(id, interaction_id, tokens)
+        "DROP VIEW _stravia_v1_history_search_segments; DROP TABLE _stravia_v1_search_words; CREATE TEMP TABLE _stravia_v1_history_search_segments(id text,interaction_id text,tokens text);
+        INSERT INTO _stravia_v1_history_search_segments(id, interaction_id, tokens)
         SELECT i::text,'interaction',i::text||repeat('x',2000) FROM generate_series(1,530) i",
     )
     .execute(&mut db)
     .await?;
-    let error = vectors(&mut db).await.unwrap_err();
+    let error = vectors(&mut db, crate::Staging::Private).await.unwrap_err();
     let report = MigrationError::sanitize(error).report();
     assert_eq!(report.details["category"], "tsvector_too_large");
     assert_eq!(report.details["interaction_id"], "interaction");

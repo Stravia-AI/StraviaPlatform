@@ -1,5 +1,5 @@
 //! v1→v2 投影。导入和只读复核都从同一份 v1 快照投影，不读取目标业务行推断期望值。
-use super::{Pg, exec, source::Schema};
+use super::{Pg, source::Schema};
 use anyhow::{Result, bail, ensure};
 
 // 与基线外键方向一致。自引用表一次 INSERT SELECT，避免跨批次依赖。
@@ -15,12 +15,12 @@ pub const MERGED: &str = "instance_window_state artifact_derivatives observation
 // 退役：artifact_upload{s,_parts}、stats_usage_batch{,_sources}、
 // stats_usage_checkpoints、instance_window_{requests,publications}；其余影子表由上面的视图或序列承接。
 
-pub async fn timestamps(db: &mut Pg) -> Result<()> {
+pub async fn timestamps(db: &mut Pg, staging: crate::Staging) -> Result<()> {
     // 时间戳从整秒和不足一秒的余数构造，禁止用浮点数转换整个 epoch 微秒值。
-    exec(db,"CREATE FUNCTION pg_temp.ms(text) RETURNS timestamptz LANGUAGE SQL IMMUTABLE STRICT AS $$
+    staging.ddl(db,"CREATE FUNCTION pg_temp._stravia_v1_ms(text) RETURNS timestamptz LANGUAGE SQL IMMUTABLE STRICT AS $$
         SELECT to_timestamp($1::bigint / 1000) + ($1::bigint % 1000) * interval '1 millisecond'
     $$;
-    CREATE FUNCTION pg_temp.us(text) RETURNS timestamptz LANGUAGE SQL IMMUTABLE STRICT AS $$
+    CREATE FUNCTION pg_temp._stravia_v1_us(text) RETURNS timestamptz LANGUAGE SQL IMMUTABLE STRICT AS $$
         SELECT to_timestamp($1::bigint / 1000000) + ($1::bigint % 1000000) * interval '1 microsecond'
     $$;".into()).await
 }
@@ -32,14 +32,20 @@ mod tests;
 // 时会对每行重新扫父表。按全量成本规划，保留原来的 text 等值和 NULL 语义。
 fn orphan_sql(child: &str, key: &str, parent: &str, pk: &str) -> String {
     format!(
-        "SELECT count(*)<>0 FROM v1_{child} c
-             WHERE NOT EXISTS(SELECT FROM v1_{parent} p WHERE p.{pk}=c.{key})"
+        "SELECT count(*)<>0 FROM _stravia_v1_{child} c
+             WHERE NOT EXISTS(SELECT FROM _stravia_v1_{parent} p WHERE p.{pk}=c.{key})"
     )
 }
 
-pub async fn prepare(db: &mut Pg, progress: &mut super::Progress<'_>) -> Result<()> {
-    timestamps(db).await?;
-    exec(db, include_str!("projection.sql").into()).await?;
+pub async fn prepare(
+    db: &mut Pg,
+    progress: &mut super::Progress<'_>,
+    staging: crate::Staging,
+) -> Result<()> {
+    timestamps(db, staging).await?;
+    staging
+        .ddl(db, include_str!("projection.sql").into())
+        .await?;
     for (child, key, parent, pk) in [
         (
             "provider_allowance_guards",
@@ -80,8 +86,8 @@ pub async fn prepare(db: &mut Pg, progress: &mut super::Progress<'_>) -> Result<
     }
     progress.check()?;
     let mismatched:bool=sqlx::query_scalar(
-        "SELECT count(*)<>0 FROM v1_native_compaction_atomic_checkpoints a
-         JOIN v1_native_compactions c ON c.id=a.record_id WHERE c.principal IS DISTINCT FROM a.principal")
+        "SELECT count(*)<>0 FROM _stravia_v1_native_compaction_atomic_checkpoints a
+         JOIN _stravia_v1_native_compactions c ON c.id=a.record_id WHERE c.principal IS DISTINCT FROM a.principal")
         .fetch_one(&mut *db).await?;
     ensure!(
         !mismatched,
@@ -112,43 +118,43 @@ fn timestamp(table: &str, col: &str, value: &str) -> String {
         | ("provider_cost_plans", "created_at")
         | ("provider_account_holds", "held_at" | "updated_at")
         | ("spend_ledgers", "reset_at" | "updated_at") => format!("{value}::timestamptz"),
-        ("provider_account_holds", _) => format!("pg_temp.us({value})"),
-        _ => format!("pg_temp.ms({value})"),
+        ("provider_account_holds", _) => format!("pg_temp._stravia_v1_us({value})"),
+        _ => format!("pg_temp._stravia_v1_ms({value})"),
     }
 }
 fn join(table: &str) -> &'static str {
     match table {
         "providers" => {
-            "LEFT JOIN guard_keys g ON g.provider_id=s.id LEFT JOIN recovery_keys r ON r.provider_id=s.id"
+            "LEFT JOIN _stravia_v1_guard_keys g ON g.provider_id=s.id LEFT JOIN _stravia_v1_recovery_keys r ON r.provider_id=s.id"
         }
-        "models" => "LEFT JOIN v1_worker_text_route_spaces w ON w.route_id=s.id",
-        "model_changes" => "LEFT JOIN change_items c ON c.record_id=s.id",
-        "contents" => "LEFT JOIN (SELECT DISTINCT content_id FROM v1_content_gc) gc ON gc.content_id=s.id",
-        "history_markers" => "LEFT JOIN (SELECT DISTINCT reference FROM v1_history_marker_gc) gc ON gc.reference=s.reference",
-        "reversible_redaction_mappings" => "LEFT JOIN (SELECT DISTINCT reference FROM v1_redaction_mapping_gc) gc ON gc.reference=s.reference",
+        "models" => "LEFT JOIN _stravia_v1_worker_text_route_spaces w ON w.route_id=s.id",
+        "model_changes" => "LEFT JOIN _stravia_v1_change_items c ON c.record_id=s.id",
+        "contents" => "LEFT JOIN (SELECT DISTINCT content_id FROM _stravia_v1_content_gc) gc ON gc.content_id=s.id",
+        "history_markers" => "LEFT JOIN (SELECT DISTINCT reference FROM _stravia_v1_history_marker_gc) gc ON gc.reference=s.reference",
+        "reversible_redaction_mappings" => "LEFT JOIN (SELECT DISTINCT reference FROM _stravia_v1_redaction_mapping_gc) gc ON gc.reference=s.reference",
         "turn_nodes" => {
-            "LEFT JOIN v1_turn_node_payloads p USING(node_pk) LEFT JOIN v1_turn_node_retention r USING(node_pk) LEFT JOIN v1_turn_node_atomic_checkpoints a USING(node_pk)
-             LEFT JOIN (SELECT DISTINCT node_pk FROM v1_turn_node_gc) gc ON gc.node_pk=s.node_pk"
+            "LEFT JOIN _stravia_v1_turn_node_payloads p USING(node_pk) LEFT JOIN _stravia_v1_turn_node_retention r USING(node_pk) LEFT JOIN _stravia_v1_turn_node_atomic_checkpoints a USING(node_pk)
+             LEFT JOIN (SELECT DISTINCT node_pk FROM _stravia_v1_turn_node_gc) gc ON gc.node_pk=s.node_pk"
         }
         "native_compactions" => {
-            "LEFT JOIN v1_native_compaction_atomic_checkpoints a ON a.record_id=s.id AND a.principal=s.principal
-             LEFT JOIN (SELECT DISTINCT record_id FROM v1_native_compaction_gc) gc ON gc.record_id=s.id"
+            "LEFT JOIN _stravia_v1_native_compaction_atomic_checkpoints a ON a.record_id=s.id AND a.principal=s.principal
+             LEFT JOIN (SELECT DISTINCT record_id FROM _stravia_v1_native_compaction_gc) gc ON gc.record_id=s.id"
         }
         "usage_rollups_15m" => {
-            "LEFT JOIN v1_personal_key_owners o ON s.scope='api_key' AND o.api_key_id=s.entity_id"
+            "LEFT JOIN _stravia_v1_personal_key_owners o ON s.scope='api_key' AND o.api_key_id=s.entity_id"
         }
         "observation_events" => {
-            "LEFT JOIN event_days d USING(sequence)
-             LEFT JOIN v1_history_search_progress p ON p.interaction_id=s.interaction_id"
+            "LEFT JOIN _stravia_v1_event_days d USING(sequence)
+             LEFT JOIN _stravia_v1_history_search_progress p ON p.interaction_id=s.interaction_id"
         }
-        "observation_event_contents" => "LEFT JOIN event_days d USING(sequence)",
+        "observation_event_contents" => "LEFT JOIN _stravia_v1_event_days d USING(sequence)",
         "inference_run_observations"
         | "model_turn_observations"
         | "target_attempt_observations"
         | "observation_ephemeral_refs"
         | "observation_tail_sources"
         | "credential_mapping_reuses"
-        | "history_search_segments" => "LEFT JOIN interaction_days d ON d.id=s.interaction_id",
+        | "history_search_segments" => "LEFT JOIN _stravia_v1_interaction_days d ON d.id=s.interaction_id",
         _ => "",
     }
 }
@@ -181,15 +187,19 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         ("turn_nodes" | "native_compactions", "atomic_checkpoint_id") => "a.checkpoint_id",
         ("public_tool_executions", "owner_replica_id") => "s.process_id",
         ("provider_cost_plans", "effective_to") => {
-            "pg_temp.ms(lead(s.effective_from) OVER (PARTITION BY s.provider_id ORDER BY s.effective_from::bigint,s.id))"
+            "pg_temp._stravia_v1_ms(lead(s.effective_from) OVER (PARTITION BY s.provider_id ORDER BY s.effective_from::bigint,s.id))"
         }
-        ("instance_window_state", "last_clock_at") => "pg_temp.ms(s.last_at_ms)",
+        ("instance_window_state", "last_clock_at") => "pg_temp._stravia_v1_ms(s.last_at_ms)",
         ("usage_rollups_15m", "owner_user_id") => "o.owner_user_id",
         ("interaction_observations", "api_key_owner_user_id") => {
-            "(SELECT owner_user_id FROM v1_personal_key_owners WHERE api_key_id=s.api_key_id)"
+            "(SELECT owner_user_id FROM _stravia_v1_personal_key_owners WHERE api_key_id=s.api_key_id)"
         }
-        ("interaction_observations", "partition_day") => "pg_temp.ms(s.started_at)::date",
-        ("rejected_request_observations", "partition_day") => "pg_temp.ms(s.occurred_at)::date",
+        ("interaction_observations", "partition_day") => {
+            "pg_temp._stravia_v1_ms(s.started_at)::date"
+        }
+        ("rejected_request_observations", "partition_day") => {
+            "pg_temp._stravia_v1_ms(s.occurred_at)::date"
+        }
         (_, "partition_day") => "d.partition_day",
         ("projects" | "usage_rollups_15m", "tenant_id") => "'default'::text",
         ("usage_rollups_15m", "end_user_id" | "billing_scope_id") => "NULL::text",
@@ -198,7 +208,12 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
     })
 }
 
-pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String> {
+pub async fn project(
+    db: &mut Pg,
+    schema: &Schema,
+    table: &str,
+    staging: crate::Staging,
+) -> Result<String> {
     let source = match table {
         "instance_window_state" => "instance_window_clock",
         "usage_rollups_15m" => "stats_usage_buckets",
@@ -210,8 +225,8 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
         | "history_search_interactions"
         | "spend_ledgers"
         | "artifact_derivatives"
-        | "observation_ephemeral_refs" => format!("fold_{table}"),
-        _ => format!("v1_{source}"),
+        | "observation_ephemeral_refs" => format!("_stravia_v1_fold_{table}"),
+        _ => format!("_stravia_v1_{source}"),
     };
     let columns: Vec<(String, String)> = sqlx::query_as(
         "SELECT attname::text,format_type(atttypid,atttypmod) FROM pg_attribute
@@ -221,7 +236,7 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
     .bind(table)
     .fetch_all(&mut *db)
     .await?;
-    let source_cols = if raw.starts_with("fold_") {
+    let source_cols = if raw.starts_with("_stravia_v1_fold_") {
         sqlx::query_scalar(
             "SELECT attname::text FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0",
         )
@@ -257,7 +272,7 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
         .into_iter()
         .find_map(|n| source_cols.iter().find(|col| **col == n))
         {
-            if ty == "jsonb" && !raw.starts_with("fold_") {
+            if ty == "jsonb" && !raw.starts_with("_stravia_v1_fold_") {
                 json_columns.push(name.as_str());
             }
             let value = format!("s.\"{name}\"");
@@ -286,14 +301,15 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
     }
     super::preflight::json_columns(db, source, &json_columns).await?;
     ensure!(!select.is_empty(), "missing target {table}");
-    exec(
-        db,
-        format!(
-            "CREATE TEMP VIEW expected_{table} AS SELECT {} FROM {raw} s {}",
-            select.join(","),
-            join(table)
-        ),
-    )
-    .await?;
+    staging
+        .ddl(
+            db,
+            format!(
+                "CREATE TEMP VIEW _stravia_v1_expected_{table} AS SELECT {} FROM {raw} s {}",
+                select.join(","),
+                join(table)
+            ),
+        )
+        .await?;
     Ok(names.join(","))
 }

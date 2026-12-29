@@ -6,6 +6,8 @@ mod mapping;
 pub mod orchestrator;
 mod preflight;
 mod source;
+mod staging;
+use staging::Staging;
 mod verify;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -451,6 +453,10 @@ async fn execute(
         MigrationSource::Sqlite(path, _) => Some(path.canonicalize()?),
         _ => None,
     };
+    let pg_url = match &source {
+        MigrationSource::Postgres(url) => Some(*url),
+        _ => None,
+    };
     let (mut src, skip_fingerprints) = Source::open(source).await?;
     let same = mapping::SAME
         .split_whitespace()
@@ -481,221 +487,166 @@ async fn execute(
         .fetch_one(&mut *db)
         .await?;
     ensure!(!ee, "EE target requires the EE migration tool");
-    if migrate {
+    let owned_tables = if migrate {
         // 延续原来的空库判定：预装扩展会自带函数和类型，不算已有业务关系。
         let empty: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS(SELECT FROM pg_class WHERE relnamespace=pg_catalog.quote_ident(current_schema())::regnamespace)",
+            "SELECT NOT EXISTS(SELECT FROM pg_class WHERE relnamespace=pg_catalog.quote_ident(current_schema())::regnamespace) AND NOT EXISTS(SELECT FROM pg_proc WHERE pronamespace=quote_ident(current_schema())::regnamespace AND starts_with(proname,'_stravia_v1_'))",
         )
         .fetch_one(&mut *db)
         .await?;
         ensure!(empty, MigrationError::TargetNotEmpty);
         progress.check()?;
-        stravia_db::apply_ce_baseline(&pool)
+        let baseline = stravia_db::apply_ce_baseline(&pool)
             .await
             .map_err(|_| MigrationError::database("failed to apply CE baseline"))?;
-    }
-    ensure!(
-        pool.check_ce_migrations_applied()
-            .await
-            .map_err(|_| MigrationError::database("target CE migration ledger unavailable"))?,
-        "target CE migration mismatch"
-    );
-    // 投影只针对 PG 0111/0112 或 SQLite 0112 ↔ CE 0001..0008。后续运行时增量不能悄悄改变迁移目标。
-    let versions: Vec<i64> =
-        sqlx::query_scalar("SELECT version FROM _stravia_migrations ORDER BY version")
-            .fetch_all(&mut *db)
-            .await?;
-    ensure!(
-        versions.into_iter().eq(1..=8),
-        "Expected CE baseline 0001..0008"
-    );
-    // 临时快照仅在当前专用连接中保留。分阶段释放关系锁，避免跨历史分区累计。
-    // 双方必须保持离线；任何导入失败均不可切流，应换全新空库重做。
-    exec(
-        &mut db,
-        "SET timezone='UTC'; SET DateStyle='ISO, YMD'".into(),
-    )
-    .await?;
-    let tables: Vec<_> = same
-        .clone()
-        .chain(mapping::MERGED.split_whitespace())
-        .collect();
-    let direct = if sqlite.is_some() { copy::DIRECT } else { &[] };
-    let mut warnings = Vec::new();
-    let mut schema = Schema::new();
-    let mut staged: Vec<_> = same
-        .clone()
-        .chain(mapping::EXTRA.split_whitespace())
-        .filter(|t| !direct.contains(t))
-        .collect();
-    // 先导出 FTS，再连续报告按表加载，避免加载进度中途回跳。
-    if sqlite.is_some() {
-        staged.sort_by_key(|&table| table != "history_search_segments");
-    }
-    for (i, &table) in staged.iter().enumerate() {
-        if i != 0 || sqlite.is_none() {
-            progress.emit(Load, i as u64, Some(staged.len() as u64), table)?;
-        }
-        let mut tx = sqlx::Connection::begin(&mut *db).await?;
-        let cols = src
-            .stage(&mut tx, table, progress, &mut warnings)
-            .await
-            .with_context(|| at_table("reading v1", table))?;
-        tx.commit().await?;
-        schema.insert(table.to_owned(), cols);
-    }
-    progress.emit(
-        Load,
-        staged.len() as u64,
-        Some(staged.len() as u64),
-        "Loaded",
-    )?;
-    progress.emit(Load, 0, None, "Preparing projections")?;
-    let mut tx = sqlx::Connection::begin(&mut *db).await?;
-    preflight::constraints(&mut tx).await?;
-    progress.check()?;
-    mapping::prepare(&mut tx, progress)
-        .await
-        .context("preparing v1 folds")?;
-    let mut plan = Vec::new();
-    for &table in &tables {
-        if direct.contains(&table) {
-            continue;
-        }
-        progress.emit(Load, 0, None, table)?;
-        let cols = mapping::project(&mut tx, &schema, table)
-            .await
-            .with_context(|| at_table("projecting", table))?;
-        plan.push((table, cols));
-    }
-    tx.commit().await?;
-    drop(src);
-    let deferred = if migrate {
-        let deferred = ddl::Deferred::take(&mut db, &tables).await?;
-        partitions(&mut db, &pool, progress)
-            .await
-            .context("precreating historical partitions")?;
-        Some(deferred)
+        ensure!(baseline.applied_now, MigrationError::TargetNotEmpty);
+        // 只登记本次在空 schema 创建的顶层表，不按失败时的目录通配删除。
+        sqlx::query_scalar::<_,i64>("SELECT oid::bigint FROM pg_class WHERE relnamespace=quote_ident(current_schema())::regnamespace AND relkind IN ('p','r') AND NOT relispartition").fetch_all(&mut *db).await?
     } else {
-        None
+        Vec::new()
     };
-    let stop = progress.cancelled;
-    let total = Some(tables.len() as u64);
-    let stage = if migrate { Import } else { Load };
-    // 在工作组边界擦除闭包借用的高阶生命周期，保证桌面启动 Future 可跨线程调度。
-    use futures::FutureExt;
-    let mut expected = Vec::new();
-    if let Some(ref path) = sqlite {
-        let opts = source::sqlite_options(path);
-        progress.emit(stage, 0, total, "contents")?;
-        expected = workers(
-            parallelism(),
-            copy::DIRECT.iter().copied(),
+    let result = async {
+        ensure!(
+            pool.check_ce_migrations_applied()
+                .await
+                .map_err(|_| MigrationError::database("target CE migration ledger unavailable"))?,
+            "target CE migration mismatch"
+        );
+        // 投影只针对 PG 0111/0112 或 SQLite 0112 ↔ CE 0001..0008。后续运行时增量不能悄悄改变迁移目标。
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _stravia_migrations ORDER BY version")
+                .fetch_all(&mut *db)
+                .await?;
+        ensure!(
+            versions.into_iter().eq(1..=8),
+            "Expected CE baseline 0001..0008"
+        );
+        // 临时快照仅在当前专用连接中保留。分阶段释放关系锁，避免跨历史分区累计。
+        // 双方必须保持离线；任何导入失败均不可切流，应换全新空库重做。
+        exec(
+            &mut db,
+            "SET timezone='UTC'; SET DateStyle='ISO, YMD'".into(),
+        )
+        .await?;
+        let tables: Vec<_> = same
+            .clone()
+            .chain(mapping::MERGED.split_whitespace())
+            .collect();
+        let direct = if sqlite.is_some() { copy::DIRECT } else { &[] };
+        let staging = if migrate {
+            Staging::Shared
+        } else {
+            Staging::Private
+        };
+        let staged: Vec<_> = same
+            .clone()
+            .chain(mapping::EXTRA.split_whitespace())
+            .filter(|t| !direct.contains(t))
+            .collect();
+        // 先导出 FTS，再连续报告按表加载，避免加载进度中途回跳。
+        let warnings = src
+            .export_fts(&mut db, staging, progress)
+            .await
+            .with_context(|| at_table("exporting", "history_search_segments"))?;
+        let schema =
+            staging::load(&pool, &mut db, &mut src, staged, pg_url, staging, progress).await?;
+        progress.emit(Load, 0, None, "Preparing projections")?;
+        let mut tx = sqlx::Connection::begin(&mut *db).await?;
+        preflight::constraints(&mut tx, staging).await?;
+        progress.check()?;
+        mapping::prepare(&mut tx, progress, staging)
+            .await
+            .context("preparing v1 folds")?;
+        let mut plan = Vec::new();
+        for &table in &tables {
+            if direct.contains(&table) {
+                plan.push((table, None));
+                continue;
+            }
+            progress.emit(Load, 0, None, table)?;
+            let cols = mapping::project(&mut tx, &schema, table, staging)
+                .await
+                .with_context(|| at_table("projecting", table))?;
+            plan.push((table, Some(cols)));
+        }
+        tx.commit().await?;
+        drop(src);
+        let deferred = if migrate {
+            let deferred = ddl::Deferred::take(&mut db, &tables).await?;
+            partitions(&mut db, &pool, progress)
+                .await
+                .context("precreating historical partitions")?;
+            Some(deferred)
+        } else {
+            None
+        };
+        let stop = progress.cancelled;
+        let total = Some(tables.len() as u64);
+        use futures::FutureExt;
+        let expected =
+            staging::import(&pool, &mut db, plan, sqlite.as_deref(), migrate, progress).await?;
+        if let Some(deferred) = deferred {
+            deferred.restore(&pool, &mut db, progress).await?;
+            reset(&mut db).await.context("resetting sequences")?;
+        }
+        let mut rows = serde_json::Map::new();
+        progress.emit(Verify, 0, total, "PostgreSQL")?;
+        let mut snapshot = sqlx::Connection::begin(&mut *db).await?;
+        exec(
+            &mut snapshot,
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY".into(),
+        )
+        .await?;
+        let snapshot_id: String = sqlx::query_scalar("SELECT quote_literal(pg_export_snapshot())")
+            .fetch_one(&mut *snapshot)
+            .await?;
+        let checks = workers(
+            lock_parallelism(&pool).await?,
+            expected,
             progress,
-            stage,
+            Verify,
             tables.len() as u64,
-            |table: &'static str, cancel| {
-                let options = opts.clone();
-                let pool = pool.clone();
+            |(table, columns, fp), cancel| {
+                let id = snapshot_id.clone();
+                let target = pool.clone();
                 async move {
-                    let mut conn = pool.direct().acquire().await?;
-                    let mut src = sqlx::SqliteConnection::connect_with(&options).await?;
-                    let (columns, fp) = copy::direct(&mut conn, &mut src, table, migrate, &cancel)
+                    verify::compare(&target, &id, table, &columns, &fp, &cancel)
                         .await
-                        .with_context(|| at_table("copying", table))?;
+                        .map_err(|e| verify::failure(table, e))?;
                     Ok((table, (table, columns, fp)))
                 }
             },
         )
         .boxed()
         .await?;
-    }
-    for (table, columns) in plan {
-        progress.emit(stage, expected.len() as u64, total, table)?;
-        let mut tx = sqlx::Connection::begin(&mut *db).await?;
-        let fp = copy::fingerprint(&mut tx, &format!("expected_{table}"), &columns, stop)
-            .await
-            .with_context(|| at_table("projecting", table))?;
-        if migrate {
+        for (table, columns, fp) in checks {
             progress.check()?;
-            if matches!(table, "settings" | "projects" | "prompt_admission_epoch") {
-                exec(&mut tx, format!("DELETE FROM {table}")).await?;
-            }
-            let insert = format!(
-                "INSERT INTO {table} ({columns}) OVERRIDING SYSTEM VALUE SELECT * FROM expected_{table}"
-            );
-            exec(&mut tx, insert)
+            let summary = verify::summary(&mut snapshot, table, &columns, &fp, stop)
                 .await
-                .with_context(|| at_table("importing", table))?;
+                .map_err(|e| verify::failure(table, e))?;
+            rows.insert(table.into(), summary);
         }
-        tx.commit().await?;
-        if sqlite.is_some() {
-            match table {
-                "history_search_segments" => exec(&mut db,"DROP VIEW pg_temp.expected_history_search_segments, pg_temp.v1_history_search_segments; DROP TABLE pg_temp.fts_segments, pg_temp.v1_segment_meta".into()).await?,
-                "history_search_interactions" => exec(&mut db,"DROP VIEW pg_temp.expected_history_search_interactions, pg_temp.fold_history_search_interactions; DROP TABLE pg_temp.search_words".into()).await?,
-                _ => {}
-            }
-        }
-        expected.push((table, columns, fp));
-    }
-    progress.emit(
-        stage,
-        expected.len() as u64,
-        total,
-        if migrate { "Imported" } else { "Loaded" },
-    )?;
-    if let Some(deferred) = deferred {
-        deferred.restore(&pool, &mut db, progress).await?;
-        reset(&mut db).await.context("resetting sequences")?;
-    }
-    let mut rows = serde_json::Map::new();
-    progress.emit(Verify, 0, total, "PostgreSQL")?;
-    let mut snapshot = sqlx::Connection::begin(&mut *db).await?;
-    exec(
-        &mut snapshot,
-        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY".into(),
-    )
-    .await?;
-    let snapshot_id: String = sqlx::query_scalar("SELECT quote_literal(pg_export_snapshot())")
-        .fetch_one(&mut *snapshot)
-        .await?;
-    let checks = workers(
-        lock_parallelism(&pool).await?,
-        expected,
-        progress,
-        Verify,
-        tables.len() as u64,
-        |(table, columns, fp), cancel| {
-            let id = snapshot_id.clone();
-            let target = pool.clone();
-            async move {
-                verify::compare(&target, &id, table, &columns, &fp, &cancel)
-                    .await
-                    .map_err(|e| verify::failure(table, e))?;
-                Ok((table, (table, columns, fp)))
-            }
-        },
-    )
-    .boxed()
-    .await?;
-    for (table, columns, fp) in checks {
-        progress.check()?;
-        let summary = verify::summary(&mut snapshot, table, &columns, &fp, stop)
+        verify::integrity(&mut snapshot)
             .await
-            .map_err(|e| verify::failure(table, e))?;
-        rows.insert(table.into(), summary);
+            .map_err(|e| MigrationError::VerifyFailed {
+                table: "target schema".into(),
+                message: MigrationError::sanitize(e).to_string(),
+            })?;
+        snapshot.commit().await?;
+        progress.emit(Verify, rows.len() as u64, total, "Verified")?;
+        if migrate {
+            staging::cleanup(&mut db)
+                .await
+                .context("cleaning up v1 staging objects")?;
+            ddl::analyze(&pool, &tables, progress).await?;
+        }
+        Ok::<_, anyhow::Error>((rows, warnings))
     }
-    verify::integrity(&mut snapshot)
-        .await
-        .map_err(|e| MigrationError::VerifyFailed {
-            table: "target schema".into(),
-            message: MigrationError::sanitize(e).to_string(),
-        })?;
-    snapshot.commit().await?;
-    progress.emit(Verify, rows.len() as u64, total, "Verified")?;
-    if migrate {
-        ddl::analyze(&pool, &tables, progress).await?;
+    .await;
+    if result.is_err() && migrate && staging::discard(&mut db, &owned_tables).await.is_err() {
+        tracing::warn!("Cannot discard failed migration; use a fresh empty target");
     }
+    let (rows, warnings) = result?;
     db.close().await?;
     let mut details = serde_json::Map::new();
     if !warnings.is_empty() {
@@ -713,8 +664,8 @@ async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> 
     let plan = PartitionMaintenancePlan::ce_default();
     // 同一交互后续可能产生新的事件和检索片段。保留其共分区组，不填充历史空窗。
     let days: Vec<NaiveDate> = sqlx::query_scalar(
-        "SELECT partition_day FROM interaction_days UNION SELECT partition_day FROM event_days
-         UNION SELECT partition_day FROM expected_rejected_request_observations ORDER BY 1",
+        "SELECT partition_day FROM _stravia_v1_interaction_days UNION SELECT partition_day FROM _stravia_v1_event_days
+         UNION SELECT partition_day FROM _stravia_v1_expected_rejected_request_observations ORDER BY 1",
     )
     .fetch_all(&mut *db)
     .await?;
@@ -734,7 +685,7 @@ async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> 
             continue;
         }
         let months: Vec<DateTime<Utc>> = sqlx::query_scalar(Safe(format!(
-            "SELECT DISTINCT date_trunc('month',{}) FROM expected_{} ORDER BY 1",
+            "SELECT DISTINCT date_trunc('month',{}) FROM _stravia_v1_expected_{} ORDER BY 1",
             spec.partition_column, spec.parent_table
         )))
         .fetch_all(&mut *db)
@@ -755,7 +706,7 @@ async fn reset(db: &mut Pg) -> Result<()> {
  EXECUTE format('SELECT max(%I) FROM %I',col.column_name,col.table_name) INTO maximum;
  PERFORM setval(pg_get_serial_sequence(quote_ident(col.table_name),col.column_name),greatest(maximum,1),coalesce(maximum>=1,false));
  END LOOP;
- SELECT greatest((SELECT max(generation::bigint) FROM v1_vendor_plugin_check_sequence),(SELECT max(check_generation) FROM vendor_plugin_sources),
+ SELECT greatest((SELECT max(generation::bigint) FROM _stravia_v1_vendor_plugin_check_sequence),(SELECT max(check_generation) FROM vendor_plugin_sources),
  (SELECT max(revision) FROM vendor_plugins)) INTO maximum;
  PERFORM setval('vendor_plugin_check_seq',greatest(maximum,1),coalesce(maximum>=1,false)); END $$".into()).await
 }

@@ -193,6 +193,9 @@ synchronous_commit = off
 wal_level = minimal
 max_wal_senders = 0
 autovacuum = off
+full_page_writes = off
+checkpoint_timeout = 30min
+temp_buffers = 256MB
 "
     )
 }

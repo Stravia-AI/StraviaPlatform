@@ -65,6 +65,17 @@ async fn synthetic_import() -> Result<()> {
         path.metadata()?.len(),
         root.path().join("stravia.db.v1.bak").metadata()?.len()
     );
-    eprintln!("{} bytes {:?}", path.metadata()?.len(), start.elapsed());
+    let wal_bytes = std::fs::read_dir(root.path().join("pg-data/18/pg_wal"))?
+        .map(|entry| {
+            entry
+                .and_then(|e| e.metadata())
+                .map(|m| if m.is_file() { m.len() } else { 0 })
+        })
+        .sum::<std::io::Result<u64>>()?;
+    eprintln!(
+        "{} bytes {:?}, pg_wal={wal_bytes} bytes",
+        path.metadata()?.len(),
+        start.elapsed()
+    );
     Ok(())
 }

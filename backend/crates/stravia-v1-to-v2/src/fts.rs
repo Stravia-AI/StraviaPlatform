@@ -374,6 +374,7 @@ async fn cancellation_stops_scan_and_releases_copy() -> Result<()> {
         &mut pg,
         file.path().into(),
         1,
+        crate::Staging::Private,
         &mut Progress::new(&stop, |e| {
             if e.completed >= 4096 {
                 cancelled = Some(std::time::Instant::now());
@@ -392,7 +393,7 @@ async fn cancellation_stops_scan_and_releases_copy() -> Result<()> {
     assert!(elapsed < std::time::Duration::from_secs(1));
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fts_segments")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM _stravia_v1_fts_segments")
             .fetch_one(&mut pg)
             .await?,
         0
@@ -404,13 +405,14 @@ pub async fn export(
     db: &mut Pg,
     path: PathBuf,
     total: u64,
+    staging: crate::Staging,
     progress: &mut Progress<'_>,
 ) -> Result<Vec<Value>> {
     progress.emit(MigrationStage::FtsExport, 0, None, TABLE)?;
-    exec(
+    staging.ddl(
         db,
-        "CREATE TEMP TABLE fts_segments(doc bigint,tokens text STORAGE EXTERNAL);
-        CREATE TEMP TABLE search_words(interaction_id text,n bigint,merged text STORAGE EXTERNAL)"
+        "CREATE TEMP TABLE _stravia_v1_fts_segments(doc bigint,tokens text STORAGE EXTERNAL);
+        CREATE TEMP TABLE _stravia_v1_search_words(interaction_id text,n bigint,merged text STORAGE EXTERNAL)"
             .into(),
     )
     .await?;
@@ -424,8 +426,12 @@ pub async fn export(
             Event::Batch(kind, buf, n) => {
                 let mut out = db
                     .copy_in_raw(match kind {
-                        Batch::Segments => "COPY fts_segments FROM STDIN (FORMAT binary)",
-                        Batch::Interactions => "COPY search_words FROM STDIN (FORMAT binary)",
+                        Batch::Segments => {
+                            "COPY _stravia_v1_fts_segments FROM STDIN (FORMAT binary)"
+                        }
+                        Batch::Interactions => {
+                            "COPY _stravia_v1_search_words FROM STDIN (FORMAT binary)"
+                        }
                     })
                     .await?;
                 out.send(copy::HEADER).await?;
@@ -460,14 +466,14 @@ pub async fn export(
     let warnings = result?;
     // 只解析一次；失败时回滚到保存点，定位违规段而不泄露词项。
     let mut tx = sqlx::Connection::begin(&mut *db).await?;
-    if let Err(error) = exec(&mut tx,"ALTER TABLE fts_segments ALTER tokens TYPE tsvector USING tokens::tsvector, ADD PRIMARY KEY(doc)".into()).await {
+    if let Err(error) = exec(&mut tx,"ALTER TABLE _stravia_v1_fts_segments ALTER tokens TYPE tsvector USING tokens::tsvector, ADD PRIMARY KEY(doc)".into()).await {
         tx.rollback().await?;
-        preflight::check_tokens(db, "fts_segments", "doc").await?;
+        preflight::check_tokens(db, "_stravia_v1_fts_segments", "doc").await?;
         return Err(error);
     }
     tx.commit().await?;
     progress.check()?;
-    exec(db,"ALTER TABLE search_words ALTER merged TYPE tsvector USING merged::tsvector, ADD PRIMARY KEY(interaction_id)".into()).await?;
+    exec(db,"ALTER TABLE _stravia_v1_search_words ALTER merged TYPE tsvector USING merged::tsvector, ADD PRIMARY KEY(interaction_id)".into()).await?;
     progress.emit(MigrationStage::FtsExport, total, Some(total), TABLE)?;
     Ok(warnings)
 }

@@ -34,7 +34,7 @@ pub async fn json_columns(db: &mut Pg, table: &str, columns: &[&str]) -> Result<
         .join(",");
     let bad: Option<(i64, String, String)> = sqlx::query_as(Safe(format!(
         "SELECT s._source_row, v.col, (pg_input_error_info(v.val,'jsonb')).sql_error_code
-         FROM v1_{table} s CROSS JOIN LATERAL (VALUES {values}) v(col,val)
+         FROM _stravia_v1_{table} s CROSS JOIN LATERAL (VALUES {values}) v(col,val)
          WHERE NOT pg_input_is_valid(v.val,'jsonb') LIMIT 1"
     )))
     .fetch_optional(db)
@@ -50,7 +50,7 @@ pub async fn json_columns(db: &mut Pg, table: &str, columns: &[&str]) -> Result<
     Ok(())
 }
 
-pub async fn constraints(db: &mut Pg) -> Result<()> {
+pub async fn constraints(db: &mut Pg, staging: crate::Staging) -> Result<()> {
     for (table, pk, column) in [
         ("settings", "name", "updated_at"),
         ("providers", "id", "priority"),
@@ -59,7 +59,7 @@ pub async fn constraints(db: &mut Pg) -> Result<()> {
         ("models", "id", "priority"),
     ] {
         let ids: Vec<String> = sqlx::query_scalar(Safe(format!(
-            "SELECT coalesce({pk},'rowid:'||_source_row) FROM v1_{table} WHERE {column} IS NULL ORDER BY {pk}"
+            "SELECT coalesce({pk},'rowid:'||_source_row) FROM _stravia_v1_{table} WHERE {column} IS NULL ORDER BY {pk}"
         )))
         .fetch_all(&mut *db)
         .await?;
@@ -80,7 +80,7 @@ pub async fn constraints(db: &mut Pg) -> Result<()> {
         ("credential_custom_rules", "project_id,"),
     ] {
         let groups: Vec<Vec<String>> = sqlx::query_scalar(Safe(format!(
-            "SELECT array_agg(coalesce(id,'rowid:'||_source_row) ORDER BY id) FROM v1_{table}
+            "SELECT array_agg(coalesce(id,'rowid:'||_source_row) ORDER BY id) FROM _stravia_v1_{table}
              GROUP BY {scope} lower(btrim(name)) HAVING count(*)>1 ORDER BY min(id)"
         )))
         .fetch_all(&mut *db)
@@ -99,7 +99,7 @@ pub async fn constraints(db: &mut Pg) -> Result<()> {
         json_columns(db, table, &["reset_policy"]).await?;
     }
     json_columns(db, "provider_allowance_suspensions", &["triggered_keys"]).await?;
-    vectors(db).await
+    vectors(db, staging).await
 }
 
 pub(super) async fn check_tokens(db: &mut Pg, table: &str, key: &str) -> Result<()> {
@@ -120,22 +120,27 @@ pub(super) async fn check_tokens(db: &mut Pg, table: &str, key: &str) -> Result<
     Ok(())
 }
 
-pub async fn vectors(db: &mut Pg) -> Result<()> {
-    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('pg_temp.search_words') IS NOT NULL")
+pub async fn vectors(db: &mut Pg, staging: crate::Staging) -> Result<()> {
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+        .bind(if staging == crate::Staging::Shared {
+            "_stravia_v1_search_words"
+        } else {
+            "pg_temp._stravia_v1_search_words"
+        })
         .fetch_one(&mut *db)
         .await?
     {
         return Ok(());
     }
-    check_tokens(db, "v1_history_search_segments", "id").await?;
+    check_tokens(db, "_stravia_v1_history_search_segments", "id").await?;
     // 只有 v1 PostgreSQL 源没有 FTS5 词位游标。
     // array_to_tsvector 的 20 位偏移上限按去重后的词项字节数计算，不含引号、空格和词位。
-    super::exec(db, "CREATE TEMP TABLE pg_words AS
+    staging.ddl(db, "CREATE TEMP TABLE _stravia_v1_pg_words AS
         SELECT interaction_id, count(DISTINCT id) n, array_agg(DISTINCT word) FILTER (WHERE word IS NOT NULL) words
-        FROM v1_history_search_segments LEFT JOIN LATERAL unnest(tsvector_to_array(tokens::tsvector)) word ON true
+        FROM _stravia_v1_history_search_segments LEFT JOIN LATERAL unnest(tsvector_to_array(tokens::tsvector)) word ON true
         GROUP BY interaction_id".into()).await?;
     let bad: Option<String> = sqlx::query_scalar(
-        "SELECT interaction_id FROM pg_words WHERE (SELECT sum(octet_length(w)) FROM unnest(words) w) >= 1048576 LIMIT 1"
+        "SELECT interaction_id FROM _stravia_v1_pg_words WHERE (SELECT sum(octet_length(w)) FROM unnest(words) w) >= 1048576 LIMIT 1"
     ).fetch_optional(&mut *db).await?;
     if let Some(id) = bad {
         bail!(violation(
@@ -145,5 +150,5 @@ pub async fn vectors(db: &mut Pg) -> Result<()> {
             json!({"interaction_id":id})
         ));
     }
-    super::exec(db,"CREATE TEMP VIEW search_words AS SELECT interaction_id,n,array_to_tsvector(words) merged FROM pg_words".into()).await
+    staging.ddl(db,"CREATE TEMP VIEW _stravia_v1_search_words AS SELECT interaction_id,n,array_to_tsvector(words) merged FROM _stravia_v1_pg_words".into()).await
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{MigrationSource, Progress, Source};
+use crate::{MigrationSource, Progress, Source, Staging::Private, exec};
 use sqlx::Connection;
 use std::{
     sync::atomic::AtomicBool,
@@ -19,14 +19,12 @@ async fn large_folds_reject_orphans_without_quadratic_scans() -> Result<()> {
     let stop = AtomicBool::new(false);
     let mut progress = Progress::new(&stop, |_| {});
     for table in SAME.split_whitespace().chain(EXTRA.split_whitespace()) {
-        source
-            .stage(&mut db, table, &mut progress, &mut Vec::new())
-            .await?;
+        source.stage(&mut db, table, &mut progress, Private).await?;
     }
-    crate::preflight::constraints(&mut db).await?;
+    crate::preflight::constraints(&mut db, Private).await?;
     exec(
         &mut db,
-        "INSERT INTO v1_turn_nodes(node_pk) SELECT generate_series(1,30000)::text".into(),
+        "INSERT INTO _stravia_v1_turn_nodes(node_pk) SELECT generate_series(1,30000)::text".into(),
     )
     .await?;
     let children = [
@@ -37,7 +35,7 @@ async fn large_folds_reject_orphans_without_quadratic_scans() -> Result<()> {
     for child in children {
         exec(
             &mut db,
-            format!("INSERT INTO v1_{child}(node_pk) SELECT node_pk FROM v1_turn_nodes"),
+            format!("INSERT INTO _stravia_v1_{child}(node_pk) SELECT node_pk FROM _stravia_v1_turn_nodes"),
         )
         .await?;
         let sql = orphan_sql(child, "node_pk", "turn_nodes", "node_pk");
@@ -55,7 +53,7 @@ async fn large_folds_reject_orphans_without_quadratic_scans() -> Result<()> {
     }
     let mut tx = db.begin().await?;
     let start = Instant::now();
-    prepare(&mut tx, &mut progress).await?;
+    prepare(&mut tx, &mut progress, Private).await?;
     let elapsed = start.elapsed();
     eprintln!("30k turn nodes prepare: {elapsed:?}");
     assert!(elapsed < Duration::from_secs(2));
@@ -64,10 +62,10 @@ async fn large_folds_reject_orphans_without_quadratic_scans() -> Result<()> {
         let mut tx = db.begin().await?;
         exec(
             &mut tx,
-            format!("INSERT INTO v1_{child}(node_pk) VALUES ({dirty})"),
+            format!("INSERT INTO _stravia_v1_{child}(node_pk) VALUES ({dirty})"),
         )
         .await?;
-        let err = prepare(&mut tx, &mut progress).await.unwrap_err();
+        let err = prepare(&mut tx, &mut progress, Private).await.unwrap_err();
         assert_eq!(err.to_string(), format!("orphaned rows in {child}"));
         tx.rollback().await?;
     }

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use sqlx::AssertSqlSafe as Safe;
 
-// 各计数从原始 v1 数据独立求和，不走 expected_* 投影；十进制字符串避免 JSON 丢精度。
+// 各计数从原始 v1 数据独立求和，不走 _stravia_v1_expected_* 投影；十进制字符串避免 JSON 丢精度。
 async fn metrics(db: &mut Pg, from: &str, agg: &str) -> Result<Value> {
     Ok(sqlx::query_scalar(Safe(format!(
         "SELECT jsonb_object_agg(key,value) FROM (SELECT count(*) AS rows{agg} FROM {from}) m,
@@ -80,22 +80,22 @@ pub async fn summary(
         "spend_ledgers" => &[
             (
                 " WHERE owner_kind=1",
-                "(SELECT *,0 AS spend_limit_nanos FROM v1_api_key_spend) k",
+                "(SELECT *,0 AS spend_limit_nanos FROM _stravia_v1_api_key_spend) k",
             ),
             (
                 " WHERE owner_kind=2",
-                "(SELECT *,0 AS spend_limit_nanos FROM v1_project_spend) p",
+                "(SELECT *,0 AS spend_limit_nanos FROM _stravia_v1_project_spend) p",
             ),
-            (" WHERE owner_kind=3", "v1_user_spend"),
+            (" WHERE owner_kind=3", "_stravia_v1_user_spend"),
             (" WHERE owner_kind NOT IN(1,2,3)", ""),
         ],
-        "usage_rollups_15m" => &[("", "v1_stats_usage_buckets")],
-        "model_rollups_15m" => &[("", "v1_stats_model_breakdown_buckets")],
-        "instance_window_counts" => &[("", "v1_instance_window_counts")],
+        "usage_rollups_15m" => &[("", "_stravia_v1_stats_usage_buckets")],
+        "model_rollups_15m" => &[("", "_stravia_v1_stats_model_breakdown_buckets")],
+        "instance_window_counts" => &[("", "_stravia_v1_instance_window_counts")],
         _ => &[("", "")],
     };
     for &(filter, source) in groups {
-        let projection = format!("expected_{table}{filter}");
+        let projection = format!("_stravia_v1_expected_{table}{filter}");
         let target = format!("{table}{filter}");
         let raw = if source.is_empty() {
             &projection
@@ -221,7 +221,7 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
     ] {
         let mut check = sqlx::Connection::begin(&mut *db).await?;
         let matches: bool = sqlx::query_scalar(Safe(format!(
-            "SELECT (SELECT count(*) FROM v1_{source})=(SELECT {expression} FROM {target})"
+            "SELECT (SELECT count(*) FROM _stravia_v1_{source})=(SELECT {expression} FROM {target})"
         )))
         .fetch_one(&mut *check)
         .await?;
@@ -229,7 +229,7 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
         ensure!(matches, "{source} → {target}: folded count mismatch");
     }
     let aligned:bool=sqlx::query_scalar("SELECT (SELECT count(*)=0
-        FROM observation_events e LEFT JOIN v1_history_search_progress p ON p.interaction_id=e.interaction_id
+        FROM observation_events e LEFT JOIN _stravia_v1_history_search_progress p ON p.interaction_id=e.interaction_id
         WHERE CASE WHEN e.sequence<=p.last_event_sequence::bigint THEN e.commit_xid<>'3'::xid8 ELSE e.commit_xid<='3'::xid8 END
     ) AND NOT EXISTS(SELECT FROM history_search_interactions WHERE last_commit_xid<>'3'::xid8)").fetch_one(&mut *db).await?;
     ensure!(

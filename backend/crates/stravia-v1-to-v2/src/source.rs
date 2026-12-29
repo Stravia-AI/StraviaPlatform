@@ -1,5 +1,5 @@
 //! 源校验及复杂类型的隔离投影。SQLite BLOB 保持原始字节，数字不经 JSON。
-use super::{MigrationError, MigrationSource, Pg, Progress, exec};
+use super::{MigrationError, MigrationSource, Pg, Progress};
 use serde_json::json;
 pub const SQLITE_EE: &str =
     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_stravia_ee_migrations')";
@@ -69,17 +69,53 @@ pub fn sqlite_options(path: &std::path::Path) -> SqliteConnectOptions {
         .pragma("cache_size", "-65536")
         .pragma("mmap_size", "536870912")
 }
+const PG_SETTINGS: &str = "SET LOCAL search_path=public; SET LOCAL timezone='UTC'; SET LOCAL DateStyle='ISO, YMD'; SET LOCAL bytea_output='hex'";
+#[derive(Clone)]
+pub enum Reader {
+    Pg(String, String),
+    Sqlite(SqliteConnectOptions),
+}
+impl Reader {
+    pub async fn open(self) -> Result<Source> {
+        Ok(match self {
+            Self::Sqlite(opts) => Source::Sqlite(SqliteConnection::connect_with(&opts).await?),
+            Self::Pg(url, snapshot) => {
+                let mut db = Pg::connect(&url).await?;
+                crate::exec(&mut db,format!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT {snapshot}; {PG_SETTINGS}")).await?;
+                Source::Pg(db)
+            }
+        })
+    }
+}
 impl Source {
+    pub async fn reader(&mut self, pg_url: Option<&str>) -> Result<Reader> {
+        Ok(match self {
+            Self::Sqlite(db) => {
+                let path: String =
+                    sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+                        .fetch_one(db)
+                        .await?;
+                Reader::Sqlite(sqlite_options(path.as_ref()))
+            }
+            Self::Pg(db) => Reader::Pg(
+                pg_url.context("missing source URL")?.to_owned(),
+                sqlx::query_scalar("SELECT quote_literal(pg_export_snapshot())")
+                    .fetch_one(db)
+                    .await?,
+            ),
+        })
+    }
     pub async fn open(source: MigrationSource<'_>) -> Result<(Self, bool)> {
         let (mut src, migrations, history) = match source {
             MigrationSource::Postgres(url) => {
                 let mut db = Pg::connect(url)
                     .await
                     .map_err(|_| MigrationError::database("Cannot connect to source PostgreSQL"))?;
-                sqlx::raw_sql("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-                SET LOCAL search_path=public;
-                SET LOCAL timezone='UTC'; SET LOCAL DateStyle='ISO, YMD'; SET LOCAL bytea_output='hex'")
-                .execute(&mut db).await?;
+                crate::exec(
+                    &mut db,
+                    format!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; {PG_SETTINGS}"),
+                )
+                .await?;
                 ensure!(
                     !sqlx::query_scalar::<_, bool>(
                         "SELECT to_regclass('public._stravia_ee_migrations') IS NOT NULL"
@@ -208,12 +244,30 @@ impl Source {
         }
         Ok(cols)
     }
+    pub async fn export_fts(
+        &mut self,
+        target: &mut Pg,
+        staging: crate::Staging,
+        progress: &mut Progress<'_>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let Self::Sqlite(db) = self else {
+            return Ok(vec![]);
+        };
+        let path: String =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+                .fetch_one(&mut *db)
+                .await?;
+        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM history_search_segments")
+            .fetch_one(db)
+            .await?;
+        crate::fts::export(target, path.into(), total as u64, staging, progress).await
+    }
     pub async fn stage(
         &mut self,
         target: &mut Pg,
         table: &str,
         progress: &mut Progress<'_>,
-        warnings: &mut Vec<serde_json::Value>,
+        staging: crate::Staging,
     ) -> Result<Vec<String>> {
         progress.check()?;
         let cols = self.columns(table).await?;
@@ -240,16 +294,6 @@ impl Source {
                 ),
             })
             .collect::<Vec<_>>();
-        if fts && let Self::Sqlite(db) = self {
-            let path: String =
-                sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
-                    .fetch_one(&mut *db)
-                    .await?;
-            let total: i64 = sqlx::query_scalar("SELECT count(*) FROM history_search_segments")
-                .fetch_one(db)
-                .await?;
-            warnings.extend(crate::fts::export(target, path.into(), total as u64, progress).await?);
-        }
         let defs = cols
             .iter()
             .map(|c| {
@@ -261,16 +305,19 @@ impl Source {
             .collect::<Vec<_>>()
             .join(",");
         let raw = if fts { "segment_meta" } else { table };
-        exec(
-            target,
-            format!("CREATE TEMP TABLE v1_{raw} ({defs}, _source_row bigint)"),
-        )
-        .await?;
+        staging
+            .ddl(
+                target,
+                format!("CREATE TEMP TABLE _stravia_v1_{raw} ({defs}, _source_row bigint)"),
+            )
+            .await?;
         let fields = expr.join(",");
         if let Self::Pg(db) = self {
             let mut src=db.copy_out_raw(&format!("COPY (SELECT {fields},row_number() OVER () FROM public.{table}) TO STDOUT (FORMAT binary)")).await?;
             let mut dst = target
-                .copy_in_raw(&format!("COPY v1_{raw} FROM STDIN (FORMAT binary)"))
+                .copy_in_raw(&format!(
+                    "COPY _stravia_v1_{raw} FROM STDIN (FORMAT binary)"
+                ))
                 .await?;
             while let Some(bytes) = src.try_next().await? {
                 progress.check()?;
@@ -299,7 +346,9 @@ impl Source {
             let mut stream =
                 sqlx::query(Safe(format!("SELECT {locator},{fields} FROM main.{table}"))).fetch(db);
             let mut dst = target
-                .copy_in_raw(&format!("COPY v1_{raw} FROM STDIN (FORMAT binary)"))
+                .copy_in_raw(&format!(
+                    "COPY _stravia_v1_{raw} FROM STDIN (FORMAT binary)"
+                ))
                 .await?;
             let mut buf = copy::HEADER.to_vec();
             let mut count = 0;
@@ -357,7 +406,7 @@ impl Source {
         }
         let mut cols = cols;
         if fts {
-            exec(target,"CREATE TEMP VIEW v1_history_search_segments AS SELECT s.*,coalesce(f.tokens,'') tokens FROM v1_segment_meta s LEFT JOIN fts_segments f ON f.doc=s.id::bigint".into()).await?;
+            staging.ddl(target,"CREATE TEMP VIEW _stravia_v1_history_search_segments AS SELECT s.*,coalesce(f.tokens,'') tokens FROM _stravia_v1_segment_meta s LEFT JOIN _stravia_v1_fts_segments f ON f.doc=s.id::bigint".into()).await?;
             cols.push("tokens".into());
         }
         Ok(cols)

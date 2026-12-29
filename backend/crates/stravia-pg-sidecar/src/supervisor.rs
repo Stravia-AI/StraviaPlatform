@@ -199,6 +199,9 @@ async fn stopped_publication_preserves_io_failure_and_recovers_on_restart() -> R
         "synchronous_commit = off",
         "wal_level = minimal",
         "autovacuum = off",
+        "full_page_writes = off",
+        "checkpoint_timeout = 30min",
+        "temp_buffers = 256MB",
     ] {
         assert!(!published.contains(forbidden));
     }

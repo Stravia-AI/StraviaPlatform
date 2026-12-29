@@ -132,10 +132,23 @@ pub async fn direct(
         sqlx::query_scalar("SELECT (extract(epoch FROM now())*1000000)::bigint-946684800000000")
             .fetch_one(&mut *db)
             .await?;
+    // PostgreSQL 禁止在分区父表上使用 COPY FREEZE。
+    let freeze = if migrate
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT relkind='r' FROM pg_class WHERE oid=to_regclass($1)",
+        )
+        .bind(table)
+        .fetch_one(&mut *db)
+        .await?
+    {
+        ", FREEZE"
+    } else {
+        ""
+    };
     let mut sink = if migrate {
         Some(
             db.copy_in_raw(&format!(
-                "COPY {table} ({columns}) FROM STDIN (FORMAT binary)"
+                "COPY {table} ({columns}) FROM STDIN (FORMAT binary{freeze})"
             ))
             .await?,
         )
@@ -236,11 +249,16 @@ async fn typed_copy_round_trip() -> Result<()> {
     sqlx::raw_sql("CREATE TEMP TABLE vendor_atomic_cells(id bigint,label text,payload bytea);
         CREATE TEMP TABLE provider_account_holds(created_at timestamptz,held_at timestamptz,amount numeric,details jsonb);
         CREATE TEMP TABLE admin_sessions(started_at timestamptz);
-        CREATE TEMP TABLE v1_history_marker_gc(reference text);
-        INSERT INTO v1_history_marker_gc VALUES ('m'),('m'),(NULL);
+        CREATE TEMP TABLE _stravia_v1_history_marker_gc(reference text);
+        INSERT INTO _stravia_v1_history_marker_gc VALUES ('m'),('m'),(NULL);
         CREATE TEMP TABLE history_markers(created_at timestamptz,segment_payload bytea,gc_candidate_at timestamptz)").execute(&mut db).await?;
     let stop = AtomicBool::new(false);
-    let (cols, expected) = direct(&mut db, &mut src, "vendor_atomic_cells", true, &stop).await?;
+    let mut tx = db.begin().await?;
+    sqlx::query("TRUNCATE vendor_atomic_cells")
+        .execute(&mut *tx)
+        .await?;
+    let (cols, expected) = direct(&mut tx, &mut src, "vendor_atomic_cells", true, &stop).await?;
+    tx.commit().await?;
     assert_eq!(
         expected,
         fingerprint(&mut db, "vendor_atomic_cells", &cols, &stop).await?
@@ -262,7 +280,10 @@ async fn typed_copy_round_trip() -> Result<()> {
     sqlx::query("CREATE TEMP TABLE contents(id bigint, gc_candidate_at timestamptz)")
         .execute(&mut db)
         .await?;
-    let (cols, expected) = direct(&mut db, &mut src, "contents", true, &stop).await?;
+    let mut tx = db.begin().await?;
+    sqlx::query("TRUNCATE contents").execute(&mut *tx).await?;
+    let (cols, expected) = direct(&mut tx, &mut src, "contents", true, &stop).await?;
+    tx.commit().await?;
     sqlx::query("UPDATE contents SET gc_candidate_at=now()+interval '1 day' WHERE id=2")
         .execute(&mut db)
         .await?;
@@ -280,28 +301,28 @@ async fn typed_copy_round_trip() -> Result<()> {
     let mut schema = Schema::new();
     let mut source = Source::Sqlite(src);
     let mut progress = Progress::new(&stop, |_| {});
-    mapping::timestamps(&mut db).await?;
+    mapping::timestamps(&mut db, crate::Staging::Private).await?;
     for table in [
         "provider_account_holds",
         "admin_sessions",
         "history_markers",
     ] {
         let columns = source
-            .stage(&mut db, table, &mut progress, &mut Vec::new())
+            .stage(&mut db, table, &mut progress, crate::Staging::Private)
             .await?;
         schema.insert(table.into(), columns);
-        mapping::project(&mut db, &schema, table).await?;
+        mapping::project(&mut db, &schema, table, crate::Staging::Private).await?;
     }
     assert_eq!(
         sqlx::query_scalar::<_, bool>(
-            "SELECT gc_candidate_at IS NOT NULL FROM expected_history_markers"
+            "SELECT gc_candidate_at IS NOT NULL FROM _stravia_v1_expected_history_markers"
         )
         .fetch_all(&mut db)
         .await?,
         [true]
     );
     assert!(sqlx::query_scalar::<_,bool>("SELECT extract(epoch FROM p.created_at)=1700000000.123456 AND p.held_at='2024-02-01 00:00:01+00'::timestamptz AND amount=12345678901234567890.001 AND details->>'k'='true'
-        AND extract(epoch FROM s.started_at)=1700000000 AND extract(epoch FROM m.created_at)=-0.001 AND m.segment_payload=decode('00ff','hex') FROM expected_provider_account_holds p,expected_admin_sessions s,expected_history_markers m").fetch_one(&mut db).await?);
+        AND extract(epoch FROM s.started_at)=1700000000 AND extract(epoch FROM m.created_at)=-0.001 AND m.segment_payload=decode('00ff','hex') FROM _stravia_v1_expected_provider_account_holds p,_stravia_v1_expected_admin_sessions s,_stravia_v1_expected_history_markers m").fetch_one(&mut db).await?);
     Ok(())
 }
 

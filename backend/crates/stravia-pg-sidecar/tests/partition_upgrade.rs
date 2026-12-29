@@ -60,6 +60,9 @@ async fn embedded_150_days() -> Result<()> {
     let counts: (i32,i32,i64,i64)=sqlx::query_as("SELECT current_setting('max_connections')::int,current_setting('max_locks_per_transaction')::int,
         (SELECT count(*) FROM interaction_observations),
         (SELECT count(*) FROM (SELECT inhparent FROM pg_inherits JOIN pg_class ON oid=inhparent WHERE relkind='p' GROUP BY inhparent HAVING count(*)>=150) parents)").fetch_one(&db).await?;
+    assert!(sqlx::query_scalar::<_,bool>("SELECT current_setting('fsync')='on' AND current_setting('synchronous_commit')='on' AND current_setting('full_page_writes')='on' AND current_setting('wal_level')<>'minimal' AND current_setting('autovacuum')='on' AND current_setting('temp_buffers')<>'256MB' AND current_setting('checkpoint_timeout')='10min'
+        AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace=quote_ident(current_schema())::regnamespace AND starts_with(relname,'_stravia_v1_'))
+        AND NOT EXISTS (SELECT FROM pg_proc WHERE pronamespace=quote_ident(current_schema())::regnamespace AND starts_with(proname,'_stravia_v1_'))").fetch_one(&db).await?);
     db.close().await;
     assert_eq!(pg.shutdown().await?, ShutdownOutcome::Clean);
     assert_eq!(counts, (16, 256, 150, 12));

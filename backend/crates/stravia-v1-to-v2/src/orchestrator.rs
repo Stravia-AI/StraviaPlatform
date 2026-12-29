@@ -463,9 +463,7 @@ async fn checkpoint(pool: &SqlitePool) -> Result<()> {
     let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
         .fetch_one(pool)
         .await
-        .map_err(|_| Error::Database {
-            message: "SQLite checkpoint failed".into(),
-        })?;
+        .map_err(|_| Error::database("SQLite checkpoint failed"))?;
     if busy != 0 {
         return Err(unsupported("SQLite checkpoint busy"));
     }

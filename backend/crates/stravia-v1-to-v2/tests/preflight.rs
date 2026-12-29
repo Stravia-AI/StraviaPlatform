@@ -38,6 +38,22 @@ async fn sqlite_preflight_redacts_values_and_identifies_rows() -> Result<()> {
         "{}&options=-csearch_path%3D%22Stravia%5C%20V2%22",
         target.admin_url()
     );
+    let cancelled = AtomicBool::new(false);
+    let failed = migrate_and_verify(
+        MigrationSource::Sqlite(&clean, &V1SqliteUpgrade),
+        &url,
+        &mut Progress::new(&cancelled, |p| {
+            if p.stage == stravia_v1_to_v2::MigrationStage::Import && p.completed > 0 {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    )
+    .await;
+    assert!(
+        matches!(failed, Err(MigrationError::Cancelled)),
+        "{failed:?}"
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='Stravia V2')").fetch_one(&pg).await?);
     let stop = AtomicBool::new(false);
     let mut progress = Progress::new(&stop, |_| {});
     migrate_and_verify(

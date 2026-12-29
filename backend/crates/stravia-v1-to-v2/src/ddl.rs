@@ -46,6 +46,7 @@ pub struct Deferred {
     indexes: Jobs,
     add: Jobs,
     validate: Jobs,
+    empty_tables: Vec<(String, String)>,
 }
 impl Deferred {
     pub async fn take(db: &mut Pg, tables: &[&'static str]) -> Result<Self> {
@@ -53,12 +54,20 @@ impl Deferred {
             indexes: Jobs::new(),
             add: Jobs::new(),
             validate: Jobs::new(),
+            empty_tables: Vec::new(),
         };
         let fks:Vec<(String,String,String)>=sqlx::query_as("SELECT c.relname::text,quote_ident(k.conname),pg_get_constraintdef(k.oid) FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid WHERE c.relnamespace=quote_ident(current_schema())::regnamespace AND k.contype='f' AND k.conparentid=0 AND NOT c.relispartition ORDER BY k.oid").fetch_all(&mut *db).await?;
         let indexes:Vec<(String,String,String)>=sqlx::query_as("SELECT c.relname::text,quote_ident(i.relname),pg_get_indexdef(i.oid) FROM pg_index x JOIN pg_class c ON c.oid=x.indrelid JOIN pg_class i ON i.oid=x.indexrelid WHERE c.relnamespace=quote_ident(current_schema())::regnamespace AND NOT c.relispartition AND NOT x.indisunique AND NOT x.indisexclusion ORDER BY i.oid").fetch_all(&mut *db).await?;
         for (name, key, def) in fks {
+            anyhow::ensure!(
+                name.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit()),
+                "unexpected FK table"
+            );
+            exec(db, format!("ALTER TABLE {name} DROP CONSTRAINT {key}"))
+                .await
+                .with_context(|| crate::at_table("dropping references for", &name))?;
             if let Some(&table) = tables.iter().find(|&&t| t == name) {
-                exec(db, format!("ALTER TABLE {table} DROP CONSTRAINT {key}")).await?;
                 result.add.entry(table).or_default().push(format!(
                     "ALTER TABLE {table} ADD CONSTRAINT {key} {def} NOT VALID"
                 ));
@@ -67,11 +76,17 @@ impl Deferred {
                     .entry(table)
                     .or_default()
                     .push(format!("ALTER TABLE {table} VALIDATE CONSTRAINT {key}"));
+            } else {
+                // 基线新增空表也会阻挡被引用表 TRUNCATE；恢复时直接校验空表。
+                let sql = format!("ALTER TABLE {name} ADD CONSTRAINT {key} {def}");
+                result.empty_tables.push((name, sql));
             }
         }
         for (name, key, def) in indexes {
             if let Some(&table) = tables.iter().find(|&&t| t == name) {
-                exec(db, format!("DROP INDEX {key}")).await?;
+                exec(db, format!("DROP INDEX {key}"))
+                    .await
+                    .with_context(|| crate::at_table("dropping index for", table))?;
                 result
                     .indexes
                     .entry(table)
@@ -94,6 +109,12 @@ impl Deferred {
             exec(db, statements.join(";"))
                 .await
                 .with_context(|| crate::at_table("restoring references for", table))?;
+        }
+        for (table, sql) in self.empty_tables {
+            progress.check()?;
+            exec(db, sql)
+                .await
+                .with_context(|| crate::at_table("restoring references for", &table))?;
         }
         run(pool, self.validate, MigrationStage::ValidateFk, progress).await
     }
