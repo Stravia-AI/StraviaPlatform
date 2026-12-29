@@ -53,6 +53,7 @@ fn joins(table: &str) -> &'static str {
 
 fn expression(table: &str, col: &str, source: &[String]) -> Result<String> {
     Ok(match (table, col) {
+        ("instance_window_counts", "shard_id") => "0",
         ("contents", "gc_candidate_at") => {
             "CASE WHEN s.id IN (SELECT content_id FROM content_gc) THEN 1 END"
         }

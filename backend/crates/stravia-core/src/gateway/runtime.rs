@@ -337,6 +337,7 @@ impl Gateway {
     /// 宿主停止接收请求后调用，排空请求后仍须等待 `shutdown` 完成清理。
     pub fn request_shutdown(&self) {
         self.lifecycle.cancellation.cancel();
+        self.instance_window.request_shutdown();
         self.observation.close_subscriptions();
         self.worker_control_plane.request_shutdown();
     }
@@ -353,6 +354,7 @@ impl Gateway {
             .await;
         self.worker_control_plane.flush_pending_telemetry().await;
         self.lifecycle.shutdown().await;
+        self.instance_window.shutdown().await;
         self.observation.shutdown().await;
         if let Some(lease) = &self.gateway_lease {
             use stravia_runtime_contract::replica_lease::ReplicaLease;

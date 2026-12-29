@@ -201,6 +201,7 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         ("provider_cost_plans", "effective_to") => {
             "pg_temp._stravia_v1_ms(lead(s.effective_from) OVER (PARTITION BY s.provider_id ORDER BY s.effective_from::bigint,s.id))"
         }
+        ("instance_window_counts", "shard_id") => "0::smallint",
         ("instance_window_state", "last_clock_at") => "pg_temp._stravia_v1_ms(s.last_at_ms)",
         ("usage_rollups_15m", "owner_user_id") => "o.owner_user_id",
         ("interaction_observations", "api_key_owner_user_id") => {

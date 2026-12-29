@@ -81,6 +81,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         sql: include_str!("../../../migrations/postgres-v2/0009_perf_indexes_and_lineage.sql"),
         sha256: "",
     },
+    SchemaMigration {
+        version: 10,
+        description: "0010_window_shards",
+        sql: include_str!("../../../migrations/postgres-v2/0010_window_shards.sql"),
+        sha256: "",
+    },
 ];
 
 /// 社区版迁移账本表名。
@@ -420,7 +426,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=9)
+                .eq(1..=10)
         );
     }
 

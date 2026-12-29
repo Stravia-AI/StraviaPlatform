@@ -280,7 +280,7 @@ pub async fn integrity(
         ok,
         "unvalidated constraints or DEFAULT partitions in target schema"
     );
-    let reserved="replica_leases instance_window_minute_buckets rpm_window_counters ephemeral_auth_flows
+    let reserved="replica_leases instance_window_shard_state instance_window_minute_buckets rpm_window_counters ephemeral_auth_flows
        worker_replica_routes billing_entries stats_rollup_outbox audit_events provider_allowance_samples_v2
        provider_allowance_latest provider_allowance_reset_requests provider_allowance_reset_baselines";
     for table in reserved.split_whitespace() {

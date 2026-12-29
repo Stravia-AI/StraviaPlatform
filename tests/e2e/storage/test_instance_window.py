@@ -191,7 +191,7 @@ def test_cli_window_rejections_are_not_executions(usage_env):
     seed(env, 10000)
     for status, code in [(429, "instance_window_exhausted"), (503, "instance_clock_anomaly")]:
         if status == 503:
-            _run_sql(env, [("UPDATE instance_window_state SET last_clock_at=last_clock_at+interval '24 hours'", ())])
+            _run_sql(env, [("UPDATE instance_window_shard_state SET last_clock_at=last_clock_at+interval '24 hours'", ())])
         result, body = call(url, cli, path="http://127.0.0.1/")
         assert result == status and body["error"] == code
         error = _wait_for(code, lambda: next((item for item in _client_errors(env)["items"]
@@ -200,7 +200,7 @@ def test_cli_window_rejections_are_not_executions(usage_env):
         assert error["error"]["status_code"] == status and error["error"]["source"] == "platform"
         view = stats(env)
         assert view["terminal_request_count"] == view["failed_request_count"] == 0
-    _run_sql(env, [("UPDATE instance_window_state SET last_clock_at=last_clock_at-interval '24 hours'", ()),
+    _run_sql(env, [("UPDATE instance_window_shard_state SET last_clock_at=last_clock_at-interval '24 hours'", ()),
                    ("UPDATE instance_window_counts SET started_at=started_at-interval '24 hours'", ())])
     assert window(env, enforce=True)["total"] == 0
     assert call(url, cli, path="http://127.0.0.1/")[1]["is_error"]
@@ -253,14 +253,14 @@ def test_instance_window_failure_retry_and_clock(usage_env):
     status, body = send("stream-error", True)
     assert status == 200 and "partial" in body, body
     assert window(env, enforce=False)["total"] == 3
-    _run_sql(env, [("UPDATE instance_window_state SET last_clock_at=last_clock_at+interval '24 hours'", ())])
+    _run_sql(env, [("UPDATE instance_window_shard_state SET last_clock_at=last_clock_at+interval '24 hours'", ())])
     assert http_request("GET", env["admin"] + "/api/v1/instance-window", headers=env["auth"]) == (
         503, {"code": "instance_clock_anomaly", "message": "Check the system clock.",
               "retryable": True, "commit_state": "none"},
     )
     assert send("clock")[0] == 503 and "clock" not in env["attempts"]
     assert http_request("GET", env["admin"] + "/api/v1/capabilities", headers=env["auth"])[0] == 200
-    _run_sql(env, [("UPDATE instance_window_state SET last_clock_at=last_clock_at-interval '24 hours'", ())])
+    _run_sql(env, [("UPDATE instance_window_shard_state SET last_clock_at=last_clock_at-interval '24 hours'", ())])
     assert window(env, enforce=False)["total"] == 3
     assert send("recalibrated")[0] == 200
     assert window(env, enforce=False)["total"] == 4

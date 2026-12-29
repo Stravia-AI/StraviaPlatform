@@ -131,6 +131,18 @@ fn instance_window_sleep_advances_elapsed_but_does_not_allow_rollback() {
 use super::store_pg18::Operation;
 
 impl Window {
+    pub(crate) fn request_shutdown(&self) {
+        if let Backend::Postgres(window) = &self.store.backend {
+            window.request_shutdown();
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        if let Backend::Postgres(window) = &self.store.backend {
+            window.shutdown().await;
+        }
+    }
+
     pub(super) fn provider(&self) -> Option<&Arc<dyn WindowPolicyProvider>> {
         self.store.provider.get()
     }

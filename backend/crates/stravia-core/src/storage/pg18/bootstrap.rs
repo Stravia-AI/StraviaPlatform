@@ -38,6 +38,7 @@ impl StorageBootstrap for Pg18DomainStore {
               AND to_regclass('_stravia_migrations') IS NOT NULL
               AND to_regclass('instance_window_minute_buckets') IS NOT NULL
               AND to_regclass('instance_window_state') IS NOT NULL
+              AND to_regclass('instance_window_shard_state') IS NOT NULL
               AND to_regclass('instance_window_counts') IS NOT NULL
               AND to_regclass('idx_projects_single_default') IS NOT NULL
               AND to_regclass('uq_api_keys_token') IS NOT NULL
