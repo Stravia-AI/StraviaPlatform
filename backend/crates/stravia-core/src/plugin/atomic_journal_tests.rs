@@ -887,6 +887,22 @@ impl Database {
         })
     }
 
+    async fn temporary_journal_counts(&self) -> anyhow::Result<(i64, i64, i64, i64)> {
+        // 前两项覆盖所有临时根和日志，后两项区分内容已入队与已实际回收。
+        const SQLITE: &str = "SELECT
+            (SELECT COUNT(*) FROM vendor_atomic_leases) + (SELECT COUNT(*) FROM vendor_atomic_lineages),
+            (SELECT COUNT(*) FROM vendor_atomic_journal_nodes) + (SELECT COUNT(*) FROM vendor_atomic_journal_pins),
+            (SELECT COUNT(*) FROM contents), (SELECT COUNT(*) FROM content_gc)";
+        const POSTGRES: &str = "SELECT
+            (SELECT COUNT(*) FROM vendor_atomic_leases) + (SELECT COUNT(*) FROM vendor_atomic_lineages),
+            (SELECT COUNT(*) FROM vendor_atomic_journal_nodes) + (SELECT COUNT(*) FROM vendor_atomic_journal_pins),
+            (SELECT COUNT(*) FROM contents), (SELECT COUNT(*) FROM contents WHERE gc_candidate_at IS NOT NULL)";
+        Ok(match self {
+            Self::Sqlite(pool) => sqlx::query_as(SQLITE).fetch_one(pool).await?,
+            Self::Postgres(pool) => sqlx::query_as(POSTGRES).fetch_one(pool.primary()).await?,
+        })
+    }
+
     async fn content_count(&self) -> anyhow::Result<i64> {
         Ok(match self {
             Self::Sqlite(pool) => {
@@ -923,6 +939,96 @@ impl Database {
             Self::Postgres(pool) => Arc::new(Pg18DomainStore::new(pool.as_ref().clone())),
         }
     }
+}
+
+async fn write_temporary_journal(
+    store: &PluginStore,
+    provider: &str,
+) -> anyhow::Result<atomic_retention::TemporaryConversation> {
+    let fence = store
+        .open_atomic_provider_fence(VENDOR, provider, 1)
+        .await?;
+    let temporary = store.temporary_conversation();
+    let mut cell = scope(provider, fence, ROOT_ADMISSION, ROOT_LEASE, "journal");
+    cell.principal = temporary.principal().continuation_key();
+    store
+        .fork_atomic_state(&cell.principal, ROOT_ADMISSION, None, ROOT_LEASE)
+        .await?;
+    let head = store
+        .journal_append(&cell, "temporary".into(), None)
+        .await?;
+    assert!(
+        store
+            .journal_compare_exchange(&cell, 0, None, Some(&head))
+            .await?
+    );
+    Ok(temporary)
+}
+
+async fn temporary_journal_scenario(db: Database) -> anyhow::Result<()> {
+    let storage = db.storage();
+    let provider = setup(&storage).await?;
+    let store = storage.vendor_plugins();
+    for explicit_close in [true, false] {
+        let temporary = write_temporary_journal(store, &provider).await?;
+        assert_eq!(db.temporary_journal_counts().await?, (2, 2, 1, 0));
+        if explicit_close {
+            temporary.close().await?;
+        } else {
+            drop(temporary);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while db.temporary_journal_counts().await?.0 != 0 {
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        assert_eq!(db.temporary_journal_counts().await?, (0, 0, 1, 1));
+        assert!(!store.has_atomic_state(VENDOR, &provider).await?);
+        db.sweep_content().await?;
+        assert_eq!(db.temporary_journal_counts().await?, (0, 0, 0, 0));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_temporary_journal_cleanup() -> anyhow::Result<()> {
+    let pool = crate::test_support::migrated_sqlite_pool().await?;
+    temporary_journal_scenario(Database::Sqlite(pool)).await
+}
+
+#[tokio::test]
+async fn pg18_temporary_journal_cleanup() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let result = temporary_journal_scenario(Database::Postgres(Arc::new(db.pool().clone()))).await;
+    db.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+async fn memory_temporary_journal_cleanup_with_history_mirror() -> anyhow::Result<()> {
+    let storage: DynStorage = Arc::new(crate::storage::MemoryStorage::new(vec![], vec![], vec![]));
+    let store = storage.vendor_plugins();
+    let pool = crate::test_support::migrated_sqlite_pool().await?;
+    store
+        .attach_atomic_history_pool(pool.clone(), storage.prompt_admissions().as_ref())
+        .await?;
+    let mirror = Database::Sqlite(pool);
+    let provider = setup(&storage).await?;
+    let temporary = write_temporary_journal(store, &provider).await?;
+    // 镜像只持有租约和 lineage，日志节点与 pin 由内存后端持有。
+    assert_eq!(mirror.temporary_journal_counts().await?, (2, 0, 0, 0));
+    temporary.close().await?;
+    assert_eq!(mirror.temporary_journal_counts().await?, (0, 0, 0, 0));
+    assert!(!store.has_atomic_state(VENDOR, &provider).await?);
+    let PluginStoreBackend::Memory(memory) = &store.backend else {
+        unreachable!()
+    };
+    let data = memory.data.read().await;
+    assert!(data.journal_nodes.is_empty());
+    assert!(data.journal_pins.is_empty());
+    Ok(())
 }
 
 #[tokio::test]

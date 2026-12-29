@@ -46,6 +46,13 @@ impl OperationSink for HttpStatus {
     fn record_checkpoint(&self, _: Option<String>, _: Option<String>, _: DecisionCheckpoint) {}
     fn record_error_cause(&self, _: ErrorCause) {}
 }
+struct CancelSample<'a>(&'a stravia_runtime_contract::CancellationToken);
+impl Drop for CancelSample<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 struct Flight {
     runtime: Arc<Runtime>,
     key: (String, String),
@@ -202,14 +209,14 @@ impl Gateway {
         sample: &mut FingerprintSample,
     ) -> Result<String, Reason> {
         let token = self.lifecycle.cancellation.child_token();
+        // 外部取消或 panic 也按逆声明顺序取消执行、释放租约，再清理临时主体。
+        let mut conversation = None;
         let mut context = VendorCallContext::new(token.clone(), Deadline::fixed_after(TIMEOUT));
+        let cancel = CancelSample(&token);
         let status = Arc::new(HttpStatus::default());
         context.operation_sink = Some(status.clone());
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         context.events = Some(tx);
-        let store = self.storage.vendor_plugins();
-        let conversation = store.temporary_conversation();
-        let principal = conversation.principal();
         let run = async {
             let prepared = self
                 .prepare_vendor_execution(
@@ -221,6 +228,10 @@ impl Gateway {
                 .await
                 .map_err(|_| Reason::UpstreamError)?;
             let mut req = Arc::new(request(model, prompt, effort, prepared.protocol()));
+            let store = self.storage.vendor_plugins();
+            let principal = conversation
+                .insert(store.temporary_conversation())
+                .principal();
             // 每道题都是独立的根轮次。只向插件投影身份，不发布历史、观测或用量。
             let lineage = crate::generation_chain::TurnLineage::admit_for_execution(
                 None,
@@ -236,6 +247,7 @@ impl Gateway {
                 tracing::warn!(code = error.code(), "fingerprint admission failed");
                 Reason::UpstreamError
             })?;
+            let turn = lineage.logical_turn().ok_or(Reason::UpstreamError)?;
             let (lineage, ()) = lineage
                 .seal_before_redaction(&mut req, &self.compaction, principal, async |_| {
                     Ok::<_, stravia_runtime_contract::model_turn::ModelTurnError>(())
@@ -252,6 +264,14 @@ impl Gateway {
                 &lineage,
                 &turn_id,
                 &crate::router::selector::target_key(&model.provider_id, &model.model_id),
+            );
+            // request 固定只含一条根用户消息，其提示身份与逻辑轮次一致，不分配历史序号。
+            context
+                .metadata
+                .insert("user_prompt_id".into(), turn.id.to_string().into());
+            context.metadata.insert(
+                "user_prompt_created_at_ms".into(),
+                turn.created_at_ms.into(),
             );
             context.atomic_state = lineage.atomic_conversation().cloned();
             context.model_turn_registration = lineage.model_turn_registration(turn_id.clone());
@@ -298,9 +318,12 @@ impl Gateway {
             Ok(text)
         };
         let result = tokio::select! {biased;_=token.cancelled()=>Err(Reason::Cancelled),result=tokio::time::timeout(TIMEOUT,run)=>result.unwrap_or(Err(Reason::Timeout))};
-        token.cancel();
+        drop(cancel);
         drop(context);
-        let cleanup = conversation.close().await;
+        let cleanup = match conversation {
+            Some(conversation) => conversation.close().await,
+            None => Ok(()),
+        };
         let response_status = status.take();
         sample.http_status = response_status.map(|s| match s {
             ResponseStatus::Http(n) | ResponseStatus::WebSocket(n) => n,

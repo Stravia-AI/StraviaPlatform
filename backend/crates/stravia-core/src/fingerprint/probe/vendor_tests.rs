@@ -55,6 +55,15 @@ async fn dedicated_vendors_use_isolated_conversations() -> anyhow::Result<()> {
     );
     let app = Router::new()
         .route("/responses", get(codex))
+        .route("/v1/chat/completions", post(|headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["x-opencode-client"], "cli");
+            assert!(headers.contains_key("traceparent"));
+            let chunk = json!({
+                "id":"chatcmpl-probe", "object":"chat.completion.chunk", "created":1,
+                "model":"big-pickle", "choices":[{"index":0, "delta":{"role":"assistant", "content":"done"}, "finish_reason":"stop"}]
+            });
+            ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        }))
         .route("/v1/generate", post(move || async move { command }))
         .route("/v1/fingerprint/record", post(|| async { "{}" }))
         .route("/v1/lifecycle-events", post(|| async { "{}" }))
@@ -85,6 +94,12 @@ async fn dedicated_vendors_use_isolated_conversations() -> anyhow::Result<()> {
     )
     .await?;
     for (vendor, channel, protocol, id) in [
+        (
+            "opencode-free",
+            "default",
+            "openai-compatible",
+            "big-pickle",
+        ),
         ("openai-codex", "codex", "open-responses", "gpt-5"),
         ("command-code", "default", "command-code", "command-r-plus"),
         ("devin", "devin", "devin", "gpt-5"),

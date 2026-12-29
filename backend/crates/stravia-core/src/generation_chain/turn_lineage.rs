@@ -847,7 +847,6 @@ impl TurnLineage {
         self.virtual_window
     }
 
-    #[cfg(test)]
     pub(crate) fn logical_turn(&self) -> Option<LogicalTurn> {
         self.logical_turn
     }
