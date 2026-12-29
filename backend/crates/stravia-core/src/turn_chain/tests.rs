@@ -2084,6 +2084,56 @@ async fn sqlite_child_prefixes_contract() {
 }
 
 #[tokio::test]
+async fn pg18_large_history_keeps_ordinals_and_shared_bodies_across_batches() -> anyhow::Result<()>
+{
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let store = SqlTurnChainStore::postgres(
+        pool.clone(),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("large-history");
+    let mut items: Vec<_> = (0..8200)
+        .map(|i| serde_json::json!({"opaque": i}))
+        .collect();
+    items.push(items[0].clone());
+    // 同一 Principal 下第二个根以相反槽序复用所有正文，不得串位或缺引用。
+    for _ in 0..2 {
+        let payload = serde_json::json!({"items": items});
+        let id = store
+            .commit(TurnCommit {
+                atomic_checkpoint_id: None,
+                id: TurnNodeId::response(),
+                kind: TurnNodeKind::Response,
+                parent_id: None,
+                principal: owner.clone(),
+                payload_version: 1,
+                payload: payload.clone(),
+                marker_references: vec![],
+                redaction_references: vec![],
+                compaction_record_ids: vec![],
+                reusable_prefix: None,
+            })
+            .await?;
+        let chain = store
+            .materialize(&owner, TurnNodeKind::Response, &id)
+            .await?;
+        assert_eq!(chain[0].payload, payload);
+        items.reverse();
+    }
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(DISTINCT r.content_id) FROM turn_node_contents r \
+         JOIN content_scopes s ON s.id=r.scope_id WHERE s.principal=$1",
+    )
+    .bind(owner.continuation_key())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (16400, 8200));
+    drop((store, pool));
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn pg18_inline_contents_reread_conflicts_and_replace_deleted_rows() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = sqlx::PgPool::from_native(db.pool().primary().clone());

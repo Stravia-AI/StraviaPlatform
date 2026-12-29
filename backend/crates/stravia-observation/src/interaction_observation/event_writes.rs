@@ -341,19 +341,38 @@ impl EventWrites<'_> {
               .bind(event.sequence).bind(event.attrs).bind(event.tool_id).bind(event.operation_id).bind(b.as_ref().and_then(|b|b.model_turn_id.as_deref())).bind(b.as_ref().and_then(|b|b.attempt_id.as_deref())).bind(b.as_ref().map(|b|b.item_ordinal)).bind(b.as_ref().map(|b|b.complete)).bind(b.as_ref().and_then(|b|b.envelope.as_deref())).bind(self.run_id).bind(day).fetch_one(&mut *tx).await?;
         }
         if !self.refs.is_empty() {
-            for refs in self.refs.chunks(REF_ROWS_PER_INSERT) {
-                let mut q = QueryBuilder::<sqlx::Postgres>::new(
-                    "INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id,tool_id,is_error) ",
-                );
-                q.push_values(refs, |mut row, r| {
-                    row.push_bind(day)
-                        .push_bind(r.sequence)
-                        .push_bind(r.ordinal)
-                        .push_bind(r.content_id)
-                        .push_bind(r.tool.as_ref().map(|t| t.0.as_str()))
-                        .push_bind(r.tool.as_ref().map(|t| t.1));
-                });
-                q.build().execute(&mut *tx).await?;
+            // PG 按列绑定，保留跨事件的原 sequence、ordinal 和可空工具位。
+            for refs in self.refs.chunks(4096) {
+                let (sequences, ordinals, ids, tools, errors): (
+                    Vec<_>,
+                    Vec<_>,
+                    Vec<_>,
+                    Vec<_>,
+                    Vec<_>,
+                ) = refs
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.sequence,
+                            r.ordinal,
+                            r.content_id,
+                            r.tool.as_ref().map(|t| t.0.as_str()),
+                            r.tool.as_ref().map(|t| t.1),
+                        )
+                    })
+                    .collect();
+                sqlx::query(
+                    "INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id,tool_id,is_error) \
+                     SELECT $1,* FROM unnest($2::bigint[],$3::bigint[],$4::bigint[],$5::text[],$6::boolean[])",
+                )
+                .bind(day)
+                .bind(sequences)
+                .bind(ordinals)
+                .bind(ids)
+                .bind(tools)
+                .bind(errors)
+                .execute(&mut *tx)
+                .await?;
             }
             self.refs.clear();
         }

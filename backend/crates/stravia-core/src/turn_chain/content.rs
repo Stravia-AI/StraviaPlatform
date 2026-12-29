@@ -438,7 +438,9 @@ pub(super) async fn link_postgres(
     ids: &[i64],
 ) -> anyhow::Result<()> {
     i64::try_from(ids.len()).context("history content ordinal overflow")?;
-    for (base, chunk) in ids.chunks(200).enumerate() {
+    // 每个引用只绑定一个 bigint，按 64 KiB 的 ID 批次封顶，不沿用 SQLite 的参数预算。
+    const IDS_PER_BATCH: usize = 8192;
+    for (base, chunk) in ids.chunks(IDS_PER_BATCH).enumerate() {
         sqlx::query(
             "INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) \
              SELECT $1,$2,$3::bigint + pos - 1,id \
@@ -446,7 +448,7 @@ pub(super) async fn link_postgres(
         )
         .bind(node_pk)
         .bind(scope_id)
-        .bind((base * 200) as i64)
+        .bind((base * IDS_PER_BATCH) as i64)
         .bind(chunk)
         .execute(&mut *connection)
         .await?;
