@@ -244,19 +244,83 @@ struct RootChangesRead {
     root_rows: Vec<(String, i64)>,
 }
 
+// 同一组查询既可借用池连接，也可运行在已校验游标的快照事务内。
+pub(super) enum InteractionReader<S, P> {
+    Sqlite(S),
+    Postgres(P),
+}
+type SnapshotReader = InteractionReader<
+    sqlx::Transaction<'static, sqlx::Sqlite>,
+    sqlx::Transaction<'static, sqlx::Postgres>,
+>;
+type PooledReader =
+    InteractionReader<sqlx::PoolConnection<sqlx::Sqlite>, sqlx::PoolConnection<sqlx::Postgres>>;
+
+struct SnapshotBounds {
+    sequence: i64,
+    first: Option<i64>,
+}
+
+impl ObservationStore {
+    async fn reader(&self) -> anyhow::Result<PooledReader> {
+        Ok(match self {
+            Self::Sqlite(p, _) => InteractionReader::Sqlite(p.acquire().await?),
+            Self::Postgres(p, _) => InteractionReader::Postgres(p.acquire().await?),
+        })
+    }
+
+    async fn begin_snapshot(&self) -> anyhow::Result<(SnapshotReader, SnapshotBounds)> {
+        match self {
+            Self::Sqlite(p, _) => begin_snapshot_sqlite(p, self).await,
+            Self::Postgres(p, _) => begin_snapshot_postgres(p, self).await,
+        }
+    }
+
+    async fn read_roots(
+        &self,
+        query: &RootChangesQuery,
+        window: &QueryWindow,
+        forest: bool,
+    ) -> anyhow::Result<RootChangesRead> {
+        let (mut reader, bounds) = self.begin_snapshot().await?;
+        let read = reader.roots(bounds, query, window, forest, self).await?;
+        reader.commit().await?;
+        Ok(read)
+    }
+}
+
+impl SnapshotReader {
+    async fn roots(
+        &mut self,
+        bounds: SnapshotBounds,
+        query: &RootChangesQuery,
+        window: &QueryWindow,
+        forest: bool,
+        store: &ObservationStore,
+    ) -> anyhow::Result<RootChangesRead> {
+        match self {
+            Self::Sqlite(tx) => root_changes_sqlite(tx, bounds, query, window, forest, store).await,
+            Self::Postgres(tx) => {
+                root_changes_postgres(tx, bounds, query, window, forest, store).await
+            }
+        }
+    }
+
+    async fn commit(self) -> anyhow::Result<()> {
+        match self {
+            Self::Sqlite(tx) => tx.commit().await?,
+            Self::Postgres(tx) => tx.commit().await?,
+        }
+        Ok(())
+    }
+}
+
 macro_rules! root_changes_reader {
-    ($name:ident, $pool:ty, $roots:ident, $members:ident, $matching:ident, $run_counts:ident, $flags:ident, $context:ident, $isolation:expr, $bounds:expr) => {
-        async fn $name(
-            pool: &$pool,
-            query: &RootChangesQuery,
-            window: &QueryWindow,
-            forest: bool,
-            store: &ObservationStore,
-        ) -> anyhow::Result<RootChangesRead> {
-            let index = store.flight_recorder();
+    ($name:ident, $begin:ident, $variant:ident, $db:ty, $pool:ty, $roots:ident, $members:ident, $matching:ident, $run_counts:ident, $flags:ident, $context:ident, $isolation:expr, $bounds:expr) => {
+        async fn $begin(pool: &$pool, store: &ObservationStore) -> anyhow::Result<(SnapshotReader, SnapshotBounds)> {
             const MAX_SNAPSHOT_ATTEMPTS: u32 = 3;
             let mut attempt = 0;
-            let (mut tx, sequence, first) = loop {
+            loop {
                 attempt += 1;
                 let settled = match store {
                     ObservationStore::Postgres(..) => store.snapshot_sequence().await?,
@@ -290,8 +354,19 @@ macro_rules! root_changes_reader {
                         continue;
                     }
                 }
-                break (tx, sequence, first);
-            };
+                return Ok((InteractionReader::$variant(tx), SnapshotBounds {sequence, first}));
+            }
+        }
+
+        async fn $name(
+            tx: &mut sqlx::ConnectionHandle<'static, $db>,
+            SnapshotBounds {sequence, first}: SnapshotBounds,
+            query: &RootChangesQuery,
+            window: &QueryWindow,
+            forest: bool,
+            store: &ObservationStore,
+        ) -> anyhow::Result<RootChangesRead> {
+            let index = store.flight_recorder();
             let mut filters = query.filters.clone();
             if !forest {
                 filters.cursor = None;
@@ -392,7 +467,6 @@ macro_rules! root_changes_reader {
                 read.events
                     .extend($context(&mut *tx, chunk, sequence).await?);
             }
-            tx.commit().await?;
             Ok(read)
         }
     };
@@ -426,6 +500,9 @@ fn group_context_events(
 
 root_changes_reader!(
     root_changes_sqlite,
+    begin_snapshot_sqlite,
+    Sqlite,
+    sqlx::Sqlite,
     sqlx::SqlitePool,
     forest_roots_sqlite,
     interactions_for_roots_sqlite,
@@ -438,6 +515,9 @@ root_changes_reader!(
 );
 root_changes_reader!(
     root_changes_postgres,
+    begin_snapshot_postgres,
+    Postgres,
+    sqlx::Postgres,
     sqlx::PgPool,
     forest_roots_postgres,
     interactions_for_roots_postgres,
@@ -982,24 +1062,43 @@ impl ObservationStore {
         interaction: &str,
         project: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
+        self.reader()
+            .await?
+            .observation_root_id(interaction, project)
+            .await
+    }
+}
+
+impl<
+    S: std::ops::DerefMut<Target = sqlx::SqliteConnection<'static>>,
+    P: std::ops::DerefMut<Target = sqlx::PgConnection<'static>>,
+> InteractionReader<S, P>
+{
+    async fn observation_root_id(
+        &mut self,
+        interaction: &str,
+        project: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
         Ok(match self {
-            Self::Sqlite(pool, _) => {
+            Self::Sqlite(conn) => {
                 sqlx::query_scalar("SELECT root_id FROM interaction_observations WHERE id=?1 AND (?2 IS NULL OR project_id=?2)")
                     .bind(interaction)
                     .bind(project)
-                    .fetch_optional(pool)
+                    .fetch_optional(&mut **conn)
                     .await?
             }
-            Self::Postgres(pool, _) => {
+            Self::Postgres(conn) => {
                 sqlx::query_scalar("SELECT root_id FROM interaction_observations WHERE id=$1 AND ($2::text IS NULL OR project_id=$2)")
                     .bind(interaction)
                     .bind(project)
-                    .fetch_optional(pool)
+                    .fetch_optional(&mut **conn)
                     .await?
             }
         })
     }
+}
 
+impl ObservationStore {
     pub(super) async fn rejection_in_project(
         &self,
         id: &str,
@@ -1411,7 +1510,7 @@ impl ObservationStore {
         let Some(sequence) = sequence else {
             return Ok(None);
         };
-        let refs = self.event_refs(&[sequence]).await?;
+        let refs = self.reader().await?.event_refs(&[sequence]).await?;
         let Some(refs) = refs.get(&sequence) else {
             return Ok(Some(String::new()));
         };
@@ -1557,14 +1656,7 @@ impl ObservationStore {
         query: RootChangesQuery,
     ) -> anyhow::Result<RootChangesPage> {
         let window = forest_window(&query.filters)?;
-        let read = match self {
-            Self::Sqlite(pool, _) => {
-                root_changes_sqlite(pool, &query, &window, false, self).await?
-            }
-            Self::Postgres(pool, _) => {
-                root_changes_postgres(pool, &query, &window, false, self).await?
-            }
-        };
+        let read = self.read_roots(&query, &window, false).await?;
         let mut page = RootChangesPage {
             snapshot_sequence: read.sequence,
             root_total: read.total,
@@ -1588,7 +1680,11 @@ impl ObservationStore {
             return Ok(page);
         }
         let interaction_ids: Vec<String> = read.rows.iter().map(|row| row.id.clone()).collect();
-        let summaries = self.content_summaries(&interaction_ids).await?;
+        let summaries = self
+            .reader()
+            .await?
+            .content_summaries(&interaction_ids)
+            .await?;
         let mut rows_by_root: std::collections::HashMap<String, Vec<InteractionRow>> =
             std::collections::HashMap::new();
         for row in read.rows {
@@ -1680,14 +1776,10 @@ impl ObservationStore {
             filters: q.clone(),
             roots: Vec::new(),
         };
-        let result = async {
-            match self {
-                Self::Sqlite(p, _) => root_changes_sqlite(p, &query, &window, true, self).await,
-                Self::Postgres(p, _) => root_changes_postgres(p, &query, &window, true, self).await,
-            }
-        }
-        .instrument(span.clone())
-        .await;
+        let result = self
+            .read_roots(&query, &window, true)
+            .instrument(span.clone())
+            .await;
         span.record("status", if result.is_ok() { "completed" } else { "error" });
         drop(span);
         let read = result?;
@@ -1695,7 +1787,11 @@ impl ObservationStore {
         let root_rows = read.root_rows;
         let rows = read.rows;
         let interaction_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-        let summaries = self.content_summaries(&interaction_ids).await?;
+        let summaries = self
+            .reader()
+            .await?
+            .content_summaries(&interaction_ids)
+            .await?;
         let matched = read.matched;
         let mut roots: Vec<ForestRoot> = root_rows
             .iter()
@@ -1754,13 +1850,30 @@ impl ObservationStore {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn get_interaction_summary(
         &self,
         id: &str,
         filters: ForestQuery,
     ) -> anyhow::Result<Option<InteractionSnapshot>> {
         let window = forest_window(&filters)?;
-        let Some(root_id) = self
+        let (mut reader, bounds) = self.begin_snapshot().await?;
+        let snapshot = self
+            .interaction_summary_on(&mut reader, bounds, id, filters, &window)
+            .await?;
+        reader.commit().await?;
+        Ok(snapshot)
+    }
+
+    async fn interaction_summary_on(
+        &self,
+        reader: &mut SnapshotReader,
+        bounds: SnapshotBounds,
+        id: &str,
+        filters: ForestQuery,
+        window: &QueryWindow,
+    ) -> anyhow::Result<Option<InteractionSnapshot>> {
+        let Some(root_id) = reader
             .observation_root_id(id, filters.project_id.as_deref())
             .await?
         else {
@@ -1774,17 +1887,14 @@ impl ObservationStore {
                 known_interactions: Vec::new(),
             }],
         };
-        let read = match self {
-            Self::Sqlite(p, _) => root_changes_sqlite(p, &query, &window, false, self).await?,
-            Self::Postgres(p, _) => root_changes_postgres(p, &query, &window, false, self).await?,
-        };
+        let read = reader.roots(bounds, &query, window, false, self).await?;
         let root_rows = read.rows;
         let Some(selected_row) = root_rows.iter().find(|row| row.id == id).cloned() else {
             return Ok(None);
         };
         let matched = read.matched;
         let interaction_ids: Vec<String> = root_rows.iter().map(|row| row.id.clone()).collect();
-        let summaries = self.content_summaries(&interaction_ids).await?;
+        let summaries = reader.content_summaries(&interaction_ids).await?;
         let selected_input = summaries.input(id);
         let selected_output = summaries.output(id);
         let mut selected = summary(
@@ -1847,19 +1957,29 @@ impl ObservationStore {
         id: &str,
         filters: ForestQuery,
     ) -> anyhow::Result<Option<InteractionDetail>> {
-        // 与 interaction 行相同：run 行必须在快照序列之前读取，否则 finish_run
-        // 在快照与行读取之间提交时，行状态已见的 run_finished 会被事件分页截掉。
-        let runs = self.runs(id).await?;
-        let Some(snapshot) = self.get_interaction_summary(id, filters).await? else {
+        let window = forest_window(&filters)?;
+        let (mut reader, bounds) = self.begin_snapshot().await?;
+        let runs = reader.runs(id).await?;
+        #[cfg(test)]
+        if tests::RECOVER_AFTER_RUNS.try_with(|_| ()).is_ok() {
+            self.recover_after_restart().await?;
+        }
+        let Some(snapshot) = self
+            .interaction_summary_on(&mut reader, bounds, id, filters, &window)
+            .await?
+        else {
+            reader.commit().await?;
             return Ok(None);
         };
         let snapshot_sequence = snapshot.snapshot_sequence;
-        let (events, older_events_cursor) = self
+        let (events, older_events_cursor) = reader
             .event_page(id, &InteractionEventsQuery::default(), snapshot_sequence)
             .await?;
+        let input_text = reader.input_text(id, snapshot_sequence).await?;
+        let output_text = reader.visible_output_text(id, snapshot_sequence).await?;
+        reader.commit().await?;
+        // Flight Recorder 的内存索引和滚动文件不属于数据库快照。
         let runs = self.run_details(runs, events).await?;
-        let input_text = self.input_text(id, snapshot_sequence).await?;
-        let output_text = self.visible_output_text(id, snapshot_sequence).await?;
         Ok(Some(InteractionDetail {
             interaction: snapshot.interaction,
             root: snapshot.root,
@@ -1953,7 +2073,7 @@ impl ObservationStore {
         query: InteractionEventsQuery,
     ) -> anyhow::Result<Option<InteractionEventsPage>> {
         // 快照前读取 run 行：through_sequence 缺省时快照上界必须不早于行状态已见的终态事件。
-        let runs = self.runs(id).await?;
+        let runs = self.reader().await?.runs(id).await?;
         let current_sequence = if query.through_sequence.is_some() {
             self.max_sequence().await?
         } else {
@@ -1980,7 +2100,11 @@ impl ObservationStore {
         if !exists {
             return Ok(None);
         }
-        let (events, next_cursor) = self.event_page(id, &query, snapshot_sequence).await?;
+        let (events, next_cursor) = self
+            .reader()
+            .await?
+            .event_page(id, &query, snapshot_sequence)
+            .await?;
         Ok(Some(InteractionEventsPage {
             runs: self.run_details(runs, events).await?,
             snapshot_sequence,
@@ -2036,9 +2160,15 @@ impl ObservationStore {
         }
         Ok(principals)
     }
+}
 
+impl<
+    S: std::ops::DerefMut<Target = sqlx::SqliteConnection<'static>>,
+    P: std::ops::DerefMut<Target = sqlx::PgConnection<'static>>,
+> InteractionReader<S, P>
+{
     async fn event_page(
-        &self,
+        &mut self,
         id: &str,
         query: &InteractionEventsQuery,
         through: i64,
@@ -2049,7 +2179,7 @@ impl ObservationStore {
         // 发布收据仅用于正文完整性校验，不占用时间线页大小或游标。
         const TIMELINE: &str = "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE kind<>'credential_publication_finished' AND interaction_id=";
         let mut events = match self {
-            Self::Sqlite(pool, _) => {
+            Self::Sqlite(conn) => {
                 let mut sql = QueryBuilder::<sqlx::Sqlite>::new(TIMELINE);
                 sql.push_bind(id).push(" AND sequence<=").push_bind(through);
                 if let Some(after) = query.after_sequence {
@@ -2065,12 +2195,16 @@ impl ObservationStore {
                 })
                 .push_bind((limit + 1) as i64);
                 let span = tracing::info_span!(target: "stravia::perf", "observation.query.interaction_events", status = tracing::field::Empty);
-                let rows = sql.build().fetch_all(pool).instrument(span.clone()).await;
+                let rows = sql
+                    .build()
+                    .fetch_all(&mut **conn)
+                    .instrument(span.clone())
+                    .await;
                 span.record("status", if rows.is_ok() { "completed" } else { "error" });
                 drop(span);
                 map_sqlite_events(rows?)?
             }
-            Self::Postgres(pool, _) => {
+            Self::Postgres(conn) => {
                 let mut sql = QueryBuilder::<sqlx::Postgres>::new(TIMELINE);
                 sql.push_bind(id).push(" AND sequence<=").push_bind(through);
                 if let Some(after) = query.after_sequence {
@@ -2086,7 +2220,11 @@ impl ObservationStore {
                 })
                 .push_bind((limit + 1) as i64);
                 let span = tracing::info_span!(target: "stravia::perf", "observation.query.interaction_events", status = tracing::field::Empty);
-                let rows = sql.build().fetch_all(pool).instrument(span.clone()).await;
+                let rows = sql
+                    .build()
+                    .fetch_all(&mut **conn)
+                    .instrument(span.clone())
+                    .await;
                 span.record("status", if rows.is_ok() { "completed" } else { "error" });
                 drop(span);
                 map_postgres_events(rows?)?
@@ -2094,7 +2232,7 @@ impl ObservationStore {
         };
         let more = events.len() > limit;
         events.truncate(limit);
-        super::hydrate::hydrate(self, &mut events).await?;
+        super::hydrate::hydrate_interaction(self, id, &mut events).await?;
         let next_cursor = if more {
             events.last().map(|event| event.sequence)
         } else {
@@ -2105,7 +2243,9 @@ impl ObservationStore {
         }
         Ok((events, next_cursor))
     }
+}
 
+impl ObservationStore {
     pub(super) async fn bundle_interaction_records(
         &self,
         id: &str,
@@ -2270,23 +2410,32 @@ impl ObservationStore {
             snapshot_sequence,
         }))
     }
+}
 
-    async fn runs(&self, id: &str) -> anyhow::Result<Vec<RunRow>> {
+impl<
+    S: std::ops::DerefMut<Target = sqlx::SqliteConnection<'static>>,
+    P: std::ops::DerefMut<Target = sqlx::PgConnection<'static>>,
+> InteractionReader<S, P>
+{
+    async fn runs(&mut self, id: &str) -> anyhow::Result<Vec<RunRow>> {
         match self {
-            Self::Sqlite(p, _) => {
+            Self::Sqlite(conn) => {
                 let mut b = QueryBuilder::<sqlx::Sqlite>::new(RUN_SELECT);
                 b.push_bind(id)
                     .push(" GROUP BY r.id ORDER BY r.started_at,r.id");
-                Ok(b.build_query_as().fetch_all(p).await?)
+                Ok(b.build_query_as().fetch_all(&mut **conn).await?)
             }
-            Self::Postgres(p, _) => {
+            Self::Postgres(conn) => {
                 let mut b = QueryBuilder::<sqlx::Postgres>::new(PG_RUN_SELECT);
                 b.push_bind(id)
                     .push(" GROUP BY r.partition_day,r.id ORDER BY r.started_at,r.id");
-                Ok(b.build_query_as().fetch_all(p).await?)
+                Ok(b.build_query_as().fetch_all(&mut **conn).await?)
             }
         }
     }
+}
+
+impl ObservationStore {
     async fn manifest_for_run(&self, id: &str) -> anyhow::Result<Option<TraceManifest>> {
         Ok(self.flight_recorder().for_run(id))
     }
@@ -2937,9 +3086,16 @@ fn refs_summary<'a>(
     Ok(ContentSummary::new(resolved))
 }
 
-impl ObservationStore {
+impl<
+    S: std::ops::DerefMut<Target = sqlx::SqliteConnection<'static>>,
+    P: std::ops::DerefMut<Target = sqlx::PgConnection<'static>>,
+> InteractionReader<S, P>
+{
     /// 输入取根 Run 最新 `user_input_recorded` 的引用，输出按 sequence 顺序取全部可见块的非空正文引用；只读引用与长度。
-    async fn content_summaries(&self, interactions: &[String]) -> anyhow::Result<ContentSummaries> {
+    async fn content_summaries(
+        &mut self,
+        interactions: &[String],
+    ) -> anyhow::Result<ContentSummaries> {
         let mut summaries = ContentSummaries::default();
         if interactions.is_empty() {
             return Ok(summaries);
@@ -2964,7 +3120,7 @@ impl ObservationStore {
             std::collections::HashMap::new();
         for chunk in interactions.chunks(IN_LIST_BATCH) {
             match self {
-                Self::Sqlite(pool, _) => {
+                Self::Sqlite(conn) => {
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
                         "SELECT id,input_sequence FROM interaction_observations WHERE input_sequence IS NOT NULL AND id IN (",
                     );
@@ -2973,7 +3129,7 @@ impl ObservationStore {
                         separated.push_bind(id);
                     }
                     separated.push_unseparated(")");
-                    for row in query.build().fetch_all(pool).await? {
+                    for row in query.build().fetch_all(&mut **conn).await? {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
                     // 独立查询可见文本事件，精准命中部分索引 `observation_events_visible_idx`。
@@ -2987,7 +3143,7 @@ impl ObservationStore {
                     separated.push_unseparated(
                         ") AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
                     );
-                    for row in query.build().fetch_all(pool).await? {
+                    for row in query.build().fetch_all(&mut **conn).await? {
                         outputs
                             .entry(row.try_get("interaction_id")?)
                             .or_default()
@@ -3006,7 +3162,7 @@ impl ObservationStore {
                     separated.push_unseparated(
                         ") AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
                     );
-                    for row in query.build().fetch_all(pool).await? {
+                    for row in query.build().fetch_all(&mut **conn).await? {
                         let id: String = row.try_get("interaction_id")?;
                         let sequence: i64 = row.try_get("sequence")?;
                         let run_id: String = row
@@ -3042,7 +3198,7 @@ impl ObservationStore {
                         }
                     }
                 }
-                Self::Postgres(pool, _) => {
+                Self::Postgres(conn) => {
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
                         "SELECT id,input_sequence FROM interaction_observations WHERE input_sequence IS NOT NULL AND id IN (",
                     );
@@ -3051,7 +3207,7 @@ impl ObservationStore {
                         separated.push_bind(id);
                     }
                     separated.push_unseparated(")");
-                    for row in query.build().fetch_all(pool).await? {
+                    for row in query.build().fetch_all(&mut **conn).await? {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
                     // 独立查询可见文本事件，精准命中部分索引 `observation_events_visible_idx`。
@@ -3065,7 +3221,7 @@ impl ObservationStore {
                     separated.push_unseparated(
                         ") AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
                     );
-                    for row in query.build().fetch_all(pool).await? {
+                    for row in query.build().fetch_all(&mut **conn).await? {
                         outputs
                             .entry(row.try_get("interaction_id")?)
                             .or_default()
@@ -3082,7 +3238,7 @@ impl ObservationStore {
                     separated.push_unseparated(
                         ") AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
                     );
-                    for row in query.build().fetch_all(pool).await? {
+                    for row in query.build().fetch_all(&mut **conn).await? {
                         let id: String = row.try_get("interaction_id")?;
                         let sequence: i64 = row.try_get("sequence")?;
                         let run_id: String = row
@@ -3174,39 +3330,56 @@ impl ObservationStore {
 
     /// 内容长度只查元数据，列表摘要不读取正文。
     async fn content_lengths(
-        &self,
+        &mut self,
         content_ids: &[i64],
     ) -> anyhow::Result<std::collections::HashMap<i64, i64>> {
         match self {
-            Self::Sqlite(pool, _) => {
-                let mut connection = pool.acquire().await?;
-                crate::content_store::sqlite::lengths(&mut connection, content_ids).await
-            }
-            Self::Postgres(pool, _) => {
-                let mut connection = pool.acquire().await?;
-                crate::content_store::postgres::lengths(&mut connection, content_ids).await
+            Self::Sqlite(conn) => crate::content_store::sqlite::lengths(conn, content_ids).await,
+            Self::Postgres(conn) => {
+                crate::content_store::postgres::lengths(conn, content_ids).await
             }
         }
     }
 
     /// 按 Interaction 所属 Principal 的 scope 读取正文；Interaction 不存在时没有正文。
-    async fn read_interaction_bodies(
-        &self,
+    pub(super) async fn read_interaction_bodies(
+        &mut self,
         interaction_id: &str,
         content_ids: &[i64],
     ) -> anyhow::Result<crate::content_store::Bodies> {
-        let principals = self
-            .interaction_principals(&[interaction_id.to_owned()])
-            .await?;
-        match principals.get(interaction_id) {
-            Some(principal) => super::content_refs::read_scoped(self, principal, content_ids).await,
-            None => Ok(crate::content_store::Bodies::from_rows(Vec::new())),
+        let sql = "SELECT principal FROM interaction_observations WHERE id=$1";
+        match self {
+            Self::Sqlite(conn) => {
+                let principal: Option<String> = sqlx::query_scalar(sql)
+                    .bind(interaction_id)
+                    .fetch_optional(&mut **conn)
+                    .await?;
+                match principal {
+                    Some(principal) => {
+                        super::content_refs::read_scoped_sqlite(conn, &principal, content_ids).await
+                    }
+                    None => Ok(crate::content_store::Bodies::from_rows(Vec::new())),
+                }
+            }
+            Self::Postgres(conn) => {
+                let principal: Option<String> = sqlx::query_scalar(sql)
+                    .bind(interaction_id)
+                    .fetch_optional(&mut **conn)
+                    .await?;
+                match principal {
+                    Some(principal) => {
+                        super::content_refs::read_scoped_postgres(conn, &principal, content_ids)
+                            .await
+                    }
+                    None => Ok(crate::content_store::Bodies::from_rows(Vec::new())),
+                }
+            }
         }
     }
 
     /// 按事件 sequence 批量读取有序引用；调用方保证 content id 只来自可见 Interaction。
     async fn event_refs(
-        &self,
+        &mut self,
         sequences: &[i64],
     ) -> anyhow::Result<std::collections::HashMap<i64, Vec<i64>>> {
         let mut refs: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
@@ -3215,7 +3388,7 @@ impl ObservationStore {
         }
         for chunk in sequences.chunks(IN_LIST_BATCH) {
             let rows: Vec<(i64, i64)> = match self {
-                Self::Sqlite(pool, _) => {
+                Self::Sqlite(conn) => {
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
                         "SELECT sequence,content_id FROM observation_event_contents WHERE tool_id IS NULL AND sequence IN (",
                     );
@@ -3224,9 +3397,9 @@ impl ObservationStore {
                         separated.push_bind(*sequence);
                     }
                     separated.push_unseparated(") ORDER BY sequence,ordinal");
-                    query.build_query_as().fetch_all(pool).await?
+                    query.build_query_as().fetch_all(&mut **conn).await?
                 }
-                Self::Postgres(pool, _) => {
+                Self::Postgres(conn) => {
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
                         "SELECT sequence,content_id FROM observation_event_contents WHERE tool_id IS NULL AND sequence IN (",
                     );
@@ -3235,7 +3408,7 @@ impl ObservationStore {
                         separated.push_bind(*sequence);
                     }
                     separated.push_unseparated(") ORDER BY sequence,ordinal");
-                    query.build_query_as().fetch_all(pool).await?
+                    query.build_query_as().fetch_all(&mut **conn).await?
                 }
             };
             for (sequence, content_id) in rows {
@@ -3247,25 +3420,21 @@ impl ObservationStore {
 
     /// 完整登录文本：Interaction 根 Run（`root_run_id`）的最新 `user_input_recorded` 引用按 `\n` 连接。
     /// 子 Interaction 的根 Run 仍带指向父 Interaction 的 `parent_run_id`，不能以其为空判定根。
-    pub(super) async fn input_text(
-        &self,
-        interaction_id: &str,
-        through: i64,
-    ) -> anyhow::Result<String> {
+    async fn input_text(&mut self, interaction_id: &str, through: i64) -> anyhow::Result<String> {
         let sequence: Option<i64> = match self {
-            Self::Sqlite(pool, _) => sqlx::query_scalar(
+            Self::Sqlite(conn) => sqlx::query_scalar(
                 "SELECT MAX(e.sequence) FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id AND i.root_run_id=e.run_id WHERE e.interaction_id=? AND e.kind='user_input_recorded' AND e.sequence<=?",
             )
             .bind(interaction_id)
             .bind(through)
-            .fetch_one(pool)
+            .fetch_one(&mut **conn)
             .await?,
-            Self::Postgres(pool, _) => sqlx::query_scalar(
+            Self::Postgres(conn) => sqlx::query_scalar(
                 "SELECT MAX(e.sequence) FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id AND i.root_run_id=e.run_id WHERE e.interaction_id=$1 AND e.kind='user_input_recorded' AND e.sequence<=$2",
             )
             .bind(interaction_id)
             .bind(through)
-            .fetch_one(pool)
+            .fetch_one(&mut **conn)
             .await?,
         };
         let Some(sequence) = sequence else {
@@ -3285,8 +3454,8 @@ impl ObservationStore {
     }
 
     /// 完整可见输出：按 sequence 顺序展开正文，模型轮次之间以空行分隔。
-    pub(super) async fn visible_output_text(
-        &self,
+    async fn visible_output_text(
+        &mut self,
         interaction_id: &str,
         through: i64,
     ) -> anyhow::Result<String> {
@@ -3340,7 +3509,7 @@ impl ObservationStore {
     }
 
     async fn visible_blocks(
-        &self,
+        &mut self,
         interaction_id: &str,
         through: i64,
         latest_only: bool,
@@ -3351,18 +3520,18 @@ impl ObservationStore {
             "SELECT sequence,run_id,envelope FROM observation_events WHERE interaction_id=$1 AND kind='client_visible_content' AND item_ordinal IS NOT NULL AND sequence<=$2 ORDER BY sequence"
         };
         let rows: Vec<(i64, String, Option<Vec<u8>>)> = match self {
-            Self::Sqlite(pool, _) => {
+            Self::Sqlite(conn) => {
                 sqlx::query_as(sql)
                     .bind(interaction_id)
                     .bind(through)
-                    .fetch_all(pool)
+                    .fetch_all(&mut **conn)
                     .await?
             }
-            Self::Postgres(pool, _) => {
+            Self::Postgres(conn) => {
                 sqlx::query_as(sql)
                     .bind(interaction_id)
                     .bind(through)
-                    .fetch_all(pool)
+                    .fetch_all(&mut **conn)
                     .await?
             }
         };
@@ -3385,24 +3554,24 @@ impl ObservationStore {
 
     /// 每个 Run 的 `model_turn_started` 序列；块按最近的轮次起点归组。
     async fn model_turn_start_sequences(
-        &self,
+        &mut self,
         interaction_id: &str,
         through: i64,
     ) -> anyhow::Result<std::collections::HashMap<String, Vec<i64>>> {
         let rows: Vec<(Option<String>, i64)> = match self {
-            Self::Sqlite(pool, _) => sqlx::query_as(
+            Self::Sqlite(conn) => sqlx::query_as(
                 "SELECT run_id,sequence FROM observation_events WHERE interaction_id=? AND kind='model_turn_started' AND sequence<=? ORDER BY sequence",
             )
             .bind(interaction_id)
             .bind(through)
-            .fetch_all(pool)
+            .fetch_all(&mut **conn)
             .await?,
-            Self::Postgres(pool, _) => sqlx::query_as(
+            Self::Postgres(conn) => sqlx::query_as(
                 "SELECT run_id,sequence FROM observation_events WHERE interaction_id=$1 AND kind='model_turn_started' AND sequence<=$2 ORDER BY sequence",
             )
             .bind(interaction_id)
             .bind(through)
-            .fetch_all(pool)
+            .fetch_all(&mut **conn)
             .await?,
         };
         let mut starts: std::collections::HashMap<String, Vec<i64>> =
@@ -3414,7 +3583,9 @@ impl ObservationStore {
         }
         Ok(starts)
     }
+}
 
+impl ObservationStore {
     /// 内容 → 引用它的 Interaction 列表，用于按主体做正文遮蔽和缓存版本。
     pub(super) async fn content_interactions(
         &self,
@@ -3455,16 +3626,17 @@ impl ObservationStore {
         interaction_id: &str,
         through: i64,
     ) -> anyhow::Result<String> {
-        let blocks = self.visible_blocks(interaction_id, through, true).await?;
+        let mut reader = self.reader().await?;
+        let blocks = reader.visible_blocks(interaction_id, through, true).await?;
         let Some(block) = blocks.last() else {
             return Ok(String::new());
         };
-        let refs = self.event_refs(&[block.sequence]).await?;
+        let refs = reader.event_refs(&[block.sequence]).await?;
         let content_ids = refs
             .get(&block.sequence)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let contents = self
+        let contents = reader
             .read_interaction_bodies(interaction_id, content_ids)
             .await?;
         let bodies = contents.require(content_ids.iter().copied())?;
@@ -3664,6 +3836,60 @@ pub(super) fn map_postgres_events(
 mod tests {
     use super::*;
     use crate::interaction_observation::store::Admission;
+
+    tokio::task_local! { pub(super) static RECOVER_AFTER_RUNS: (); }
+
+    async fn detail_during_recovery(store: &ObservationStore) -> anyhow::Result<()> {
+        let id = "restart";
+        admit_chain_node(store, id, id, None, chrono::Utc::now().timestamp_millis()).await?;
+        // 在 Run 行读完后由另一连接提交恢复，避免依赖调度时机。
+        let before = RECOVER_AFTER_RUNS
+            .scope((), store.get_interaction(id, ForestQuery::default()))
+            .await?
+            .unwrap();
+        let after = store
+            .get_interaction(id, ForestQuery::default())
+            .await?
+            .unwrap();
+        for (detail, status) in [(&before, "running"), (&after, "interrupted")] {
+            assert_eq!(detail.interaction.status, status);
+            let run = &detail.runs[0];
+            assert_eq!(run.status, status);
+            assert_eq!(
+                run.events
+                    .iter()
+                    .any(|e| e.kind == "run_state_changed" && e.payload["status"] == "interrupted"),
+                status == "interrupted"
+            );
+        }
+        assert!(before.snapshot_sequence < after.snapshot_sequence);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_detail_during_recovery() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_file_pool(directory.path()).await?;
+        detail_during_recovery(&ObservationStore::Sqlite(
+            pool,
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_detail_during_recovery() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let result = detail_during_recovery(&ObservationStore::Postgres(
+            pool,
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
+        ))
+        .await;
+        db.cleanup().await?;
+        result
+    }
 
     #[tokio::test]
     async fn client_errors_page_equal_start_times_across_record_kinds() -> anyhow::Result<()> {
@@ -4545,7 +4771,7 @@ mod tests {
         assert_eq!(coverage.missing_input_tokens, 1);
         assert_eq!(coverage.missing_cache_read_tokens, 1);
         let runs = store
-            .run_details(store.runs("known-input").await?, events)
+            .run_details(store.reader().await?.runs("known-input").await?, events)
             .await?;
         assert_eq!(runs[0].usage.input_tokens, None);
         assert!(runs[0].events[0].payload["usage"]["input_tokens"].is_null());

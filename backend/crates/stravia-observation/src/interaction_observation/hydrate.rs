@@ -34,7 +34,17 @@ pub(super) async fn hydrate(
     store: &ObservationStore,
     events: &mut [ObservationEvent],
 ) -> anyhow::Result<()> {
-    let sequences: Vec<i64> = events
+    let sequences = body_sequences(events);
+    if sequences.is_empty() {
+        return Ok(());
+    }
+    let rows = load_rows(store, &sequences).await?;
+    let contents = read_bodies(store, events, &rows).await?;
+    apply_body_payloads(events, &rows, &contents, &sequences)
+}
+
+fn body_sequences(events: &[ObservationEvent]) -> Vec<i64> {
+    events
         .iter()
         .filter(|event| {
             matches!(
@@ -46,13 +56,40 @@ pub(super) async fn hydrate(
             )
         })
         .map(|event| event.sequence)
-        .collect();
+        .collect()
+}
+
+/// 详情页只含一个 Interaction；引用与正文必须从同一连接读取。
+pub(super) async fn hydrate_interaction<
+    S: std::ops::DerefMut<Target = sqlx::SqliteConnection<'static>>,
+    P: std::ops::DerefMut<Target = sqlx::PgConnection<'static>>,
+>(
+    reader: &mut super::query::InteractionReader<S, P>,
+    id: &str,
+    events: &mut [ObservationEvent],
+) -> anyhow::Result<()> {
+    use super::query::InteractionReader;
+    let sequences = body_sequences(events);
     if sequences.is_empty() {
         return Ok(());
     }
-    let rows = load_rows(store, &sequences).await?;
-    let contents = read_bodies(store, events, &rows).await?;
-
+    let rows = match reader {
+        InteractionReader::Sqlite(conn) => load_rows_sqlite(conn, &sequences).await?,
+        InteractionReader::Postgres(conn) => load_rows_postgres(conn, &sequences).await?,
+    };
+    let ids: Vec<_> = rows
+        .refs
+        .values()
+        .flatten()
+        .copied()
+        .chain(
+            rows.tool_results
+                .values()
+                .flatten()
+                .map(|row| row.content_id),
+        )
+        .collect();
+    let contents = BodySet(vec![reader.read_interaction_bodies(id, &ids).await?]);
     apply_body_payloads(events, &rows, &contents, &sequences)
 }
 
