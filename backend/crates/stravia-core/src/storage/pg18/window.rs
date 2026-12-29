@@ -15,7 +15,7 @@ fn unavailable(error: DbError) -> WindowError {
     WindowError::Unavailable
 }
 impl<'a> Ledger<'a> {
-    pub(crate) async fn lock(pool: &sqlx::PgPool, instance: &'a str) -> Result<Self, WindowError> {
+    pub(crate) async fn lock(pool: &sqlx::PgPool, instance: &'a str) -> Result<Self, sqlx::Error> {
         let mut tx = PgExtensionTx::new(pool.migration_pool().begin().await?);
         let conn = &mut **tx.as_inner_mut();
         sqlx::query("SET LOCAL lock_timeout = '2s'")

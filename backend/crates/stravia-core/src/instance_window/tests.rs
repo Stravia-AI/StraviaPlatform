@@ -479,6 +479,151 @@ async fn sqlite_instance_window_upgrade_and_admission() -> anyhow::Result<()> {
     Ok(())
 }
 
+// 首个事务固定策略期间，另一个共享主池的任务需要一条连接才能完成。
+// 同实例的其余准入若都占着连接等行锁，就只能靠 PG 锁超时打破等待。
+#[tokio::test]
+async fn pg18_instance_window_does_not_starve_primary_pool() -> anyhow::Result<()> {
+    check_window_contention(8).await
+}
+
+#[tokio::test]
+async fn pg18_instance_window_burst_does_not_starve_primary_pool() -> anyhow::Result<()> {
+    check_window_contention(64).await
+}
+
+async fn check_window_contention(concurrency: i64) -> anyhow::Result<()> {
+    use tokio::sync::Notify;
+    #[derive(Default)]
+    struct Gate {
+        first: std::sync::OnceLock<()>,
+        locked: Notify,
+        release: Notify,
+    }
+    #[async_trait::async_trait]
+    impl WindowPolicyProvider for Gate {
+        async fn pin_policy_tx(
+            &self,
+            _: WindowPolicyTx<'_>,
+            _: &str,
+        ) -> Result<PinnedWindowPolicy, WindowError> {
+            if self.first.set(()).is_ok() {
+                self.locked.notify_one();
+                self.release.notified().await;
+            }
+            Ok(Box::new(|_| true))
+        }
+    }
+
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let window = Window::new(
+        "local".into(),
+        None,
+        Some(pool.clone()),
+        FreeWindowMode::CountOnly,
+    );
+    window.status().await?;
+    let gate = Arc::new(Gate::default());
+    window.install_policy_provider(gate.clone())?;
+    let burst = futures::future::join_all((0..concurrency).map(|_| window.admit()));
+    let peer = async {
+        gate.locked.notified().await;
+        sqlx::query("SELECT 1").execute(&pool).await?;
+        gate.release.notify_one();
+        Ok::<_, sqlx::Error>(())
+    };
+    // 只给主池探针设防挂死上限；各准入自行执行 5 秒无进展保护。
+    let probe = tokio::time::timeout(std::time::Duration::from_secs(6), peer);
+    let (results, probe) = tokio::join!(biased; burst, probe);
+    probe??;
+    let errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    let unavailable = errors
+        .iter()
+        .filter(|e| e.code() == "instance_window_unavailable" && e.status() == 503)
+        .count();
+    assert_eq!(unavailable, 0);
+    assert!(errors.is_empty());
+    assert_eq!(window.status().await?.total, concurrency);
+    let enforce = Window::new(
+        "local".into(),
+        None,
+        Some(pool.clone()),
+        FreeWindowMode::Enforce,
+    );
+    // 恢复强制模式时只剩 32 个名额。
+    sqlx::query("UPDATE instance_window_counts SET cumulative=cumulative+$1")
+        .bind(LIMIT as i64 - 32 - concurrency)
+        .execute(&pool)
+        .await?;
+    let results = futures::future::join_all((0..64).map(|_| enforce.admit())).await;
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 32);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(WindowError::Exhausted { .. })))
+            .count(),
+        32
+    );
+    assert_eq!(enforce.status().await?.total, 10000);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT sum(request_count)::bigint FROM instance_window_minute_buckets"
+        )
+        .fetch_one(&pool)
+        .await?,
+        concurrency + 32
+    );
+    db.cleanup().await
+}
+
+// 延迟约束只在 COMMIT 中执行。把应用时钟推进到准备期限之后，
+// 同时保持真实 PG 锁等待远短于 lock_timeout。
+#[tokio::test]
+async fn pg18_instance_window_waits_for_commit_confirmation() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    sqlx::query(
+        "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(42); RETURN NEW; END $$",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT ON instance_window_counts
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()",
+    )
+    .execute(&pool)
+    .await?;
+    let window = Window::new(
+        "local".into(),
+        None,
+        Some(pool.clone()),
+        FreeWindowMode::CountOnly,
+    );
+    let mut lock = pool.begin_write().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(42)")
+        .execute(&mut *lock)
+        .await?;
+    let admission = window.admit();
+    tokio::pin!(admission);
+    tokio::select! {
+        result = &mut admission => panic!("unexpected early admission: {result:?}"),
+        ready = pg_waiter(&mut lock) => ready?,
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    let outcome = futures::poll!(&mut admission);
+    tokio::time::resume();
+    lock.commit().await?;
+    let result = match outcome {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => admission.await,
+    };
+    assert_eq!(window.status().await?.total, 1);
+    assert_eq!(result, Ok(()));
+    db.cleanup().await
+}
+
 #[tokio::test]
 async fn pg18_instance_window_admission() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;

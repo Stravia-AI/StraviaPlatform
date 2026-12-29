@@ -1,9 +1,10 @@
 //! PG 18 实例窗口，独立使用和 Gateway 共用同一事务。
 use super::{LIMIT, WINDOW_MS, WindowError, WindowStatus};
 use crate::storage::pg18::window::Ledger;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use stravia_db::DbPool;
 use stravia_runtime_contract::usage::{FreeWindowMode, WindowHookError, WindowPolicyHook};
+use tokio::time::Instant;
 
 // 与 v1 一样，Linux/Darwin 的休眠时间也属于 24h 窗口。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -32,10 +33,17 @@ pub(super) enum Operation {
 #[derive(Clone)]
 pub struct Pg18Window {
     pool: sqlx::PgPool,
+    queue: Arc<tokio::sync::Mutex<Instant>>,
     instance: Arc<str>,
     mode: FreeWindowMode,
     policy: Option<Arc<dyn WindowPolicyHook>>,
     utc_offset_ms: i64,
+}
+
+struct Prepared<'a> {
+    ledger: Ledger<'a>,
+    now: i64,
+    status: WindowStatus,
 }
 
 impl Pg18Window {
@@ -53,6 +61,7 @@ impl Pg18Window {
     ) -> Self {
         Self {
             pool,
+            queue: Arc::new(tokio::sync::Mutex::new(Instant::now())),
             instance,
             mode,
             policy: None,
@@ -64,38 +73,83 @@ impl Pg18Window {
         self
     }
     pub async fn status(&self) -> Result<WindowStatus, WindowError> {
-        self.run(Operation::Status, || true)
+        self.run(Operation::Status, || true, None)
             .await?
             .ok_or(WindowError::Unavailable)
     }
     pub async fn check(&self) -> Result<(), WindowError> {
-        self.run(Operation::Check, || true).await.map(|_| ())
+        self.run(Operation::Check, || true, None).await.map(|_| ())
     }
     pub async fn admit(&self) -> Result<(), WindowError> {
         self.admit_if(|| true).await.map(|_| ())
     }
     /// 在提交前同步确认；不得执行阻塞操作或 I/O。
     pub async fn admit_if(&self, confirm: impl FnOnce() -> bool) -> Result<bool, WindowError> {
-        self.run(Operation::Admit, confirm)
+        self.run(Operation::Admit, confirm, None)
             .await
             .map(|s| s.is_some())
     }
-    async fn run(
-        &self,
-        op: Operation,
-        confirm: impl FnOnce() -> bool,
-    ) -> Result<Option<WindowStatus>, WindowError> {
-        tokio::time::timeout(Duration::from_secs(5), self.transaction(op, confirm, None))
-            .await
-            .map_err(|_| WindowError::Unavailable)?
-    }
-    pub(super) async fn transaction(
+    pub(super) async fn run(
         &self,
         op: Operation,
         confirm: impl FnOnce() -> bool,
         gateway: Option<&super::Window>,
     ) -> Result<Option<WindowStatus>, WindowError> {
-        let mut ledger = Ledger::lock(&self.pool, &self.instance).await?;
+        // 同一窗口在取连接前排队；独立窗口和跨进程并发仍由数据库行锁仲裁。
+        // 前一笔成功提交时才刷新等待者的预算，避免慢 WAL 提交累加成超时，
+        // 也避免主池故障时每个等待者再各等 5 秒。耗尽同样经过了成功提交。
+        let started = Instant::now();
+        let mut progress = self.queue.lock().await;
+        let Some(Prepared {
+            ledger,
+            now,
+            status,
+        }) = super::store::bounded(
+            started.max(*progress),
+            self.prepare(op, confirm, gateway, started),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        // 发送 COMMIT 后取消等待不能撤回写入，必须以数据库的确认决定准入。
+        ledger.commit().await?;
+        *progress = Instant::now();
+        if status.available == Some(0) && op != Operation::Status {
+            let at_ms = status
+                .earliest_release_at_ms
+                .ok_or(WindowError::Unavailable)?;
+            return Err(WindowError::Exhausted {
+                at_ms,
+                retry_after: now.abs_diff(at_ms).div_ceil(1000),
+            });
+        }
+        Ok(Some(status))
+    }
+    async fn prepare(
+        &self,
+        op: Operation,
+        confirm: impl FnOnce() -> bool,
+        gateway: Option<&super::Window>,
+        started: Instant,
+    ) -> Result<Option<Prepared<'_>>, WindowError> {
+        let queued = started.elapsed();
+        let mut ledger = Ledger::lock(&self.pool, &self.instance)
+            .await
+            .map_err(|error| {
+                let sqlstate = error.as_database_error().and_then(|e| e.code());
+                let reason = match &error {
+                    sqlx::Error::PoolTimedOut => "pool_timeout",
+                    _ if sqlstate.as_deref() == Some("55P03") => "lock_timeout",
+                    _ => "ledger_lock",
+                };
+                tracing::warn!(
+                    %error, reason, sqlstate = sqlstate.as_deref(),
+                    queued_ms = queued.as_millis(), elapsed_ms = started.elapsed().as_millis(),
+                    "PG 18 instance ledger unavailable"
+                );
+                WindowError::Unavailable
+            })?;
         let pinned = if let Some(provider) = gateway.and_then(super::Window::provider) {
             Some(
                 provider
@@ -163,21 +217,18 @@ impl Pg18Window {
             earliest_release_at_ms =
                 Some(ledger.first_after(base.max(top - cap)).await? + WINDOW_MS);
         }
-        ledger.commit().await?;
-        if full && op != Operation::Status {
-            let at_ms = earliest_release_at_ms.ok_or(WindowError::Unavailable)?;
-            return Err(WindowError::Exhausted {
-                at_ms,
-                retry_after: now.abs_diff(at_ms).div_ceil(1000),
-            });
-        }
-        Ok(Some(WindowStatus {
+        let status = WindowStatus {
             version: 1,
             window_seconds: WINDOW_MS / 1000,
             total,
             limit,
             available,
             earliest_release_at_ms,
+        };
+        Ok(Some(Prepared {
+            ledger,
+            now,
+            status,
         }))
     }
 }

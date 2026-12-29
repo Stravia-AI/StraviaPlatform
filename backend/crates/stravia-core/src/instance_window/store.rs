@@ -27,13 +27,20 @@ enum Backend {
     Postgres(super::store_pg18::Pg18Window),
 }
 
-// 限制包括连接池在内的同步等待。PG 还须在服务端中止锁等待，否则取消 future 后
-// 被阻塞的语句仍可占用连接，阻止驱动送达回滚。SQLite 使用池已有的 busy_timeout。
-async fn bounded<T>(work: impl Future<Output = Result<T, WindowError>>) -> Result<T, WindowError> {
-    tokio::time::timeout(Duration::from_secs(5), work)
+// PG 取连接和提交前的准备共用一份预算。提交确认不可由准备超时取消。
+// PG 还须用服务端锁超时保证取消后能送达回滚；SQLite 使用池已有的 busy_timeout。
+pub(super) async fn bounded<T>(
+    started: tokio::time::Instant,
+    work: impl Future<Output = Result<T, WindowError>>,
+) -> Result<T, WindowError> {
+    tokio::time::timeout_at(started + Duration::from_secs(5), work)
         .await
         .map_err(|_| {
-            tracing::warn!("instance window transaction timed out");
+            tracing::warn!(
+                reason = "transaction_timeout",
+                elapsed_ms = started.elapsed().as_millis(),
+                "instance window transaction timed out"
+            );
             WindowError::Unavailable
         })?
 }
@@ -139,7 +146,7 @@ impl Window {
 
     // 只验证当前是否允许准备提示和 Hook；不预占，不跨 Hook 持锁。
     pub(crate) async fn check(&self) -> Result<(), WindowError> {
-        bounded(self.transaction(Operation::Check, || true))
+        self.transaction(Operation::Check, || true)
             .await
             .map(|_| ())
     }
@@ -154,13 +161,14 @@ impl Window {
         &self,
         confirm: impl FnOnce() -> bool,
     ) -> Result<bool, WindowError> {
-        bounded(self.transaction(Operation::Admit, confirm))
+        self.transaction(Operation::Admit, confirm)
             .await
             .map(|status| status.is_some())
     }
 
     pub(super) async fn status(&self) -> Result<WindowStatus, WindowError> {
-        Ok(bounded(self.transaction(Operation::Status, || true))
+        Ok(self
+            .transaction(Operation::Status, || true)
             .await?
             .expect("unconditional status"))
     }
@@ -237,14 +245,14 @@ impl Window {
             }};
         }
         match &store.backend {
-            Backend::Sqlite(pool) => run!(
+            Backend::Sqlite(pool) => bounded(tokio::time::Instant::now(), async { run!(
                 pool.begin_write(),
                 lock_sqlite,
                 Sqlite,
                 "SELECT CAST(round(unixepoch('subsec')*1000) AS INTEGER)",
                 "INSERT INTO instance_window_clock(last_at_ms,instance_id) VALUES ($1,$2) ON CONFLICT(instance_id) DO UPDATE SET last_at_ms=excluded.last_at_ms"
-            ),
-            Backend::Postgres(window) => window.transaction(operation, confirm, Some(self)).await,
+            ) }).await,
+            Backend::Postgres(window) => window.run(operation, confirm, Some(self)).await,
         }
     }
 }
