@@ -2805,11 +2805,17 @@ mod snapshot_tests {
         .await?;
         connection.commit().await?;
 
+        let mut resets = observation.inner.updates.subscribe();
         let error = observation
             .sweep_history(sweep_at, retention_window(&observation))
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("retention fixture delete fault"));
+        assert!(matches!(
+            resets.try_recv(),
+            Ok(ObservationUpdate::ResetRequired { .. })
+        ));
+        assert!(resets.is_empty());
         // 后续批次失败不能回滚已提交的清理，也不能删除未完成的当前批次。
         let retained: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM interaction_observations
@@ -3435,20 +3441,29 @@ mod snapshot_tests {
             .execute(&mut *connection).await?;
         connection.commit().await?;
         let mut resets = observation.inner.updates.subscribe();
-        let purge = observation.purge_history(Some(1));
-        tokio::pin!(purge);
-        // 推进到第一批提交（以它的 reset 通知为准）后才准入：此刻清理只在等写者回执。
-        // 先检查再推进，避免清理已开始下一批的写租约外预读、占住测试池唯一的连接。
-        while !matches!(
-            resets.try_recv(),
-            Ok(ObservationUpdate::ResetRequired { .. })
-        ) {
-            assert!(futures::poll!(&mut purge).is_pending());
-            tokio::task::yield_now().await;
+        // 通知合并到整轮结束，改用已提交的删除作为首批屏障。准入与后续清理并行，
+        // 存储触发器仍要求准入先于最后一批提交。
+        let admit = async {
+            while sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM interaction_observations WHERE id='expired-0000')",
+            )
+            .fetch_one(&pool)
+            .await?
+            {
+                tokio::task::yield_now().await;
+            }
+            let run = test_run(&observation, "during-retention", facts(Vec::new()));
+            observation.flush().await?;
+            Ok::<_, anyhow::Error>(run)
+        };
+        let (_, run) = tokio::try_join!(observation.purge_history(Some(1)), admit)?;
+        let mut reset_count = 0;
+        while !resets.is_empty() {
+            if matches!(resets.try_recv()?, ObservationUpdate::ResetRequired { .. }) {
+                reset_count += 1;
+            }
         }
-        let run = test_run(&observation, "during-retention", facts(Vec::new()));
-        observation.flush().await?;
-        purge.await?;
+        assert_eq!(reset_count, 1);
         let retained: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM interaction_observations WHERE last_active_at<=1",
         )

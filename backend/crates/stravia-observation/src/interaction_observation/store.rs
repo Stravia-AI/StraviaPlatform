@@ -7145,7 +7145,8 @@ mod tests {
         .fetch_all(&pool)
         .await?;
         assert_eq!(ids, ["past", "today"]);
-        db.cleanup().await
+        db.cleanup().await?;
+        Ok(())
     }
 
     #[tokio::test]
