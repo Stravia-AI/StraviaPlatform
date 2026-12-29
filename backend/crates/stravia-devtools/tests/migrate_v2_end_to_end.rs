@@ -217,6 +217,71 @@ async fn roundtrip(pg: bool, source: &str) -> Result<()> {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(counts, (1026, 11024));
+        // 新增观测行会触发用量汇总。另用一份源和空集群，保留上面财务夹具的精确断言。
+        let tmp = tempfile::tempdir()?;
+        let snapshot = tmp.path().join("observations.db");
+        fs::write(&snapshot, fs::read(source)?)?;
+        let extra =
+            SqlitePool::connect_with(SqliteConnectOptions::new().filename(&snapshot)).await?;
+        sqlx::raw_sql(DIRECT_ROWS).execute(&extra).await?;
+        extra.close().await;
+        let source = snapshot.to_str().expect("path");
+        let direct_cluster = Cluster::start(true)?;
+        let url = direct_cluster.url();
+        command("migrate-v2", false, source, &url, None)?;
+        command("verify-v2", false, source, &url, None)?;
+        let pool = PgPool::connect(&url).await?;
+        // 逐表污染副本，复核必须先报源列错误，不能落到目标指纹不匹配。
+        let dirty = tmp.path().join("dirty.db");
+        for (table, column) in [
+            ("vendor_atomic_lineages", "boundary_head"),
+            ("vendor_atomic_checkpoints", "lease_id"),
+            ("prompt_admissions", "controls_digest"),
+            ("history_markers", "activity"),
+            ("turn_nodes", "id"),
+            ("instance_window_counts", "instance_id"),
+            ("observation_events", "kind"),
+            ("observation_event_contents", "tool_id"),
+            ("target_attempt_observations", "target_id"),
+            // route_id 还会进入统计桶，改用不参与派生的状态列隔离直传校验。
+            ("model_turn_observations", "status"),
+            ("observation_tail_sources", "last_unit_hash"),
+        ] {
+            fs::copy(source, &dirty)?;
+            let src =
+                SqlitePool::connect_with(SqliteConnectOptions::new().filename(&dirty)).await?;
+            let corrupt=match table {
+                "observation_events"=>"INSERT INTO observation_events(sequence,interaction_id,occurred_at,kind) VALUES (80,'i',1,CAST(x'80' AS TEXT))".to_owned(),
+                "observation_event_contents"=>"INSERT INTO observation_event_contents(sequence,ordinal,content_id,tool_id,is_error) VALUES(76,1,101,CAST(x'80' AS TEXT),1)".to_owned(),
+                _=>format!("UPDATE {table} SET {column}=CAST(x'80' AS TEXT)"),
+            };
+            assert!(
+                sqlx::query(sqlx::AssertSqlSafe(corrupt))
+                    .execute(&src)
+                    .await?
+                    .rows_affected()
+                    > 0
+            );
+            src.close().await;
+            command(
+                "verify-v2",
+                false,
+                dirty.to_str().expect("path"),
+                &url,
+                Some(&format!("{table}.{column}: invalid_utf8")),
+            )?;
+        }
+        let direct:bool=sqlx::query_scalar(r#"SELECT (SELECT branched AND extract(epoch FROM created_at)*1000=-1 FROM vendor_atomic_lineages WHERE admission_id='a')
+            AND (SELECT atomic_lineage_created AND created_at=TIMESTAMPTZ '2000-01-01 00:00:00Z' AND user_prompt_created_at IS NULL FROM prompt_admissions WHERE id='a')
+            AND (SELECT extract(epoch FROM created_at)*1000=1706745599999 FROM vendor_atomic_checkpoints WHERE checkpoint_id='cp')
+            AND (SELECT call_payload='{"a":[true,null],"b":9007199254740993}'::jsonb FROM history_markers WHERE reference='marker')
+            AND (SELECT partition_day='2024-01-31' AND usage_recorded AND cost_usd_nanos=9007199254740993 FROM target_attempt_observations WHERE id='t')
+            AND (SELECT partition_day='2024-01-31' AND finished_at IS NULL FROM model_turn_observations WHERE id='turn')
+            AND (SELECT partition_day='2024-01-31' AND is_error AND content_id=101 FROM observation_event_contents WHERE sequence=76)
+            AND (SELECT partition_day='2024-01-31' AND extract(epoch FROM expires_at)*1000=1706745600011 FROM observation_tail_sources WHERE run_id='r')
+            AND NOT EXISTS(SELECT FROM pg_class WHERE relnamespace=quote_ident(current_schema())::regnamespace AND starts_with(relname,'_stravia_v1_'))"#).fetch_one(&pool).await?;
+        assert!(direct);
+        pool.close().await;
     }
     assert!(folds);
     let gc:bool=sqlx::query_scalar("SELECT (SELECT gc_candidate_at<=now() FROM contents WHERE id=101)
@@ -313,14 +378,10 @@ async fn roundtrip(pg: bool, source: &str) -> Result<()> {
 fn hash(path: &Path) -> Result<Vec<u8>> {
     Ok(Sha256::digest(fs::read(path)?).to_vec())
 }
-#[tokio::test]
-#[ignore = "isolated PG18 binaries"]
-async fn sqlite_to_pg18() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let db = root.path().join("source.db");
+async fn sqlite_fixture(db: &Path) -> Result<SqlitePool> {
     let pool = SqlitePool::connect_with(
         SqliteConnectOptions::new()
-            .filename(&db)
+            .filename(db)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .create_if_missing(true),
     )
@@ -328,6 +389,24 @@ async fn sqlite_to_pg18() -> Result<()> {
     stravia_core::migrations::migrate_sqlite(&pool, None).await?;
     sqlx::raw_sql(FIXTURE).execute(&pool).await?;
     sqlx::raw_sql("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES (101,17,zeroblob(32),0,2,X'00FF'); INSERT INTO content_gc VALUES (101); INSERT INTO turn_node_payloads VALUES (31,X'00FF'); INSERT INTO history_search_segments VALUES (1,'i','p','i',77,0,1,1706745600010,0,7); INSERT INTO history_search_segments_fts(rowid,tokens) VALUES (1,'abc def')").execute(&pool).await?;
+    Ok(pool)
+}
+const DIRECT_ROWS: &str = r#"INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,branched) VALUES ('p','a',-1,1);
+        INSERT INTO prompt_admissions(id,principal,atomic_lineage_created,ordinal,history_count,prefix_digest,controls_digest,created_at_ms,conversation_id,conversation_created_at_ms,logical_turn_id,logical_turn_created_at_ms) VALUES ('a','p',1,0,0,'p','c',946684800000,'c',-1,'l',0);
+        UPDATE history_markers SET call_payload='{"b":9007199254740993, "a":[true,null]}' WHERE reference='marker';
+        INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) VALUES ('r','i','openai','x','completed',0,1706745599999,1706745600000);
+        INSERT INTO model_turn_observations(id,run_id,interaction_id,route_id,status,started_at,last_event_sequence) VALUES ('turn','r','i','x','completed',1706745600000,77);
+        INSERT INTO target_attempt_observations(id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,last_event_sequence,usage_recorded,cost_usd_nanos) VALUES ('t','turn','r','i','target','p','p','m','openai','completed',1706745600000,77,1,9007199254740993);
+        INSERT INTO observation_events(sequence,interaction_id,run_id,occurred_at,kind) VALUES (76,'i','r',1706745600010,'client_tool_result');
+        INSERT INTO observation_event_contents(sequence,ordinal,content_id,tool_id,is_error) VALUES(76,0,101,'tool',1);
+        INSERT INTO observation_tail_sources(run_id,interaction_id,principal,last_unit_hash,expires_at) VALUES ('r','i','p','hash',1706745600011)"#;
+
+#[tokio::test]
+#[ignore = "isolated PG18 binaries"]
+async fn sqlite_to_pg18() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("source.db");
+    let pool = sqlite_fixture(&db).await?;
     sqlx::query(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1025)
         INSERT INTO instance_window_counts SELECT 'inst',1706745599999+i,9999+i FROM n",

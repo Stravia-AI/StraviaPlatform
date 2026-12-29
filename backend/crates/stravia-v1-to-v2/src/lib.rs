@@ -521,8 +521,7 @@ async fn execute(
             versions.into_iter().eq(1..=8),
             "Expected CE baseline 0001..0008"
         );
-        // 临时快照仅在当前专用连接中保留。分阶段释放关系锁，避免跨历史分区累计。
-        // 双方必须保持离线；任何导入失败均不可切流，应换全新空库重做。
+        // 只读复核的暂存对象只在此连接中可见。迁移期间双方必须离线，失败禁止切流。
         exec(
             &mut db,
             "SET timezone='UTC'; SET DateStyle='ISO, YMD'".into(),
@@ -541,7 +540,7 @@ async fn execute(
         let staged: Vec<_> = same
             .clone()
             .chain(mapping::EXTRA.split_whitespace())
-            .filter(|t| !direct.contains(t))
+            .filter(|t| !(direct.contains(t) || sqlite.is_some() && copy::NODE_PARTS.contains(t)))
             .collect();
         // 先导出 FTS，再连续报告按表加载，避免加载进度中途回跳。
         let warnings = src
@@ -554,7 +553,7 @@ async fn execute(
         let mut tx = sqlx::Connection::begin(&mut *db).await?;
         preflight::constraints(&mut tx, staging).await?;
         progress.check()?;
-        mapping::prepare(&mut tx, progress, staging)
+        mapping::prepare(&mut tx, progress, staging, &mut src)
             .await
             .context("preparing v1 folds")?;
         let mut plan = Vec::new();
@@ -570,10 +569,13 @@ async fn execute(
             plan.push((table, Some(cols)));
         }
         tx.commit().await?;
-        drop(src);
+        let mut source_db = match src {
+            Source::Pg(_) => None,
+            Source::Sqlite(db) => Some(db),
+        };
         let deferred = if migrate {
             let deferred = ddl::Deferred::take(&mut db, &tables).await?;
-            partitions(&mut db, &pool, progress)
+            partitions(&mut db, &pool, progress, source_db.as_mut())
                 .await
                 .context("precreating historical partitions")?;
             Some(deferred)
@@ -621,16 +623,30 @@ async fn execute(
         .await?;
         for (table, columns, fp) in checks {
             progress.check()?;
-            let summary = verify::summary(&mut snapshot, table, &columns, &fp, stop)
-                .await
-                .map_err(|e| verify::failure(table, e))?;
+            let summary = verify::summary(
+                &mut snapshot,
+                table,
+                &columns,
+                &fp,
+                stop,
+                source_db.as_mut(),
+            )
+            .await
+            .map_err(|e| verify::failure(table, e))?;
             rows.insert(table.into(), summary);
         }
-        verify::integrity(&mut snapshot)
+        verify::integrity(&mut snapshot, source_db.as_mut())
             .await
-            .map_err(|e| MigrationError::VerifyFailed {
-                table: "target schema".into(),
-                message: MigrationError::sanitize(e).to_string(),
+            .map_err(|e| match MigrationError::sanitize(e) {
+                error @ MigrationError::VerifyFailed { .. } => error,
+                MigrationError::Database {
+                    table: Some(table),
+                    message,
+                } => MigrationError::VerifyFailed { table, message },
+                error => MigrationError::VerifyFailed {
+                    table: "target schema".into(),
+                    message: error.to_string(),
+                },
             })?;
         snapshot.commit().await?;
         progress.emit(Verify, rows.len() as u64, total, "Verified")?;
@@ -658,17 +674,39 @@ async fn execute(
         details,
     })
 }
-async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> Result<()> {
+async fn partitions(
+    db: &mut Pg,
+    pool: &DbPool,
+    progress: &mut Progress<'_>,
+    sqlite: Option<&mut sqlx::SqliteConnection<'_>>,
+) -> Result<()> {
     progress.check()?;
     let maintainer = pool.partition_maintainer();
     let plan = PartitionMaintenancePlan::ce_default();
     // 同一交互后续可能产生新的事件和检索片段。保留其共分区组，不填充历史空窗。
-    let days: Vec<NaiveDate> = sqlx::query_scalar(
-        "SELECT partition_day FROM _stravia_v1_interaction_days UNION SELECT partition_day FROM _stravia_v1_event_days
-         UNION SELECT partition_day FROM _stravia_v1_expected_rejected_request_observations ORDER BY 1",
-    )
-    .fetch_all(&mut *db)
-    .await?;
+    let mut days: Vec<NaiveDate> = sqlx::query_scalar(
+        "SELECT partition_day FROM _stravia_v1_interaction_days UNION SELECT partition_day FROM _stravia_v1_expected_rejected_request_observations",
+    ).fetch_all(&mut *db).await?;
+    if let Some(src) = sqlite {
+        // 无归属事件才以自身时间分区；负毫秒需向下取整。
+        let standalone:Vec<i64>=sqlx::query_scalar("SELECT DISTINCT occurred_at/86400000-(occurred_at%86400000<0) FROM observation_events WHERE interaction_id IS NULL AND rejection_id IS NULL").fetch_all(src).await?;
+        for day in standalone {
+            days.push(
+                NaiveDate::from_epoch_days(i32::try_from(day)?)
+                    .context("event date out of range")?,
+            );
+        }
+    } else {
+        days.extend(
+            sqlx::query_scalar::<_, NaiveDate>(
+                "SELECT DISTINCT partition_day FROM _stravia_v1_event_days",
+            )
+            .fetch_all(&mut *db)
+            .await?,
+        );
+    }
+    days.sort_unstable();
+    days.dedup();
     for spec in plan.daily_specs {
         for batch in days.chunks(16) {
             progress.check()?;

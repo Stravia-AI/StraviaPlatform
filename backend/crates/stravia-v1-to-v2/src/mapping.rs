@@ -41,11 +41,17 @@ pub async fn prepare(
     db: &mut Pg,
     progress: &mut super::Progress<'_>,
     staging: crate::Staging,
+    src: &mut crate::Source,
 ) -> Result<()> {
     timestamps(db, staging).await?;
     staging
         .ddl(db, include_str!("projection.sql").into())
         .await?;
+    if matches!(src, crate::Source::Pg(_)) {
+        staging
+            .ddl(db, include_str!("pg_projection.sql").into())
+            .await?;
+    }
     for (child, key, parent, pk) in [
         (
             "provider_allowance_guards",
@@ -78,10 +84,15 @@ pub async fn prepare(
         ),
     ] {
         progress.check()?;
-        let orphan: bool =
+        let orphan: bool = if parent == "turn_nodes"
+            && let crate::Source::Sqlite(sqlite) = src
+        {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {child} c WHERE NOT EXISTS(SELECT 1 FROM turn_nodes p WHERE p.node_pk=c.node_pk))"))).fetch_one(sqlite).await?
+        } else {
             sqlx::query_scalar(sqlx::AssertSqlSafe(orphan_sql(child, key, parent, pk)))
                 .fetch_one(&mut *db)
-                .await?;
+                .await?
+        };
         ensure!(!orphan, "orphaned rows in {child}");
     }
     progress.check()?;
@@ -208,6 +219,17 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
     })
 }
 
+pub fn source_column<'a>(source: &'a [String], column: &str) -> Option<&'a String> {
+    [
+        column.to_owned(),
+        format!("{column}_ms"),
+        format!("{column}_micros"),
+        format!("{column}_unix_ms"),
+    ]
+    .into_iter()
+    .find_map(|n| source.iter().find(|col| **col == n))
+}
+
 pub async fn project(
     db: &mut Pg,
     schema: &Schema,
@@ -263,15 +285,7 @@ pub async fn project(
             format!("s.\"{c}\"")
         } else if let Some(value) = special(table, &c) {
             value.to_string()
-        } else if let Some(name) = [
-            c.clone(),
-            format!("{c}_ms"),
-            format!("{c}_micros"),
-            format!("{c}_unix_ms"),
-        ]
-        .into_iter()
-        .find_map(|n| source_cols.iter().find(|col| **col == n))
-        {
+        } else if let Some(name) = source_column(&source_cols, &c) {
             if ty == "jsonb" && !raw.starts_with("_stravia_v1_fold_") {
                 json_columns.push(name.as_str());
             }

@@ -40,14 +40,22 @@ pub async fn json_columns(db: &mut Pg, table: &str, columns: &[&str]) -> Result<
     .fetch_optional(db)
     .await?;
     if let Some((id, column, code)) = bad {
-        let category = if code == "22P05" {
+        bail!(invalid_json(table, &column, &code, id));
+    }
+    Ok(())
+}
+
+pub fn invalid_json(table: &str, column: &str, code: &str, id: i64) -> MigrationError {
+    row(
+        table,
+        column,
+        if code == "22P05" {
             "json_nul"
         } else {
             "invalid_jsonb"
-        };
-        bail!(row(table, &column, category, id));
-    }
-    Ok(())
+        },
+        id,
+    )
 }
 
 pub async fn constraints(db: &mut Pg, staging: crate::Staging) -> Result<()> {

@@ -1,10 +1,11 @@
 //! PostgreSQL COPY binary：每个字段均带长度，-1 专指 NULL。仅编码基础类型，
 //! 复杂类型由原投影交给 PostgreSQL 处理，复核直接使用服务端规范二进制表示。
-use crate::{MigrationError, Pg, Safe, preflight};
-use anyhow::{Result, bail, ensure};
+use crate::{MigrationError, Pg, preflight};
+use anyhow::{Result, ensure};
 use aws_lc_rs::digest;
 use futures::TryStreamExt;
-use sqlx::{Row, SqliteConnection, ValueRef};
+#[cfg(test)]
+use sqlx::SqliteConnection;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
@@ -96,131 +97,8 @@ pub async fn fingerprint(
     Ok(fp)
 }
 
-pub const DIRECT: &[&str] = &[
-    "contents",
-    "vendor_atomic_cells",
-    "vendor_atomic_checkpoint_cells",
-    "turn_node_contents",
-    "history_marker_contents",
-    "turn_node_markers",
-];
-
-pub async fn direct(
-    db: &mut Pg,
-    src: &mut SqliteConnection<'_>,
-    table: &str,
-    migrate: bool,
-    stop: &AtomicBool,
-) -> Result<(String, Fingerprint)> {
-    let cols:Vec<(String,String)>=sqlx::query_as("SELECT attname::text,format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped AND attgenerated='' AND attname NOT IN ('storage_kind','external_key') ORDER BY attnum").bind(table).fetch_all(&mut *db).await?;
-    let mut fields = Vec::new();
-    let mut names = Vec::new();
-    for (name, _) in &cols {
-        ensure!(
-            name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
-            "unexpected column in {table}"
-        );
-        names.push(format!("\"{name}\""));
-        fields.push(if name == "gc_candidate_at" {
-            "CASE WHEN id IN (SELECT content_id FROM content_gc) THEN 1 END".to_owned()
-        } else {
-            format!("s.\"{name}\"")
-        });
-    }
-    let columns = names.join(",");
-    let now: i64 =
-        sqlx::query_scalar("SELECT (extract(epoch FROM now())*1000000)::bigint-946684800000000")
-            .fetch_one(&mut *db)
-            .await?;
-    // PostgreSQL 禁止在分区父表上使用 COPY FREEZE。
-    let freeze = if migrate
-        && sqlx::query_scalar::<_, bool>(
-            "SELECT relkind='r' FROM pg_class WHERE oid=to_regclass($1)",
-        )
-        .bind(table)
-        .fetch_one(&mut *db)
-        .await?
-    {
-        ", FREEZE"
-    } else {
-        ""
-    };
-    let mut sink = if migrate {
-        Some(
-            db.copy_in_raw(&format!(
-                "COPY {table} ({columns}) FROM STDIN (FORMAT binary{freeze})"
-            ))
-            .await?,
-        )
-    } else {
-        None
-    };
-    let mut stream = sqlx::query(Safe(format!(
-        "SELECT {} FROM main.{table} s",
-        fields.join(",")
-    )))
-    .fetch(src);
-    let mut buf = HEADER.to_vec();
-    let mut fp = Fingerprint::default();
-    while let Some(row) = stream.try_next().await? {
-        check(stop)?;
-        let start = buf.len();
-        buf.extend(i16::try_from(cols.len())?.to_be_bytes());
-        let mut queued = None;
-        for (i, (name, ty)) in cols.iter().enumerate() {
-            let is_null = row.try_get_raw(i)?.is_null();
-            if name == "gc_candidate_at" {
-                ensure!(
-                    ty == "timestamp with time zone" && i + 1 == cols.len(),
-                    "unexpected GC column"
-                );
-                queued = Some((buf.len(), !is_null));
-                field(&mut buf, Some(&[u8::from(!is_null)]))?;
-                continue;
-            }
-            if is_null {
-                field(&mut buf, None)?;
-                continue;
-            }
-            match ty.as_str() {
-                "bytea" => field(&mut buf, Some(row.try_get::<&[u8], _>(i)?))?,
-                "text" => field(
-                    &mut buf,
-                    Some(text(
-                        row.try_get_unchecked(i)?,
-                        table,
-                        name,
-                        fp.rows as i64 + 1,
-                    )?),
-                )?,
-                "bigint" => field(&mut buf, Some(&row.try_get::<i64, _>(i)?.to_be_bytes()))?,
-                "smallint" => field(&mut buf, Some(&row.try_get::<i16, _>(i)?.to_be_bytes()))?,
-                _ => bail!("unsupported direct column {table}.{name}"),
-            }
-        }
-        fp.add(&buf[start..]);
-        // 摘要与目标 IS NOT NULL 一致；落库时将末列布尔状态还原为时间或 NULL。
-        if let Some((offset, present)) = queued {
-            buf.truncate(offset);
-            field(&mut buf, present.then_some(&now.to_be_bytes()))?;
-        }
-        if buf.len() >= 1 << 20 || fp.rows.is_multiple_of(4096) {
-            if let Some(out) = &mut sink {
-                out.send(&buf[..]).await?;
-            }
-            buf.clear();
-        }
-    }
-    if let Some(mut out) = sink {
-        buf.extend(END);
-        out.send(&buf[..]).await?;
-        ensure!(
-            out.finish().await? == fp.rows,
-            "COPY row count mismatch: {table}"
-        );
-    }
-    Ok((columns, fp))
-}
+mod direct;
+pub use direct::{DIRECT, NODE_PARTS, direct};
 
 pub fn text<'a>(bytes: &'a [u8], table: &str, column: &str, id: i64) -> Result<&'a [u8]> {
     std::str::from_utf8(bytes).map_err(|_| preflight::row(table, column, "invalid_utf8", id))?;
@@ -240,13 +118,13 @@ async fn typed_copy_round_trip() -> Result<()> {
     let cluster = stravia_db::test_harness::LocalPg18Cluster::start()?;
     let mut db = Pg::connect(cluster.admin_url()).await?;
     let mut src = SqliteConnection::connect("sqlite::memory:").await?;
-    sqlx::raw_sql("CREATE TABLE vendor_atomic_cells(id INTEGER, label TEXT, payload BLOB);
-       INSERT INTO vendor_atomic_cells VALUES(1,NULL,X'00FF'),(2,'',NULL),(3,'a'||char(10)||'b',X'');
+    sqlx::raw_sql("CREATE TABLE vendor_atomic_cells(id INTEGER, label TEXT, payload BLOB,flag INTEGER,n INTEGER,at_ms INTEGER);
+       INSERT INTO vendor_atomic_cells VALUES(1,NULL,X'00FF',1,-2147483648,-1),(2,'',NULL,NULL,NULL,NULL),(3,'a'||char(10)||'b',X'',0,2147483647,946684800000);
        CREATE TABLE provider_account_holds(created_at TEXT,held_at TEXT,amount TEXT,details TEXT);
        INSERT INTO provider_account_holds VALUES('1700000000123456','2024-02-01T01:00:01+01:00','12345678901234567890.001','{\"k\":true}');
        CREATE TABLE admin_sessions(started_at INTEGER); INSERT INTO admin_sessions VALUES(1700000000);
        CREATE TABLE history_markers(reference TEXT,created_at INTEGER,segment_payload BLOB); INSERT INTO history_markers VALUES('m',-1,X'00FF');").execute(&mut src).await?;
-    sqlx::raw_sql("CREATE TEMP TABLE vendor_atomic_cells(id bigint,label text,payload bytea);
+    sqlx::raw_sql("CREATE TEMP TABLE vendor_atomic_cells(id bigint,label text,payload bytea,flag boolean,n integer,at timestamptz);
         CREATE TEMP TABLE provider_account_holds(created_at timestamptz,held_at timestamptz,amount numeric,details jsonb);
         CREATE TEMP TABLE admin_sessions(started_at timestamptz);
         CREATE TEMP TABLE _stravia_v1_history_marker_gc(reference text);
@@ -264,6 +142,29 @@ async fn typed_copy_round_trip() -> Result<()> {
         fingerprint(&mut db, "vendor_atomic_cells", &cols, &stop).await?
     );
     assert!(sqlx::query_scalar::<_,bool>("SELECT bool_and(CASE id WHEN 1 THEN label IS NULL AND payload=decode('00ff','hex') WHEN 2 THEN label='' AND payload IS NULL ELSE label=E'a\\nb' AND payload=''::bytea END) FROM vendor_atomic_cells").fetch_one(&mut db).await?);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT bool_and(CASE id WHEN 1 THEN flag AND n=-2147483648 AND extract(epoch FROM at)*1000=-1 WHEN 2 THEN flag IS NULL AND n IS NULL AND at IS NULL ELSE NOT flag AND n=2147483647 AND at='2000-01-01T00:00:00Z' END) FROM vendor_atomic_cells").fetch_one(&mut db).await?);
+    for (bad, category) in [
+        ("flag=2", "invalid_boolean"),
+        ("n=-2147483649", "integer_range"),
+        ("n=2147483648", "integer_range"),
+        ("at_ms=9223372036854775807", "timestamp_range"),
+        ("at_ms=-9223372036854775808", "timestamp_range"),
+    ] {
+        let mut tx = src.begin().await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE vendor_atomic_cells SET {bad} WHERE id=1"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        let error = direct(&mut db, &mut tx, "vendor_atomic_cells", false, &stop)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            MigrationError::sanitize(error).report().details["category"],
+            category
+        );
+        tx.rollback().await?;
+    }
     sqlx::query("UPDATE vendor_atomic_cells SET payload=set_bit(payload,0,1) WHERE id=1")
         .execute(&mut db)
         .await?;

@@ -73,12 +73,14 @@ const PG_SETTINGS: &str = "SET LOCAL search_path=public; SET LOCAL timezone='UTC
 #[derive(Clone)]
 pub enum Reader {
     Pg(String, String),
-    Sqlite(SqliteConnectOptions),
+    Sqlite(std::path::PathBuf),
 }
 impl Reader {
     pub async fn open(self) -> Result<Source> {
         Ok(match self {
-            Self::Sqlite(opts) => Source::Sqlite(SqliteConnection::connect_with(&opts).await?),
+            Self::Sqlite(path) => {
+                Source::Sqlite(SqliteConnection::connect_with(&sqlite_options(&path)).await?)
+            }
             Self::Pg(url, snapshot) => {
                 let mut db = Pg::connect(&url).await?;
                 crate::exec(&mut db,format!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT {snapshot}; {PG_SETTINGS}")).await?;
@@ -95,7 +97,7 @@ impl Source {
                     sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
                         .fetch_one(db)
                         .await?;
-                Reader::Sqlite(sqlite_options(path.as_ref()))
+                Reader::Sqlite(path.into())
             }
             Self::Pg(db) => Reader::Pg(
                 pg_url.context("missing source URL")?.to_owned(),

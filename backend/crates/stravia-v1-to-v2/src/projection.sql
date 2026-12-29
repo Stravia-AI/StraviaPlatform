@@ -1,8 +1,6 @@
 -- 临时表没有自动统计。只采样大表关联键，不读取宽 payload 的统计值。
-ANALYZE _stravia_v1_turn_nodes(node_pk), _stravia_v1_turn_node_payloads(node_pk), _stravia_v1_turn_node_retention(node_pk),
-        _stravia_v1_turn_node_atomic_checkpoints(node_pk), _stravia_v1_interaction_observations(id),
-        _stravia_v1_history_search_progress(interaction_id), _stravia_v1_observation_events(sequence,interaction_id,rejection_id),
-        _stravia_v1_rejected_request_observations(id), _stravia_v1_observation_event_contents(sequence);
+ANALYZE _stravia_v1_interaction_observations(id), _stravia_v1_history_search_progress(interaction_id),
+        _stravia_v1_rejected_request_observations(id);
 -- 保留标量子查询对重复 owner 的报错，同时避免逐交互全表查找。
 CREATE INDEX ON _stravia_v1_personal_key_owners(api_key_id);
 ANALYZE _stravia_v1_personal_key_owners(api_key_id);
@@ -42,12 +40,6 @@ CREATE TEMP VIEW _stravia_v1_fold_spend_ledgers AS
 CREATE TEMP TABLE _stravia_v1_interaction_days AS SELECT id,pg_temp._stravia_v1_ms(started_at)::date partition_day FROM _stravia_v1_interaction_observations;
 CREATE UNIQUE INDEX ON _stravia_v1_interaction_days(id);
 ANALYZE _stravia_v1_interaction_days;
-CREATE TEMP TABLE _stravia_v1_event_days AS
- SELECT e.sequence,coalesce(i.partition_day,pg_temp._stravia_v1_ms(r.occurred_at)::date,pg_temp._stravia_v1_ms(e.occurred_at)::date) partition_day
- FROM _stravia_v1_observation_events e LEFT JOIN _stravia_v1_interaction_days i ON i.id=e.interaction_id
- LEFT JOIN _stravia_v1_rejected_request_observations r ON r.id=e.rejection_id;
-CREATE UNIQUE INDEX ON _stravia_v1_event_days(sequence);
-ANALYZE _stravia_v1_event_days;
 CREATE TEMP VIEW _stravia_v1_fold_observation_ephemeral_refs AS
  SELECT principal,'1'::text ref_kind,marker_reference ref_key,run_id,interaction_id,expires_at FROM _stravia_v1_observation_delivered_markers
  UNION ALL SELECT principal,'2',tool_id,run_id,interaction_id,expires_at FROM _stravia_v1_observation_pending_tools;

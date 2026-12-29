@@ -57,6 +57,7 @@ pub async fn summary(
     columns: &str,
     fp: &Fingerprint,
     stop: &std::sync::atomic::AtomicBool,
+    mut sqlite: Option<&mut sqlx::SqliteConnection<'_>>,
 ) -> Result<Value> {
     let sums = match table {
         "spend_ledgers" => {
@@ -107,7 +108,14 @@ pub async fn summary(
         } else {
             sums
         };
-        let before = metrics(db, raw, raw_sums).await?;
+        let before = if table == "instance_window_counts"
+            && let Some(src) = sqlite.as_deref_mut()
+        {
+            let (rows,cumulative,first,last):(i64,Option<i64>,Option<i64>,Option<i64>)=sqlx::query_as("SELECT count(*),max(cumulative),min(started_at_ms),max(started_at_ms) FROM instance_window_counts").fetch_one(src).await?;
+            json!({"rows":rows.to_string(),"cumulative":cumulative.map(|n|n.to_string()),"first":first.map(|n|n.to_string()),"last":last.map(|n|n.to_string())})
+        } else {
+            metrics(db, raw, raw_sums).await?
+        };
         let after = metrics(db, &target, sums).await?;
         ensure!(before == after, "{table}{filter}: aggregate mismatch");
         let mut summary = json!({"metrics":before,"sha256":fp.hex()});
@@ -122,7 +130,10 @@ pub async fn summary(
     Ok(report.into())
 }
 
-pub async fn integrity(db: &mut Pg) -> Result<()> {
+pub async fn integrity(
+    db: &mut Pg,
+    mut sqlite: Option<&mut sqlx::SqliteConnection<'_>>,
+) -> Result<()> {
     // 在同一只读快照内按保存点释放分区及其索引锁，避免跨校验累计。
     let mut sequences = sqlx::Connection::begin(&mut *db).await?;
     crate::exec(&mut sequences,"DO $$ DECLARE col record; maximum bigint; BEGIN
@@ -220,13 +231,34 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
         ("turn_node_gc", "turn_nodes", "count(gc_candidate_at)"),
     ] {
         let mut check = sqlx::Connection::begin(&mut *db).await?;
-        let matches: bool = sqlx::query_scalar(Safe(format!(
+        let matches: bool = if target == "turn_nodes"
+            && let Some(src) = sqlite.as_deref_mut()
+        {
+            let raw = source
+                .strip_suffix(" WHERE deleting::boolean")
+                .map_or_else(|| source.to_owned(), |t| format!("{t} WHERE deleting=1"));
+            let count: i64 = sqlx::query_scalar(Safe(format!("SELECT count(*) FROM {raw}")))
+                .fetch_one(src)
+                .await?;
+            sqlx::query_scalar(Safe(format!("SELECT {expression}=$1 FROM {target}")))
+                .bind(count)
+                .fetch_one(&mut *check)
+                .await?
+        } else {
+            sqlx::query_scalar(Safe(format!(
             "SELECT (SELECT count(*) FROM _stravia_v1_{source})=(SELECT {expression} FROM {target})"
         )))
         .fetch_one(&mut *check)
-        .await?;
+        .await?
+        };
         check.rollback().await?;
-        ensure!(matches, "{source} → {target}: folded count mismatch");
+        ensure!(
+            matches,
+            crate::MigrationError::VerifyFailed {
+                table: target.to_owned(),
+                message: format!("{source} → {target}: folded count mismatch")
+            }
+        );
     }
     let aligned:bool=sqlx::query_scalar("SELECT (SELECT count(*)=0
         FROM observation_events e LEFT JOIN _stravia_v1_history_search_progress p ON p.interaction_id=e.interaction_id
@@ -256,8 +288,14 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
             sqlx::query_scalar(Safe(format!("SELECT NOT EXISTS(SELECT FROM {table})")))
                 .fetch_one(&mut *db)
                 .await
-                .with_context(|| format!("checking {table}"))?;
-        ensure!(empty, "{table}: unexpected v2 rows");
+                .with_context(|| crate::at_table("checking", table))?;
+        ensure!(
+            empty,
+            crate::MigrationError::VerifyFailed {
+                table: table.to_owned(),
+                message: "unexpected v2 rows".into()
+            }
+        );
     }
     Ok(())
 }

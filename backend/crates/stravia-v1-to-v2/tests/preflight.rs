@@ -62,8 +62,35 @@ async fn sqlite_preflight_redacts_values_and_identifies_rows() -> Result<()> {
         &mut progress,
     )
     .await?;
+    // 同一集群、同一日，无历史分区的干净基线与实际发布结果应有完全相同的关系集合。
+    sqlx::query("CREATE SCHEMA reference_ce")
+        .execute(&pg)
+        .await?;
+    let reference = stravia_db::DbPool::connect(stravia_db::PgPoolConfig::server(format!(
+        "{}&options=-csearch_path%3Dreference_ce",
+        target.admin_url()
+    )))
+    .await?;
+    stravia_db::apply_ce_baseline(&reference).await?;
+    let catalog = |schema: &'static str| {
+        sqlx::query_scalar::<_,String>("SELECT 'table:'||tablename FROM pg_tables WHERE schemaname=$1 UNION ALL SELECT 'view:'||viewname FROM pg_views WHERE schemaname=$1 ORDER BY 1").bind(schema).fetch_all(&pg)
+    };
+    assert_eq!(catalog("Stravia V2").await?, catalog("reference_ce").await?);
+    reference.close().await;
     let path = temp.path().join("dirty.db");
     for (sql, table, column, kind) in [
+        (
+            r#"INSERT INTO history_markers(reference,principal,kind,activity,tool_id,call_payload,execution_state,execution_deadline,created_at,updated_at) VALUES ('m','p','platform','test','tool','{"secret":"\u0000"}','completed',1,2,3)"#,
+            "history_markers",
+            "call_payload",
+            "json_nul",
+        ),
+        (
+            r#"INSERT INTO history_markers(reference,principal,kind,activity,tool_id,call_payload,execution_state,execution_deadline,created_at,updated_at) VALUES ('m','p','platform','test','tool','{','completed',1,2,3)"#,
+            "history_markers",
+            "call_payload",
+            "invalid_jsonb",
+        ),
         (
             "INSERT INTO settings VALUES ('a','private-marker'||char(0),'now')",
             "settings",

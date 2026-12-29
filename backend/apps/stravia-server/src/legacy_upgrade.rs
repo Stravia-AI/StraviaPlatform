@@ -42,6 +42,7 @@ fn unsupported(message: &str) -> Error {
 }
 fn database<E>(_: E) -> Error {
     Error::Database {
+        table: None,
         message: "Check the PostgreSQL 18 direct connection, permissions and schema".into(),
     }
 }

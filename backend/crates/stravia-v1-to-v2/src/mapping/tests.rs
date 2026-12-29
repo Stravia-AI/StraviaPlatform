@@ -53,7 +53,7 @@ async fn large_folds_reject_orphans_without_quadratic_scans() -> Result<()> {
     }
     let mut tx = db.begin().await?;
     let start = Instant::now();
-    prepare(&mut tx, &mut progress, Private).await?;
+    prepare(&mut tx, &mut progress, Private, &mut source).await?;
     let elapsed = start.elapsed();
     eprintln!("30k turn nodes prepare: {elapsed:?}");
     assert!(elapsed < Duration::from_secs(2));
@@ -65,7 +65,9 @@ async fn large_folds_reject_orphans_without_quadratic_scans() -> Result<()> {
             format!("INSERT INTO _stravia_v1_{child}(node_pk) VALUES ({dirty})"),
         )
         .await?;
-        let err = prepare(&mut tx, &mut progress, Private).await.unwrap_err();
+        let err = prepare(&mut tx, &mut progress, Private, &mut source)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), format!("orphaned rows in {child}"));
         tx.rollback().await?;
     }

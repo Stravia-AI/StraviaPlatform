@@ -137,7 +137,8 @@ async fn stopped_publication_preserves_io_failure_and_recovers_on_restart() -> R
     let limits: (i32,i32,i64,i64,i32) = sqlx_pg::query_as("SELECT current_setting('max_connections')::int,
         current_setting('max_locks_per_transaction')::int,pg_size_bytes(current_setting('max_wal_size')),
         pg_size_bytes(current_setting('min_wal_size')),extract(epoch FROM current_setting('checkpoint_timeout')::interval)::int").fetch_one(&mut db).await?;
-    assert_eq!(limits, (16, 1024, 4 << 30, 512 << 20, 600));
+    assert_eq!(limits, (16, 1024, 4 << 30, 512 << 20, 1800));
+    assert!(sqlx_pg::query_scalar::<_,bool>("SELECT current_setting('fsync')='on' AND current_setting('full_page_writes')='off' AND current_setting('wal_level')='minimal' AND pg_size_bytes(current_setting('temp_buffers'))=268435456").fetch_one(&mut db).await?);
     db.close().await?;
     assert_eq!(pg.discard_migration().await?, ShutdownOutcome::Immediate);
     stravia_v1_to_v2::orchestrator::cleanup_stale_staging(root)?;
