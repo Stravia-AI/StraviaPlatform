@@ -1136,11 +1136,6 @@ impl SqlTurnChainStore {
             encoded,
             principal,
             now,
-            // 动态保留期可能缩短；回收时再按当轮配置检查实际期限。
-            gc_candidate_at: now.saturating_add(
-                i64::from(crate::history_retention::MIN_RETENTION_DAYS)
-                    * crate::history_retention::DAY_MILLIS,
-            ),
         };
         match &self.backend {
             Backend::Sqlite(pool) => self.sqlite_groups.submit(pool, Box::new(prepared)).await,
@@ -1162,7 +1157,6 @@ struct PreparedTurn {
     encoded: content::Encoded,
     principal: String,
     now: i64,
-    gc_candidate_at: i64,
 }
 
 enum CommitConnection<'a, 'c> {
@@ -1180,6 +1174,11 @@ impl PreparedTurn {
         let principal = self.principal.as_str();
         let prefix = commit.reusable_prefix.as_ref();
         let projection = prefix.and_then(|prefix| prefix.projection.as_ref());
+        // 动态保留期可能缩短；两种写入均按下限排期，回收时复核当轮配置。
+        let gc_candidate_at = self.now.saturating_add(
+            i64::from(crate::history_retention::MIN_RETENTION_DAYS)
+                * crate::history_retention::DAY_MILLIS,
+        );
         macro_rules! persist {
             ($conn:expr, $backend:ident, $validated:expr, $checkpoint_lock:literal, $inline_lock:literal, $postgres:expr, $lineage_lock:literal, $checkpoint_share:literal, $resolve_scope:path, $deps:ident, $put:ident, $apply_turns:path, $inline_ckpt:path) => {{
                 let transaction = $conn;
@@ -1206,7 +1205,7 @@ impl PreparedTurn {
                     .bind(projection.map(|p| p.controls_fingerprint.as_str()))
                     .bind(projection.map(|p| p.context_fingerprint.as_str()))
                     .bind(std::mem::take(&mut self.encoded.payload))
-                    .bind(self.gc_candidate_at)
+                    .bind(gc_candidate_at)
                     .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
                     let Some(ids) = inserted else {
                         let duplicate: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM turn_nodes WHERE id=$1)")
@@ -1261,7 +1260,7 @@ impl PreparedTurn {
                     .bind(projection.map(|proof| i64::from(proof.version)))
                     .bind(projection.map(|proof| proof.controls_fingerprint.as_str()))
                     .bind(projection.map(|proof| proof.context_fingerprint.as_str()));
-                let node_pk = if $postgres { insert.bind(std::mem::take(&mut self.encoded.payload)).bind(self.gc_candidate_at) } else { insert }
+                let node_pk = if $postgres { insert.bind(std::mem::take(&mut self.encoded.payload)).bind(gc_candidate_at) } else { insert }
                     .fetch_optional(&mut *transaction).await.map_err(commit_storage)?
                     .ok_or(TurnCommitError::AlreadyExists)?;
                 if !$postgres {
