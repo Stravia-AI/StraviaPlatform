@@ -416,6 +416,15 @@ impl MediaDerivativeStore {
         Ok(artifact)
     }
 
+    fn derivative_error(error: MediaStoreError) -> MediaStoreError {
+        match error {
+            MediaStoreError::Storage(_) => error,
+            MediaStoreError::Unavailable | MediaStoreError::TooLarge | MediaStoreError::Corrupt => {
+                MediaStoreError::Corrupt
+            }
+        }
+    }
+
     async fn verified_derivative(
         &self,
         principal: &Principal,
@@ -424,7 +433,7 @@ impl MediaDerivativeStore {
         let (artifact, bytes) = self
             .read_artifact_bounded(principal, id, super::MAX_DERIVATIVE_BYTES as u64)
             .await
-            .map_err(|_| MediaStoreError::Corrupt)?;
+            .map_err(Self::derivative_error)?;
         let manifest = match artifact.mime_type.as_str() {
             "image/jpeg" => {
                 if image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).is_err() {
@@ -439,7 +448,7 @@ impl MediaDerivativeStore {
                 for referenced in manifest.referenced_artifact_ids() {
                     self.inspect_artifact(principal, &referenced)
                         .await
-                        .map_err(|_| MediaStoreError::Corrupt)?;
+                        .map_err(Self::derivative_error)?;
                 }
                 Some(manifest)
             }

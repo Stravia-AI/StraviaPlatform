@@ -101,6 +101,7 @@ async fn failed_completion_save_keeps_publishing_after_clean_shutdown() -> Resul
                 details: Default::default(),
             },
         },
+        pg.profile,
     )?;
     pg.start().await?;
     // 用目录占住 rename 目标，仅阻断完成标记这次写入，停机前恢复正常写盘。
@@ -185,7 +186,7 @@ async fn stopped_publication_preserves_io_failure_and_recovers_on_restart() -> R
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     assert_eq!(json["migration_from_sqlite"]["status"], "publishing");
     drop(pg);
-    let restarted = PgSidecarSupervisor::new(root, bin);
+    let restarted = PgSidecarSupervisor::new(root, bin).with_profile(super::RuntimeProfile::Server);
     assert!(restarted.prepare_migration().await?);
     stravia_v1_to_v2::orchestrator::cleanup_stale_staging(root)?;
     let next = Uuid::new_v4();
@@ -196,7 +197,7 @@ async fn stopped_publication_preserves_io_failure_and_recovers_on_restart() -> R
         .await?;
     assert!(restarted.completed_at()?.is_some());
     let published = fs::read_to_string(root.join("pg-data/18/postgresql.auto.conf"))?;
-    assert_eq!(published, super::config::runtime_tuning());
+    assert_eq!(published, super::RuntimeProfile::Server.tuning());
     for forbidden in [
         "synchronous_commit = off",
         "wal_level = minimal",
@@ -427,7 +428,7 @@ impl PgSidecarSupervisor {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(stravia_v1_to_v2::MigrationError::Cancelled.into());
         }
-        layout.publish_migration(id, outcome)?;
+        layout.publish_migration(id, outcome, self.profile)?;
         let mut state = layout.load(version)?;
         state.complete()?;
         persist(&layout, &mut state)
@@ -437,7 +438,7 @@ impl PgSidecarSupervisor {
         let mut slot = self.running.lock().await;
         ensure!(slot.is_none(), "migration cluster still running");
         let layout = Layout::prepare(&self.root)?;
-        layout.publish_migration(id, outcome)?;
+        layout.publish_migration(id, outcome, self.profile)?;
         let pg = slot.insert(self.launch_in(layout, self.binary_version().await?).await?);
         pg.commit_migration()
     }

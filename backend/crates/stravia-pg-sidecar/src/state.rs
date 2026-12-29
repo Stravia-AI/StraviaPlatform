@@ -436,7 +436,12 @@ impl Layout {
             && fs::read_to_string(marker)? == m.backup_sha256)
     }
 
-    pub fn publish_migration(&self, id: Uuid, outcome: &UpgradeOutcome) -> Result<()> {
+    pub fn publish_migration(
+        &self,
+        id: Uuid,
+        outcome: &UpgradeOutcome,
+        profile: super::RuntimeProfile,
+    ) -> Result<()> {
         let path = self.migration_path(id);
         ensure!(
             metadata(&self.data)?.is_none()
@@ -447,7 +452,7 @@ impl Layout {
         // 停机 checkpoint 完成后、写 publishing 标记之前恢复正常配置；两种发布入口共用。
         atomic_write(
             &path.join("postgresql.auto.conf"),
-            super::config::runtime_tuning().as_bytes(),
+            profile.tuning().as_bytes(),
         )?;
         let mut state = Self::read(&self.state)?;
         state.migration_from_sqlite = Some(Migration::from_outcome("publishing", outcome));

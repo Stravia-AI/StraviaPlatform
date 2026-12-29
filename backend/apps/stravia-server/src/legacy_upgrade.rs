@@ -295,7 +295,8 @@ async fn embedded(
     progress: &mut Progress<'_>,
     stop: &AtomicBool,
 ) -> Result<&'static str> {
-    let pg = PgSidecarSupervisor::new(root, bin);
+    let pg = PgSidecarSupervisor::new(root, bin)
+        .with_profile(stravia_pg_sidecar::RuntimeProfile::Server);
     pg.binary_version().await.map_err(sidecar)?;
     let staged =
         stravia_pg_sidecar::stage_upgrade(&pg, stop, progress, &V1SqliteUpgrade, &SystemSpace)

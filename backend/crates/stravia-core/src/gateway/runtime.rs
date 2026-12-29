@@ -1,5 +1,58 @@
 use super::*;
 use crate::plugin::network::VendorNetworkConfig;
+use storage::pg18::routing_availability::RoutingAvailability;
+use stravia_db::{ListenStatus, PgNotifyHub, PgNotifySignal};
+
+struct EpochWatch {
+    events: Option<tokio::sync::broadcast::Receiver<PgNotifySignal>>,
+    healthy: bool,
+}
+
+impl EpochWatch {
+    async fn next(&mut self, interval: Duration, hub: Option<&PgNotifyHub>) {
+        use tokio::sync::broadcast::error::RecvError;
+        let delay = if self.healthy {
+            interval
+        } else {
+            interval.min(Duration::from_millis(200))
+        };
+        let deadline = tokio::time::Instant::now() + delay;
+        let Some(events) = &mut self.events else {
+            tokio::time::sleep_until(deadline).await;
+            return;
+        };
+        // 其他频道的消息不能不断推迟兜底对账。
+        loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Err(_) => return,
+                Ok(Ok(PgNotifySignal::Message(event)))
+                    if event.channel != crate::storage::CONFIG_EPOCH_KEY =>
+                {
+                    continue;
+                }
+                Ok(Ok(PgNotifySignal::Message(_))) => (),
+                Ok(Ok(PgNotifySignal::Disconnected)) => self.healthy = false,
+                Ok(Ok(PgNotifySignal::Reconnected)) => self.healthy = true,
+                Ok(Err(RecvError::Lagged(_))) => {
+                    self.healthy = hub.is_some_and(PgNotifyHub::is_healthy)
+                }
+                Ok(Err(RecvError::Closed)) => {
+                    self.events = None;
+                    self.healthy = false;
+                }
+            }
+            return;
+        }
+    }
+}
+
+// 只有刷新任务会临时升级 Hub 的弱引用，先等待它完成退订再收回唯一所有权。
+async fn close_notify_hub(hub: Arc<PgNotifyHub>) {
+    match Arc::into_inner(hub) {
+        Some(hub) => hub.shutdown().await,
+        None => tracing::warn!("notify hub still shared after projection shutdown"),
+    }
+}
 
 const CLIENT_INSTALLATION_ID_KEY: &str = "client_installation_id";
 
@@ -166,14 +219,8 @@ impl Gateway {
         &self,
         projection: Arc<storage::pg18::routing_availability::RoutingAvailability>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.storage_kind == RuntimeStorageKind::Postgres,
-            "PG 18 projection requires PostgreSQL storage"
-        );
+        self.register_pg18_availability(&projection)?;
         let cancellation = self.shutdown_token();
-        anyhow::ensure!(!cancellation.is_cancelled(), "Gateway is shutting down");
-        self.route_policy_state
-            .attach_pg18_availability(projection.clone())?;
         // 最后一个 Gateway 被丢弃时生命周期会 abort 任务，守卫须在首次 poll 前就已存在。
         let guard = projection.stop_on_drop();
         self.lifecycle.spawn(async move {
@@ -184,6 +231,53 @@ impl Gateway {
             }
         });
         Ok(())
+    }
+
+    fn register_pg18_availability(
+        &self,
+        projection: &Arc<RoutingAvailability>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.storage_kind == RuntimeStorageKind::Postgres,
+            "PG 18 projection requires PostgreSQL storage"
+        );
+        anyhow::ensure!(
+            !self.shutdown_token().is_cancelled(),
+            "Gateway is shutting down"
+        );
+        self.route_policy_state
+            .attach_pg18_availability(projection.clone())
+    }
+
+    async fn connect_pg18_updates(
+        &self,
+        pool: &stravia_db::DbPool,
+        watch: &mut EpochWatch,
+    ) -> anyhow::Result<(Arc<PgNotifyHub>, Arc<RoutingAvailability>)> {
+        let hub = Arc::new(pool.connect_notify_hub().await?);
+        let result = async {
+            if !self.config.config_poll_interval.is_zero() {
+                watch.events = Some(hub.subscribe());
+                watch.healthy =
+                    hub.listen(crate::storage::CONFIG_EPOCH_KEY).await? == ListenStatus::Active;
+            }
+            let projection = Arc::new(RoutingAvailability::attach(pool.clone(), &hub).await?);
+            if let Err(error) = self.register_pg18_availability(&projection) {
+                if let Err(cleanup) = projection.shutdown().await {
+                    tracing::warn!(%cleanup, "routing availability shutdown failed");
+                }
+                return Err(error);
+            }
+            Ok(projection)
+        }
+        .await;
+        match result {
+            Ok(projection) => Ok((hub, projection)),
+            Err(error) => {
+                close_notify_hub(hub).await;
+                Err(error)
+            }
+        }
     }
 
     /// 使用与启动相同的版本和旧库检查探测主连接与直连，不执行迁移。
@@ -377,22 +471,9 @@ impl Gateway {
         storage.vendor_plugins().attach_volatile_store(
             crate::plugin::volatile_state::VolatileStore::for_installation(&client_installation_id),
         );
-        // LISTEN 必须早于读取初始代际，否则装载期间的提交只能等下次轮询。
-        let hub = match persistence.db() {
-            Some(pool) if persistence.pg18_availability => {
-                Some(Arc::new(pool.connect_notify_hub().await?))
-            }
-            _ => None,
-        };
-        let mut epoch_events = None;
-        if let Some(hub) = &hub
-            && !config.config_poll_interval.is_zero()
-        {
-            epoch_events = Some(hub.subscribe());
-            hub.listen(crate::storage::CONFIG_EPOCH_KEY).await?;
-        }
+        // 先读取代际再装载路由；启动末尾接通 LISTEN 后立即对账，覆盖装载窗口内的提交。
         let local_pg_epoch = if storage_kind == RuntimeStorageKind::Postgres
-            && (hub.is_some() || external_cache_url(&config).is_none())
+            && (persistence.pg18_availability || external_cache_url(&config).is_none())
             && !config.config_poll_interval.is_zero()
         {
             Some(
@@ -719,21 +800,6 @@ impl Gateway {
             worker_transfer_service,
             lifecycle_owner: true,
         };
-        if let (Some(hub), Some(pool)) = (hub, persistence.db()) {
-            let projection = storage::pg18::routing_availability::RoutingAvailability::attach(
-                pool.clone(),
-                &hub,
-            )
-            .await?;
-            gw.attach_pg18_availability(Arc::new(projection))?;
-            let cancellation = gw.shutdown_token();
-            gw.lifecycle.spawn(async move {
-                cancellation.cancelled().await;
-                if let Some(hub) = Arc::into_inner(hub) {
-                    hub.shutdown().await;
-                }
-            });
-        }
         crate::startup_progress::report(
             "gateway_initialize",
             "Preparing provider integrations",
@@ -937,77 +1003,87 @@ impl Gateway {
             .start_background_tasks(&gw, maintenance_started_at)
             .await?;
 
-        if !gw.config.config_poll_interval.is_zero() {
+        let mut watch = EpochWatch {
+            events: None,
+            healthy: local_pg_epoch.is_none(),
+        };
+        let updates = match persistence.db() {
+            Some(pool) if persistence.pg18_availability => {
+                Some(gw.connect_pg18_updates(pool, &mut watch).await?)
+            }
+            _ => None,
+        };
+        let poll_interval = gw.config.config_poll_interval;
+        if updates.is_some() || !poll_interval.is_zero() {
             let gw_poll = gw.background_clone();
-            let mut poll_interval = gw.config.config_poll_interval;
             let cancellation = gw.lifecycle.cancellation.clone();
+            let guard = updates
+                .as_ref()
+                .map(|(_, projection)| projection.stop_on_drop());
             gw.lifecycle.spawn(async move {
-                let initial_epoch = if let Some(epoch) = local_pg_epoch {
-                    if epoch_events.is_none() {
-                        poll_interval = poll_interval.min(Duration::from_millis(200));
-                    }
-                    Ok(epoch)
-                } else {
-                    tokio::select! {
-                        _ = cancellation.cancelled() => return,
-                        result = gw_poll.storage.settings().get(crate::storage::CONFIG_EPOCH_KEY) => result,
-                    }
-                };
-                let mut known_epoch: i64 = initial_epoch
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
+                let _guard = guard;
+                let poll = async {
+                    let initial_epoch = if let Some(epoch) = local_pg_epoch {
+                        Ok(epoch)
+                    } else {
+                        gw_poll
+                            .storage
+                            .settings()
+                            .get(crate::storage::CONFIG_EPOCH_KEY)
+                            .await
+                    };
+                    let mut known_epoch: i64 = initial_epoch
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
 
-                let mut interval = tokio::time::interval(poll_interval);
-                tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    _ = interval.tick() => {}
-                }
-                loop {
-                    tokio::select! {
-                        _ = cancellation.cancelled() => return,
-                        _ = interval.tick() => {}
-                        signal = async { epoch_events.as_mut().expect("listener enabled").recv().await }, if epoch_events.is_some() => {
-                            use stravia_db::PgNotifySignal;
-                            match signal {
-                                Ok(PgNotifySignal::Message(event)) if event.channel != crate::storage::CONFIG_EPOCH_KEY => continue,
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => epoch_events = None,
-                                // 重连或丢消息时立即对账，不信任通知载荷。
-                                _ => {}
+                    let hub = updates.as_ref().map(|(hub, _)| hub.as_ref());
+                    let mut reconcile_now = hub.is_some();
+                    loop {
+                        if !reconcile_now {
+                            watch.next(poll_interval, hub).await;
+                        }
+                        reconcile_now = false;
+                        let current_result = gw_poll
+                            .storage
+                            .settings()
+                            .get(crate::storage::CONFIG_EPOCH_KEY)
+                            .await;
+                        let current: i64 = match current_result {
+                            Ok(val) => val.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0),
+                            Err(error) => {
+                                tracing::warn!("config epoch poll failed: {error}");
+                                continue;
+                            }
+                        };
+
+                        if current > known_epoch {
+                            // Provider Model prices change inside the same epoch
+                            // bump: drop the shared pricing cache as soon as a new
+                            // epoch is seen, so a failed route reload cannot leave
+                            // stale prices behind.
+                            gw_poll.route_policy_state.clear_pricing();
+                            let reload = gw_poll.reload_config_epoch().await;
+                            if let Err(error) = reload {
+                                tracing::warn!("config epoch reload failed: {error}");
+                            } else {
+                                known_epoch = current;
+                                tracing::debug!("model_cache reloaded (epoch={current})");
                             }
                         }
                     }
-                    let current_result = tokio::select! {
-                        _ = cancellation.cancelled() => return,
-                        result = gw_poll.storage.settings().get(crate::storage::CONFIG_EPOCH_KEY) => result,
-                    };
-                    let current: i64 = match current_result {
-                        Ok(val) => val.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0),
-                        Err(error) => {
-                            tracing::warn!("config epoch poll failed: {error}");
-                            continue;
-                        }
-                    };
-
-                    if current > known_epoch {
-                        // Provider Model prices change inside the same epoch
-                        // bump: drop the shared pricing cache as soon as a new
-                        // epoch is seen, so a failed route reload cannot leave
-                        // stale prices behind.
-                        gw_poll.route_policy_state.clear_pricing();
-                        let reload = tokio::select! {
-                            _ = cancellation.cancelled() => return,
-                            result = gw_poll.reload_config_epoch() => result,
-                        };
-                        if let Err(error) = reload {
-                            tracing::warn!("config epoch reload failed: {error}");
-                        } else {
-                            known_epoch = current;
-                            tracing::debug!("model_cache reloaded (epoch={current})");
-                        }
+                };
+                tokio::select! {
+                    _ = cancellation.cancelled() => (),
+                    _ = poll, if !poll_interval.is_zero() => (),
+                }
+                if let Some((hub, projection)) = updates {
+                    if let Err(error) = projection.shutdown().await {
+                        tracing::warn!(%error, "routing availability shutdown failed");
                     }
+                    close_notify_hub(hub).await;
                 }
             });
         }
@@ -1583,6 +1659,47 @@ fn validate_pg_target(version: i32, legacy: bool) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn epoch_watch_tracks_disconnect_lag_reconnect_and_close() {
+        use tokio::time::Instant;
+        let (sender, events) = tokio::sync::broadcast::channel(1);
+        let mut watch = EpochWatch {
+            events: Some(events),
+            healthy: false,
+        };
+        let normal = Duration::from_secs(3);
+        let fast = Duration::from_millis(200);
+        for (signal, expected) in [
+            (None, fast), // QueuedForReconnect
+            (Some(PgNotifySignal::Reconnected), normal),
+            (Some(PgNotifySignal::Disconnected), fast),
+            (Some(PgNotifySignal::Reconnected), normal),
+        ] {
+            if let Some(signal) = signal {
+                sender.send(signal).unwrap();
+                let before = Instant::now();
+                watch.next(normal, None).await;
+                assert_eq!(before.elapsed(), Duration::ZERO);
+            }
+            let before = Instant::now();
+            watch.next(normal, None).await;
+            assert_eq!(before.elapsed(), expected);
+        }
+        sender.send(PgNotifySignal::Disconnected).unwrap();
+        sender.send(PgNotifySignal::Reconnected).unwrap();
+        let before = Instant::now();
+        watch.next(normal, None).await;
+        assert!(!watch.healthy);
+        watch.next(normal, None).await;
+        assert!(watch.healthy);
+        drop(sender);
+        watch.next(normal, None).await;
+        assert!(watch.events.is_none());
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        watch.next(normal, None).await;
+        assert_eq!(before.elapsed(), fast);
+    }
 
     #[test]
     fn pg_target_requires_18_and_clean_migration() {

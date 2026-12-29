@@ -287,6 +287,7 @@ impl UploadProjection {
     // The session owns one immutable principal. Cache the eligibility probe for
     // ordinary text, but reauthorize actual grants (including split markers)
     // so revocation still applies to an already open stream.
+    // 禁用时不缓存占位符前缀；流中重新启用后不回溯已发的拆块，宁可原样交付也不补发授权。
     fn needs_refresh(&self, delta: &mut AiStreamDelta) -> bool {
         if self.gateway.is_none() {
             return false;

@@ -1072,8 +1072,8 @@ impl ArtifactStore for LocalArtifactStore {
                     ArtifactDatabase::Sqlite(pool) => {
                         self.sweep_ready_sqlite(pool, &artifact_id, now).await?
                     }
-                    ArtifactDatabase::Postgres(pool) => {
-                        self.sweep_ready_postgres(pool, &artifact_id, now).await?
+                    ArtifactDatabase::Postgres(_) => {
+                        self.sweep_ready_postgres(&artifact_id, now).await?
                     }
                 };
                 affected = affected.saturating_add(deleted);
@@ -1178,16 +1178,18 @@ impl LocalArtifactStore {
 
     async fn sweep_ready_postgres(
         &self,
-        pool: &sqlx::PgPool,
         artifact_id: &str,
         now: i64,
     ) -> Result<u64, ArtifactError> {
         let store = self.clone();
-        let pool = pool.clone();
         let artifact_id = artifact_id.to_owned();
         Self::complete_guarded(async move {
+            // 先在主池读取配置。持排他锁后只用同一条锁池连接，不能回主池等续期事务。
             let settings = store.transfer_settings(None).await?;
-            let mut transaction = Self::begin_object_io(&pool).await?;
+            let pool = store.lock_pool.as_ref().expect("PostgreSQL lock pool");
+            let mut transaction = Self::begin_object_io(pool).await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *transaction).await.map_err(storage_error)?;
             let locked: bool =
                 sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1))")
                     .bind(&artifact_id)
@@ -1197,10 +1199,9 @@ impl LocalArtifactStore {
             if !locked {
                 return Ok(0);
             }
-            // 认领时直接取回位置。物理删除失败必须回滚以保留清理依据；
-            // 删除前也不能释放独占锁，否则同内容重新发布可能复用该对象。
+            // 读、发布和续期均持同键共享锁；跨对象 I/O 只保留排他锁，不分配 xid 或固定快照。
             let location = sqlx::query_as(
-    "UPDATE artifacts SET expires_at = expires_at WHERE id = $1 AND state = 'ready' AND expires_at <= to_timestamp($2::bigint/1000.0) AND NOT EXISTS (SELECT 1 FROM artifact_download_grants g WHERE g.artifact_id=artifacts.id AND g.expires_at>to_timestamp($2::bigint/1000.0)) RETURNING storage_backend,storage_endpoint,storage_bucket,backend_key",
+    "SELECT storage_backend,storage_endpoint,storage_bucket,backend_key FROM artifacts WHERE id = $1 AND state = 'ready' AND expires_at <= to_timestamp($2::bigint/1000.0) AND NOT EXISTS (SELECT 1 FROM artifact_download_grants g WHERE g.artifact_id=artifacts.id AND g.expires_at>to_timestamp($2::bigint/1000.0))",
             )
             .bind(&artifact_id)
             .bind(now)
@@ -1493,9 +1494,8 @@ impl LocalArtifactStore {
                     self.sweep_ready_sqlite(pool, id.as_str(), self.now())
                         .await?;
                 }
-                ArtifactDatabase::Postgres(pool) => {
-                    self.sweep_ready_postgres(pool, id.as_str(), self.now())
-                        .await?;
+                ArtifactDatabase::Postgres(_) => {
+                    self.sweep_ready_postgres(id.as_str(), self.now()).await?;
                 }
             },
             Some("staging") => {
@@ -1591,6 +1591,14 @@ impl LocalArtifactStore {
             }
             ArtifactDatabase::Postgres(pool) => {
                 let mut transaction = pool.begin().await.map_err(storage_error)?;
+                // 按稳定顺序先取得全部共享锁，不持行锁等待清理；清理端只尝试非阻塞排他锁。
+                for id in &ids {
+                    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 1))")
+                        .bind(id.as_str())
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(storage_error)?;
+                }
                 for id in &ids {
                     let rows_affected = sqlx::query(
                 "UPDATE artifacts SET expires_at = GREATEST(expires_at, to_timestamp($1::bigint/1000.0)) WHERE id = $2 AND principal = $3 AND state = 'ready' AND expires_at > to_timestamp($4::bigint/1000.0)",
@@ -1630,6 +1638,73 @@ async fn artifact_lock_pool_has_an_explicit_budget() {
         lock.connect_options().get_application_name(),
         Some("stravia-artifact-lock")
     );
+}
+
+#[tokio::test]
+async fn delayed_pg_sweep_releases_primary_and_serializes_renewal() -> anyhow::Result<()> {
+    use stravia_runtime_contract::Principal;
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let dir = tempfile::tempdir()?;
+    let monitor = PgPool::from_native(db.pool().primary().clone());
+    let single = |name: &str| {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*monitor.connect_options()).clone().application_name(name))
+    };
+    let primary = single("test-primary");
+    let mut store = LocalArtifactStore::postgres(primary.clone(), dir.path());
+    store.lock_pool = Some(single("test-lock"));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (arrived, resume) = (started.clone(), release.clone());
+    let router = axum::Router::new().route(
+        "/{bucket}/objects/{id}",
+        axum::routing::put(|| async { axum::http::StatusCode::OK }).delete(move || async move {
+            arrived.notify_one();
+            resume.notified().await;
+            axum::http::StatusCode::NO_CONTENT
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        store.configure(&ArtifactSettings { s3: Some(ArtifactS3Settings {
+            endpoint, region: "us-east-1".into(), bucket: "test".into(),
+            access_key_id: uuid::Uuid::new_v4().to_string(), secret_access_key: uuid::Uuid::new_v4().to_string(),
+            session_token: None, credentials_expires_at: None,
+        }), ..Default::default() }).await?;
+        let owner = Principal::new("sweep-owner");
+        let ttl = Duration::from_secs(60);
+        let id = store.ingest(&owner, "image/jpeg", Some(1), bytes_stream(Bytes::from_static(b"x")), ttl).await?.id;
+        let sweeping = store.sweep_ready_postgres(id.as_str(), store.now()+120_000);
+        let concurrent = async {
+            started.notified().await;
+            let isolated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND application_name='test-lock' AND state='idle in transaction' AND backend_xid IS NULL AND backend_xmin IS NULL)").fetch_one(&monitor).await?;
+            assert!(isolated, "slow object I/O must hold only the lock session, without xid or xmin");
+            sqlx::query("SELECT 1").execute(&primary).await?;
+            let renew = store.extend_retention(&owner, std::slice::from_ref(&id), ttl);
+            tokio::pin!(renew);
+            tokio::select! {
+                result = &mut renew => panic!("renewal bypassed sweep: {result:?}"),
+                result = async {
+                    while !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM pg_locks l JOIN pg_stat_activity a USING(pid) WHERE datname=current_database() AND application_name='test-primary' AND locktype='advisory' AND NOT granted)").fetch_one(&monitor).await? {}
+                    Ok::<_, sqlx::Error>(())
+                } => result?,
+            }
+            release.notify_one();
+            assert_eq!(renew.await, Err(ArtifactError::NotFound));
+            Ok::<_, anyhow::Error>(())
+        };
+        let (deleted, ()) = tokio::try_join!(async { Ok::<_, anyhow::Error>(sweeping.await?) }, concurrent)?;
+        assert_eq!(deleted, 1);
+        Ok::<_, anyhow::Error>(())
+    }).await;
+    server.abort();
+    drop(store);
+    primary.close().await;
+    db.cleanup().await?;
+    result?
 }
 
 #[tokio::test]
@@ -1678,7 +1753,7 @@ async fn profile_lookup_with_one_lock_connection() -> anyhow::Result<()> {
         assert_eq!(winner.artifact().id, expected.artifact().id);
         assert_eq!(
             local
-                .sweep_ready_postgres(&pool, source.id.as_str(), local.now() + 120_000)
+                .sweep_ready_postgres(source.id.as_str(), local.now() + 120_000)
                 .await?,
             1
         );

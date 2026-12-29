@@ -1533,6 +1533,40 @@ mod tests {
         db.cleanup().await
     }
 
+    async fn listener_count(gateway: &Gateway) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='stravia-listen'",
+        )
+        .fetch_one(gateway.postgres_pool().context("PostgreSQL pool")?)
+        .await?)
+    }
+
+    #[tokio::test]
+    async fn server_setup_pg18_attaches_availability_and_releases_listener_on_shutdown()
+    -> anyhow::Result<()> {
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_test_writer()
+                .finish(),
+        );
+        let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let dir = tempfile::tempdir()?;
+        let mut config = startup(dir.path());
+        config.gateway.storage.backend = StorageBackendKind::Postgres;
+        config.gateway.storage.postgres.url = Some(db.database_url().to_owned());
+        config.gateway.config_poll_interval = std::time::Duration::from_secs(3);
+        let (gateway, _) = config
+            .extensions
+            .start_gateway(Gateway::prepare(config.gateway).await?)
+            .await?;
+        assert_eq!(listener_count(&gateway).await?, 1);
+        gateway.shutdown().await;
+        assert_eq!(listener_count(&gateway).await?, 0);
+        drop(gateway);
+        db.cleanup().await
+    }
+
     #[tokio::test]
     async fn graceful_cleanup_stops_observation_after_setup_and_configured_restart()
     -> anyhow::Result<()> {
@@ -1560,13 +1594,6 @@ mod tests {
             .as_ref()
             .context("setup must retain its Gateway for shutdown")?
             .clone();
-        async fn listener_count(gateway: &Gateway) -> anyhow::Result<i64> {
-            Ok(sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='stravia-listen'",
-            )
-            .fetch_one(gateway.postgres_pool().context("PostgreSQL pool")?)
-            .await?)
-        }
         assert_eq!(listener_count(&gateway).await?, 1);
         gateway.admin().observation_flush().await?;
         gateway

@@ -186,10 +186,6 @@ impl RuntimeProfile {
     }
 }
 
-pub(super) fn runtime_tuning() -> String {
-    RuntimeProfile::Desktop.tuning()
-}
-
 fn memory_mb() -> u64 {
     let mb = memory_bytes() >> 20;
     #[cfg(target_os = "linux")]

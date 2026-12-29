@@ -527,6 +527,90 @@ mod tests {
             media.derivative.id
         );
 
+        // Both reading the manifest and inspecting a referenced object can fail transiently.
+        use stravia_runtime_contract::artifact::{ArtifactError, ArtifactReader, ArtifactRef};
+        struct Fault(Arc<LocalArtifactStore>, ArtifactId, ArtifactError);
+        #[async_trait::async_trait]
+        impl super::super::MediaArtifactHost for Fault {
+            async fn open(
+                &self,
+                owner: &Principal,
+                id: &ArtifactId,
+            ) -> Result<ArtifactReader, ArtifactError> {
+                if *id == self.1 {
+                    return Err(self.2.clone());
+                }
+                self.0.open(owner, id).await
+            }
+            async fn create_ready_bytes(
+                &self,
+                _: &Principal,
+                _: &str,
+                _: Bytes,
+                _: Duration,
+            ) -> Result<ArtifactRef, ArtifactError> {
+                unreachable!()
+            }
+            async fn extend_retention(
+                &self,
+                _: &Principal,
+                _: &[ArtifactId],
+                _: Duration,
+            ) -> Result<(), ArtifactError> {
+                unreachable!()
+            }
+        }
+        for id in [&media.derivative.id, &embedded.id] {
+            for (failure, expected) in [
+                (
+                    ArtifactError::Storage("pool timed out".into()),
+                    MediaStoreError::Storage("pool timed out".into()),
+                ),
+                (ArtifactError::NotFound, MediaStoreError::Corrupt),
+            ] {
+                let failing = MediaDerivativeStore::new(
+                    Arc::new(super::super::SqliteMediaMappings(pool.clone())),
+                    Arc::new(Fault(artifacts.clone(), id.clone(), failure)),
+                );
+                assert_eq!(
+                    failing
+                        .find_derivative(&owner, &document.id)
+                        .await
+                        .unwrap_err(),
+                    expected
+                );
+                assert_eq!(
+                    failing
+                        .find_profile_derivative(
+                            &owner,
+                            &document.id,
+                            MEDIA_UNDERSTANDING_PROFILE_KEY
+                        )
+                        .await
+                        .unwrap_err(),
+                    expected
+                );
+            }
+        }
+        let image = store
+            .create_source(&owner, "image/png", jpeg(8), Duration::from_secs(60))
+            .await
+            .unwrap();
+        store
+            .get_or_create_derivative(
+                &owner,
+                &image.id,
+                Bytes::from_static(b"invalid jpeg"),
+                Duration::from_secs(60),
+                "image/jpeg",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.find_derivative(&owner, &image.id).await.unwrap_err(),
+            MediaStoreError::Corrupt
+        );
+
         // A manifest pointing at an Artifact the principal cannot open is
         // corrupt — the mapping must not resolve.
         let foreign = store
