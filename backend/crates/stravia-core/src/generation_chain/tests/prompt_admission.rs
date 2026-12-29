@@ -226,7 +226,20 @@ async fn committed_explicit_parent_wins_over_duplicate_failed_prefixes() {
     let mut request = responses_request(vec![user_message("two")]);
     crate::router::stamp_previous_response_id(&mut request, root.id());
     let mut next = chain.begin(owner, request).await.unwrap();
+    // 显式续聊只提交增量，但准入证明必须等价于重放完整客户端窗口。
+    let mut history = owned_items(&next.parent.parent_client_items);
+    assert_eq!(
+        next.parent.parent_client_context,
+        Some(history_context_hash_with_count(&history))
+    );
+    history.extend_from_slice(&next.request_delta.items);
     next.admit_user_prompt().await.unwrap();
+    let proof = next.prompt_admission.as_ref().unwrap();
+    assert_eq!(proof.prefix_digest, history_context_fingerprint(&history));
+    assert_eq!(
+        proof.history_count,
+        history_context_hash_with_count(&history).1 as i64
+    );
     let metadata = next.user_prompt_metadata().unwrap();
     assert_eq!(metadata.user_prompt_index, 2);
     assert_eq!(

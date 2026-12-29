@@ -158,6 +158,11 @@ impl Content {
     }
 
     /// 释放正文；只有在调用方的事务已锁定对应行（或已写入）后才可调用。
+    /// 仅返回已编码且尚未释放的存储正文；探查命中不等于正文仍然存在。
+    pub fn prepared_body(&self) -> Option<(i64, &[u8])> {
+        (self.encoded && !self.bytes.is_empty()).then_some((self.raw_len, self.bytes.as_ref()))
+    }
+
     fn release(&mut self) {
         self.bytes = Bytes::new();
         self.encoded = true;

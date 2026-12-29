@@ -462,9 +462,12 @@ pub(super) struct GenerationChainStore {
 pub(super) struct MaterializedGeneration {
     pub(super) root_id: String,
     pub(super) compaction_record_ids: Vec<String>,
-    pub(super) effective_items: Vec<FrozenItem>,
+    pub(super) effective_items: Arc<Vec<FrozenItem>>,
     pub(super) processed_input_items: usize,
-    pub(super) client_items: Vec<FrozenItem>,
+    pub(super) client_items: Arc<Vec<FrozenItem>>,
+    /// 两个不可变窗口的完整逻辑权重，父键退休后子键仍承担整个前缀。
+    #[serde(skip)]
+    pub(super) window_bytes: std::sync::OnceLock<usize>,
     pub(super) effective_request: Option<Arc<EffectiveRequestConfig>>,
     #[serde(skip)]
     pub(super) memo: Arc<crate::turn_chain::content::ScalarMemo>,
@@ -495,6 +498,13 @@ pub(super) struct MaterializedGeneration {
 }
 
 impl MaterializedGeneration {
+    pub(super) fn client_context(&self) -> Option<([u8; 32], usize)> {
+        let history = self.client_history.as_ref()?;
+        Some((
+            context_hash_from_hex(&history.context_fingerprint)?,
+            self.client_item_units,
+        ))
+    }
     /// Logical retained size for cache admission: shared item windows are
     /// charged once per distinct allocation plus their handle storage. Metadata
     /// strings and request controls (including JSON schemas and native tools)
@@ -504,6 +514,7 @@ impl MaterializedGeneration {
             root_id,
             compaction_record_ids,
             effective_items,
+            window_bytes,
             memo,
             client_ranges,
             processed_input_items: _,
@@ -522,10 +533,10 @@ impl MaterializedGeneration {
             retention_days: _,
         } = self;
         let mut bytes = std::mem::size_of::<Self>()
-            .saturating_add(shared_window_bytes(&[
-                effective_items.as_slice(),
-                client_items.as_slice(),
-            ]))
+            .saturating_add(*window_bytes.get_or_init(|| {
+                shared_window_bytes(&[effective_items.as_slice(), client_items.as_slice()])
+            }))
+            .saturating_add(4 * std::mem::size_of::<usize>())
             .saturating_add(root_id.capacity())
             .saturating_add(upstream_response_id.as_ref().map_or(0, String::capacity))
             .saturating_add(effective_system.as_ref().map_or(0, String::capacity))
@@ -1046,9 +1057,9 @@ impl GenerationChainStore {
             && cached.hashed_items > 0
             && min_len > cached.hashed_items
         {
-            for (units, hex) in &cached.prefixes {
+            for (units, hash) in &cached.prefixes {
                 prefix_units.push(u32::try_from(*units).unwrap_or(u32::MAX));
-                admission_prefixes.push((*units, hex.clone()));
+                admission_prefixes.push((*units, *hash));
             }
             context = cached.tail_hash;
             semantic_units = cached.tail_units;
@@ -1064,17 +1075,16 @@ impl GenerationChainStore {
                 );
             context = next;
             semantic_units += units;
-            let hex = stravia_runtime_contract::protocol::ir::canonical::hash_hex(&context);
             if admission_units_ok {
                 match i64::try_from(semantic_units) {
-                    Ok(count) => admission_prefixes.push((count, hex.clone())),
+                    Ok(count) => admission_prefixes.push((count, context)),
                     Err(_) => admission_units_ok = false,
                 }
             }
             let units = u32::try_from(semantic_units).unwrap_or(u32::MAX);
             prefix_units.push(units);
             if item_len >= min_len {
-                context_fingerprints.push((hex, units));
+                context_fingerprints.push((context, units));
             }
         }
         if admission_units_ok && let Some(prefix_view) = prefix_view {
@@ -1111,7 +1121,16 @@ impl GenerationChainStore {
                 while start > 0 && remaining[start - 1].1 == remaining[start].1 {
                     start -= 1;
                 }
-                let fingerprints = remaining[start..].to_vec();
+                // 热续接通常只需要最长一项；仅将本批摘要转成持久索引的十六进制。
+                let fingerprints = remaining[start..]
+                    .iter()
+                    .map(|(hash, units)| {
+                        (
+                            stravia_runtime_contract::protocol::ir::canonical::hash_hex(hash),
+                            *units,
+                        )
+                    })
+                    .collect();
                 remaining = &remaining[..start];
                 batch = batch.saturating_mul(4).max(16);
                 let projection =
@@ -1260,9 +1279,8 @@ impl GenerationChainStore {
                 workspace.enable(principal);
                 continue;
             }
-            let mut delta = request.as_ref().clone();
             let matched_request_items = context.leading_control_items + matched_items;
-            delta.items = request.items[matched_request_items..].to_vec();
+            let mut delta = clone_request_delta(request, matched_request_items);
             remap_client_tool_result_ids(
                 &mut delta.items,
                 &materialized.client_items,
@@ -1308,6 +1326,7 @@ impl GenerationChainStore {
         visit: impl FnMut(&str, &[Cow<'_, AiItem>], usize),
     ) -> anyhow::Result<bool> {
         if let Some(sql) = self.sql_turn_chain.as_deref() {
+            // 缓存不能证明祖先仍存活。先由 SQL 核验整链，再复用已核验的父窗口。
             workspace
                 .visit_client_items_filtered(
                     sql,
@@ -1736,7 +1755,8 @@ impl GenerationChainStore {
             media_turn_messages: materialized.media_turn_messages.clone(),
             parent_effective_items: materialized.effective_items.clone(),
             processed_input_items: materialized.processed_input_items,
-            parent_client_items: materialized.client_items.clone(),
+            parent_client_items: Arc::clone(&materialized.client_items),
+            parent_client_context: materialized.client_context(),
             replace_effective_history: false,
             replacement_client_items: None,
             compaction_input_range: None,

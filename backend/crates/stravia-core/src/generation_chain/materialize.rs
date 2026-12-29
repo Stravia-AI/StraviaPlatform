@@ -145,7 +145,7 @@ async fn replay_legacy_boundary_source(
     ))
 }
 
-fn legacy_boundary_request(
+pub(super) fn request_with_items(
     config: EffectiveRequestConfig,
     items: Vec<AiItem>,
     current: &AiRequest,
@@ -216,7 +216,7 @@ impl GenerationChain {
                 };
                 let mut items = owned_items(source_history.as_ref()?);
                 items.extend(owned_items(node.client_delta.messages.as_ref()));
-                let original = legacy_boundary_request(config, items, current);
+                let original = request_with_items(config, items, current);
                 if project_history_boundaries(&original, fact, &[]).is_none() {
                     if current.items.len() < input_end
                         || !exact_legacy_items_equal(&history, &current.items[..input_end])
@@ -239,7 +239,7 @@ impl GenerationChain {
                     }
                     // Repair only proofs bound to the protected copy of this
                     // ancestor's exact persisted input, without rerunning hooks.
-                    let mut protected = legacy_boundary_request(
+                    let mut protected = request_with_items(
                         persisted_config.clone(),
                         owned_items(&history),
                         current,
@@ -477,9 +477,10 @@ fn materialize_generation_replay<'a>(
     Ok(MaterializedGeneration {
         root_id,
         compaction_record_ids,
-        effective_items,
+        effective_items: Arc::new(effective_items),
         processed_input_items,
-        client_items,
+        client_items: Arc::new(client_items),
+        window_bytes: Default::default(),
         client_item_units,
         last_client_output_len,
         shorter_ancestor_ids,
@@ -661,6 +662,7 @@ pub(super) fn materialize_replay_nodes(
         .map(|p| p.media_turn_messages.clone())
         .unwrap_or_default();
     let mut client_prefix = None;
+    let mut inherited_effective = false;
     let mut shorter_ancestor_ids = Vec::new();
     let mut node_client_lens: Vec<(String, usize)> = Vec::new();
     let mut client_ranges = match parent {
@@ -775,6 +777,7 @@ pub(super) fn materialize_replay_nodes(
                             .items()
                             .len(),
                 );
+                inherited_effective = true;
                 effective_items.extend_from_slice(&parent.effective_items);
             }
             apply_history_input(&mut effective_items, replace, input);
@@ -852,13 +855,9 @@ pub(super) fn materialize_replay_nodes(
                 client_items.reserve(parent.client_items.len() + input.len() + output.len());
                 client_items.extend_from_slice(&parent.client_items);
                 // 只沿用本地物化时从实际消息重算的摘要，不信任节点中上游写入的摘要。
-                client_prefix = parent.client_history.as_ref().and_then(|history| {
-                    Some((
-                        parent.client_items.len(),
-                        context_hash_from_hex(&history.context_fingerprint)?,
-                        parent.client_item_units,
-                    ))
-                });
+                client_prefix = parent
+                    .client_context()
+                    .map(|(hash, units)| (parent.client_items.len(), hash, units));
                 // 等长祖先不能排除冲突；未被父节点证明严格更短的仍由压缩匹配器检查。
                 shorter_ancestor_ids.reserve(parent.shorter_ancestor_ids.len() + 1);
                 shorter_ancestor_ids.extend_from_slice(&parent.shorter_ancestor_ids);
@@ -955,12 +954,28 @@ pub(super) fn materialize_replay_nodes(
             stravia_runtime_contract::protocol::ir::canonical::hash_hex(&context);
         history.context_messages = client_items.len();
     }
+    // 两边均 Append 时，新解码的句柄只可能在本次增量之间共享，不与父窗口重叠。
+    // 任一视图 Replace、冷读或父项没有本地记账时，准入再按完整窗口去重。
+    let window_bytes = std::sync::OnceLock::new();
+    if inherited_effective
+        && client_prefix.is_some()
+        && let Some(parent) = parent
+        && let Some(bytes) = parent.window_bytes.get()
+    {
+        window_bytes.get_or_init(|| {
+            bytes.saturating_add(window_item_bytes(&[
+                &effective_items[parent.effective_items.len()..],
+                &client_items[parent.client_items.len()..],
+            ]))
+        });
+    }
     Ok(MaterializedGeneration {
         root_id,
         compaction_record_ids,
-        effective_items,
+        effective_items: Arc::new(effective_items),
         processed_input_items,
-        client_items,
+        client_items: Arc::new(client_items),
+        window_bytes,
         client_item_units,
         last_client_output_len,
         memo: Default::default(),
@@ -1140,16 +1155,18 @@ impl PrefixRebuild {
 /// instead of once per reference. This is a cache admission estimate, neither
 /// a serialized byte count nor an allocator/RSS measurement.
 pub(super) fn shared_window_bytes(windows: &[&[FrozenItem]]) -> usize {
+    window_item_bytes(windows).saturating_add(
+        windows
+            .len()
+            .saturating_mul(std::mem::size_of::<Vec<FrozenItem>>()),
+    )
+}
+
+fn window_item_bytes(windows: &[&[FrozenItem]]) -> usize {
     let mut seen = std::collections::HashSet::new();
     let mut bytes = 0usize;
     for window in windows {
-        bytes = bytes
-            .saturating_add(std::mem::size_of::<Vec<FrozenItem>>())
-            .saturating_add(
-                window
-                    .len()
-                    .saturating_mul(std::mem::size_of::<FrozenItem>()),
-            );
+        bytes = bytes.saturating_add(std::mem::size_of_val(*window));
         for item in *window {
             if seen.insert(item.allocation()) {
                 bytes = bytes.saturating_add(item_retained_bytes(item.as_ref()));

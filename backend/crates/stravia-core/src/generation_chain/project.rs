@@ -28,6 +28,23 @@ pub(super) fn project_client_commit(
     project_client_commit_cached(parent, request_delta, response, None, None)
 }
 
+pub(super) fn projection_prefix(
+    inherited: Option<(usize, [u8; 32], usize)>,
+    input: &[FrozenItem],
+    admitted: &[AiItem],
+    cache: AdmissionHashCache,
+) -> Option<(usize, [u8; 32], usize)> {
+    // 仅当准入能多覆盖输入时才比较整窗；被改写的输入不能沿用准入摘要。
+    if inherited.is_none_or(|(len, _, _)| len < input.len())
+        && input.len() == admitted.len()
+        && items_equal(input, admitted)
+    {
+        Some((input.len(), cache.hash, cache.units))
+    } else {
+        inherited
+    }
+}
+
 pub(super) fn project_client_commit_cached(
     parent: &ActiveGenerationChain,
     request_delta: &AiRequest,
@@ -40,7 +57,7 @@ pub(super) fn project_client_commit_cached(
     let mut client_items = parent
         .replacement_client_items
         .clone()
-        .unwrap_or_else(|| parent.parent_client_items.clone());
+        .unwrap_or_else(|| parent.parent_client_items.as_ref().clone());
     let parent_items = client_items.len();
     // Freeze the canonical delta once; the client window and the persisted
     // delta then share every item handle.
@@ -77,17 +94,25 @@ pub(super) fn project_client_commit_cached(
     let client_history_end = client_items.len();
     client_items.extend(client_output.iter().cloned());
     // 输出改写与压缩替换完成后才投影；计数只随这个不可变快照传递，不缓存可变请求。
+    // 未改写的父窗口直接复用物化证明；Replace 和 Gemini 重写仍按实际投影核验。
+    let inherited = parent
+        .parent_client_context
+        .filter(|_| !replace_client_history && !rewrites_delta)
+        .map(|(hash, units)| (parent_items, hash, units));
     let (cached_controls, cached_prefix) = match cached_admission {
         Some((admission_input, cache)) => {
             let controls = (std::ptr::eq(request_delta, admission_input)
                 && matches!(client_request_delta, Cow::Borrowed(_)))
             .then_some(cache.controls_hash);
-            let prefix = (client_history_end == admission_input.items.len()
-                && items_equal(&client_items[..client_history_end], &admission_input.items))
-            .then_some((client_history_end, cache.hash, cache.units));
+            let prefix = projection_prefix(
+                inherited,
+                &client_items[..client_history_end],
+                &admission_input.items,
+                cache,
+            );
             (controls, prefix)
         }
-        None => (None, None),
+        None => (None, inherited),
     };
     let (client_history, client_item_units) = ClientHistoryState::from_request_with_prefix_cache(
         &client_request_delta,
@@ -706,16 +731,30 @@ pub(super) fn canonical_instructions(request: &AiRequest) -> Option<&str> {
     }
 }
 
+pub(super) fn clone_request_delta(request: &AiRequest, matched: usize) -> AiRequest {
+    request_with_items(
+        EffectiveRequestConfig::from_request(request),
+        request.items[matched..].to_vec(),
+        request,
+    )
+}
+
 /// 发现时首条 developer 已作为控制参与匹配。截掉已匹配项前保留该控制，
 /// 使后续提交和完整窗口使用同一套指纹；不修改执行请求或原始准入输入。
 pub(super) fn retain_discovered_delta(request: &mut Arc<AiRequest>, matched: usize) {
-    let delta = Arc::make_mut(request);
-    if matched > 0
-        && let Some(instructions) = canonical_instructions(delta)
-    {
-        delta.instructions = Some(instructions.to_owned());
+    if matched == 0 {
+        return;
     }
-    delta.items.drain(..matched);
+    let instructions = canonical_instructions(request).map(str::to_owned);
+    if let Some(delta) = Arc::get_mut(request) {
+        delta.items.drain(..matched);
+    } else {
+        // admission 仍持有完整输入时，不为马上丢弃的前缀触发整份 IR 的 COW。
+        *request = Arc::new(clone_request_delta(request, matched));
+    }
+    if instructions.is_some() {
+        Arc::make_mut(request).instructions = instructions;
+    }
 }
 
 pub(super) fn canonical_client_history_request(

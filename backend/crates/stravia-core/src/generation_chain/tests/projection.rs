@@ -196,7 +196,7 @@ async fn candidate_projection_uses_client_controls_and_retained_items() {
 
     for replacement in [None, Some(vec![user_message("retained replacement")])] {
         let parent = ActiveGenerationChain {
-            parent_client_items: freeze_items(vec![user_message("old client history")]),
+            parent_client_items: freeze_items(vec![user_message("old client history")]).into(),
             replacement_client_items: replacement.clone().map(freeze_items),
             ..Default::default()
         };
@@ -1961,6 +1961,11 @@ fn gemini_rewrites_tool_ids_across_the_client_prefix() {
         tool_call_id: None,
         meta: None,
     }];
+    let parent = ActiveGenerationChain {
+        parent_client_context: Some(history_context_hash_with_count(&prefix)),
+        parent_client_items: freeze_slice(&prefix).into(),
+        ..Default::default()
+    };
     let mut response = AiResponse::new("gemini", "model");
     response.items = vec![AiItem::output_text("done")];
     let output = project_client_history(
@@ -1978,6 +1983,44 @@ fn gemini_rewrites_tool_ids_across_the_client_prefix() {
     assert!(stravia_runtime_contract::identifier::valid_digest_id(id));
     assert_eq!(prefix[0].tool_calls.as_ref().unwrap()[0].id, *id);
     assert_eq!(output.len(), 1);
+
+    let mut delta = responses_request(vec![user_message("next")]);
+    delta.meta.source_protocol = Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA);
+    let projected = project_client_commit(&parent, &delta, &response).unwrap();
+    assert!(items_equal(&projected.client_items[..1], &prefix));
+    assert!(!items_equal(&parent.parent_client_items, &prefix));
+    assert_eq!(
+        projected.client_history.context_fingerprint,
+        history_context_fingerprint(&projected.client_items)
+    );
+}
+
+#[test]
+fn projection_uses_longer_verified_admission_and_falls_back_on_edits() {
+    let mut admitted = vec![
+        user_message("parent"),
+        AiItem::output_text("answer"),
+        user_message("delta"),
+    ];
+    let input = freeze_slice(&admitted);
+    let (hash, units) = history_context_hash_with_count(&input[..2]);
+    let inherited = Some((2, hash, units));
+    let (hash, units) = history_context_hash_with_count(&admitted);
+    let cache = AdmissionHashCache {
+        controls_hash: [0; 32],
+        hash,
+        units,
+    };
+    assert_eq!(
+        projection_prefix(inherited, &input, &admitted, cache),
+        Some((3, hash, units))
+    );
+    admitted[2] = user_message("different");
+    assert_eq!(
+        projection_prefix(inherited, &input, &admitted, cache),
+        inherited
+    );
+    assert_eq!(projection_prefix(None, &input, &admitted, cache), None);
 }
 
 #[test]
@@ -2000,12 +2043,32 @@ fn chat_rejects_item_references() {
 }
 
 #[test]
+fn inherited_digest_is_not_reused_after_an_effective_prefix_edit() {
+    let history = vec![user_message("original"), AiItem::output_text("answer")];
+    let parent = ActiveGenerationChain {
+        parent_client_context: Some(history_context_hash_with_count(&history)),
+        parent_client_items: freeze_slice(&history).into(),
+        ..Default::default()
+    };
+    let mut items = history;
+    items.push(user_message("next"));
+    let full = stravia_runtime_contract::protocol::ir::canonical::history_context_hash;
+    assert_eq!(parent.request_context_hash(&items), full(&items));
+    let original = full(&items);
+    items[0] = user_message("rewritten by hook");
+    assert_ne!(full(&items), original);
+    assert_eq!(parent.request_context_hash(&items), full(&items));
+    assert_eq!(parent.request_context_hash(&items[..1]), full(&items[..1]));
+}
+
+#[test]
 fn shared_history_detaches_only_mutated_items() {
     let parent = ActiveGenerationChain {
         parent_client_items: freeze_items(vec![
             user_message("parent"),
             AiItem::output_text("parent answer"),
-        ]),
+        ])
+        .into(),
         ..Default::default()
     };
     let parent_snapshot = serde_json::to_value(owned_items(&parent.parent_client_items)).unwrap();
@@ -2016,7 +2079,7 @@ fn shared_history_detaches_only_mutated_items() {
     assert!(
         projected.client_items[..2]
             .iter()
-            .zip(&parent.parent_client_items)
+            .zip(parent.parent_client_items.iter())
             .all(|(left, right)| left.shares_allocation(right)),
         "an unchanged parent prefix must stay shared, not be copied"
     );
@@ -2055,7 +2118,7 @@ fn shared_gemini_projection_keeps_unchanged_items_shared() {
         &mut parent_item,
     ));
     let parent = ActiveGenerationChain {
-        parent_client_items: freeze_items(vec![parent_item]),
+        parent_client_items: freeze_items(vec![parent_item]).into(),
         ..Default::default()
     };
     let mut request = responses_request(vec![user_message("next")]);

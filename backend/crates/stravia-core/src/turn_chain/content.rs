@@ -45,7 +45,7 @@ const PROFILE_KEYS: &[&str] = &[
 pub(crate) struct Encoded {
     pub(crate) payload: Vec<u8>,
     pub(crate) contents: Vec<Content>,
-    pub(super) probe_before_encoding: bool,
+    pub(super) raw_bytes: usize,
 }
 
 pub(super) struct StoredNode {
@@ -399,7 +399,7 @@ pub(super) fn encode_for_commit(
     // 则先查已存摘要，避免为长历史重复压缩；两种路径都在事务内锁定重检。
     Ok(Encoded {
         payload,
-        probe_before_encoding: state.contents.len() > 16 || state.raw_bytes > 4096,
+        raw_bytes: state.raw_bytes,
         contents: state.contents,
     })
 }
@@ -514,12 +514,69 @@ pub(super) async fn put_sqlite(
     link_sqlite(connection, node_pk, scope_id, &ids).await
 }
 
+pub(super) const INLINE_CONTENT_LIMIT: usize = 16;
+
 pub(super) async fn put_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     node_pk: i64,
     scope_id: i64,
     contents: &mut [Content],
 ) -> anyhow::Result<()> {
+    // Extraction 已按摘要去重。小批在事务外备好全部正文，按摘要顺序锁定已有行、
+    // 插入缺失行，再按原 ordinal 建引用。并发冲突可能在本语句快照内不可见；
+    // 此时不写任何引用，交回通用 intern 用新快照重读、加锁并处理 GC 竞争。
+    if !contents.is_empty()
+        && contents.len() <= INLINE_CONTENT_LIMIT
+        && let Some((ordinals, digests, formats, lengths, bodies)) = contents
+            .iter()
+            .enumerate()
+            .map(|(ordinal, item)| {
+                let (len, body) = item.prepared_body()?;
+                Some((
+                    ordinal as i64,
+                    item.digest(),
+                    i16::from(content_store::format_code(item.format())),
+                    len,
+                    body,
+                ))
+            })
+            .collect::<Option<(Vec<_>, Vec<_>, Vec<_>, Vec<_>, Vec<_>)>>()
+    {
+        // 同一行迭代器拆成等长列，批量大小不再改变预编译语句文本。
+        let linked = sqlx::query(
+            "WITH input(ord,digest,format,raw_len,body) AS (\
+                SELECT * FROM unnest($1::bigint[], $2::bytea[], $3::smallint[], $4::bigint[], $5::bytea[])\
+             ), locked AS MATERIALIZED (\
+                SELECT c.digest,c.id FROM contents c JOIN input i USING(digest) \
+                WHERE c.scope_id=$6 ORDER BY c.digest FOR KEY SHARE OF c\
+             ), added AS (\
+                INSERT INTO contents(scope_id,digest,format,raw_len,body) \
+                SELECT $6,i.digest,i.format,i.raw_len,i.body FROM input i \
+                WHERE NOT EXISTS (SELECT 1 FROM locked l WHERE l.digest=i.digest) ORDER BY i.digest \
+                ON CONFLICT(scope_id,digest) DO NOTHING RETURNING digest,id\
+             ), resolved AS (SELECT * FROM locked UNION ALL SELECT * FROM added) \
+             INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) \
+             SELECT $7,$6,i.ord,r.id FROM input i JOIN resolved r USING(digest) \
+             WHERE (SELECT count(*) FROM resolved)=(SELECT count(*) FROM input)",
+        )
+            .bind(ordinals)
+            .bind(digests)
+            .bind(formats)
+            .bind(lengths)
+            .bind(bodies)
+            .bind(scope_id)
+            .bind(node_pk)
+            .execute(&mut *connection)
+            .await?
+            .rows_affected();
+        if linked != 0 {
+            anyhow::ensure!(
+                linked == contents.len() as u64,
+                "incomplete turn content links"
+            );
+            return Ok(());
+        }
+    }
     let ids = intern_postgres(connection, scope_id, contents).await?;
     link_postgres(connection, node_pk, scope_id, &ids).await
 }

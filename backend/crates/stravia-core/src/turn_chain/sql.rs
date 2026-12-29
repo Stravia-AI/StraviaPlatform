@@ -1130,7 +1130,16 @@ impl SqlTurnChainStore {
                     .map_err(commit_storage)?
                 }};
             }
-            let ids = if encoded.probe_before_encoding {
+            // PG 热续接的小批可合并正文与引用，限定预编码量，长历史仍先探查去重。
+            let inline_budget = if validated_parent && matches!(self.backend, Backend::Postgres(_))
+            {
+                64 * 1024
+            } else {
+                4096
+            };
+            let ids = if encoded.contents.len() > content::INLINE_CONTENT_LIMIT
+                || encoded.raw_bytes > inline_budget
+            {
                 match &self.backend {
                     Backend::Sqlite(pool) => hint!(pool, lookup_sqlite),
                     Backend::Postgres(pool) => hint!(pool, lookup_postgres),

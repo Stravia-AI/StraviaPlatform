@@ -243,6 +243,9 @@ pub(super) fn shared_inline_compaction_boundary(
     items: &[FrozenItem],
     fresh_states: &[AiItem],
 ) -> Option<usize> {
+    if fresh_states.is_empty() {
+        return None;
+    }
     let boundary = stravia_protocol_codec::codec::open_responses::inline_compaction_boundary;
     items
         .iter()
@@ -285,7 +288,7 @@ pub(super) struct DiscoveryHashCache {
     pub(super) hashed_items: usize,
     pub(super) tail_hash: [u8; 32],
     pub(super) tail_units: usize,
-    pub(super) prefixes: Vec<(i64, String)>,
+    pub(super) prefixes: Vec<(i64, [u8; 32])>,
 }
 
 impl DiscoveryHashCache {
@@ -1664,15 +1667,29 @@ struct ActiveGenerationChain {
     parent_target_key: Option<String>,
     parent_expires_at: Option<std::time::Instant>,
     pub media_turn_messages: Vec<(usize, Vec<String>)>,
-    parent_effective_items: Vec<FrozenItem>,
+    parent_effective_items: Arc<Vec<FrozenItem>>,
     processed_input_items: usize,
-    parent_client_items: Vec<FrozenItem>,
+    parent_client_items: Arc<Vec<FrozenItem>>,
+    // 仅来自物化后按实际客户端窗口重算的摘要，不使用 Provider 的状态指纹。
+    parent_client_context: Option<([u8; 32], usize)>,
     replace_effective_history: bool,
     replacement_client_items: Option<Vec<FrozenItem>>,
     compaction_input_range: Option<std::ops::Range<usize>>,
     fresh_inline_states: Vec<AiItem>,
     compaction_record_ids: Vec<String>,
 }
+
+impl ActiveGenerationChain {
+    /// Hook、工具 ID 映射或脱敏都可能改写执行请求。只有完整规范前缀相等才续算。
+    fn request_context_hash(&self, items: &[AiItem]) -> [u8; 32] {
+        let prefix = self.parent_client_context.and_then(|(hash, units)| {
+            let len = self.parent_client_items.len();
+            items_equal(items.get(..len)?, &self.parent_client_items).then_some((len, hash, units))
+        });
+        history_context_hash_from_prefix(items, prefix).0
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DiscoveredGenerationPrefix {
     pub active: ActiveGenerationChain,

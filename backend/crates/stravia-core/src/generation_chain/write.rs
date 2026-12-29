@@ -81,7 +81,7 @@ impl GenerationChainWrite {
         // begin retains the original client request_delta; only the execution
         // request is remapped. Never use hook/platform effective tool history here.
         let mut pending = std::collections::HashSet::new();
-        for item in &self.parent.parent_client_items {
+        for item in self.parent.parent_client_items.iter() {
             if item.role == stravia_runtime_contract::protocol::ir::Role::Assistant {
                 for call in item.tool_calls.iter().flatten() {
                     if !call.id.is_empty() {
@@ -214,11 +214,7 @@ impl GenerationChainWrite {
     pub(crate) fn observe_provider_response(&mut self, request: &AiRequest, response: &AiResponse) {
         let mut hash = self
             .cached_request_items_hash(&request.items)
-            .unwrap_or_else(|| {
-                stravia_runtime_contract::protocol::ir::canonical::history_context_hash(
-                    &request.items,
-                )
-            });
+            .unwrap_or_else(|| self.parent.request_context_hash(&request.items));
         for item in &response.items {
             hash = stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash(
                 &hash, item,
@@ -279,11 +275,7 @@ impl GenerationChainWrite {
         let context = self.provider_context.as_ref().map(|context| (context.hash, context.items)).unwrap_or_else(|| {
             let mut hash = self
                 .cached_request_items_hash(&self.request.items)
-                .unwrap_or_else(|| {
-                    stravia_runtime_contract::protocol::ir::canonical::history_context_hash(
-                        &self.request.items,
-                    )
-                });
+                .unwrap_or_else(|| self.parent.request_context_hash(&self.request.items));
             for item in &response.items {
                 hash = stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash(&hash, item);
             }

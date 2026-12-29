@@ -301,14 +301,25 @@ impl GenerationChainWrite {
             .and_then(|c| c.previous_response_id())
             .is_some();
         let (history_count, prefix_digest, mut prefixes) = if explicit {
-            history_proof(
-                self.parent
-                    .parent_client_items
-                    .iter()
-                    .map(|item| item.as_ref())
-                    .chain(self.request_delta.items.iter()),
-                false,
-            )?
+            if let Some((hash, units)) = self.parent.parent_client_context {
+                let proof = history_proof_from_seed(
+                    hash,
+                    units,
+                    Vec::new(),
+                    self.request_delta.items.iter(),
+                    false,
+                )?;
+                (proof.count, proof.digest, proof.prefixes)
+            } else {
+                history_proof(
+                    self.parent
+                        .parent_client_items
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .chain(self.request_delta.items.iter()),
+                    false,
+                )?
+            }
         } else {
             let collect_prefixes = self.parent.parent_id.is_none();
             let proof = match discovery_cache {
@@ -317,7 +328,11 @@ impl GenerationChainWrite {
                         cache.tail_hash,
                         cache.tail_units,
                         if collect_prefixes {
-                            cache.prefixes
+                            cache
+                                .prefixes
+                                .into_iter()
+                                .map(|(units, hash)| (units, canonical::hash_hex(&hash)))
+                                .collect()
                         } else {
                             Vec::new()
                         },

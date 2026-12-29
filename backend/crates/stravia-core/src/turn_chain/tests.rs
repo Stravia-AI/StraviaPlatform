@@ -2084,6 +2084,82 @@ async fn sqlite_child_prefixes_contract() {
 }
 
 #[tokio::test]
+async fn pg18_inline_contents_reread_conflicts_and_replace_deleted_rows() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let store = SqlTurnChainStore::postgres(
+        pool.clone(),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    for deleting in [false, true] {
+        let owner = principal(if deleting { "gc-race" } else { "insert-race" });
+        let mut setup = pool.begin_write().await?;
+        let scope =
+            crate::content_store::postgres::resolve_scope(&mut setup, &owner.continuation_key())
+                .await?;
+        setup.commit().await?;
+
+        // 一个正文正在并发提交/回收，另一个由本次写入新建。冲突时不得先写部分引用。
+        let payload = serde_json::json!({"system":"shared", "tools":[{"name":"new"}]});
+        let mut shared = content::encode(serde_json::json!({"system":"shared"}))?.contents;
+        let mut blocker = pool.begin_write().await?;
+        let old = content::intern_postgres(&mut blocker, scope, &mut shared).await?[0];
+        if deleting {
+            blocker.commit().await?;
+            blocker = pool.begin_write().await?;
+            // 模拟 GC 已删除尚无引用的正文、但尚未提交的窗口。
+            assert_eq!(
+                sqlx::query("DELETE FROM contents WHERE id=$1")
+                    .bind(old)
+                    .execute(&mut *blocker)
+                    .await?
+                    .rows_affected(),
+                1
+            );
+        }
+        let id = TurnNodeId::response();
+        let write = store.commit(TurnCommit {
+            atomic_checkpoint_id: None,
+            id: id.clone(),
+            kind: TurnNodeKind::Response,
+            parent_id: None,
+            principal: owner.clone(),
+            payload_version: 1,
+            payload: payload.clone(),
+            marker_references: vec![],
+            redaction_references: vec![],
+            compaction_record_ids: vec![],
+            reusable_prefix: None,
+        });
+        // 看到数据库真实锁等待再释放：INSERT 冲突方此时已持有看不到新行的语句快照。
+        tokio::pin!(write);
+        tokio::select! {
+            result = &mut write => panic!("writer finished before content lock: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))")
+                    .fetch_one(&mut *blocker).await? {}
+                Ok::<_, sqlx::Error>(())
+            }) => result??,
+        }
+        blocker.commit().await?;
+        assert_eq!(write.await?, id);
+        let current: i64 =
+            sqlx::query_scalar("SELECT id FROM contents WHERE scope_id=$1 AND digest=$2")
+                .bind(scope)
+                .bind(shared[0].digest().as_slice())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(current != old, deleting);
+        let chain = store
+            .materialize(&owner, TurnNodeKind::Response, &id)
+            .await?;
+        assert_eq!(chain[0].payload, payload);
+    }
+    drop((store, pool));
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn pg18_shortened_retention_collects_existing_turn() -> anyhow::Result<()> {
     use crate::history_retention::{HistoryRetention, MIN_RETENTION_DAYS};
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;

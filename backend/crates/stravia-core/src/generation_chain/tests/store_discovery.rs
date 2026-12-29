@@ -2908,6 +2908,7 @@ async fn materialization_cache_does_not_outlive_the_retention_window() {
         effective_items: materialized.effective_items.clone(),
         processed_input_items: materialized.processed_input_items,
         client_items: materialized.client_items.clone(),
+        window_bytes: Default::default(),
         effective_request: materialized.effective_request.clone(),
         effective_system: materialized.effective_system.clone(),
         upstream_response_id: materialized.upstream_response_id.clone(),
@@ -5327,6 +5328,19 @@ async fn pg18_save_publishes_only_committed_heads_and_retires_the_parent() -> an
             assert_eq!(head.client_ranges.as_ref().unwrap().len(), 2);
         }
     }
+    let deadlines: Vec<i64> = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM (gc_candidate_at-created_at))*1000)::bigint FROM turn_nodes WHERE id IN ('root','child')",
+    )
+    .fetch_all(&sqlx::PgPool::from_native(db.pool().primary().clone()))
+    .await?;
+    assert_eq!(
+        deadlines,
+        vec![
+            i64::from(crate::history_retention::MIN_RETENTION_DAYS)
+                * crate::history_retention::DAY_MILLIS;
+            2
+        ]
+    );
     commit_observation_node(
         backend.as_ref(),
         &owner,
@@ -5477,6 +5491,13 @@ async fn sql_parent_replay_matches_cold_branches_and_rejects_expired_prefixes() 
         )
         .await;
         let actual = warm.materialize_generation(&owner, &id).await.unwrap();
+        assert_eq!(
+            actual.window_bytes.get().copied(),
+            Some(shared_window_bytes(&[
+                &actual.effective_items,
+                &actual.client_items
+            ]))
+        );
         let expected = cold.materialize_generation(&owner, &id).await.unwrap();
         let snapshot = |value: &MaterializedGeneration| {
             let mut json = serde_json::to_value(value).unwrap();
@@ -5691,6 +5712,52 @@ async fn ancestor_client_item_workspace_keeps_branches_and_principals_isolated()
             })
             .await
             .expect("expired suffix declines")
+    );
+}
+
+#[tokio::test]
+async fn cached_visitor_rechecks_deleting_ancestors_before_yielding() {
+    let backend = Arc::new(crate::turn_chain::test_store().await);
+    let store = GenerationChainStore::from_sql_turn_chain(
+        Arc::clone(&backend),
+        RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("deleting-ancestor");
+    for (id, parent) in [("root", None), ("child", Some("root"))] {
+        commit_observation_node(
+            backend.as_ref(),
+            &owner,
+            id,
+            parent,
+            observation_payload(vec![user_message(id)], None, None, "answer"),
+        )
+        .await;
+    }
+    let head = TurnNodeId::new("child");
+    store.materialize_generation(&owner, &head).await.unwrap();
+    let mut writer = backend
+        .sqlite_pool_for_test()
+        .unwrap()
+        .begin_write()
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query("UPDATE turn_node_retention SET deleting=TRUE WHERE node_pk=(SELECT node_pk FROM turn_nodes WHERE id='root')")
+            .execute(&mut *writer).await.unwrap().rows_affected(),
+        1
+    );
+    writer.commit().await.unwrap();
+    assert!(
+        !store
+            .visit_ancestor_client_items(
+                &owner,
+                &head,
+                &mut DiscoveryWorkspace::new(&owner, false),
+                |_, _, _| panic!("deleting ancestor was exposed")
+            )
+            .await
+            .unwrap()
     );
 }
 
