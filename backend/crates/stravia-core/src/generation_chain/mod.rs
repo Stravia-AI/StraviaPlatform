@@ -433,6 +433,17 @@ impl std::fmt::Display for BeginError {
     }
 }
 
+impl BeginError {
+    fn compaction_read(error: TurnUnavailable) -> Self {
+        match error {
+            TurnUnavailable::Storage(_) => Self::CompactionStorageFailed,
+            TurnUnavailable::Decode(_) | TurnUnavailable::Unavailable => {
+                Self::CompactionUnavailable
+            }
+        }
+    }
+}
+
 impl std::error::Error for BeginError {}
 
 #[derive(Debug)]
@@ -834,7 +845,7 @@ impl GenerationChain {
             .store
             .discover_prefix_from(principal, &mut probe, min_len, true, workspace)
             .await
-            .map_err(|_| BeginError::CompactionUnavailable)?
+            .map_err(BeginError::compaction_read)?
             .and_then(|prefix| {
                 prefix
                     .active
@@ -916,7 +927,10 @@ impl GenerationChain {
                 self.store
                     .source_parent(principal, parent, workspace)
                     .await
-                    .map_err(|_| BeginError::PreviousResponseNotFound)?;
+                    .map_err(|error| match error {
+                        TurnUnavailable::Storage(_) => BeginError::CompactionStorageFailed,
+                        _ => BeginError::PreviousResponseNotFound,
+                    })?;
             }
             if let Some(source) = native
                 .as_ref()
@@ -966,7 +980,7 @@ impl GenerationChain {
             .turn_chain
             .materialize(principal, TurnNodeKind::Response, &TurnNodeId::new(parent))
             .await
-            .map_err(|_| BeginError::CompactionUnavailable)?;
+            .map_err(BeginError::compaction_read)?;
         tracing::Span::current().record("node_count", nodes.len() as u64);
         if nodes.iter().any(|node| node.id.as_str() == source) {
             Ok(())
@@ -1084,7 +1098,7 @@ impl GenerationChain {
                 .store
                 .discover_parent(&principal, &mut discovered_request, workspace)
                 .await
-                .map_err(|_| BeginError::CompactionUnavailable)?;
+                .map_err(BeginError::compaction_read)?;
             let retained_discovered_source = discovered.as_ref().is_some_and(|prefix| {
                 prefix.matched_items <= native_range.start
                     && prefix.active.parent_id.as_deref() == native.source_generation_id.as_deref()
@@ -1155,7 +1169,7 @@ impl GenerationChain {
                         .store
                         .source_parent(&principal, id, workspace)
                         .await
-                        .map_err(|_| BeginError::CompactionUnavailable)?,
+                        .map_err(BeginError::compaction_read)?,
                     None => ActiveGenerationChain::default(),
                 };
                 parent.replace_effective_history = true;
@@ -1373,7 +1387,7 @@ impl GenerationChain {
             .store
             .source_parent(&write.principal, &source_id, workspace)
             .await
-            .map_err(|_| BeginError::CompactionUnavailable)?;
+            .map_err(BeginError::compaction_read)?;
         if write.parent.parent_id.as_deref() == Some(source_id.as_str()) {
             if write.parent.parent_atomic_checkpoint_id.is_some() {
                 parent.parent_atomic_checkpoint_id =

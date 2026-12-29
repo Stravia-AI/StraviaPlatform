@@ -33,6 +33,29 @@ use std::sync::LazyLock;
 use super::traits::StorageBackend;
 use crate::db::models::StatsWindow;
 
+/// SQL 错误正文可能含绑定值、连接串或历史内容，仅记录驱动分类与结构化故障码。
+pub(crate) fn warn_sql_error(operation: &'static str, error: &sqlx::Error) {
+    let sqlstate = error.as_database_error().and_then(|db| db.code());
+    let (kind, io) = match error {
+        sqlx::Error::Database(_) => ("database", None),
+        sqlx::Error::PoolTimedOut => ("pool_timeout", None),
+        sqlx::Error::PoolClosed => ("pool_closed", None),
+        sqlx::Error::Io(io) => ("io", Some(io)),
+        sqlx::Error::Tls(_) => ("tls", None),
+        sqlx::Error::Protocol(_) => ("protocol", None),
+        sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. } => ("decode", None),
+        _ => ("other", None),
+    };
+    tracing::warn!(
+        operation,
+        error = kind,
+        sqlstate = sqlstate.as_deref().map(tracing::field::display),
+        io_kind = io.map(|e| tracing::field::debug(e.kind())),
+        os_error = io.and_then(std::io::Error::raw_os_error),
+        "SQL operation failed"
+    );
+}
+
 /// CLI 桶只用用户作为实体；Key 桶按不可变所有者（含删除记录）分组。无身份历史桶不归入共享 Key。
 pub(super) fn usage_sources(money: &str) -> String {
     format!("WITH source_buckets AS (

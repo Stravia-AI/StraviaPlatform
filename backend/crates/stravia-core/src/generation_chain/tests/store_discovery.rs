@@ -321,7 +321,7 @@ async fn native_preparation_reuses_owned_workspace_for_diagnostic_source() {
     drop(workspace);
     assert_eq!(
         chain.compaction_source(&owner, &replay, None).await.err(),
-        Some(BeginError::CompactionUnavailable)
+        Some(BeginError::CompactionStorageFailed)
     );
 }
 
@@ -973,10 +973,17 @@ async fn discovery_projection_skips_only_proven_incompatible_corrupt_candidates(
             .discover_parent(&owner, &mut Arc::new(replay), &mut workspace)
             .await;
         if expect_error {
+            let error = result
+                .err()
+                .expect("corrupt generation must fail discovery");
             assert_eq!(
-                result.err().as_deref(),
-                Some("invalid generation payload"),
+                error,
+                TurnUnavailable::Decode("invalid generation payload".into()),
                 "case={case}, bad_first={bad_first}",
+            );
+            assert_eq!(
+                BeginError::compaction_read(error),
+                BeginError::CompactionUnavailable
             );
         } else {
             assert_eq!(
@@ -1056,9 +1063,8 @@ async fn discovery_workspace_does_not_retain_expired_or_invalid_ancestor_evidenc
                 &mut workspace
             )
             .await
-            .err()
-            .as_deref(),
-        Some("turn unavailable"),
+            .err(),
+        Some(TurnUnavailable::Unavailable),
     );
     commit_observation_node(
         durable.as_ref(),

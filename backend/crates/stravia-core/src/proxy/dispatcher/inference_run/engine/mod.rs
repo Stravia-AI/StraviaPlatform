@@ -385,15 +385,7 @@ async fn begin_generation_chain(
             return Err(cancellation_pre_admission_rejection(ctx));
         }
     };
-    begin.map_err(|error| {
-        let code = error.to_string();
-        let response = coded_error_response(StatusCode::BAD_REQUEST, &code, &code);
-        Box::new(PreAdmissionRejection {
-            stage: "protocol",
-            code,
-            response,
-        })
-    })
+    begin.map_err(generation_rejection)
 }
 
 async fn prepare_compaction_chain(
@@ -408,15 +400,7 @@ async fn prepare_compaction_chain(
             return Err(cancellation_pre_admission_rejection(ctx));
         }
     };
-    prepare.map_err(|error| {
-        let code = error.to_string();
-        let response = coded_error_response(StatusCode::BAD_REQUEST, &code, &code);
-        Box::new(PreAdmissionRejection {
-            stage: "protocol",
-            code,
-            response,
-        })
-    })
+    prepare.map_err(generation_rejection)
 }
 
 struct CompactionSourceInput<'a> {
@@ -455,15 +439,7 @@ async fn resolve_compaction_source(
             return Err(cancellation_pre_admission_rejection(ctx));
         }
     };
-    prepared_source.map_err(|error| {
-        let code = error.to_string();
-        let response = coded_error_response(StatusCode::BAD_REQUEST, &code, &code);
-        Box::new(PreAdmissionRejection {
-            stage: "protocol",
-            code,
-            response,
-        })
-    })
+    prepared_source.map_err(generation_rejection)
 }
 
 async fn execute_standalone_compaction(input: StandaloneCompactionInput<'_>) -> Response {
@@ -1129,8 +1105,7 @@ fn prepare_orchestration<'a>(
                     if let Some(lease) = admitted_lease {
                         lease.release_uncommitted_fork().await;
                     }
-                    return OrchestrationPreparation::Finished(coded_error_response(
-                        StatusCode::BAD_REQUEST,
+                    return OrchestrationPreparation::Finished(generation_error_response(
                         error.code(),
                         &error.to_string(),
                     ));

@@ -324,7 +324,11 @@ async fn registry_failure_gates_http_native_publication_and_standalone_compactio
         let response = exchange(sending, supply).await;
         let status = response.status();
         let failure = response.text().await.unwrap();
-        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{failure}");
+        assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{failure}");
+        let failure: Value = serde_json::from_str(&failure).unwrap();
+        assert_eq!(failure["error"]["code"], "compaction_storage_failed");
+        assert_eq!(failure["error"]["type"], "server_error");
+        assert!(!failure.to_string().contains("injected registration failure"));
 
         // 查询路径不再隐式等待观测 writer；显式屏障代替基于时间的轮询。
         stage.set("failed request observation flush and query");
@@ -379,6 +383,31 @@ async fn registry_failure_gates_http_native_publication_and_standalone_compactio
             .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24).unwrap();
         let decoded = pair.decode_request(json!({"model":"native-publication","input":[native]})).unwrap();
         assert!(gateway.compaction.resolve(&Principal::new(key.id), &decoded.items).await.unwrap().is_some());
+
+        stage.set("pre-admission corrupt registry payload");
+        let mut connection = gateway._sqlite_pool.as_ref().unwrap().begin_write().await.unwrap();
+        sqlx::query("UPDATE native_compactions SET payload = '{}'")
+            .execute(&mut *connection).await.unwrap();
+        connection.commit().await.unwrap();
+        let replay = || client.post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key.token)
+            .json(&json!({"model":"native-publication","stream":true,"input":[native]}));
+        let response = replay().send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "compaction_conflict");
+
+        stage.set("pre-admission registry lookup failure");
+        let mut connection = gateway._sqlite_pool.as_ref().unwrap().begin_write().await.unwrap();
+        sqlx::query("ALTER TABLE native_compaction_states RENAME TO unavailable_states")
+            .execute(&mut *connection).await.unwrap();
+        connection.commit().await.unwrap();
+        let response = replay().send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "compaction_storage_failed");
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["message"], "compaction_storage_failed");
         server.abort();
         provider_server.abort();
         stage.set("observation shutdown");

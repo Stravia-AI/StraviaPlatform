@@ -92,6 +92,25 @@ fn storage(error: impl std::fmt::Display) -> TurnUnavailable {
     TurnUnavailable::Storage(error.to_string())
 }
 
+fn read_sql(operation: &'static str) -> impl Fn(sqlx::Error) -> TurnUnavailable {
+    move |error| {
+        crate::storage::sql::warn_sql_error(operation, &error);
+        match error {
+            sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. } => {
+                TurnUnavailable::Decode(error.to_string())
+            }
+            _ => storage(error),
+        }
+    }
+}
+
+fn restore_error(error: anyhow::Error) -> TurnUnavailable {
+    match error.downcast::<sqlx::Error>() {
+        Ok(error) => read_sql("turn_chain.restore")(error),
+        Err(error) => error.downcast::<TurnUnavailable>().unwrap_or_else(storage),
+    }
+}
+
 fn commit_storage(error: impl std::fmt::Display) -> TurnCommitError {
     TurnCommitError::Storage(error.to_string())
 }
@@ -367,7 +386,7 @@ impl SqlTurnChainStore {
                 "::jsonb))"
             ),
         }
-        .map_err(storage)?;
+        .map_err(read_sql("turn_chain.select_ancestors"))?;
         tracing::Span::current().record("node_count", rows.len() as u64);
         order_ancestors(rows, id)
     }
@@ -442,6 +461,7 @@ impl SqlTurnChainStore {
                 .prepare_node(node, expires_at)
                 .map_err(anyhow::Error::new)
         };
+        let storage = read_sql("turn_chain.acquire");
         let restored = match &self.backend {
             Backend::Sqlite(pool) => {
                 content::restore_sqlite_context_filtered(
@@ -466,7 +486,7 @@ impl SqlTurnChainStore {
         };
         let nodes = restored.map_err(|error| {
             context.begin_read();
-            error.downcast::<TurnUnavailable>().unwrap_or_else(storage)
+            restore_error(error)
         })?;
         // 整条链共用头节点的计时：缓存前缀来自更早的头节点，不能把链的有效期拉回祖先自己的期限。
         prefix.expires_at = expires_at;
@@ -556,6 +576,7 @@ impl SqlTurnChainStore {
         expires_at: std::time::Instant,
         filter: Option<content::RestoreFilter>,
     ) -> Result<MaterializedTurnChain, TurnUnavailable> {
+        let storage = read_sql("turn_chain.acquire");
         let nodes = match &self.backend {
             Backend::Sqlite(pool) => {
                 content::restore_sqlite_context_filtered(
@@ -578,7 +599,7 @@ impl SqlTurnChainStore {
                 .await
             }
         }
-        .map_err(storage)?;
+        .map_err(restore_error)?;
         Ok(MaterializedTurnChain { nodes, expires_at })
     }
 
@@ -1489,6 +1510,7 @@ impl TurnChainStore for SqlTurnChainStore {
             .into_iter()
             .map(|row| row.into_stored(kind))
             .collect::<Result<Vec<_>, _>>()?;
+        let storage = read_sql("turn_chain.acquire");
         let nodes = match &self.backend {
             Backend::Sqlite(pool) => {
                 content::restore_sqlite(&mut *pool.acquire().await.map_err(storage)?, nodes).await
@@ -1497,7 +1519,7 @@ impl TurnChainStore for SqlTurnChainStore {
                 content::restore_postgres(&mut *pool.acquire().await.map_err(storage)?, nodes).await
             }
         }
-        .map_err(storage)?;
+        .map_err(restore_error)?;
         Ok(MaterializedTurnChain { nodes, expires_at })
     }
 
@@ -1698,7 +1720,7 @@ impl TurnChainStore for SqlTurnChainStore {
             }
             Backend::Postgres(pool) => select!(pool, sqlx::Postgres, postgres, ""),
         }
-        .map_err(storage)?;
+        .map_err(read_sql("turn_chain.find_reusable_prefixes"))?;
         tracing::Span::current().record("candidate_count", rows.len() as u64);
         rows.into_iter()
             .map(|(id, count, completed_at)| {
@@ -1785,7 +1807,7 @@ impl TurnChainStore for SqlTurnChainStore {
             }
             Backend::Postgres(pool) => select!(pool, sqlx::Postgres, postgres, ""),
         }
-        .map_err(storage)?;
+        .map_err(read_sql("turn_chain.find_reusable_prefixes_by_projection"))?;
         tracing::Span::current().record("candidate_count", rows.len() as u64);
         rows.into_iter()
             .map(|(id, count, completed_at)| {

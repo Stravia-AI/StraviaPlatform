@@ -27,9 +27,18 @@ struct MatchRow {
     state_payload: String,
 }
 
-fn storage(_error: impl std::fmt::Display) -> CompactionError {
-    // SQL 错误可能包含绑定值；对外及普通诊断只暴露稳定分类。
-    CompactionError::Storage
+fn sql_failure(operation: &'static str) -> impl Fn(sqlx::Error) -> CompactionError + Copy {
+    move |error| {
+        crate::storage::sql::warn_sql_error(operation, &error);
+        match error {
+            sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. } => CompactionError::Invalid,
+            _ => CompactionError::Storage,
+        }
+    }
+}
+
+fn invalid_payload(_: serde_json::Error) -> CompactionError {
+    CompactionError::Invalid
 }
 
 fn pending_until(now: i64) -> i64 {
@@ -52,6 +61,7 @@ impl Store {
         record: &CompactionRecord,
         states: &[State],
     ) -> Result<(), CompactionError> {
+        let storage = sql_failure("compaction.insert");
         let principal = principal.continuation_key();
         let now = chrono::Utc::now().timestamp_millis();
         let pending_until = pending_until(now);
@@ -79,7 +89,7 @@ impl Store {
                         generation: record.source_generation_id.as_deref(),
                         sources: &sources,
                         operation: &record.operation_id,
-                        payload: &serde_json::to_value(record).map_err(storage)?,
+                        payload: &serde_json::to_value(record).map_err(invalid_payload)?,
                         pending_until: chrono::DateTime::from_timestamp_millis(pending_until)
                             .ok_or(CompactionError::Storage)?,
                         checkpoint: record.atomic_checkpoint_id.as_deref(),
@@ -87,19 +97,16 @@ impl Store {
                     },
                 )
                 .await
-                .map_err(|error| {
-                    if error.is::<sqlx::Error>() {
-                        storage(error)
-                    } else {
-                        CompactionError::Unavailable
-                    }
+                .map_err(|error| match error.downcast::<sqlx::Error>() {
+                    Ok(error) => storage(error),
+                    Err(_) => CompactionError::Unavailable,
                 });
             }
         };
-        let payload = serde_json::to_string(record).map_err(storage)?;
+        let payload = serde_json::to_string(record).map_err(invalid_payload)?;
         let state_payloads = states
             .iter()
-            .map(|state| serde_json::to_string(&state.payload).map_err(storage))
+            .map(|state| serde_json::to_string(&state.payload).map_err(invalid_payload))
             .collect::<Result<Vec<_>, _>>()?;
         macro_rules! insert {
             ($pool:expr, $for_key_share:literal, $lease_lock:literal, $lock_turn_nodes:expr) => {{
@@ -178,6 +185,7 @@ impl Store {
         identity: Option<&str>,
         fingerprint: &str,
     ) -> Result<Vec<Match>, CompactionError> {
+        let storage = sql_failure("compaction.lookup");
         let principal = principal.continuation_key();
         const SQL: &str = "SELECT c.payload, s.state_payload FROM native_compaction_states s
             JOIN native_compactions c ON c.id = s.record_id
@@ -208,7 +216,7 @@ impl Store {
                 .into_iter()
                 .map(|(payload, state)| {
                     Ok(Match {
-                        record: serde_json::from_value(payload).map_err(storage)?,
+                        record: serde_json::from_value(payload).map_err(invalid_payload)?,
                         state,
                     })
                 })
@@ -218,8 +226,8 @@ impl Store {
         rows.into_iter()
             .map(|row| {
                 Ok(Match {
-                    record: serde_json::from_str(&row.payload).map_err(storage)?,
-                    state: serde_json::from_str(&row.state_payload).map_err(storage)?,
+                    record: serde_json::from_str(&row.payload).map_err(invalid_payload)?,
+                    state: serde_json::from_str(&row.state_payload).map_err(invalid_payload)?,
                 })
             })
             .collect()
@@ -230,6 +238,7 @@ impl Store {
         principal: &Principal,
         id: &str,
     ) -> Result<Option<CompactionRecord>, CompactionError> {
+        let storage = sql_failure("compaction.get");
         let principal = principal.continuation_key();
         const SQL: &str = "SELECT payload FROM native_compactions WHERE id = $1 AND principal = $2";
         macro_rules! fetch {
@@ -254,7 +263,7 @@ impl Store {
             .map_err(storage)?,
         };
         payload
-            .map(|payload| serde_json::from_str(&payload).map_err(storage))
+            .map(|payload| serde_json::from_str(&payload).map_err(invalid_payload))
             .transpose()
     }
 
@@ -264,6 +273,7 @@ impl Store {
         principal: &Principal,
         ids: &[String],
     ) -> Result<(), CompactionError> {
+        let storage = sql_failure("compaction.confirm_pending");
         let key = principal.continuation_key();
         // 一次读取取回全部登记的确认状态（超长列表按 400 个一批）；缺失的 ID 整体不可用。
         macro_rules! fetch {
@@ -311,6 +321,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(());
         }
+        let storage = sql_failure("compaction.confirm");
         let principal = principal.continuation_key();
         let now = chrono::Utc::now().timestamp_millis();
         macro_rules! confirm {
@@ -366,6 +377,7 @@ impl Store {
         now: i64,
         retention: Duration,
     ) -> Result<u64, CompactionError> {
+        let storage = sql_failure("compaction.sweep");
         let threshold = now.saturating_sub(retention_ms(retention));
         macro_rules! sweep {
             ($pool:expr, $lock:expr, $skip_locked:literal) => {{
@@ -443,7 +455,10 @@ impl Store {
             Self::Sqlite(pool) => sweep!(pool, "", ""),
             Self::Postgres(pool) => Pg18DomainStore::collect_compactions(pool, now, retention)
                 .await
-                .map_err(storage),
+                .map_err(|error| match error.downcast::<sqlx::Error>() {
+                    Ok(error) => storage(error),
+                    Err(_) => CompactionError::Storage,
+                }),
         }
     }
 }

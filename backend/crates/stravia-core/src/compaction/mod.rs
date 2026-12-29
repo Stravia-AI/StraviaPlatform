@@ -444,6 +444,39 @@ mod tests {
         db.cleanup().await
     }
     #[tokio::test]
+    async fn pg18_compaction_storage_diagnostic_omits_database_message() -> anyhow::Result<()> {
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        sqlx::query(
+            "CREATE FUNCTION reject_compaction() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'private diagnostic content' USING ERRCODE = '57P01'; END $$",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("CREATE TRIGGER reject_compaction BEFORE INSERT ON native_compactions FOR EACH ROW EXECUTE FUNCTION reject_compaction()")
+            .execute(&pool).await?;
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::sync::Arc::new(log.reopen()?))
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let _other_threads = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let guard = tracing::subscriber::set_default(subscriber);
+        let result = Compaction::postgres(pool)
+            .register(&Principal::new("owner"), registration("operation-a"))
+            .await;
+        drop(guard);
+        db.cleanup().await?;
+        assert!(matches!(result, Err(CompactionError::Storage)));
+        let diagnostic = std::fs::read_to_string(log.path())?;
+        assert!(diagnostic.contains("compaction.insert"));
+        assert!(diagnostic.contains("sqlstate=57P01"));
+        assert!(!diagnostic.contains("private diagnostic content"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn independent_unknown_sources_cannot_overwrite_one_state() {
         let store = store().await;
         let owner = Principal::new("owner");
