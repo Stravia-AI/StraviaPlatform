@@ -1,9 +1,9 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0008
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0009
 -- (migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
--- Regenerate: apply migrations/postgres-v2/0001..0008 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
+-- Regenerate: apply migrations/postgres-v2/0001..0009 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
 
 --
 -- PostgreSQL database dump
@@ -1353,6 +1353,7 @@ CREATE TABLE public.inference_run_observations (
     rejected_before_target boolean DEFAULT false NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 )
 PARTITION BY RANGE (partition_day);
@@ -1388,6 +1389,7 @@ CREATE TABLE public.inference_run_observations_p20261228 (
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1422,6 +1424,7 @@ CREATE TABLE public.inference_run_observations_p20261229 (
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1456,6 +1459,7 @@ CREATE TABLE public.inference_run_observations_p20261230 (
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1490,6 +1494,7 @@ CREATE TABLE public.inference_run_observations_p20261231 (
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1524,6 +1529,7 @@ CREATE TABLE public.inference_run_observations_p20270101 (
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1558,6 +1564,7 @@ CREATE TABLE public.inference_run_observations_p20270102 (
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1592,6 +1599,7 @@ CREATE TABLE public.inference_run_observations_p20270103 (
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1626,6 +1634,7 @@ CREATE TABLE public.inference_run_observations_p20270104 (
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1660,6 +1669,7 @@ CREATE TABLE public.inference_run_observations_p20270105 (
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
     stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
+    parent_partition_day date,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -4171,7 +4181,8 @@ CREATE UNLOGGED TABLE public.rpm_window_counters (
     CONSTRAINT rpm_window_counters_request_count_check CHECK ((request_count >= 0)),
     CONSTRAINT rpm_window_counters_scope_check CHECK ((scope = ANY (ARRAY[1, 2, 3, 4, 5]))),
     CONSTRAINT rpm_window_counters_subject_id_check CHECK ((length(btrim(subject_id)) > 0))
-);
+)
+WITH (fillfactor='75', autovacuum_vacuum_scale_factor='0.01', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -4205,7 +4216,7 @@ CREATE TABLE public.spend_ledgers (
     CONSTRAINT spend_ledgers_reset_policy_check CHECK (((reset_policy IS NULL) OR (jsonb_typeof(reset_policy) = 'object'::text))),
     CONSTRAINT spend_ledgers_spend_limit_nanos_check CHECK (((spend_limit_nanos IS NULL) OR (spend_limit_nanos > 0)))
 )
-WITH (fillfactor='75', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
+WITH (fillfactor='75', autovacuum_vacuum_threshold='50', autovacuum_vacuum_scale_factor='0.01');
 
 
 --
@@ -10409,6 +10420,13 @@ CREATE INDEX idx_vendor_atomic_cells_admission ON public.vendor_atomic_cells USI
 
 
 --
+-- Name: idx_vendor_atomic_cells_journal_head; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_vendor_atomic_cells_journal_head ON public.vendor_atomic_cells USING btree (journal_head) WHERE (journal_head IS NOT NULL);
+
+
+--
 -- Name: idx_vendor_atomic_cells_provider; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -10416,10 +10434,24 @@ CREATE INDEX idx_vendor_atomic_cells_provider ON public.vendor_atomic_cells USIN
 
 
 --
+-- Name: idx_vendor_atomic_checkpoint_cells_journal_head; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_vendor_atomic_checkpoint_cells_journal_head ON public.vendor_atomic_checkpoint_cells USING btree (journal_head) WHERE (journal_head IS NOT NULL);
+
+
+--
 -- Name: idx_vendor_atomic_checkpoint_cells_provider; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_vendor_atomic_checkpoint_cells_provider ON public.vendor_atomic_checkpoint_cells USING btree (provider_id, vendor_id);
+
+
+--
+-- Name: idx_vendor_atomic_checkpoints_boundary_head; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_vendor_atomic_checkpoints_boundary_head ON public.vendor_atomic_checkpoints USING btree (boundary_head) WHERE (boundary_head IS NOT NULL);
 
 
 --
@@ -10455,6 +10487,13 @@ CREATE INDEX idx_vendor_atomic_journal_pins_node ON public.vendor_atomic_journal
 --
 
 CREATE INDEX idx_vendor_atomic_leases_expires ON public.vendor_atomic_leases USING btree (expires_at);
+
+
+--
+-- Name: idx_vendor_atomic_lineages_boundary_head; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_vendor_atomic_lineages_boundary_head ON public.vendor_atomic_lineages USING btree (boundary_head) WHERE (boundary_head IS NOT NULL);
 
 
 --

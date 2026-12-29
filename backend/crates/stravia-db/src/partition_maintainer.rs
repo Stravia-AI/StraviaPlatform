@@ -529,6 +529,7 @@ impl PartitionMaintainer {
     ) -> Result<(), DbError> {
         validate_sql_identifier("parent_table", parent_table)?;
         validate_sql_identifier("child_table", child_table)?;
+        validate_detach_parent(parent_table)?;
         let sql = format!("ALTER TABLE {parent_table} DETACH PARTITION {child_table} FINALIZE");
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&self.pool)
@@ -583,21 +584,37 @@ impl PartitionMaintainer {
         parent_tables: &[&str],
     ) -> Result<GinPendingCleanupReport, DbError> {
         let mut report = GinPendingCleanupReport::default();
+        let mut failure = None;
         for parent in parent_tables {
-            let leaf_indexes = self.list_leaf_gin_indexes(parent).await?;
+            let leaf_indexes = match self.list_leaf_gin_indexes(parent).await {
+                Ok(indexes) => indexes,
+                Err(error) => {
+                    tracing::warn!(%parent, %error, "GIN index lookup failed");
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
             for qualified_index in leaf_indexes {
-                let freed: i64 = sqlx::query_scalar("SELECT gin_clean_pending_list($1::regclass)")
-                    .bind(&qualified_index)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(map_sqlx_error)?;
+                let freed: i64 =
+                    match sqlx::query_scalar("SELECT gin_clean_pending_list($1::regclass)")
+                        .bind(&qualified_index)
+                        .fetch_one(&self.pool)
+                        .await
+                    {
+                        Ok(freed) => freed,
+                        Err(error) => {
+                            tracing::warn!(%qualified_index, %error, "GIN cleanup failed");
+                            failure.get_or_insert(map_sqlx_error(error));
+                            continue;
+                        }
+                    };
                 report.total_pages_freed = report
                     .total_pages_freed
                     .saturating_add(u64::try_from(freed.max(0)).unwrap_or(0));
                 report.cleaned_indexes.push(qualified_index);
             }
         }
-        Ok(report)
+        failure.map_or(Ok(report), Err)
     }
 
     /// 离线导入只建有数据的历史分区。每批单事务，统计采样推迟到数据提交后。
@@ -702,6 +719,7 @@ impl PartitionMaintainer {
     ) -> Result<(), DbError> {
         validate_sql_identifier("parent_table", parent_table)?;
         validate_sql_identifier("child_table", child_table)?;
+        validate_detach_parent(parent_table)?;
 
         // DROP 会为删除 FK 触发器逐个排他锁住引用目标（含各叶子），可能与读事务反序。
         // 预先 NOWAIT 获取这些锁；繁忙时整批回滚并向维护器报告，留到下一轮，不能留下孤表。
@@ -780,20 +798,39 @@ impl PartitionMaintainer {
 
         // 1. 按逆向 FK 顺序检查并善后半卸载子表（覆盖全部日表、月表与扩展表）。
         let all_parents = collect_ordered_parents(plan);
+        let mut failure = None;
         for parent in &all_parents {
-            let pending = self.list_pending_detach_partitions(parent).await?;
-            for child in pending {
-                if !plan.dry_run {
-                    self.finalize_pending_detach(parent, &child).await?;
-                    let drop_sql = format!("DROP TABLE IF EXISTS {child}");
-                    sqlx::raw_sql(sqlx::AssertSqlSafe(drop_sql))
-                        .execute(&self.pool)
-                        .await
-                        .map_err(map_sqlx_error)?;
+            if validate_detach_parent(parent).is_err()
+                || (plan.monthly_detach_order.is_empty()
+                    && plan
+                        .monthly_specs
+                        .iter()
+                        .any(|spec| spec.parent_table == *parent))
+            {
+                continue;
+            }
+            let result: Result<(), DbError> = async {
+                for child in self.list_pending_detach_partitions(parent).await? {
+                    if !plan.dry_run {
+                        self.finalize_pending_detach(parent, &child).await?;
+                        let drop_sql = format!("DROP TABLE IF EXISTS {child}");
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(drop_sql))
+                            .execute(&self.pool)
+                            .await
+                            .map_err(map_sqlx_error)?;
+                    }
+                    report.finalized_detaches.push(child);
                 }
-                report.finalized_detaches.push(child);
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%parent, %error, "pending partition detach failed");
+                failure.get_or_insert(error);
             }
         }
+        // 善后失败仍要预建未来分区，但本轮不得再启动新的卸载。
+        let detach_safe = failure.is_none();
 
         // 2. D3 硬守卫：禁止存在 DEFAULT 分区。
         for parent in &all_parents {
@@ -826,8 +863,13 @@ impl PartitionMaintainer {
                         .ok_or_else(|| DbError::Other(format!("date overflow after {cursor}")))?;
                 }
             } else {
-                let ensured = self.ensure_daily_partitions(spec, today, to_day).await?;
-                report.ensured_partitions.extend(ensured);
+                match self.ensure_daily_partitions(spec, today, to_day).await {
+                    Ok(ensured) => report.ensured_partitions.extend(ensured),
+                    Err(error) => {
+                        tracing::warn!(parent = spec.parent_table, %error, "daily partition creation failed");
+                        failure.get_or_insert(error);
+                    }
+                }
             }
         }
 
@@ -840,8 +882,13 @@ impl PartitionMaintainer {
                     report.ensured_partitions.push(child);
                 }
             } else {
-                let ensured = self.ensure_monthly_partitions(spec, now).await?;
-                report.ensured_partitions.extend(ensured);
+                match self.ensure_monthly_partitions(spec, now).await {
+                    Ok(ensured) => report.ensured_partitions.extend(ensured),
+                    Err(error) => {
+                        tracing::warn!(parent = spec.parent_table, %error, "monthly partition creation failed");
+                        failure.get_or_insert(error);
+                    }
+                }
             }
         }
 
@@ -851,7 +898,9 @@ impl PartitionMaintainer {
             .iter()
             .map(|s| (s.parent_table, s))
             .collect();
-        for parent in &plan.daily_detach_order {
+        // 某个子表卸载失败时，同日依赖它的父表也必须保留。
+        let mut blocked_days = BTreeSet::new();
+        for parent in plan.daily_detach_order.iter().filter(|_| detach_safe) {
             let Some(spec) = daily_map.get(parent) else {
                 continue;
             };
@@ -867,10 +916,17 @@ impl PartitionMaintainer {
             for child in children {
                 if let Some(child_day) = parse_daily_partition_date(parent, &child)
                     && child_day < cutoff_day
+                    && !blocked_days.contains(&child_day)
                 {
-                    if !plan.dry_run {
-                        self.detach_and_drop_partition_concurrently(parent, &child)
-                            .await?;
+                    if !plan.dry_run
+                        && let Err(error) = self
+                            .detach_and_drop_partition_concurrently(parent, &child)
+                            .await
+                    {
+                        tracing::warn!(%child, %error, "daily partition detach failed");
+                        blocked_days.insert(child_day);
+                        failure.get_or_insert(error);
+                        continue;
                     }
                     report.detached_partitions.push(child);
                 }
@@ -882,7 +938,11 @@ impl PartitionMaintainer {
             .iter()
             .map(|s| (s.parent_table, s))
             .collect();
-        for parent in &plan.monthly_detach_order {
+        let mut blocked_months = BTreeSet::new();
+        for parent in plan.monthly_detach_order.iter().filter(|_| detach_safe) {
+            if validate_detach_parent(parent).is_err() {
+                continue;
+            }
             let Some(spec) = monthly_map.get(parent) else {
                 continue;
             };
@@ -894,10 +954,17 @@ impl PartitionMaintainer {
             for child in children {
                 if let Some(child_ym) = parse_monthly_partition_ym(parent, &child)
                     && child_ym < cutoff_ym
+                    && !blocked_months.contains(&child_ym)
                 {
-                    if !plan.dry_run {
-                        self.detach_and_drop_partition_concurrently(parent, &child)
-                            .await?;
+                    if !plan.dry_run
+                        && let Err(error) = self
+                            .detach_and_drop_partition_concurrently(parent, &child)
+                            .await
+                    {
+                        tracing::warn!(%child, %error, "monthly partition detach failed");
+                        blocked_months.insert(child_ym);
+                        failure.get_or_insert(error);
+                        continue;
                     }
                     report.detached_partitions.push(child);
                 }
@@ -918,7 +985,7 @@ impl PartitionMaintainer {
             }
         }
 
-        Ok(report)
+        failure.map_or(Ok(report), Err)
     }
 
     /// 结合 [`ReplicaLease`] 同角色单活判定与非阻塞数据库咨询锁尝试执行单轮分区维护。
@@ -1293,6 +1360,15 @@ fn validate_partition_spec(
     validate_sql_identifier("parent_table", spec.parent_table)?;
     validate_storage_params(spec.storage_params)?;
     validate_skewed_columns(spec.skewed_columns)?;
+    Ok(())
+}
+
+fn validate_detach_parent(parent: &str) -> Result<(), DbError> {
+    if matches!(parent, "billing_entries" | "audit_events") {
+        return Err(DbError::Other(format!(
+            "protected partition parent: {parent}"
+        )));
+    }
     Ok(())
 }
 

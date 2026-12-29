@@ -126,7 +126,7 @@ impl AllowanceSampleStore {
                     .await?;
                 transaction.commit().await?;
             }
-            Self::Postgres(pool) => AllowanceSample::record(pool, samples, cutoff).await?,
+            Self::Postgres(pool) => AllowanceSample::record(pool, samples).await?,
         }
         Ok(())
     }

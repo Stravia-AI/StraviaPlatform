@@ -1146,6 +1146,32 @@ impl Gateway {
                 gw.observation
                     .search_index_task(sweep_receiver, cancellation.clone()),
             );
+            // 首轮日表维护释放咨询锁后再启动月表任务，避免两个立即 tick 互斥。
+            let mut start_monthly = partitions.clone().map(|(lease, pool)| {
+                let (start, ready) = tokio::sync::oneshot::channel();
+                let stop = cancellation.clone();
+                gw.lifecycle.spawn(async move {
+                    if ready.await.is_err() {
+                        return;
+                    }
+                    let (shutdown, rx) = tokio::sync::watch::channel(false);
+                    let maintainer = pool.partition_maintainer();
+                    let runner = maintainer.run_until_shutdown(
+                        std::sync::Arc::new(lease),
+                        stravia_observation::pg18::retention::monthly_and_gin(),
+                        rx,
+                    );
+                    tokio::pin!(runner);
+                    tokio::select! {
+                        _ = &mut runner => {},
+                        _ = stop.cancelled() => {
+                            shutdown.send_replace(true);
+                            runner.await;
+                        }
+                    }
+                });
+                start
+            });
             gw.lifecycle.spawn(async move {
                 let mut interval = tokio::time::interval(STORE_SWEEP_INTERVAL);
                 loop {
@@ -1175,6 +1201,9 @@ impl Gateway {
                         {
                             tracing::warn!(?error, "observation partition maintenance failed");
                         }
+                    }
+                    if let Some(start) = start_monthly.take() {
+                        let _ = start.send(());
                     }
                     // 满队列表示已有对账通知，合并即可，不能阻塞回收或关闭。
                     match sweep_sender.try_send(()) {

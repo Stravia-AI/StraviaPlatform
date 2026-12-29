@@ -75,6 +75,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         sql: include_str!("../../../migrations/postgres-v2/0008_cross_day_run_lineage.sql"),
         sha256: "",
     },
+    SchemaMigration {
+        version: 9,
+        description: "0009_perf_indexes_and_lineage",
+        sql: include_str!("../../../migrations/postgres-v2/0009_perf_indexes_and_lineage.sql"),
+        sha256: "",
+    },
 ];
 
 /// 社区版迁移账本表名。
@@ -410,9 +416,12 @@ mod tests {
     #[test]
     fn registered_ce_migrations_are_ordered() {
         validate_migration_versions(CE_MIGRATIONS).expect("ordered CE migrations");
-        assert_eq!(CE_MIGRATIONS[0].version, 1);
-        assert_eq!(CE_MIGRATIONS[1].version, 2);
-        assert_eq!(CE_MIGRATIONS[2].version, 3);
+        assert!(
+            CE_MIGRATIONS
+                .iter()
+                .map(|migration| migration.version)
+                .eq(1..=9)
+        );
     }
 
     #[test]

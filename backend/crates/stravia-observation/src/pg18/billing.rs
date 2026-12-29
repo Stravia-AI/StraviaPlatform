@@ -242,10 +242,12 @@ where
     let changes:Vec<bool>=sqlx::query_scalar("MERGE INTO spend_ledgers s USING
         unnest($1::smallint[],$2::text[],$3::bigint[],$4::bigint[],$5::timestamptz[],$6::timestamptz[]) d(kind,id,custom,usd,reset,deadline)
         ON s.owner_kind=d.kind AND s.owner_id=d.id
+        WHEN MATCHED AND d.reset IS NULL THEN UPDATE SET
+        spent_custom_nanos=s.spent_custom_nanos+d.custom,
+        spent_usd_unconverted_nanos=s.spent_usd_unconverted_nanos+d.usd,updated_at=now()
         WHEN MATCHED THEN UPDATE SET
-        spent_custom_nanos=(CASE WHEN d.reset IS NULL THEN s.spent_custom_nanos ELSE 0 END)+d.custom,
-        spent_usd_unconverted_nanos=(CASE WHEN d.reset IS NULL THEN s.spent_usd_unconverted_nanos ELSE 0 END)+d.usd,
-        reset_at=coalesce(d.reset,s.reset_at),next_reset_at=coalesce(d.deadline,s.next_reset_at),updated_at=now()
+        spent_custom_nanos=d.custom,spent_usd_unconverted_nanos=d.usd,
+        reset_at=d.reset,next_reset_at=d.deadline,updated_at=now()
         RETURNING merge_action()='UPDATE' AND (OLD.owner_kind,OLD.owner_id)=(NEW.owner_kind,NEW.owner_id)
           AND NEW.spent_custom_nanos-d.custom=CASE WHEN d.reset IS NULL THEN OLD.spent_custom_nanos ELSE 0 END
           AND NEW.spent_usd_unconverted_nanos-d.usd=CASE WHEN d.reset IS NULL THEN OLD.spent_usd_unconverted_nanos ELSE 0 END")

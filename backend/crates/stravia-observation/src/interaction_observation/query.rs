@@ -2565,6 +2565,15 @@ fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQue
     if let Some(project) = &q.project_id {
         b.push(" AND i.project_id=").push_bind(project);
     }
+    // 仅项目过滤已由外层覆盖。其他条件可能由窗口之前的成员满足。
+    if q.status.is_none()
+        && q.api_key.is_none()
+        && q.model.is_none()
+        && q.provider.is_none()
+        && q.worker.is_none()
+    {
+        return;
+    }
     b.push(" AND i.root_id IN (SELECT f.root_id FROM interaction_observations f WHERE TRUE");
     if let Some(v) = &q.status {
         b.push(" AND f.status=").push_bind(v);
@@ -2699,31 +2708,38 @@ async fn forest_roots_postgres(
     bounded_end: bool,
     limit: i64,
 ) -> anyhow::Result<(i64, Vec<(String, i64)>)> {
-    let Some(min_runs) = q.min_runs.filter(|value| *value > 1) else {
-        return forest_roots_unfiltered_postgres(connection, q, start, end, bounded_end, limit)
-            .await;
-    };
+    // MAX >= start 可下推，但 MAX < end 必须在整根聚合后判断。
     let mut b = QueryBuilder::<sqlx::Postgres>::new(
-        "WITH scope_roots AS (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM interaction_observations i WHERE TRUE",
+        "WITH scope_roots AS (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM interaction_observations i WHERE i.last_active_at>=",
     );
+    b.push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        start,
+    ));
     add_root_filters_postgres(&mut b, q);
-    b.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
-        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-            start,
-        ));
+    b.push(" GROUP BY i.root_id");
     if bounded_end {
-        b.push(" AND MAX(i.last_active_at)<")
+        b.push(" HAVING MAX(i.last_active_at)<")
             .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
     }
-    b.push("), run_counts AS (").push(ROOT_RUN_COUNT_SQL);
-    if let Some(project) = &q.project_id {
-        b.push(" AND m.project_id=").push_bind(project);
+    if let Some(min_runs) = q.min_runs.filter(|value| *value > 1) {
+        b.push("), run_counts AS (").push(ROOT_RUN_COUNT_SQL);
+        if let Some(project) = &q.project_id {
+            b.push(" AND m.project_id=").push_bind(project);
+        }
+        b.push(" GROUP BY m.root_id), counted AS (SELECT c.root_id,c.latest,COUNT(*) OVER() AS total FROM scope_roots c JOIN run_counts rc ON rc.root_id=c.root_id WHERE rc.run_count>=")
+            .push_bind(min_runs);
+    } else {
+        b.push("), counted AS (SELECT root_id,latest,COUNT(*) OVER() AS total FROM scope_roots");
     }
-    b.push(" GROUP BY m.root_id), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
-        .push_bind(min_runs)
-        .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots");
-    forest_page!(b, q, limit);
-    b.push(") p ON TRUE ORDER BY p.latest DESC, p.root_id DESC");
+    if q.cursor.is_some() {
+        // 越过末页仍要返回游标裁剪之前的总数。
+        b.push(") SELECT p.root_id,p.latest,c.total FROM (SELECT total FROM counted LIMIT 1) c LEFT JOIN (SELECT root_id,latest FROM counted");
+        forest_page!(b, q, limit);
+        b.push(") p ON TRUE ORDER BY p.latest DESC, p.root_id DESC");
+    } else {
+        b.push(") SELECT root_id,latest,total FROM counted");
+        forest_page!(b, q, limit);
+    }
     let query = b.build_query_as::<(Option<String>, Option<i64>, i64)>();
     let mut stream = query.fetch(&mut *connection);
     let mut total = 0;
@@ -2735,50 +2751,6 @@ async fn forest_roots_postgres(
         }
     }
     Ok((total, roots))
-}
-async fn forest_roots_unfiltered_postgres(
-    connection: &mut sqlx::PgConnection<'_>,
-    q: &ForestQuery,
-    start: i64,
-    end: i64,
-    bounded_end: bool,
-    limit: i64,
-) -> anyhow::Result<(i64, Vec<(String, i64)>)> {
-    let mut base = QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT COUNT(*) FROM (SELECT i.root_id FROM interaction_observations i WHERE TRUE",
-    );
-    add_root_filters_postgres(&mut base, q);
-    base.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
-        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-            start,
-        ));
-    if bounded_end {
-        base.push(" AND MAX(i.last_active_at)<")
-            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
-    }
-    base.push(") matched_roots");
-    let total = base
-        .build_query_scalar::<i64>()
-        .fetch_one(&mut *connection)
-        .await?;
-    let mut page = QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT root_id,latest FROM (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM interaction_observations i WHERE TRUE",
-    );
-    add_root_filters_postgres(&mut page, q);
-    page.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
-        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-            start,
-        ));
-    if bounded_end {
-        page.push(" AND MAX(i.last_active_at)<")
-            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
-    }
-    page.push(") matched_roots");
-    forest_page!(page, q, limit);
-    Ok((
-        total,
-        page.build_query_as().fetch_all(&mut *connection).await?,
-    ))
 }
 
 async fn root_run_counts_sqlite(
@@ -5399,6 +5371,10 @@ mod tests {
                 query.cursor = page.next_cursor;
             }
             assert!(query.cursor.is_none());
+            query.cursor = Some(serde_json::to_string(&("page-z", 90100))?);
+            let empty = store.query_forest(query).await?;
+            assert!(empty.roots.is_empty());
+            assert_eq!(empty.root_total, 3);
         }
         Ok(())
     }

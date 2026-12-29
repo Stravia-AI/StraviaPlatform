@@ -425,6 +425,42 @@ fn usage(now: DateTime<Utc>, id: usize) -> AttemptUsage {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn shared_project_and_key_reconcile_exactly() -> Result<()> {
+    let db = TemplateDb::shared(&[]).await?.clone_isolated().await?;
+    let pool = db.pool();
+    let now = Utc::now();
+    let settled = try_join_all((0..100).map(|i| async move {
+        let mut item = usage(now, i);
+        item.api_key_id = Some("shared-key".into());
+        item.project_id = Some("shared-project".into());
+        if i % 2 == 0 {
+            item.amounts.billing = Some(BillingOutcome::Charged(Amount {
+                custom_nanos: None,
+                usd_nanos: 2,
+            }));
+        }
+        settle(pool, &[item]).await
+    }))
+    .await?;
+    assert_eq!(settled, vec![1; 100]);
+    let sums: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(DISTINCT attempt_id), sum(billing_custom_nanos)::bigint,
+        sum(billing_usd_unconverted_nanos)::bigint FROM billing_entries",
+    )
+    .fetch_one(pool.primary())
+    .await?;
+    assert_eq!(sums, (100, 350, 100));
+    let ledgers: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT spent_custom_nanos, spent_usd_unconverted_nanos FROM spend_ledgers")
+            .fetch_all(pool.primary())
+            .await?;
+    assert_eq!(ledgers, vec![(sums.1, sums.2); 3]);
+    db.cleanup().await?;
+    Ok(())
+}
+
 async fn concurrent_writes(pool: &DbPool, run: &Run, now: DateTime<Utc>) -> Result<()> {
     let winners =
         try_join_all((0..8).map(|_| async move { settle(pool, &[usage(now, 0)]).await })).await?;

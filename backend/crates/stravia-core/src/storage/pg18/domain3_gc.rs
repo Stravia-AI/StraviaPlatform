@@ -1,9 +1,9 @@
 //! 每表一批，按依赖关系释放边。领取和复查分两条语句，READ COMMITTED 下
 //! 第二条语句能看见刚提交的引用；持有行锁后新的 FK 引用不能越过删除。
-use super::{Connection, Pg18DomainStore};
+use super::Pg18DomainStore;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
-use sqlx::{AssertSqlSafe, Connection as _};
+use sqlx::{AssertSqlSafe, PgConnection};
 use std::time::Duration;
 use stravia_credential_protection::store::RENEWAL_GRANULARITY;
 
@@ -26,7 +26,7 @@ impl GcStats {
 }
 
 // 仅复查本批释放的 scope。锁定和判空必须分语句，以观察刚提交的新引用。
-async fn prune_scopes(conn: &mut Connection, scopes: &[i64]) -> sqlx::Result<()> {
+async fn prune_scopes(conn: &mut PgConnection<'_>, scopes: &[i64]) -> sqlx::Result<()> {
     if scopes.is_empty() {
         return Ok(());
     }
@@ -68,27 +68,27 @@ const TURN_NODE: Entity = Entity {
         (
             "turn_nodes",
             "node_pk",
-            "SELECT parent_pk FROM turn_nodes WHERE node_pk=$1::text::bigint",
+            "SELECT parent_pk FROM turn_nodes WHERE node_pk=ANY($1::text[]::bigint[])",
         ),
         (
             "native_compactions",
             "id",
-            "SELECT record_id FROM turn_node_compactions WHERE node_pk=$1::text::bigint",
+            "SELECT record_id FROM turn_node_compactions WHERE node_pk=ANY($1::text[]::bigint[])",
         ),
         (
             "history_markers",
             "reference",
-            "SELECT reference FROM turn_node_markers WHERE node_pk=$1::text::bigint",
+            "SELECT reference FROM turn_node_markers WHERE node_pk=ANY($1::text[]::bigint[])",
         ),
         (
             "reversible_redaction_mappings",
             "reference",
-            "SELECT reference FROM turn_node_redaction_mappings WHERE node_pk=$1::text::bigint",
+            "SELECT reference FROM turn_node_redaction_mappings WHERE node_pk=ANY($1::text[]::bigint[])",
         ),
         (
             "contents",
             "id",
-            "SELECT content_id FROM turn_node_contents WHERE node_pk=$1::text::bigint",
+            "SELECT content_id FROM turn_node_contents WHERE node_pk=ANY($1::text[]::bigint[])",
         ),
     ],
 };
@@ -103,12 +103,12 @@ const COMPACTION: Entity = Entity {
         (
             "turn_nodes",
             "id",
-            "SELECT source_generation_id FROM native_compactions WHERE id=$1",
+            "SELECT source_generation_id FROM native_compactions WHERE id=ANY($1)",
         ),
         (
             "native_compactions",
             "id",
-            "SELECT source_id FROM native_compaction_sources WHERE record_id=$1",
+            "SELECT source_id FROM native_compaction_sources WHERE record_id=ANY($1)",
         ),
     ],
 };
@@ -120,7 +120,7 @@ const ENTITIES: &[Entity] = &[TURN_NODE, COMPACTION,
         deadline:"CASE WHEN e.pending_until IS NOT NULL OR e.published_at IS NOT NULL THEN
             greatest(coalesce(e.pending_until,e.published_at + $2::bigint * interval '1 millisecond'),
             CASE WHEN e.execution_state IN ('pending','running') THEN greatest(e.lease_expires_at,e.execution_deadline) END) END",
-        releases:&[("contents","id","SELECT content_id FROM history_marker_contents WHERE reference=$1")],
+        releases:&[("contents","id","SELECT content_id FROM history_marker_contents WHERE reference=ANY($1)")],
     },
     Entity {
         table:"reversible_redaction_mappings",key:"reference",id_type:"text",
@@ -139,44 +139,82 @@ const ENTITIES: &[Entity] = &[TURN_NODE, COMPACTION,
 ];
 
 impl Entity {
-    async fn collect(
+    fn filter(&self) -> String {
+        format!("{}=ANY($1::text[]::{}[])", self.key, self.id_type)
+    }
+
+    async fn reschedule(
         &self,
-        conn: &mut Connection,
-        id: &str,
+        conn: &mut PgConnection<'_>,
+        ids: &[String],
+        deadlines: &[Option<DateTime<Utc>>],
+    ) -> sqlx::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let sql = format!(
+            "UPDATE {} e SET gc_candidate_at=d.at FROM unnest($1::text[]::{}[], $2::timestamptz[]) d(k,at) WHERE e.{}=d.k",
+            self.table, self.id_type, self.key
+        );
+        sqlx::query(AssertSqlSafe(sql.as_str()))
+            .bind(ids)
+            .bind(deadlines)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
+    async fn eligible(
+        &self,
+        conn: &mut PgConnection<'_>,
+        ids: &[String],
         now: DateTime<Utc>,
         retention_ms: i64,
         stats: &mut GcStats,
-    ) -> sqlx::Result<Option<i64>> {
-        let filter = format!("{}=$1::text::{}", self.key, self.id_type);
+    ) -> sqlx::Result<Vec<String>> {
         let check = format!(
-            "SELECT ({}),({}) FROM {} e WHERE {filter}",
-            self.referenced, self.deadline, self.table
+            "SELECT e.{}::text, ({}),({}) FROM {} e WHERE {}",
+            self.key,
+            self.referenced,
+            self.deadline,
+            self.table,
+            self.filter()
         );
-        let mut query =
-            sqlx::query_as::<_, (bool, Option<DateTime<Utc>>)>(AssertSqlSafe(check.as_str()))
-                .bind(id);
+        let mut query = sqlx::query_as::<_, (String, bool, Option<DateTime<Utc>>)>(AssertSqlSafe(
+            check.as_str(),
+        ))
+        .bind(ids);
         if self.table != "contents" {
             query = query.bind(retention_ms);
         }
-        let (referenced, deadline) = query.fetch_one(&mut *conn).await?;
-        if referenced || deadline.is_none_or(|at| at > now) {
-            let update = format!(
-                "UPDATE {} SET gc_candidate_at=$2 WHERE {filter}",
-                self.table
-            );
-            sqlx::query(AssertSqlSafe(update.as_str()))
-                .bind(id)
-                .bind(if referenced { None } else { deadline })
-                .execute(&mut *conn)
-                .await?;
+        let mut ready = Vec::new();
+        let mut deferred = Vec::new();
+        let mut deadlines = Vec::new();
+        for (id, referenced, deadline) in query.fetch_all(&mut *conn).await? {
+            if !referenced && deadline.is_some_and(|at| at <= now) {
+                ready.push(id);
+                continue;
+            }
             if referenced {
                 stats.referenced += 1;
             } else {
                 stats.deferred += 1;
             }
-            return Ok(None);
+            deferred.push(id);
+            deadlines.push(if referenced { None } else { deadline });
         }
+        // 先清标再释放边；同批次被引用的父节点在释放时会重新补标。
+        self.reschedule(conn, &deferred, &deadlines).await?;
+        Ok(ready)
+    }
 
+    async fn remove(
+        &self,
+        conn: &mut PgConnection<'_>,
+        ids: &[String],
+        now: DateTime<Utc>,
+    ) -> sqlx::Result<Vec<(Option<String>, Option<i64>)>> {
+        let filter = self.filter();
         // 仅在同一保存点内补标即将释放的引用。与别批次相遇时不等待,
         // 不能跳过补标直接删边，否则另一个事务可能已按旧引用清空标记。
         for &(table, key, targets) in self.releases {
@@ -185,7 +223,7 @@ impl Entity {
             ) UPDATE {table} SET gc_candidate_at=coalesce(gc_candidate_at,$2)
               WHERE {key} IN (SELECT {key} FROM locked)");
             sqlx::query(AssertSqlSafe(mark.as_str()))
-                .bind(id)
+                .bind(ids)
                 .bind(now)
                 .execute(&mut *conn)
                 .await?;
@@ -203,16 +241,10 @@ impl Entity {
             "DELETE FROM {} WHERE {filter} RETURNING {external},{scope}",
             self.table
         );
-        let (key, scope): (Option<String>, Option<i64>) =
-            sqlx::query_as(AssertSqlSafe(delete.as_str()))
-                .bind(id)
-                .fetch_one(conn)
-                .await?;
-        if let Some(key) = key {
-            stats.external_keys.push(key);
-        }
-        stats.deleted += 1;
-        Ok(scope)
+        sqlx::query_as(AssertSqlSafe(delete.as_str()))
+            .bind(ids)
+            .fetch_all(conn)
+            .await
     }
 }
 
@@ -290,7 +322,7 @@ impl Pg18DomainStore {
                 retention
             };
             let retention_ms = i64::try_from(floor.as_millis())?;
-            let mut tx = pool.migration_pool().begin().await?;
+            let mut tx = pool.begin_write().await?;
             // 让延迟外键也在 DELETE 的保存点内报错，而不是等外层提交。
             sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
                 .execute(&mut *tx)
@@ -323,15 +355,30 @@ impl Pg18DomainStore {
             }
             let ids: Vec<String> = query.bind(now).fetch_all(&mut *tx).await?;
             stats.claimed += ids.len();
-            for id in ids {
+            if ids.is_empty() {
+                tx.commit().await?;
+                continue;
+            }
+            let ready = entity
+                .eligible(&mut tx, &ids, now, retention_ms, &mut stats)
+                .await?;
+            let mut blocked = Vec::new();
+            let mut deadlines = Vec::new();
+            // 正常路径整批一次保存点；只有 NOWAIT 或外键冲突才二分隔离阻塞行。
+            let mut pending = vec![ready.as_slice()];
+            while let Some(batch) = pending.pop() {
+                if batch.is_empty() {
+                    continue;
+                }
                 let mut row = tx.begin().await?;
-                match entity
-                    .collect(&mut row, &id, now, retention_ms, &mut stats)
-                    .await
-                {
-                    Ok(scope) => {
+                match entity.remove(&mut row, batch, now).await {
+                    Ok(rows) => {
                         row.commit().await?;
-                        scopes.extend(scope);
+                        stats.deleted += rows.len();
+                        for (key, scope) in rows {
+                            stats.external_keys.extend(key);
+                            scopes.extend(scope);
+                        }
                     }
                     Err(sqlx::Error::Database(error))
                         if matches!(error.code().as_deref(), Some("23001" | "23503" | "55P03")) =>
@@ -343,21 +390,19 @@ impl Pg18DomainStore {
                         } else {
                             60
                         };
-                        let defer = format!(
-                            "UPDATE {} SET gc_candidate_at=$3::timestamptz+$2::integer*interval '1 second' WHERE {}=$1::text::{}",
-                            entity.table, entity.key, entity.id_type
-                        );
-                        sqlx::query(AssertSqlSafe(defer.as_str()))
-                            .bind(id)
-                            .bind(seconds)
-                            .bind(now)
-                            .execute(&mut *tx)
-                            .await?;
+                        if batch.len() > 1 {
+                            let (left, right) = batch.split_at(batch.len() / 2);
+                            pending.extend([right, left]);
+                            continue;
+                        }
+                        blocked.push(batch[0].clone());
+                        deadlines.push(Some(now + chrono::Duration::seconds(seconds)));
                         stats.blocked += 1;
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
+            entity.reschedule(&mut tx, &blocked, &deadlines).await?;
             prune_scopes(&mut tx, &scopes).await?;
             tx.commit().await?;
         }
