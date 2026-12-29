@@ -133,8 +133,7 @@ pub(crate) fn execute_inference(
     } else {
         None
     };
-    let mut encoded = crate::parameters::encode(provider, protocol, request)?;
-    prepare_custom_reasoning_history(provider, protocol, reasoning_source, &mut encoded.body);
+    let encoded = crate::parameters::encode_deferred(provider, protocol, request, None)?;
     let mut headers = common::header_pairs(&encoded.headers);
     set_header(&mut headers, "content-type", "application/json".into());
     apply_auth_headers(vendor_id, provider, protocol, &mut headers)?;
@@ -167,6 +166,9 @@ pub(crate) fn execute_inference(
         })?;
         // 自定义上游可能忽略 store:true；任何 ID 都先核验原 socket 的 tip，
         // 不可复用时由宿主恢复完整历史，不能把临时 ID 送到新连接。
+        let encoded = encoded
+            .into_json()
+            .map_err(|err| err.into_request_plugin_error())?;
         let continuation_id = encoded
             .body
             .get("previous_response_id")
@@ -185,14 +187,37 @@ pub(crate) fn execute_inference(
             classify_open_responses_error,
         );
     }
-    prepare_gemini_imported_tool_history(protocol, model, &url, &mut encoded.body);
-    let body = stravia_protocol_contract::json::to_vec(&encoded.body).map_err(|error| {
-        common::plugin_error(
-            ErrorKind::Invalid,
-            format!("failed to serialize codec request: {error}"),
-        )
-    })?;
-    drop(encoded);
+    let ensure_reasoning = provider.provider_id == "custom"
+        && protocol == OPENAI_CHAT_PROTOCOL
+        && provider
+            .options
+            .get("ensure_reasoning_field")
+            .and_then(Value::as_bool)
+            == Some(true);
+    let reasoning_field = reasoning_source.unwrap_or("reasoning_content");
+    let rewrite_reasoning = ensure_reasoning || reasoning_field != "reasoning_content";
+    let body = match encoded {
+        stravia_vendor_common::EncodedRequest {
+            body: stravia_vendor_sdk::codec::EncodedBody::Wire(bytes),
+            ..
+        } if !rewrite_reasoning && protocol != GEMINI_PROTOCOL => bytes,
+        other => {
+            let mut body = other
+                .into_json()
+                .map_err(|err| err.into_request_plugin_error())?
+                .body;
+            if rewrite_reasoning {
+                prepare_custom_reasoning_history(reasoning_field, ensure_reasoning, &mut body);
+            }
+            prepare_gemini_imported_tool_history(protocol, model, &url, &mut body);
+            stravia_protocol_contract::json::to_vec(&body).map_err(|error| {
+                common::plugin_error(
+                    ErrorKind::Invalid,
+                    format!("failed to serialize codec request: {error}"),
+                )
+            })?
+        }
+    };
     host.emit_started()?;
     let response = host.http_start(
         Request {
@@ -237,24 +262,7 @@ fn selected_custom_reasoning_field(options: &BTreeMap<String, Value>) -> Option<
     }
 }
 
-fn prepare_custom_reasoning_history(
-    provider: &ProviderSnapshot,
-    protocol: &str,
-    reasoning_source: Option<&str>,
-    body: &mut Value,
-) {
-    if provider.provider_id != "custom" || protocol != OPENAI_CHAT_PROTOCOL {
-        return;
-    }
-    let field = reasoning_source.unwrap_or("reasoning_content");
-    let ensure = provider
-        .options
-        .get("ensure_reasoning_field")
-        .and_then(Value::as_bool)
-        == Some(true);
-    if field == "reasoning_content" && !ensure {
-        return;
-    }
+fn prepare_custom_reasoning_history(field: &str, ensure: bool, body: &mut Value) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
