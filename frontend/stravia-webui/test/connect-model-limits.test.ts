@@ -291,6 +291,34 @@ test('pi publishes shared recovery even if the host discards its refresh generat
   expect(timers.size).toBe(0)
 })
 
+test('pi commits a host-only recovery and retires the scheduled probe', async () => {
+  let calls = 0
+  const { providers, timers, emit } = await failedPi(() =>
+    ++calls === 1 ? new Response(null, { status: 503 }) : Response.json({ data: [chat(['high'])] }),
+  )
+  const controller = new AbortController()
+  await providers[0].refreshModels({ allowNetwork: true, signal: controller.signal })
+  controller.abort()
+  emit('session_start')
+  expect(timers.size).toBe(0)
+  expect(providers[1]?.models[0]).toHaveProperty('id', 'chat')
+  await providers[1].refreshModels({ allowNetwork: true })
+  expect(providers).toHaveLength(2)
+  expect(calls).toBe(3)
+})
+
+test('pi retries request-local AbortError during startup and recovery', async () => {
+  let calls = 0
+  const { tick, providers, timers } = await failedPi(() => {
+    if (++calls <= 2) throw new DOMException('request timeout', 'AbortError')
+    return Response.json({ data: [chat(['high'])] })
+  })
+  await tick()
+  await tick()
+  expect(providers[1].models[0]).toHaveProperty('id', 'chat')
+  expect(timers.size).toBe(0)
+})
+
 test('pi does not automatically retry denied access and honors refresh cancellation', async () => {
   let calls = 0
   let signal: AbortSignal | undefined
@@ -306,6 +334,8 @@ test('pi does not automatically retry denied access and honors refresh cancellat
   controller.abort()
   expect(await refresh.catch((error: Error) => error.name)).toBe('AbortError')
   expect(signal?.aborted).toBe(true)
+  expect(timers.size).toBe(0)
+  expect(providers).toHaveLength(1)
   expect((await providers[0].refreshModels())?.[0]).toHaveProperty('id', 'chat')
 })
 
@@ -388,12 +418,25 @@ test('pi retries 408 and 429 and restores image tools and skip headers without w
   expect(response.headers.get('X-Stravia-Skip-Injection')).toBe('media_generation.image')
 })
 
-test('pi bounds retries and cancels pending and in-flight discovery on shutdown', async () => {
+test('pi keeps probing through a 209-second migration at a bounded rate', async () => {
+  let elapsed = 0
+  const { delays, tick, providers, timers } = await failedPi(() =>
+    elapsed < 209_000 ? new Response(null, { status: 503 }) : Response.json({ data: [chat(['high'])] }),
+  )
+  while (elapsed < 209_000) {
+    const delay = delays.at(-1)!
+    expect(delay).toBeGreaterThanOrEqual(1000)
+    expect(delay).toBeLessThanOrEqual(30_000)
+    elapsed += delay
+    await tick()
+  }
+  expect(delays.slice(-3)).toEqual([30_000, 30_000, 30_000])
+  expect(providers[1].models[0]).toHaveProperty('id', 'chat')
+  expect(timers.size).toBe(0)
+})
+
+test('pi cancels pending and in-flight discovery on shutdown', async () => {
   const unavailable = () => new Response(null, { status: 503 })
-  const exhausted = await failedPi(unavailable)
-  for (let i = 0; i < 12 && exhausted.timers.size; i++) await exhausted.tick()
-  expect(exhausted.delays.reduce((sum, delay) => sum + delay, 0)).toBeGreaterThan(35000)
-  expect(exhausted.timers.size).toBe(0)
   const pending = await failedPi(unavailable)
   pending.emit('session_shutdown')
   expect(pending.timers.size).toBe(0)

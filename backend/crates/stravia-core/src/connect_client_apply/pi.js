@@ -93,7 +93,7 @@ function piStraviaStream(pi, baseUrl, search, getImage) {
 function recoverPiCatalog(pi, provider, failure) {
   const refresh = provider.refreshModels;
   let timer, flight;
-  let attempt = 0;
+  let delay = 1000;
   let started = false;
   let stopped = false;
 
@@ -105,45 +105,45 @@ function recoverPiCatalog(pi, provider, failure) {
 
   function schedule(error) {
     const status = error?.status;
-    if (stopped || timer || attempt >= 10 || error?.name === 'AbortError') return;
+    // Only startup and the session-owned probe schedule retries. A request
+    // timeout can surface as AbortError; shutdown sets stopped before aborting.
+    if (stopped || timer) return;
     if (status && status < 500 && status !== 408 && status !== 429) return;
-    const delay = Math.min(1000 * 2 ** attempt++, 8000);
     timer = setTimeout(async () => {
       timer = undefined;
       try {
-        await discover(true);
+        await discover();
       } catch (error) {
         schedule(error);
       }
     }, delay);
+    delay = Math.min(delay * 2, 30_000);
     timer.unref?.();
   }
 
-  // A host refresh can lose its generation after we return. Only a background
-  // waiter commits recovery, before releasing the flight to newer requests.
+  // A host refresh can lose its generation after we return. Commit once per
+  // successful flight, even when the host was the only waiter.
   async function load(current) {
     try {
       const { signal } = current.controller;
       const models = await refresh({ signal });
       signal.throwIfAborted();
-      if (current.background) {
-        pi.registerProvider('stravia', { ...provider, models, refreshModels: refresh });
-        stopped = true;
-      }
+      pi.registerProvider('stravia', { ...provider, models, refreshModels: refresh });
+      stopped = true;
+      clearTimeout(timer);
       return models;
     } finally {
       if (flight === current) flight = undefined;
     }
   }
 
-  async function discover(background, signal) {
+  async function discover(signal) {
     signal?.throwIfAborted();
     if (!flight) {
       flight = { controller: new AbortController(), waiters: 0 };
       flight.promise = load(flight);
     }
     const current = flight;
-    if (background) current.background = true;
     current.waiters++;
     if (!signal) return current.promise;
 
@@ -169,7 +169,7 @@ function recoverPiCatalog(pi, provider, failure) {
 
   provider.refreshModels = async context => {
     if (context?.allowNetwork === false) return;
-    return stopped ? refresh(context) : discover(false, context?.signal);
+    return stopped ? refresh(context) : discover(context?.signal);
   };
   pi.on('session_start', (_event, ctx) => {
     if (stopped || started) return;
