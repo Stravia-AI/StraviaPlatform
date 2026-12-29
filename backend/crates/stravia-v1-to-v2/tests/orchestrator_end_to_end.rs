@@ -508,6 +508,10 @@ async fn interrupted_0111_wal_upgrade_recovers_to_verified_pg18() -> Result<()> 
     let paths = DataPaths::new(root);
     let db = paths.database();
     let pool = legacy(&db).await?;
+    sqlx::raw_sql("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at) VALUES ('parent','p','parent','r','x','completed',1706745599999,1706745599999),('child','p','parent','s','x','completed',1706745600000,1706745600000);
+        INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) VALUES ('r','parent','openai','x','completed',0,1706745599999,1706745599999);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<24)
+        INSERT INTO inference_run_observations(id,interaction_id,parent_run_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) SELECT 's'||i,'child','r','openai','x','completed',0,1706745600000,1706745600000 FROM n").execute(&pool).await?;
     let before = snapshot(&db)?;
     let stop = AtomicBool::new(false);
     let mut cancel = Progress::new(&stop, |p| {
@@ -587,6 +591,7 @@ async fn interrupted_0111_wal_upgrade_recovers_to_verified_pg18() -> Result<()> 
             && p.total == Some(p.completed)));
     }
     let target = sqlx::PgPool::connect(cluster.admin_url()).await?;
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM inference_run_observations c JOIN inference_run_observations p ON c.parent_run_id=p.id WHERE c.partition_day=p.partition_day+1").fetch_one(&target).await?,24);
     let count: i64 = sqlx::query_scalar("SELECT cumulative FROM instance_window_counts")
         .fetch_one(&target)
         .await?;

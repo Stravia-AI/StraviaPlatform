@@ -69,6 +69,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         sql: include_str!("../../../migrations/postgres-v2/0007_observation_progress.sql"),
         sha256: "",
     },
+    SchemaMigration {
+        version: 8,
+        description: "0008_cross_day_run_lineage",
+        sql: include_str!("../../../migrations/postgres-v2/0008_cross_day_run_lineage.sql"),
+        sha256: "",
+    },
 ];
 
 /// 社区版迁移账本表名。
@@ -364,6 +370,42 @@ pub(crate) fn validate_sql_identifier(kind: &str, ident: &str) -> Result<(), DbE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL 18"]
+    async fn upgrade_0007_preserves_checksums_and_parent_index() {
+        let cluster = crate::test_harness::LocalPg18Cluster::start().unwrap();
+        let pool = DbPool::connect(crate::PgPoolConfig::server(cluster.admin_url()))
+            .await
+            .unwrap();
+        let versions = apply_migrations_under_lock(
+            &pool,
+            CE_MIGRATION_LEDGER_TABLE,
+            CE_MIGRATION_ADVISORY_LOCK_KEY,
+            &CE_MIGRATIONS[..7],
+            Some(&ce_baseline_sha256()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
+        let fk = "SELECT EXISTS(SELECT FROM pg_constraint WHERE conrelid='inference_run_observations'::regclass AND conname='inference_run_observations_partition_day_parent_run_id_fkey')";
+        assert!(
+            sqlx::query_scalar::<_, bool>(fk)
+                .fetch_one(pool.primary())
+                .await
+                .unwrap()
+        );
+        assert!(!apply_ce_baseline(&pool).await.unwrap().applied_now);
+        assert!(pool.check_ce_migrations_applied().await.unwrap());
+        assert!(
+            !sqlx::query_scalar::<_, bool>(fk)
+                .fetch_one(pool.primary())
+                .await
+                .unwrap()
+        );
+        assert!(sqlx::query_scalar::<_,bool>("SELECT to_regclass('idx_inference_runs_parent') IS NOT NULL AND EXISTS(SELECT FROM pg_constraint WHERE conrelid='inference_run_observations'::regclass AND confrelid='interaction_observations'::regclass)").fetch_one(pool.primary()).await.unwrap());
+    }
 
     #[test]
     fn registered_ce_migrations_are_ordered() {

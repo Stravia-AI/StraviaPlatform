@@ -163,7 +163,23 @@ pub enum MigrationError {
     #[error("Migration I/O failed: {0}")]
     Io(std::io::ErrorKind),
     #[error("{message}")]
-    Database { message: String },
+    Database {
+        message: String,
+        table: Option<String>,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{phase} {table}")]
+struct TableContext {
+    phase: String,
+    table: String,
+}
+fn at_table(phase: impl Into<String>, table: &str) -> TableContext {
+    TableContext {
+        phase: phase.into(),
+        table: table.into(),
+    }
 }
 impl From<std::io::Error> for MigrationError {
     fn from(e: std::io::Error) -> Self {
@@ -192,14 +208,11 @@ impl MigrationError {
             )
         });
         let table = match self {
-            Self::VerifyFailed { table, .. } => Some(table.as_str()),
-            _ => event.map(|e| e.message),
-        }
-        .filter(|name| {
-            [mapping::SAME, mapping::EXTRA, mapping::MERGED]
-                .iter()
-                .any(|list| list.split_whitespace().any(|t| t == *name))
-        });
+            Self::VerifyFailed { table, .. } if table != "target schema" => Some(table.as_str()),
+            Self::Database { table, .. } => table.as_deref(),
+            // 进度描述最近完成的任务，不能证明哪个任务失败。
+            _ => None,
+        };
         report
             .details
             .entry("table")
@@ -224,10 +237,12 @@ impl MigrationError {
     }
     fn database(message: &str) -> Self {
         Self::Database {
+            table: None,
             message: message.into(),
         }
     }
     fn sanitize(err: anyhow::Error) -> Self {
+        let table = err.downcast_ref::<TableContext>().map(|c| c.table.clone());
         let err = match err.downcast::<Self>() {
             Ok(e) => return e,
             Err(e) => e,
@@ -249,7 +264,14 @@ impl MigrationError {
                 "database operation failed".into()
             };
             return Self::Database {
+                table,
                 message: format!("{phase} ({})", state.as_deref().unwrap_or("driver")),
+            };
+        }
+        if table.is_some() {
+            return Self::Database {
+                message: err.to_string(),
+                table,
             };
         }
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
@@ -260,6 +282,31 @@ impl MigrationError {
         }
     }
 }
+#[cfg(test)]
+#[test]
+fn diagnostic_does_not_blame_last_successful_worker() {
+    let event = Some(MigrationProgress {
+        stage: MigrationStage::ValidateFk,
+        completed: 12,
+        total: Some(53),
+        message: "history_search_interactions",
+    });
+    let err = anyhow::Error::new(sqlx::Error::RowNotFound)
+        .context(at_table("ValidateFk", "inference_run_observations"));
+    assert_eq!(
+        MigrationError::sanitize(err)
+            .diagnostic(event, Duration::ZERO)
+            .details["table"],
+        "inference_run_observations"
+    );
+    assert!(
+        MigrationError::database("failed")
+            .diagnostic(event, Duration::ZERO)
+            .details["table"]
+            .is_null()
+    );
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn cancelled_desktop_task_never_connects() {
@@ -453,14 +500,14 @@ async fn execute(
             .map_err(|_| MigrationError::database("target CE migration ledger unavailable"))?,
         "target CE migration mismatch"
     );
-    // 投影只针对 PG 0111/0112 或 SQLite 0112 ↔ CE 0001..0007。后续运行时增量不能悄悄改变迁移目标。
+    // 投影只针对 PG 0111/0112 或 SQLite 0112 ↔ CE 0001..0008。后续运行时增量不能悄悄改变迁移目标。
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _stravia_migrations ORDER BY version")
             .fetch_all(&mut *db)
             .await?;
     ensure!(
-        versions == [1, 2, 3, 4, 5, 6, 7],
-        "Expected CE baseline 0001..0007"
+        versions.into_iter().eq(1..=8),
+        "Expected CE baseline 0001..0008"
     );
     // 临时快照仅在当前专用连接中保留。分阶段释放关系锁，避免跨历史分区累计。
     // 双方必须保持离线；任何导入失败均不可切流，应换全新空库重做。
@@ -493,7 +540,7 @@ async fn execute(
         let cols = src
             .stage(&mut tx, table, progress, &mut warnings)
             .await
-            .with_context(|| format!("reading v1 {table}"))?;
+            .with_context(|| at_table("reading v1", table))?;
         tx.commit().await?;
         schema.insert(table.to_owned(), cols);
     }
@@ -518,7 +565,7 @@ async fn execute(
         progress.emit(Load, 0, None, table)?;
         let cols = mapping::project(&mut tx, &schema, table)
             .await
-            .with_context(|| format!("projecting {table}"))?;
+            .with_context(|| at_table("projecting", table))?;
         plan.push((table, cols));
     }
     tx.commit().await?;
@@ -555,7 +602,7 @@ async fn execute(
                     let mut src = sqlx::SqliteConnection::connect_with(&options).await?;
                     let (columns, fp) = copy::direct(&mut conn, &mut src, table, migrate, &cancel)
                         .await
-                        .with_context(|| format!("copying {table}"))?;
+                        .with_context(|| at_table("copying", table))?;
                     Ok((table, (table, columns, fp)))
                 }
             },
@@ -568,7 +615,7 @@ async fn execute(
         let mut tx = sqlx::Connection::begin(&mut *db).await?;
         let fp = copy::fingerprint(&mut tx, &format!("expected_{table}"), &columns, stop)
             .await
-            .with_context(|| format!("projecting {table}"))?;
+            .with_context(|| at_table("projecting", table))?;
         if migrate {
             progress.check()?;
             if matches!(table, "settings" | "projects" | "prompt_admission_epoch") {
@@ -579,7 +626,7 @@ async fn execute(
             );
             exec(&mut tx, insert)
                 .await
-                .with_context(|| format!("importing {table}"))?;
+                .with_context(|| at_table("importing", table))?;
         }
         tx.commit().await?;
         if sqlite.is_some() {

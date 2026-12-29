@@ -800,6 +800,7 @@ mod tests {
         assert!(!controller.close_should_hide());
         let mut error = crate::legacy_upgrade::UpgradeFailure::from(
             stravia_v1_to_v2::MigrationError::Database {
+                table: None,
                 message: "postgres://private-marker".into(),
             },
         );

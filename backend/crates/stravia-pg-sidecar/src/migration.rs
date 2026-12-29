@@ -67,6 +67,7 @@ pub async fn stage_upgrade<'a>(
                 .map_err(|error| {
                     init_error = Some(error);
                     MigrationError::Database {
+                        table: None,
                         message: "pg_sidecar".into(),
                     }
                 })

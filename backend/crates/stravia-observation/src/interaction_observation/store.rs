@@ -6982,6 +6982,62 @@ mod tests {
         admit_tool_run_at(store, id, parent, principal, now).await
     }
 
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_cross_midnight_lineage_survives_detach_but_not_row_deletion() -> anyhow::Result<()>
+    {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let maintainer = db.pool().partition_maintainer();
+        let plan = stravia_db::PartitionMaintenancePlan::ce_default();
+        let midnight = 1_706_745_600_000;
+        let day = chrono::DateTime::from_timestamp_millis(midnight - 1)
+            .unwrap()
+            .date_naive();
+        for spec in &plan.daily_specs {
+            maintainer
+                .ensure_daily_partitions(spec, day, day.succ_opt().unwrap())
+                .await?;
+        }
+        for action in ["expire", "clear", "detach"] {
+            let child = format!("child-{action}");
+            admit_tool_run_at(&store, action, None, "alice", midnight - 1).await?;
+            admit_tool_run_at(&store, &child, Some(action), "alice", midnight).await?;
+            let parent = || {
+                sqlx::query_scalar::<_,Option<String>>("SELECT parent_run_id FROM inference_run_observations WHERE id=$1 AND partition_day='2024-02-01'").bind(&child).fetch_one(&pool)
+            };
+            assert_eq!(parent().await?.as_deref(), Some(action));
+            sqlx::query("UPDATE interaction_observations SET status='completed' WHERE id=$1")
+                .bind(action)
+                .execute(&pool)
+                .await?;
+            match action {
+                "expire" => {
+                    store.purge_expired_batch(midnight - 1).await?;
+                }
+                "clear" => {
+                    assert_eq!(store.purge_clear_rows().await?.0, [action]);
+                }
+                _ => {
+                    for table in &plan.daily_detach_order {
+                        maintainer
+                            .detach_and_drop_partition_concurrently(
+                                table,
+                                &format!("{table}_p20240131"),
+                            )
+                            .await?;
+                    }
+                }
+            }
+            assert_eq!(
+                parent().await?.as_deref(),
+                (action == "detach").then_some(action)
+            );
+        }
+        Ok(())
+    }
+
     async fn admit_tool_run_at(
         store: &ObservationStore,
         id: &str,

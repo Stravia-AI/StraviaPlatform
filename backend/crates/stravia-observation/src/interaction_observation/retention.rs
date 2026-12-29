@@ -205,6 +205,8 @@ impl ObservationStore {
                         "DELETE FROM observation_tail_sources WHERE interaction_id=$1",
                         "DELETE FROM target_attempt_observations WHERE interaction_id=$1",
                         "DELETE FROM model_turn_observations WHERE interaction_id=$1",
+                        // 已锁定待删交互；仅行级删除解除父边，整分区卸载保留历史来源。
+                        "UPDATE inference_run_observations SET parent_run_id=NULL WHERE parent_run_id IN (SELECT id FROM inference_run_observations WHERE interaction_id=$1)",
                         "DELETE FROM inference_run_observations WHERE interaction_id=$1",
                         "DELETE FROM interaction_observations WHERE id=$1",
                     ] {
@@ -384,6 +386,8 @@ impl ObservationStore {
                     .bind(&interaction_ids)
                     .execute(&mut *tx)
                     .await?;
+                sqlx::query("UPDATE inference_run_observations SET parent_run_id=NULL WHERE parent_run_id IN (SELECT id FROM inference_run_observations WHERE interaction_id = ANY($1))")
+                    .bind(&interaction_ids).execute(&mut *tx).await?;
                 let deleted = sqlx::query_scalar(
                     "DELETE FROM interaction_observations WHERE id = ANY($1) RETURNING id",
                 )

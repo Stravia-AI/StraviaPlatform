@@ -93,7 +93,7 @@ impl Deferred {
             progress.emit(MigrationStage::ValidateFk, 0, None, table)?;
             exec(db, statements.join(";"))
                 .await
-                .with_context(|| format!("restoring {table} references"))?;
+                .with_context(|| crate::at_table("restoring references for", table))?;
         }
         run(pool, self.validate, MigrationStage::ValidateFk, progress).await
     }
@@ -136,7 +136,7 @@ async fn run(
                     crate::copy::check(&stop)?;
                     exec(&mut db, stmt)
                         .await
-                        .with_context(|| format!("{stage:?} {table}"))?;
+                        .with_context(|| crate::at_table(format!("{stage:?}"), table))?;
                 }
                 Ok((table, table))
             }
