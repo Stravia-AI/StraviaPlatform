@@ -62,7 +62,7 @@ for (const status of [200, 403])
     const refs = [{ content_id: 1, raw_len: 3 }]
     const options = { separator: '', edge: 'head', limit: 10 } as const
     const cache = new ObservationContents(
-      (ids, etag, onReplay) => admin.observations.contents(ids, etag, undefined, onReplay),
+      (interactions, ids, etag, onReplay) => admin.observations.contents(interactions, ids, etag, undefined, onReplay),
       undefined,
       () => {
         denied = true
@@ -71,7 +71,7 @@ for (const status of [200, 403])
     authenticationRefresh.addEventListener('start', () => cache.refreshAuthentication(), { once: true })
     globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
       if (requestUrl(input).endsWith('/auth/state')) {
-        expect(cache.peekPreview(refs, options)).toBeNull()
+        expect(cache.peekPreview('i1', refs, options)).toBeNull()
         return Promise.resolve(stateResponse(signedIn))
       }
       calls++
@@ -85,20 +85,20 @@ for (const status of [200, 403])
         ),
       )
     }) as typeof fetch
-    expect(await cache.preview(refs, options)).toBe('old')
-    const replay = cache.preview(refs, options)
+    expect(await cache.preview('i1', refs, options)).toBe('old')
+    const replay = cache.preview('i1', refs, options)
     if (status === 200) expect(await replay).toBe('new')
     else expect(await replay.catch((error: unknown) => error)).toMatchObject({ status: 403 })
     expect(denied).toBe(status === 403)
-    expect(cache.peekPreview(refs, options)).toBe(status === 200 ? 'new' : null)
+    expect(cache.peekPreview('i1', refs, options)).toBe(status === 200 ? 'new' : null)
     expect(calls).toBe(3)
   })
 
 test('a 401 on B cannot rebind a pending A or let it replace the fresh preview', async () => {
   const late = Promise.withResolvers<Response>()
   const started = Promise.withResolvers<void>()
-  const cache = new ObservationContents((ids, etag, onReplay) =>
-    admin.observations.contents(ids, etag, undefined, onReplay),
+  const cache = new ObservationContents((interactions, ids, etag, onReplay) =>
+    admin.observations.contents(interactions, ids, etag, undefined, onReplay),
   )
   const refs = [{ content_id: 1, raw_len: 3 }]
   const options = { separator: '', edge: 'head', limit: 20 } as const
@@ -122,15 +122,15 @@ test('a 401 on B cannot rebind a pending A or let it replace the fresh preview',
     }
     return Promise.resolve(++b === 1 ? errorResponse(401) : body(2, 'replayed'))
   }) as typeof fetch
-  const stale = cache.preview(refs, options).catch((error: unknown) => error)
+  const stale = cache.preview('i1', refs, options).catch((error: unknown) => error)
   await started.promise
-  expect(await cache.read([{ content_id: 2, raw_len: 8 }], '')).toBe('replayed')
-  const fresh = cache.preview(refs, options)
+  expect(await cache.read('i2', [{ content_id: 2, raw_len: 8 }], '')).toBe('replayed')
+  const fresh = cache.preview('i1', refs, options)
   await Promise.resolve()
   late.resolve(body(1, 'stale'))
   expect(await fresh).toBe('fresh')
   expect(await stale).toBeInstanceOf(Error)
-  expect(cache.peekPreview(refs, options)).toBe('fresh')
+  expect(cache.peekPreview('i1', refs, options)).toBe('fresh')
   expect([a, b]).toEqual([2, 2])
 })
 
@@ -402,34 +402,30 @@ test('observations.contents accepts weak/strong ETag equivalence on 304 and reje
   const { admin } = await import('../src/lib/admin-client')
   let replyHeaders: HeadersInit = {}
   const sent: Array<string | null> = []
-  globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => {
+  const load = (etag: string | null) => admin.observations.contents(['i1', 'i2'], [1], etag)
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    expect(new URL(requestUrl(input), 'http://localhost').searchParams.get('interaction_ids')).toBe('i1,i2')
     sent.push(new Headers(init?.headers).get('If-None-Match'))
     return Promise.resolve(new Response(null, { status: 304, headers: replyHeaders }))
   }) as typeof fetch
 
   replyHeaders = { ETag: '"etag-abc"' }
-  expect(await admin.observations.contents([1], 'W/"etag-abc"')).toEqual({ status: 'not-modified' })
-  expect(await admin.observations.contents([1], '"etag-abc"')).toEqual({ status: 'not-modified' })
+  expect(await load('W/"etag-abc"')).toEqual({ status: 'not-modified' })
+  expect(await load('"etag-abc"')).toEqual({ status: 'not-modified' })
 
   replyHeaders = { ETag: 'W/"etag-abc"' }
-  expect(await admin.observations.contents([1], '"etag-abc"')).toEqual({ status: 'not-modified' })
-  expect(await admin.observations.contents([1], 'W/"etag-abc"')).toEqual({ status: 'not-modified' })
+  expect(await load('"etag-abc"')).toEqual({ status: 'not-modified' })
+  expect(await load('W/"etag-abc"')).toEqual({ status: 'not-modified' })
 
   replyHeaders = { ETag: '"etag-other"' }
-  expect(await admin.observations.contents([1], 'W/"etag-abc"').catch((error: unknown) => error)).toBeInstanceOf(Error)
-  expect(
-    await admin.observations.contents([1], 'W/"etag-abc"').catch((error: unknown) => (error as Error).message),
-  ).toContain('304')
+  expect(await load('W/"etag-abc"').catch((error: unknown) => error)).toBeInstanceOf(Error)
+  expect(await load('W/"etag-abc"').catch((error: unknown) => (error as Error).message)).toContain('304')
 
   replyHeaders = {}
-  expect(
-    await admin.observations.contents([1], 'W/"etag-abc"').catch((error: unknown) => (error as Error).message),
-  ).toContain('304')
+  expect(await load('W/"etag-abc"').catch((error: unknown) => (error as Error).message)).toContain('304')
 
   replyHeaders = { ETag: '"etag-abc"' }
-  expect(await admin.observations.contents([1], null).catch((error: unknown) => (error as Error).message)).toContain(
-    '304',
-  )
+  expect(await load(null).catch((error: unknown) => (error as Error).message)).toContain('304')
 
   expect(sent).toEqual([
     'W/"etag-abc"',

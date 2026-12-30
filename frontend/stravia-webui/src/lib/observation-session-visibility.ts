@@ -28,8 +28,8 @@ export function observationRequests(projectId?: string, filter?: () => string) {
     clientError: (kind, id) => observations.clientError(kind, id, scope(), controller.signal),
     upstreamError: (id) => observations.upstreamError(id, scope(), controller.signal),
   }
-  const contents: ContentsFetcher = (ids, etag, onReplay) =>
-    observations.contents(ids, etag, scope(), onReplay, controller.signal)
+  const contents: ContentsFetcher = (interactionIds, ids, etag, onReplay) =>
+    observations.contents(interactionIds, ids, etag, scope(), onReplay, controller.signal)
   return {
     api,
     contents,

@@ -28,6 +28,9 @@ export function weakEtagsMatch(left: string | null | undefined, right: string | 
 
 /** 服务端单次请求最多接受的 id 数。 */
 export const CONTENTS_REQUEST_LIMIT = 256
+const MAX_INTERACTION_IDS = 64
+// 按编码后的字节数限制两组 ID，另为路径、参数名和项目作用域预留空间。
+const ID_QUERY_BUDGET = 4000
 /** 内存缓存按原始字节数计的上限；超过后淘汰最久未使用的请求快照。 */
 const CACHE_BUDGET_BYTES = 8 * 1024 * 1024
 /** 每份快照的固定开销（键、ETag、Map），避免只含「不存在」的快照不计入预算。 */
@@ -40,6 +43,7 @@ const PREVIEW_CACHE_MAX_CHARS = 512 * 1024
 
 /** 带验证器发起一次内容请求；`etag` 为 `null` 表示没有可验证的快照。 */
 export type ContentsFetcher = (
+  interactionIds: string[],
   ids: number[],
   etag: string | null,
   onReplay: () => void,
@@ -56,6 +60,8 @@ export function contentText(content: ObservationContent): string {
 }
 
 interface Pending {
+  interactionId: string
+  id: number
   authEpoch: number
   promise: Promise<ObservationContent | null>
   resolve: (content: ObservationContent | null) => void
@@ -72,19 +78,19 @@ interface Snapshot {
 /**
  * 批量读取 Observation 正文。
  * 正文按当前凭据映射遮蔽，同一 id 在映射变化后内容会不同，所以缓存不以 id 为键：
- * 每次请求按「升序 id 块」缓存 ETag 与正文，并总是带 `If-None-Match` 重新验证，
+ * 每次请求按「交互集合 + 升序 id 块」缓存 ETag 与正文，并总是带 `If-None-Match` 重新验证，
  * 304 复用快照正文，200 以新响应整体替换；服务端不返回的 id 不做记忆，下次读取重新询问。
- * 同一 id 在请求进行中的重复读取共享该请求；并发读取在同一微任务内合并，
+ * 同一交互内相同 id 的重复读取共享在途请求；并发读取在同一微任务内合并，
  * 每次请求不超过服务端上限。
  */
 export class ObservationContents {
   readonly #fetch: ContentsFetcher
   readonly #budget: number
-  /** 键为升序 id 用逗号连接；Map 的插入顺序即最近使用顺序。 */
+  /** 两组 id 分别排序；Map 的插入顺序即最近使用顺序。 */
   readonly #snapshots = new Map<string, Snapshot>()
   readonly #previews = new Map<string, string>()
-  readonly #inflight = new Map<number, Pending>()
-  readonly #pending = new Map<number, Pending>()
+  readonly #inflight = new Map<string, Pending>()
+  readonly #pending = new Map<string, Pending>()
   #size = 0
   #previewChars = 0
   #scheduled = false
@@ -127,9 +133,9 @@ export class ObservationContents {
   }
 
   /** 读取一组正文；返回的 Map 对服务端不返回的 id 取 `null`。 */
-  async load(ids: readonly number[]): Promise<Map<number, ObservationContent | null>> {
+  async load(interactionId: string, ids: readonly number[]): Promise<Map<number, ObservationContent | null>> {
     const requests = new Map<number, Pending>()
-    for (const id of ids) if (!requests.has(id)) requests.set(id, this.#one(id))
+    for (const id of ids) if (!requests.has(id)) requests.set(id, this.#one(interactionId, id))
     const entries = await Promise.all(
       Array.from(requests, async ([id, request]) => [id, await request.promise] as const),
     )
@@ -139,8 +145,11 @@ export class ObservationContents {
   }
 
   /** 按引用顺序拼接全文；服务端不返回的单元跳过。 */
-  async read(refs: readonly ObservationContentRef[], separator: string): Promise<string> {
-    const loaded = await this.load(refs.map((ref) => ref.content_id))
+  async read(interactionId: string, refs: readonly ObservationContentRef[], separator: string): Promise<string> {
+    const loaded = await this.load(
+      interactionId,
+      refs.map((ref) => ref.content_id),
+    )
     return refs
       .flatMap((ref) => {
         const content = loaded.get(ref.content_id)
@@ -150,10 +159,11 @@ export class ObservationContents {
   }
 
   #previewKey(
+    interactionId: string,
     refs: readonly ObservationContentRef[],
     options: { separator: string; edge: 'head' | 'tail'; limit: number },
   ): string {
-    return `${options.edge}:${options.limit}:${options.separator}\0${contentRefsKey({ refs })}`
+    return `${interactionId}\0${options.edge}:${options.limit}:${options.separator}\0${contentRefsKey({ refs })}`
   }
 
   /**
@@ -162,10 +172,11 @@ export class ObservationContents {
    * 调用方仍需异步调用 `preview()` 做 ETag 校验以感知凭据映射变更。
    */
   peekPreview(
+    interactionId: string,
     refs: readonly ObservationContentRef[],
     options: { separator: string; edge: 'head' | 'tail'; limit: number },
   ): string | null {
-    const key = this.#previewKey(refs, options)
+    const key = this.#previewKey(interactionId, refs, options)
     const cached = this.#previews.get(key)
     if (cached === undefined) return null
     this.#previews.delete(key)
@@ -195,6 +206,7 @@ export class ObservationContents {
    * 不读取其余引用，列表因此不随全文长度膨胀。
    */
   async preview(
+    interactionId: string,
     refs: readonly ObservationContentRef[],
     options: { separator: string; edge: 'head' | 'tail'; limit: number },
   ): Promise<string> {
@@ -205,7 +217,10 @@ export class ObservationContents {
     let length = 0
     for (let offset = 0; offset < ordered.length && length < options.limit; offset += PREVIEW_WINDOW) {
       const window = ordered.slice(offset, offset + PREVIEW_WINDOW)
-      const loaded = await this.load(window.map((ref) => ref.content_id))
+      const loaded = await this.load(
+        interactionId,
+        window.map((ref) => ref.content_id),
+      )
       if (generation !== this.#scope || (offset > 0 && authEpoch !== this.#authEpoch))
         throw new Error('Observation scope closed')
       authEpoch = this.#authEpoch
@@ -221,16 +236,22 @@ export class ObservationContents {
     if (options.edge === 'tail') parts.reverse()
     const text = parts.join(options.separator)
     const result = options.edge === 'head' ? boundedHead(text, options.limit) : boundedTail(text, options.limit)
-    this.#rememberPreview(this.#previewKey(refs, options), result)
+    this.#rememberPreview(this.#previewKey(interactionId, refs, options), result)
     return result
   }
 
-  #one(id: number): Pending {
-    const inflight = this.#inflight.get(id)
+  #one(interactionId: string, id: number): Pending {
+    const key = `${interactionId}\0${id}`
+    const inflight = this.#inflight.get(key)
     if (inflight) return inflight
-    const request = { ...Promise.withResolvers<ObservationContent | null>(), authEpoch: this.#authEpoch }
-    this.#pending.set(id, request)
-    this.#inflight.set(id, request)
+    const request = {
+      ...Promise.withResolvers<ObservationContent | null>(),
+      interactionId,
+      id,
+      authEpoch: this.#authEpoch,
+    }
+    this.#pending.set(key, request)
+    this.#inflight.set(key, request)
     if (!this.#scheduled) {
       this.#scheduled = true
       queueMicrotask(() => this.#flush())
@@ -240,35 +261,65 @@ export class ObservationContents {
 
   #flush() {
     this.#scheduled = false
-    const ids = [...this.#pending.keys()].sort((a, b) => a - b)
-    const waiting = new Map(this.#pending)
+    const pending = [...this.#pending].sort(
+      ([, a], [, b]) => a.id - b.id || a.interactionId.localeCompare(b.interactionId),
+    )
     this.#pending.clear()
-    for (let index = 0; index < ids.length; index += CONTENTS_REQUEST_LIMIT) {
-      void this.#request(ids.slice(index, index + CONTENTS_REQUEST_LIMIT), waiting)
+    const interactions = new Set<string>()
+    const ids = new Set<number>()
+    let waiting = new Map<string, Pending>()
+    let bytes = 0
+    const send = () => {
+      void this.#request([...interactions].sort(), [...ids], waiting)
+      waiting = new Map()
+      interactions.clear()
+      ids.clear()
+      bytes = 0
     }
+    for (const [key, request] of pending) {
+      const { interactionId, id } = request
+      // SDK 会把逗号编码为 %2C。
+      const interactionBytes = encodeURIComponent(interactionId).length + 3
+      const idBytes = String(id).length + 3
+      const newInteraction = !interactions.has(interactionId)
+      const newId = !ids.has(id)
+      const extra = (newInteraction ? interactionBytes : 0) + (newId ? idBytes : 0)
+      if (
+        waiting.size &&
+        ((newInteraction && interactions.size === MAX_INTERACTION_IDS) ||
+          (newId && ids.size === CONTENTS_REQUEST_LIMIT) ||
+          bytes + extra > ID_QUERY_BUDGET)
+      ) {
+        send()
+        bytes = interactionBytes + idBytes
+      } else bytes += extra
+      interactions.add(interactionId)
+      ids.add(id)
+      waiting.set(key, request)
+    }
+    if (waiting.size) send()
   }
 
-  async #request(ids: number[], waiting: Map<number, Pending>) {
-    const key = ids.join(',')
+  async #request(interactionIds: string[], ids: number[], waiting: Map<string, Pending>) {
+    const key = `${interactionIds.join(',')}\0${ids.join(',')}`
     const generation = this.#scope
     let authEpoch = this.#authEpoch
     const current = () => generation === this.#scope && authEpoch === this.#authEpoch
     const onReplay = () => {
       if (generation !== this.#scope) return
       authEpoch = this.#authEpoch
-      for (const id of ids) {
-        const request = waiting.get(id)!
+      for (const [id, request] of waiting) {
         request.authEpoch = authEpoch
         if (!this.#inflight.has(id)) this.#inflight.set(id, request)
       }
     }
     const known = this.#snapshots.get(key)
     try {
-      let response = await this.#fetch(ids, known?.etag ?? null, onReplay)
+      let response = await this.#fetch(interactionIds, ids, known?.etag ?? null, onReplay)
       if (!current()) throw new Error('Observation scope closed')
       if (response.status === 'not-modified' && known && this.#snapshots.get(key) !== known) {
         // 认证代次未变，但验证期间快照被 LRU 淘汰，必须重新取得完整正文。
-        response = await this.#fetch(ids, null, onReplay)
+        response = await this.#fetch(interactionIds, ids, null, onReplay)
         if (!current()) throw new Error('Observation scope closed')
         if (response.status === 'not-modified') throw new Error('Observation contents answered 304 without a validator')
       }
@@ -281,19 +332,18 @@ export class ObservationContents {
         bodies = new Map(response.contents.map((content) => [content.content_id, content]))
         this.#replace(key, response.etag, bodies)
       }
-      for (const id of ids) {
-        const request = waiting.get(id)!
+      for (const [id, request] of waiting) {
         if (this.#inflight.get(id) === request) this.#inflight.delete(id)
-        request.resolve(bodies.get(id) ?? null)
+        request.resolve(bodies.get(request.id) ?? null)
       }
     } catch (error) {
       if (current() && error && typeof error === 'object' && 'status' in error && error.status === 403) {
         this.clear()
         this.#denied?.()
       }
-      for (const id of ids) {
-        if (this.#inflight.get(id) === waiting.get(id)) this.#inflight.delete(id)
-        waiting.get(id)!.reject(error)
+      for (const [id, request] of waiting) {
+        if (this.#inflight.get(id) === request) this.#inflight.delete(id)
+        request.reject(error)
       }
     }
   }
@@ -308,7 +358,7 @@ export class ObservationContents {
   #replace(key: string, etag: string | null, bodies: Map<number, ObservationContent>) {
     this.#drop(key)
     if (etag === null) return
-    let bytes = SNAPSHOT_OVERHEAD_BYTES
+    let bytes = SNAPSHOT_OVERHEAD_BYTES + key.length * 2
     for (const content of bodies.values()) bytes += content.raw_len
     if (bytes > this.#budget) return
     this.#snapshots.set(key, { etag, bodies, bytes })

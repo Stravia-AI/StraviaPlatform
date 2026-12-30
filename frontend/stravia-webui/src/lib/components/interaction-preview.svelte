@@ -24,6 +24,7 @@ const OUTPUT_PREVIEW_CHARS = 1200
 const DRAG_THRESHOLD_PX = 4
 
 let {
+  interactionId,
   summary,
   separator,
   liveText,
@@ -39,6 +40,7 @@ let {
   /** 概览只在用户点按后临时挂载一个浮层，不读取卡片摘要。 */
   onDismiss?: () => void
   /** 列表摘要：有序正文引用。卡片与 Tooltip 都按引用经内容端点读取。 */
+  interactionId: string
   summary: ObservationContentSummary
   /** 引用正文的拼接分隔符，与服务端 `input_text` / `output_text` 一致。 */
   separator: string
@@ -52,7 +54,7 @@ let {
   textStart?: number
   snapshotKey?: number
 } = $props()
-const refsKey = $derived(contentRefsKey(summary))
+const refsKey = $derived(`${interactionId}\0${contentRefsKey(summary)}`)
 const empty = $derived(summary.refs.length === 0)
 let previewText = $state<string | null>(null)
 let previewError = $state<string | null>(null)
@@ -151,12 +153,11 @@ $effect(() => {
       edge: tail ? ('tail' as const) : ('head' as const),
       limit: tail ? OUTPUT_PREVIEW_CHARS : INPUT_PREVIEW_CHARS,
     }
-    const cached = observationContents.peekPreview(refs, options)
-    if (cached !== null && previewText !== cached) previewText = cached
+    previewText = observationContents.peekPreview(interactionId, refs, options)
     previewError = null
     return watchRead(
       'preview',
-      observationContents.preview(refs, options),
+      observationContents.preview(interactionId, refs, options),
       (text) => (previewText = text),
       (message) => (previewError = message),
     )
@@ -171,7 +172,7 @@ $effect(() => {
     fullError = null
     return watchRead(
       'full',
-      observationContents.read(summary.refs, separator),
+      observationContents.read(interactionId, summary.refs, separator),
       (text) => (fullText = { key, text }),
       (message) => (fullError = message),
     )
