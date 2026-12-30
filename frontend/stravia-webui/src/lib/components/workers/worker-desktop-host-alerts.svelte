@@ -15,6 +15,7 @@ import {
 import { desktopOperationStageLabel } from '#lib/desktop-worker-presentation.js'
 import { formatBytes } from '#lib/format.js'
 import StatusIndicator from '@dawnroof/ui/components/status-indicator'
+import TechnicalDetails from '#lib/components/technical-details.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
@@ -87,11 +88,9 @@ const alertDescriptionClass = $derived(
         <Alert.Description class={alertDescriptionClass}>
           <div class="flex min-w-0 flex-col gap-1">
             <span>{m.workers_desktop_upgrade_required_desc()}</span>
-            {#if desktopState.last_exit_error}
-              <span class="font-technical text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                {desktopState.last_exit_error}
-              </span>
-            {/if}
+            <TechnicalDetails
+              summary={m.workers_desktop_upgrade_required_desc()}
+              detail={desktopState.last_exit_error} />
           </div>
           <div class="flex shrink-0 flex-wrap items-center gap-2">
             {#if onUpdateCore}
@@ -117,6 +116,13 @@ const alertDescriptionClass = $derived(
 
     {#if showExitAlert}
       {@const isBackoffStopped = desktopState.process_state === 'crashed_backoff_stopped'}
+      {@const exitDescription = isBackoffStopped
+        ? m.workers_desktop_crashed_backoff_desc()
+        : lastExitKind === 'revoked'
+          ? m.workers_desktop_exit_revoked_desc()
+          : lastExitKind === 'config_error'
+            ? m.workers_desktop_exit_config_desc()
+            : null}
       <Alert.Root variant="destructive" data-slot="desktop-worker-exit-alert">
         <TriangleAlertIcon />
         <Alert.Title>
@@ -132,16 +138,10 @@ const alertDescriptionClass = $derived(
         </Alert.Title>
         <Alert.Description class={alertDescriptionClass}>
           <div class="flex min-w-0 flex-col gap-1">
-            {#if isBackoffStopped}
-              <span>{m.workers_desktop_crashed_backoff_desc()}</span>
-            {:else if lastExitKind === 'revoked'}
-              <span>{m.workers_desktop_exit_revoked_desc()}</span>
-            {:else if lastExitKind === 'config_error'}
-              <span>{m.workers_desktop_exit_config_desc()}</span>
-            {/if}
-            {#if desktopState.last_exit_error}
-              <span class="font-technical text-xs [overflow-wrap:anywhere]">{desktopState.last_exit_error}</span>
-            {/if}
+            {#if exitDescription}<span>{exitDescription}</span>{/if}
+            <TechnicalDetails
+              summary={exitDescription ?? m.workers_desktop_exit_generic_title()}
+              detail={desktopState.last_exit_error} />
           </div>
           <div class="flex shrink-0 flex-wrap items-center gap-2">
             {#if onRestart}

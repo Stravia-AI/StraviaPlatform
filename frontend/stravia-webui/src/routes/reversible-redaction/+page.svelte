@@ -1045,9 +1045,12 @@ function selectMatch(match: CredentialMatch): void {
           <Accordion.Trigger>{m.reversible_redaction_details()}</Accordion.Trigger>
           <Accordion.Content>
             <div class="flex flex-col gap-3 text-sm text-muted-foreground">
+              <p>{m.reversible_redaction_scope()}</p>
               <p>{m.reversible_redaction_protection()}</p>
               <p>{m.reversible_redaction_mapping()}</p>
+              <p>{m.reversible_redaction_failures()}</p>
               <p>{m.reversible_redaction_off()}</p>
+              <p>{m.reversible_redaction_tools_warning()}</p>
               <p>{m.reversible_redaction_limits()}</p>
               <p>{m.credential_protection_hits_limits()}</p>
             </div>

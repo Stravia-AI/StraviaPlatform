@@ -1,15 +1,26 @@
 import { admin } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { backendErrorDetail, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { RoutePurpose, ThinkingLevelMapping } from '#lib/types.js'
 import { mergeThinkingDefaults, type RouteTargetForm } from '../route-targets-form.js'
 
 export class LocalizedTargetError extends Error {
+  static refreshFailed(cause?: unknown) {
+    return new LocalizedTargetError(m.operation_refresh_failed(), cause)
+  }
   constructor(
     readonly localizedMessage: string,
     cause: unknown,
   ) {
     super(localizedMessage, { cause })
+  }
+}
+
+export function localizeTargetError(error: unknown, fallback?: string) {
+  const localized = error instanceof LocalizedTargetError
+  return {
+    summary: localized ? error.localizedMessage : localizeBackendErrorMessage(error, undefined, fallback),
+    rawDetail: backendErrorDetail(localized ? error.cause : error),
   }
 }
 

@@ -1,7 +1,20 @@
 import { expect, test } from 'bun:test'
 import { backendErrorDetail, localizePlatformActivityError } from '../src/lib/backend-error'
+import { LocalizedTargetError, localizeTargetError } from '../src/lib/components/model-editor/target-loader'
+import * as m from '../src/lib/paraglide/messages.js'
 import { localizeDesktopSettingsError } from '../src/lib/desktop-client'
 import { localizeWorkerTaskErrorCode } from '../src/lib/worker-text'
+
+test('committed thinking changes require a reload instead of a retry even while writes are locked', () => {
+  const fallback = m.model_editor_group_action_failed()
+  const failure = LocalizedTargetError.refreshFailed(new TypeError('Failed to fetch'))
+  expect(localizeTargetError(failure, fallback)).toEqual({
+    summary: m.operation_refresh_failed(),
+    rawDetail: 'Failed to fetch',
+  })
+  expect(localizeTargetError(LocalizedTargetError.refreshFailed(), fallback).summary).toBe(m.operation_refresh_failed())
+  expect(localizeTargetError(new TypeError('Failed to fetch'), fallback).summary).toBe(fallback)
+})
 
 test('worker tasks distinguish recovery actions, backend errors and stage-specific fallbacks', () => {
   const message = (code: string) => localizeWorkerTaskErrorCode(code, 'en-US')

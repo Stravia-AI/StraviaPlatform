@@ -1,7 +1,6 @@
 <script lang="ts">
 import TechnicalDetails from '#lib/components/technical-details.svelte'
-import { backendErrorDetail, localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { LocalizedTargetError } from './target-loader.js'
+import { localizeTargetError as groupError } from './target-loader.js'
 import * as m from '#lib/paraglide/messages.js'
 import { DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
@@ -115,14 +114,6 @@ let replacement = $state<GroupModelChange>()
 let modelRequest = 0
 let pendingModel = $state('')
 const loadingModel = $derived(Boolean(pendingModel))
-function groupError(error: unknown, fallback: string) {
-  const localized = error instanceof LocalizedTargetError
-  return {
-    summary: localized ? error.localizedMessage : localizeBackendErrorMessage(error, undefined, fallback),
-    rawDetail: backendErrorDetail(localized ? error.cause : error),
-  }
-}
-
 let modelError = $state<ReturnType<typeof groupError>>()
 const selectedModel = $derived(replacement?.model ?? model)
 const thinkingLevelMap = $derived(replacement?.config.thinkingLevelMap ?? originalMap)
