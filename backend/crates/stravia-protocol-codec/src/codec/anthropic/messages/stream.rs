@@ -1652,7 +1652,12 @@ impl AnthropicStreamFormatter {
                     crate::accumulator::merge_usage_snapshot(&mut self.usage, u);
                 }
                 AiStreamDelta::StreamError { error } => {
-                    let payload = if let Some((code, message)) =
+                    let payload = if let Some(public) = crate::codec::stream_parse_error(
+                        error,
+                        stravia_runtime_contract::protocol::ids::Protocol::AnthropicMessages,
+                    ) {
+                        serde_json::json!({"type":"error", "error":public})
+                    } else if let Some((code, message)) =
                         stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
                     {
                         serde_json::json!({

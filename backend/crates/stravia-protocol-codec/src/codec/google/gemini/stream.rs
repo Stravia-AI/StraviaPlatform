@@ -965,7 +965,12 @@ impl GoogleStreamFormatter {
                     self.emit_part(&mut events, value, true);
                 }
                 AiStreamDelta::StreamError { error } => {
-                    let payload = if let Some((code, message)) =
+                    let payload = if let Some(public) = crate::codec::stream_parse_error(
+                        error,
+                        stravia_runtime_contract::protocol::ids::Protocol::GoogleGemini,
+                    ) {
+                        serde_json::json!({"error":public})
+                    } else if let Some((code, message)) =
                         stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
                     {
                         serde_json::json!({

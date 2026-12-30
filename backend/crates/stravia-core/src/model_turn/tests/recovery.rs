@@ -32,7 +32,7 @@ async fn protocol_violations_never_cool_the_target_before_or_after_commit() {
                 payload["sequence_number"] = json!(seq);
                 format!("event: {name}\ndata: {payload}\n\n")
             };
-            for attempt in 0..=12 {
+            for attempt in 0..=18 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 drain_test_http_request(&mut socket).await;
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -47,7 +47,7 @@ async fn protocol_violations_never_cool_the_target_before_or_after_commit() {
                     prefix += &event("response.output_item.added", 1, data.clone());
                     prefix += &event("response.output_item.done", 2, data);
                 }
-                let tail = if attempt == 12 {
+                let tail = if attempt == 18 {
                     event(
                         "response.completed",
                         1,
@@ -72,7 +72,7 @@ async fn protocol_violations_never_cool_the_target_before_or_after_commit() {
             }
         }
     });
-    let execute = || {
+    let execute = |purpose| {
         use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role};
         let mut request = AiRequest::new(
             "protocol-test",
@@ -85,13 +85,19 @@ async fn protocol_violations_never_cool_the_target_before_or_after_commit() {
             }],
         );
         request.stream.enabled = true;
-        gateway
-            .model_turn
-            .execute(TurnInput::new(Principal::new(key.id.clone()), request))
+        let mut input = TurnInput::new(Principal::new(key.id.clone()), request);
+        input.purpose = purpose;
+        gateway.model_turn.execute(input)
     };
-    for attempt in 1..=12 {
-        let result = execute().await;
-        let error = if attempt <= 6 {
+    // 六次提交前、六次提交后、六次独立压缩；三条失败路径都不应消耗预算。
+    for attempt in 1..=18 {
+        let result = execute(if attempt > 12 {
+            ModelTurnPurpose::Compact
+        } else {
+            ModelTurnPurpose::Generation
+        })
+        .await;
+        let error = if !(7..=12).contains(&attempt) {
             result.err().expect("protocol violation before output")
         } else {
             let mut turn = result.expect("first item commits the stream");
@@ -108,7 +114,9 @@ async fn protocol_violations_never_cool_the_target_before_or_after_commit() {
         assert_eq!(error.upstream_status, Some(502));
         assert_eq!(calls.load(Ordering::SeqCst), attempt);
     }
-    let turn = execute().await.expect("Target remains eligible");
+    let turn = execute(ModelTurnPurpose::Generation)
+        .await
+        .expect("Target remains eligible");
     assert!(matches!(
         turn.output.collect::<Vec<_>>().await.last(),
         Some(Ok(CanonicalEvent::Completed(_)))

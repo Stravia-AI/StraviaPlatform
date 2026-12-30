@@ -48,10 +48,11 @@ pub fn parse_responses_compaction_stream(body: &[u8]) -> anyhow::Result<NativeCo
             return Ok(());
         }
         let mut payload: Value = serde_json::from_str(&data)?;
-        anyhow::ensure!(
-            event.is_some() && event == payload.get("type").and_then(Value::as_str),
-            "Responses compaction SSE event name does not match its body"
-        );
+        if event.is_none() || event != payload.get("type").and_then(Value::as_str) {
+            return Err(crate::transform::protocol_violation(anyhow::anyhow!(
+                "Responses compaction SSE event name does not match its body"
+            )));
+        }
         for delta in decoder.parse_websocket_event(&payload)? {
             if let AiStreamDelta::StreamError { error } = delta {
                 return Err(anyhow::Error::new(error));
@@ -107,14 +108,18 @@ pub fn parse_responses_compaction_stream(body: &[u8]) -> anyhow::Result<NativeCo
         .iter()
         .filter(|item| item_kind(item) == AiItemKind::Compaction)
         .collect();
-    anyhow::ensure!(
-        compaction_items.len() == 1
-            && response.items.iter().all(|item| matches!(
+    if compaction_items.len() != 1
+        || !response.items.iter().all(|item| {
+            matches!(
                 item_kind(item),
                 AiItemKind::Compaction | AiItemKind::ConfigurationUpdate
-            )),
-        "Responses compaction requires exactly one native state"
-    );
+            )
+        })
+    {
+        return Err(crate::transform::protocol_violation(anyhow::anyhow!(
+            "Responses compaction requires exactly one native state"
+        )));
+    }
     let stravia_runtime_contract::protocol::ir::MessageContent::Blocks(blocks) =
         &compaction_items[0].content
     else {
@@ -128,10 +133,11 @@ pub fn parse_responses_compaction_stream(body: &[u8]) -> anyhow::Result<NativeCo
     else {
         unreachable!("canonical compaction item");
     };
-    anyhow::ensure!(
-        !encrypted_content.is_empty(),
-        "Responses compaction state has empty encrypted_content"
-    );
+    if encrypted_content.is_empty() {
+        return Err(crate::transform::protocol_violation(anyhow::anyhow!(
+            "Responses compaction state has empty encrypted_content"
+        )));
+    }
     Ok(NativeCompactionResponse {
         wire: terminal.ok_or_else(|| {
             anyhow::anyhow!("Responses compaction stream has no terminal response")

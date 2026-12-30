@@ -143,6 +143,11 @@ impl CodecError {
         }
     }
 
+    pub fn is_protocol_violation(&self) -> bool {
+        self.code == "model-error"
+            && self.model_error_kind.as_deref() == Some(Self::PROTOCOL_VIOLATION)
+    }
+
     /// Reconstruct a typed [`AiError`] when the codec reported an upstream model error.
     pub fn as_upstream_ai_error(&self) -> Option<AiError> {
         if self.code != "model-error" {

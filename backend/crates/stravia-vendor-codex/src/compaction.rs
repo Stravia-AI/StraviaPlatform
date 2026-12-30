@@ -18,6 +18,9 @@ pub(super) fn decode(response: HttpResponse) -> Result<NativeCompactionResponse,
     stravia_vendor_common::ensure_native_platform();
     let bytes = read_http_body(&response, MAX_COMPACTION_BODY)?;
     stravia_vendor_sdk::codec::parse_responses_compaction_stream(&bytes).map_err(|error| {
+        if error.is_protocol_violation() {
+            return error.into_response_plugin_error();
+        }
         if let Some(raw) = error.raw_error.as_ref()
             && let Some(classified) = classify_upstream_error(raw, &bytes)
         {

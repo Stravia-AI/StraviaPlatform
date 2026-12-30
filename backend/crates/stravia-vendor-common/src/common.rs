@@ -309,6 +309,10 @@ pub fn decode_compaction(
     }
     let body = read_http_body(&response, MAX_UNARY_BODY)?;
     host_parse_compaction(&body).map_err(|error| {
+        // 协议分类只在 PluginError 上无损；不能先降为 Unknown StreamError。
+        if error.is_protocol_violation() {
+            return error.into_response_plugin_error();
+        }
         if let Some(upstream) = error.as_upstream_ai_error() {
             return match host.emit_delta(&AiStreamDelta::StreamError { error: upstream }) {
                 Ok(()) => model_error(AiErrorKind::ServerError, error.message),

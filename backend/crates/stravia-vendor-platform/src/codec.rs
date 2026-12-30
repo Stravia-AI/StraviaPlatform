@@ -365,12 +365,11 @@ pub fn parse_responses_compaction_stream(
                     raw_error: upstream.raw.clone(),
                 };
             }
-            CodecError {
-                code: "server-error".into(),
-                message: error.to_string(),
-                model_error_kind: None,
-                raw_error: None,
-            }
+            map_response_transform_error(stravia_protocol_codec::transform::upstream_decode_error(
+                stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24,
+                stravia_protocol_codec::transform::TransformDirection::UpstreamStream,
+                error,
+            ))
         },
     )
 }
@@ -671,6 +670,31 @@ mod tests {
         )
         .expect("encode pruned request");
         assert_eq!(encode_diag.mid_conv_system_downgraded_count, Some(0));
+    }
+
+    #[test]
+    fn compaction_protocol_failures_are_distinct_from_wire_damage() {
+        for invalid in [
+            &b"event: response.created\ndata: {\"type\":\"response.completed\"}\n\n"[..],
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n",
+        ] {
+            let error = parse_responses_compaction_stream(invalid).unwrap_err();
+            assert_eq!(error.code, "model-error");
+            assert!(error.into_response_plugin_error().kind.is_protocol_violation());
+        }
+        for damaged in [
+            &b"\xff"[..],
+            b"event: response.created\ndata: {\n\n",
+            b"",
+            b"data: [DONE]\n\n",
+        ] {
+            let error = parse_responses_compaction_stream(damaged).unwrap_err();
+            assert_eq!(error.code, "server-error");
+            assert_eq!(
+                error.into_response_plugin_error().kind.model_error_kind(),
+                Some(AiErrorKind::ServerError)
+            );
+        }
     }
 
     #[test]

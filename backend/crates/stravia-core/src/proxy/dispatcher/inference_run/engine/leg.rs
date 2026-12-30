@@ -66,9 +66,7 @@ impl LegFailure {
             Self::ModelTurn(error) => {
                 // HTTP 状态已提交；通过错误事件交付结构化协议错误，不透传上游诊断。
                 if error.code == crate::proxy::error_envelope::CanonicalErrorCode::Parse.as_str() {
-                    return AiError::new(AiErrorKind::Unknown, "Invalid upstream response")
-                        .with_status(502)
-                        .with_raw(serde_json::json!({"code":error.code}));
+                    return stravia_runtime_contract::protocol::platform_stream_parse_error();
                 }
                 let is_platform_redaction = error.upstream_error_kind.is_none()
                     && error.upstream_status.is_none()

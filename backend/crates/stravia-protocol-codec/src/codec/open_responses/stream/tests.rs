@@ -660,12 +660,8 @@ fn stream_formatter_classifies_failures_without_leaking_diagnostics() {
 
 #[test]
 fn stream_formatter_exposes_protocol_failure_without_untrusted_details() {
-    let error = stravia_runtime_contract::protocol::ir::AiError::new(
-        stravia_runtime_contract::protocol::ir::AiErrorKind::Unknown,
-        "private diagnostic",
-    )
-    .with_status(502)
-    .with_raw(serde_json::json!({"code":"STRAVIA_STREAM_PARSE_ERROR"}));
+    let mut error = stravia_runtime_contract::protocol::platform_stream_parse_error();
+    error.message = "private diagnostic".into();
     let mut formatter = ResponsesStreamFormatter::new();
     let events = formatter.format_deltas(&[
         AiStreamDelta::MessageStart {
