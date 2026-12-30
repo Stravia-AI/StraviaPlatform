@@ -50,6 +50,10 @@ async fn discovery_and_binding() {
                     },{
                         "command_path":["image"],"operation_id":"image","method":"GET","path_template":"/image",
                         "guard":"direct","permissions":[{"action":"read"}],"secret_output":false,"cli_auth_supported":true,"params":[]
+                    },{
+                        "command_path":["grant"],"operation_id":"grant","method":"POST","path_template":"/grant",
+                        "guard":"confirm","permissions":[{"action":"write"}],"secret_output":true,"cli_auth_supported":true,
+                        "params":[],"request_schema":{"type":"string"},"request_body_required":true
                     }],
                     "components":{"schemas":{"New":{"properties":{"name":{"type":"string"}}},"Extra":"x".repeat(20000)}}
                 }),
@@ -210,6 +214,44 @@ async fn discovery_and_binding() {
     )
     .await;
     assert_eq!(dry, json!({"body":{"name":"test"}}));
+    let preview = cli(
+        &[
+            "project",
+            "create",
+            "--body",
+            r#"{"secrets":{"CUSTOM_ENV":"sample"},"name":"visible"}"#,
+            "--dry-run",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        preview["body"],
+        json!({"secrets":"[redacted]","name":"visible"})
+    );
+    let preview = cli(&["grant", "--body", r#""sample string""#, "--dry-run"], 0).await;
+    assert_eq!(preview["body"], "[redacted]");
+    let err = cli(
+        &[
+            "grant",
+            "--body",
+            r#""sample string""#,
+            "--yes",
+            "--output",
+            "grant.json",
+        ],
+        2,
+    )
+    .await;
+    assert!(err["message"].as_str().unwrap().contains("--to-file"));
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(url, _)| url.starts_with("/api/v1/grant"))
+    );
+    assert!(!home.path().join("grant.json").exists());
     for command in ["example", "image"] {
         let summary = cli(&[command], 0).await;
         assert_eq!(summary["bytes"], 9);

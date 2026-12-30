@@ -376,6 +376,12 @@ impl Operation {
         let report = !self.write && (self.profile.stats() || self.profile == Profile::Status);
         let observation = self.profile == Profile::Observation;
         let diagnostic = self.profile == Profile::Diagnostic;
+        let binary_path = matches.get_one::<PathBuf>("output");
+        if binary_path.is_some() && !self.binary && !diagnostic && self.secret {
+            return Err(Error::Usage(
+                "Use --to-file PATH instead of --output for secret JSON.",
+            ));
+        }
         let changes = observation && self.route == "observations/interactions/changes";
         let mut path = Vec::new();
         let mut target = None;
@@ -545,7 +551,9 @@ impl Operation {
                 may_write = false;
             }
             request = request.json(&value);
-            if self.profile.account() {
+            if self.secret {
+                value = json!("[redacted]");
+            } else if self.profile.account() {
                 account::preview(&self.route, &mut value);
             } else if plugin {
                 // 正文未经服务端校验，只打印布尔开关，保留数据丢弃等确认语义。
@@ -616,7 +624,6 @@ impl Operation {
                 yes,
             )?;
         }
-        let binary_path = matches.get_one::<PathBuf>("output");
         let bundle = diagnostic && self.method == Method::POST && binary_path.is_some();
         let output = if bundle { binary_path } else { output };
         let binary_file = if !diagnostic || self.binary {
@@ -642,7 +649,7 @@ impl Operation {
                 "oauth/sessions/{session_id}/status" | "connect-clients/preview"
             );
         let file = destination(
-            self.secret && !summary_only && binary_file.is_none() && !self.binary,
+            self.secret && !summary_only && !self.binary,
             output.map(PathBuf::as_path),
             !media && io::stdout().is_terminal(),
         )?;
@@ -1460,6 +1467,17 @@ async fn binary_response(
     destination: Option<Destination<'_>>,
     write: bool,
 ) -> Result<Value> {
+    if content_type(&response).is_some_and(|m| {
+        matches!(
+            m.essence_str(),
+            "application/json" | "text/html" | "text/event-stream"
+        ) || m.suffix() == Some(mime::JSON)
+    }) {
+        return Err(delivery_error(
+            write,
+            "Expected binary content. No file was saved.",
+        ));
+    }
     let failed = |_| delivery_error(write, "Cannot save binary response to --output.");
     let mut file = destination
         .as_ref()
@@ -2589,10 +2607,17 @@ async fn copy_response(
     prefix_len: usize,
     write: bool,
 ) -> Result<(u64, Vec<u8>)> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
     let mut prefix = vec![0; prefix_len];
     let mut filled = 0;
     let mut size = 0u64;
     while let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? {
+        if chunk.len() as u64 > MAX_BYTES - size {
+            return Err(delivery_error(
+                write,
+                "Download exceeds 64 MiB. No file was saved.",
+            ));
+        }
         if let Some(file) = &mut file {
             file.write_all(&chunk).map_err(|_| {
                 delivery_error(
@@ -3081,6 +3106,7 @@ fn sensitive_key(name: &str) -> bool {
         "authorization",
         "clientsecret",
         "secret",
+        "secrets",
         "password",
         "token",
         "cookie",
@@ -4305,6 +4331,42 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn binary_delivery_rejects_error_documents_and_oversized_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("download");
+        for mime in [
+            "application/json",
+            "application/problem+json",
+            "text/html; charset=utf-8",
+            "text/event-stream",
+        ] {
+            let response = axum::http::Response::builder()
+                .header("content-type", mime)
+                .body(reqwest::Body::from("unexpected"))
+                .unwrap()
+                .into();
+            assert!(
+                binary_response(response, Some(Destination::prepare(&path).unwrap()), false)
+                    .await
+                    .is_err(),
+                "{mime}"
+            );
+            assert!(!path.exists());
+        }
+        let block = axum::body::Bytes::from(vec![0u8; 1024 * 1024]);
+        let chunks = futures::stream::iter((0..65).map(move |_| Ok::<_, io::Error>(block.clone())));
+        let response = axum::http::Response::builder()
+            .header("content-type", "application/octet-stream")
+            .body(reqwest::Body::wrap_stream(chunks))
+            .unwrap()
+            .into();
+        assert!(
+            matches!(binary_response(response, Some(Destination::prepare(&path).unwrap()), false).await, Err(Error::Failed(message)) if message.contains("64 MiB"))
+        );
+        assert!(!path.exists());
+    }
+
     #[test]
     fn management_timeout_uses_catalog_hint_on_the_request() {
         let mut meta = json!({"command_path":["example"],"cli_auth_supported":true,"operation_id":"example","method":"GET","path_template":"/example","params":[],"guard":"direct","secret_output":false,"permissions":[{"action":"read"}]});
