@@ -61,6 +61,10 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 `GET /api/v1/cli/v2/catalog` 使用 CLI OAuth，按登录默认项目或显式 `project_id` 返回静态管理命令、任务和解析 schema 引用所需的 `components`。动态工具仍从项目工具目录发现。目录只用于发现，不授予执行权限。`stravia describe project update` 默认只列出操作骨架和参数。追加 `--schema request` 或 `--schema response` 查看单侧定义，`--schema <SchemaName>` 查看该操作引用的指定类型，`--full` 或 `--schema all` 查看完整定义。操作名或类型不存在时不下载完整目录。路径参数按顺序传入，项目范围由 `--project` 或当前项目确定；查询参数用连字符选项，例如 `--model-id`。
 
+执行管理命令时，先用 `?command=stats&view=paths` 读取该组可见的命令路径，再用 `?command=stats+overview` 获取匹配的执行元数据。这样可以区分多级子命令和位置参数，资源 ID 不会被当作命令名发到目录。两个请求分别按身份和范围校验 ETag。组帮助可请求整个前缀；只有显式列举或旧实例拒绝新查询参数时才需要无筛选索引。
+
+项目访问被拒绝时，先看错误中的 `hint` 和 `suggested_cmd`，用 `stravia status` 核对档案，再用 OAuth 执行 `stravia project list` 核对可见项目。403 不能证明项目不存在。
+
 `cli_auth_supported` 表示该静态 HTTP 路径是否接受 CLI OAuth，不代表旧版桥接命令的可用性。`request_body_required` 区分可省略正文与必填正文；`error_codes` 列出已声明的错误码。`shared_key_allowed` 为 `false` 时，个人密钥操作仍可用，但不能操作共享密钥。实际执行仍会检查目标资源和当前权限。
 
 `provider copy` 和 `provider allowance-reset` 可用 `--idempotency-key <UUID>` 设置 JSON 正文的 `request_id`。新操作请使用新的 UUID v4。正文已提供 `request_id` 时，两者必须相同。结果未知时请先核对原操作，不要换一个标识重新提交。
@@ -375,7 +379,7 @@ stravia stats projects --global
 
 日志列表还有 `rejections`、`upstream-errors`；用 `--cursor` 传回 `next_cursor` 并保持原筛选条件。`rejection <ID>` 和 `upstream-error <ID>` 查看详情，`contents <ID,ID,...>` 读取有权查看的正文引用。日志可能包含会话内容，请勿直接转发。
 
-`stats overview` 查看用量汇总，总计费金额以 `billing` 为准。`sources` 按来源和用户展示，`api-keys` 只展示密钥；这些是同一笔消费的不同视图，**不要相加**。还可查看 `series`、`models`；`projects`、`providers`、`workers` 仅支持 `--global`。`stats runtime-resources` 显示实例资源，支持 `hour`、`day`、`month` 三种范围。`system instance-window` 仅实例管理员可用。与控制台核对时，用相同项目和时间范围：日志列表及用量查询接受成对的 `--start-at` 和 `--end-at`（Unix 毫秒，含起点不含终点）；统计边界须对齐到 15 分钟。
+`stats overview` 查看用量汇总，总计费金额以 `billing` 为准。`sources` 按来源和用户展示，`api-keys` 只展示密钥；这些是同一笔消费的不同视图，**不要相加**。还可查看 `series`、`models`；`projects`、`providers`、`workers` 仅支持 `--global`。`stats runtime-resources` 显示实例资源，支持 `hour`、`day`、`month` 三种范围。`system instance-window` 仅实例管理员可用。与控制台核对时，用相同项目和时间范围：用量统计的 `--start-at` 和 `--end-at` 同时省略或成对提供（Unix 毫秒，含起点不含终点），`0 < start_at < end_at`，两端均为 900000 ms（15 分钟）的倍数，没有固定跨度上限。400 返回的 `params.suggested` 是可选修正值，不会自动改变查询。`stats series --bucket` 的单位则是秒。普通交互日志的显式窗口最长 24 小时，无需整刻钟对齐；`logs platform-errors` 支持单独指定一端。
 
 ### 从终端管理本人跨项目额度
 

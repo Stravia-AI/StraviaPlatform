@@ -126,6 +126,7 @@ struct CatalogSelection {
     #[serde(default)]
     global: bool,
     schemas: Option<String>,
+    command: Option<String>,
     operation: Option<String>,
     view: Option<String>,
     group: Option<String>,
@@ -304,7 +305,7 @@ async fn decide(
     }
 }
 
-#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query),("global"=Option<bool>,Query),("schemas"=Option<String>,Query,description="Use none to omit component schemas."),("operation"=Option<String>,Query,description="Select by operation_id or space-separated command path."),("view"=Option<String>,Query,description="groups or commands"),("group"=Option<String>,Query),("search"=Option<String>,Query),("section"=Option<String>,Query,description="skeleton, request, response or all"),("schema"=Option<String>,Query,description="Select a reachable schema by name.")),responses((status=304,description="Catalog unchanged"),(status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
+#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query),("global"=Option<bool>,Query),("schemas"=Option<String>,Query,description="Use none to omit component schemas."),("operation"=Option<String>,Query,description="Select by operation_id or space-separated command path."),("command"=Option<String>,Query,description="Execution metadata under a space-separated command path; view=paths lists matching paths only."),("view"=Option<String>,Query,description="groups, commands or paths"),("group"=Option<String>,Query),("search"=Option<String>,Query),("section"=Option<String>,Query,description="skeleton, request, response or all"),("schema"=Option<String>,Query,description="Select a reachable schema by name.")),responses((status=304,description="Catalog unchanged"),(status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
 async fn management_catalog(
     State(flow): State<Flow>,
     Extension(catalog): Extension<Arc<Catalog>>,
@@ -332,14 +333,22 @@ async fn management_catalog(
             Err(e) => return failure(e),
         }
     };
+    let execution = selection.command.is_some();
     let discovery =
         selection.view.is_some() || selection.group.is_some() || selection.search.is_some();
     let project_section = selection.section.is_some() || selection.schema.is_some();
     if !matches!(selection.schemas.as_deref(), None | Some("none"))
-        || !matches!(
-            selection.view.as_deref(),
-            None | Some("groups" | "commands")
-        )
+        || if execution {
+            selection.operation.is_some()
+                || selection.group.is_some()
+                || selection.search.is_some()
+                || !matches!(selection.view.as_deref(), None | Some("paths"))
+        } else {
+            !matches!(
+                selection.view.as_deref(),
+                None | Some("groups" | "commands")
+            )
+        }
         || !matches!(
             selection.section.as_deref(),
             None | Some("skeleton" | "request" | "response" | "all")
@@ -357,12 +366,15 @@ async fn management_catalog(
             selected,
             &flow.gateway.admin(),
             selection.operation.as_deref(),
-            selection.schemas.is_none() && !discovery,
+            selection.schemas.is_none() && !discovery && !execution,
         )
         .await
     else {
         return storage_unavailable();
     };
+    if let Some(prefix) = selection.command {
+        return super::conditional_json(&headers, view.execution(&prefix, discovery));
+    }
     if selection.operation.is_some() && view.commands.is_empty() {
         let mut error = ErrorEnvelope::new("operation_not_found", "Operation not found.");
         error.params = view

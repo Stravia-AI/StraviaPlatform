@@ -332,7 +332,10 @@ impl Api {
         } else if let Some(id) = project {
             url.query_pairs_mut().append_pair("project_id", id);
         }
-        if !query.iter().any(|(k, _)| *k == "operation") {
+        if !query
+            .iter()
+            .any(|(k, _)| matches!(*k, "operation" | "command"))
+        {
             url.query_pairs_mut().append_pair("schemas", "none");
         }
         url.query_pairs_mut().extend_pairs(query);

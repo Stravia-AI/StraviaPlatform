@@ -39,19 +39,26 @@ fn global_arg() -> Arg {
         .help("Use instance-wide settings or query all projects for reports.")
 }
 
+fn command_words(args: &[OsString]) -> impl Iterator<Item = &str> {
+    let mut words = options(args).filter_map(|arg| arg.to_str());
+    std::iter::from_fn(move || {
+        loop {
+            match words.next()? {
+                arg if bootstrap_flag(arg) => (),
+                "--project" | "--scope" | "--profile" | "--fields" | "--timeout" => {
+                    words.next()?;
+                }
+                arg if arg.starts_with("--") && arg.contains('=') => (),
+                arg => return Some(arg),
+            }
+        }
+    })
+}
+
 /// 只识别本地命令前缀。业务命令及其所有选项随后由同一份目录一次解析。
 pub(super) fn business_root(args: &[OsString]) -> Option<&str> {
-    let mut words = options(args).filter_map(|arg| arg.to_str());
-    let mut next = || loop {
-        match words.next()? {
-            arg if bootstrap_flag(arg) => (),
-            "--project" | "--scope" | "--profile" | "--fields" | "--timeout" => {
-                words.next()?;
-            }
-            arg if arg.starts_with("--") && arg.contains('=') => (),
-            arg => return Some(arg),
-        }
-    };
+    let mut words = command_words(args);
+    let mut next = || words.next();
     let mut root = next()?;
     if root == "help" {
         root = next()?;
@@ -364,6 +371,8 @@ struct Discovery {
     #[serde(flatten)]
     catalog: Management,
     #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
     groups: schema::Groups,
     #[serde(default)]
     items: Vec<Item>,
@@ -404,6 +413,57 @@ impl Management {
             return Err(INVALID);
         }
         Ok(doc)
+    }
+
+    async fn execution(
+        api: &Api,
+        credentials: &Credentials,
+        project: Option<&str>,
+        global: bool,
+        root: &str,
+        args: &[OsString],
+    ) -> Result<Discovery> {
+        if !identifier(root) {
+            return Err(Error::Usage("Unknown command. Run stravia commands."));
+        }
+        let load = async |query: &[(&str, &str)]| {
+            Self::load(api, credentials, project, global, query).await
+        };
+        let index = load(&[("command", root), ("view", "paths")]).await?;
+        if index
+            .paths
+            .iter()
+            .any(|path| path.split(' ').next() != Some(root) || !path.split(' ').all(identifier))
+            || index.groups.keys().any(|name| !identifier(name))
+        {
+            return Err(INVALID);
+        }
+        if index.paths.is_empty() {
+            // 未知组继续尝试项目工具；旧实例回退得到的目录可直接执行。
+            return Ok(index);
+        }
+        // 只把可见路径发给实例，绝不把位置参数或文件名拼入目录 URL。
+        let words = command_words(args).skip_while(|word| *word != root);
+        let mut prefix = String::new();
+        for word in words {
+            if !identifier(word) {
+                break;
+            }
+            if !prefix.is_empty() {
+                prefix.push(' ');
+            }
+            prefix.push_str(word);
+            if index.paths.contains(&prefix) {
+                break;
+            }
+            if !index.paths.iter().any(|path| {
+                path.strip_prefix(&prefix)
+                    .is_some_and(|tail| tail.starts_with(' '))
+            }) {
+                return Err(unknown_command(&prefix, index.paths));
+            }
+        }
+        load(&[("command", &prefix)]).await
     }
 
     fn description(self, path: &[String]) -> Result<Value> {
@@ -908,19 +968,21 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         "tools" | "read" | "search" | "history" | "download" | "tasks" | "generate" | "agent"
     );
     let tool = builtin || credentials.is_key();
+    let mut roots = Vec::new();
     let (mut entries, capabilities) = if tool {
         (vec![], vec![])
     } else {
-        Management::load(
+        let discovery = Management::execution(
             &api,
             &credentials,
             project_arg.or(selected_id),
             explicit_global,
-            &[],
+            root,
+            args,
         )
-        .await?
-        .catalog
-        .entries()?
+        .await?;
+        roots.extend(discovery.groups.into_keys());
+        discovery.catalog.entries()?
     };
     let selected = if entries.iter().any(|cmd| cmd.root() == root) {
         if scope.is_some() {
@@ -931,10 +993,8 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         None
     } else {
         if !tool && selected_id.is_none() {
-            return Err(unknown_command(
-                root,
-                entries.iter().map(|e| e.root().to_owned()).collect(),
-            ));
+            roots.extend(entries.iter().map(|e| e.root().to_owned()));
+            return Err(unknown_command(root, roots));
         }
         let config = config?;
         let project = project_result.clone()?;
@@ -964,10 +1024,8 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
             if credentials.is_key() {
                 return Err(Error::Usage("Management requires an OAuth profile."));
             }
-            return Err(unknown_command(
-                root,
-                entries.iter().map(|e| e.root().to_owned()).collect(),
-            ));
+            roots.extend(entries.iter().map(|e| e.root().to_owned()));
+            return Err(unknown_command(root, roots));
         }
         Some((project, preferences))
     };

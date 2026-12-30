@@ -916,6 +916,17 @@ impl Operation {
                     *code = json!("SECRET_OPERATION_FAILED");
                 }
             }
+            if (self.route == "projects/{project_id}"
+                || (status == StatusCode::FORBIDDEN && self.route.starts_with("projects/")))
+                && matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN)
+                && error["code"]
+                    .as_str()
+                    .and_then(crate::output::project_recovery)
+                    .is_none()
+                && matches!(error["commit_state"].as_str(), None | Some("none"))
+            {
+                return Err(Error::ProjectDenied);
+            }
             return Err(http_error(status, error, may_write));
         };
         if plugin {
@@ -2074,6 +2085,16 @@ fn rejection_exit(status: StatusCode) -> u8 {
 }
 
 pub(super) fn http_error(status: StatusCode, mut payload: Value, write: bool) -> Error {
+    if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+        && matches!(payload["commit_state"].as_str(), None | Some("none"))
+        && let Some(code) = payload["code"].as_str()
+        && crate::output::project_recovery(code).is_some()
+    {
+        return Error::Remote(
+            4,
+            json!({"code":code,"message":"Project unavailable for this identity.","commit_state":"none"}),
+        );
+    }
     if !payload["code"].is_string() || !payload["message"].is_string() {
         return failure(status, payload, write);
     }

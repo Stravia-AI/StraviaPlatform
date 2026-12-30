@@ -181,6 +181,29 @@ pub(super) struct ManagementCommand<'a> {
 }
 
 impl ManagementCatalog<'_> {
+    pub(super) fn execution(mut self, prefix: &str, paths_only: bool) -> Value {
+        let words: Vec<_> = prefix.split(' ').collect();
+        let visible = |cmd: &ManagementCommand<'_>| {
+            cmd.cli_auth_supported
+                && cmd.guard != Guard::ChannelOnly
+                && cmd.command_path.starts_with(&words)
+        };
+        if paths_only && !self.commands.iter().any(visible) {
+            return self.discovery(true, None, None);
+        }
+        self.commands.retain(visible);
+        if paths_only {
+            let paths: Vec<_> = self
+                .commands
+                .iter()
+                .map(|cmd| cmd.command_path.join(" "))
+                .collect();
+            serde_json::json!({"version":self.version,"capabilities":self.capabilities,"commands":[],"paths":paths})
+        } else {
+            serde_json::json!({"version":self.version,"capabilities":self.capabilities,"commands":self.commands})
+        }
+    }
+
     pub(super) fn discovery(
         &self,
         groups_only: bool,
@@ -245,12 +268,6 @@ fn describe_parameter(path: &str, mut param: Value) -> Value {
         return param;
     }
     let description = match param["name"].as_str().unwrap_or_default() {
-        "start_at" | "end_at" if path.starts_with("/stats/") => {
-            "Unix time in milliseconds. Supply both bounds aligned to 15-minute boundaries (multiples of 900000 ms)."
-        }
-        "bucket" if path == "/stats/series" => {
-            "Bucket width in seconds, a positive multiple of 900."
-        }
         "group_by" if path == "/stats/models" => "Group by route (default) or upstream.",
         "limit" => "Maximum number of items to return.",
         "offset" => "Number of items to skip.",
@@ -1529,6 +1546,74 @@ mod tests {
                 project.commands.iter().any(|c| c.operation_id == id)
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cli_execution_and_stats_skeleton_are_bounded() -> Result<()> {
+        let (_dir, admin, user) = fixture().await?;
+        let catalog = crate::admin_routes::operations().into_registered()?.1;
+        let view = async || {
+            catalog
+                .selected_view(
+                    &user,
+                    &SingleAdminAuthorizer,
+                    Some("default"),
+                    &admin,
+                    None,
+                    false,
+                )
+                .await
+        };
+        for path in [
+            "stats overview",
+            "project list",
+            "provider list",
+            "project capabilities get",
+        ] {
+            let paths = view()
+                .await?
+                .execution(path.split_once(' ').unwrap().0, true);
+            let op = view().await?.execution(path, false);
+            assert!(paths["paths"].as_array().unwrap().iter().any(|v| v == path));
+            assert_eq!(op["commands"].as_array().unwrap().len(), 1);
+            let bytes = paths.to_string().len() + op.to_string().len();
+            println!("{path}: {bytes} B");
+            assert!(bytes <= 5000);
+        }
+        let mut checked = 0;
+        for command in view().await?.commands {
+            if command.path_template.starts_with("/stats/")
+                && command.path_template != "/stats/runtime-resources"
+            {
+                let skeleton = catalog
+                    .selected_view(
+                        &user,
+                        &SingleAdminAuthorizer,
+                        Some("default"),
+                        &admin,
+                        Some(command.operation_id),
+                        true,
+                    )
+                    .await?
+                    .description("skeleton", None)
+                    .unwrap();
+                for name in ["start_at", "end_at"] {
+                    let p = skeleton["params"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|p| p["name"] == name)
+                        .unwrap();
+                    let desc = p["description"].as_str().unwrap();
+                    for rule in ["Unix ms", "900000", "[start_at,end_at)", "Example:"] {
+                        assert!(desc.contains(rule), "{desc}");
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 8);
         Ok(())
     }
 

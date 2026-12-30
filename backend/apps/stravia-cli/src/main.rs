@@ -134,6 +134,7 @@ enum Error {
     LoginRequired,
     Denied,
     ProjectDenied,
+    ProjectRequired,
     ToolDisabled,
     ToolFailed(String),
     Remote(u8, serde_json::Value),
@@ -527,6 +528,7 @@ fn write_error(
         "params",
         "blockers",
         "hint",
+        "suggested_cmd",
         "did_you_mean",
     ] {
         if !value[field].is_null() {
