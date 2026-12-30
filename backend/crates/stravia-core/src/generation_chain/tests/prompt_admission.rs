@@ -62,7 +62,7 @@ async fn committed_forks_and_tool_only_continuation_follow_exact_parent() {
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions());
@@ -94,7 +94,7 @@ async fn committed_forks_and_tool_only_continuation_follow_exact_parent() {
     let chain = GenerationChain::from_turn_chain(
         backend,
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions());
@@ -457,7 +457,7 @@ async fn atomic_admissions_bind_forks_and_isolate_unproven_legacy_history() {
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions())
@@ -552,7 +552,7 @@ async fn atomic_admissions_bind_forks_and_isolate_unproven_legacy_history() {
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions());
@@ -586,7 +586,7 @@ async fn ambiguous_failed_admissions_do_not_checkpoint_or_fork_either_sibling() 
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions())
@@ -998,7 +998,7 @@ async fn soft_lineage_recovers_conversation_and_atomic_checkpoint_without_forgin
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions())
@@ -1141,7 +1141,7 @@ async fn soft_lineage_recovers_conversation_without_atomic_state_across_restart_
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions());
@@ -1188,7 +1188,7 @@ async fn soft_lineage_recovers_conversation_without_atomic_state_across_restart_
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions());
@@ -1241,7 +1241,7 @@ async fn soft_lineage_recovers_conversation_without_atomic_state_across_restart_
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions())
@@ -1277,7 +1277,7 @@ async fn soft_lineage_recovers_conversation_without_atomic_state_across_restart_
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_prompt_admissions(storage.prompt_admissions())

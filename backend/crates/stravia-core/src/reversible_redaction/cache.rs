@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use stravia_credential_protection::store::{
@@ -19,18 +20,24 @@ use tokio::sync::Mutex;
 use crate::runtime_cache::RuntimeCache;
 
 const MAPPINGS: &str = "credential_mappings";
-const PRESENCE: &str = "credential_mapping_presence";
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
 const LOAD_SHARDS: usize = 32;
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
-/// 只协调 SQL 加载和失效；值、预算、淘汰与后端全部由 Gateway 的 RuntimeCache 管理。
+struct PresenceCache {
+    generation: u64,
+    expires_at: tokio::time::Instant,
+    exists: bool,
+}
+
+/// 映射集合按主体共享动态预算，实例级存在标志只保留一份。
 pub(super) struct CachedMappingStore {
     inner: Arc<dyn MappingStore>,
     cache: RuntimeCache,
     owner: u64,
     generation: AtomicU64,
     loads: [Mutex<()>; LOAD_SHARDS],
+    presence: ArcSwap<Option<PresenceCache>>,
     presence_load: Mutex<()>,
 }
 
@@ -64,6 +71,7 @@ impl CachedMappingStore {
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
             loads: std::array::from_fn(|_| Mutex::new(())),
+            presence: ArcSwap::default(),
             presence_load: Mutex::new(()),
         }
     }
@@ -79,6 +87,14 @@ impl CachedMappingStore {
             && entry.generation == generation
             && self.generation.load(Ordering::Acquire) == generation)
             .then_some(entry)
+    }
+
+    fn cached_presence(&self) -> Option<bool> {
+        let current = self.presence.load();
+        let entry = current.as_ref().as_ref()?;
+        (entry.generation == self.generation.load(Ordering::Acquire)
+            && tokio::time::Instant::now() < entry.expires_at)
+            .then_some(entry.exists)
     }
 
     fn load_shard(&self, principal: &str) -> &Mutex<()> {
@@ -168,25 +184,21 @@ impl MappingStore for CachedMappingStore {
     }
 
     async fn any_active(&self) -> Result<bool, RedactionError> {
-        if let Some(entry) = self.cached::<bool>(PRESENCE, "instance").await {
-            return Ok(entry.value);
+        if let Some(exists) = self.cached_presence() {
+            return Ok(exists);
         }
         let _load = self.presence_load.lock().await;
-        if let Some(entry) = self.cached::<bool>(PRESENCE, "instance").await {
-            return Ok(entry.value);
+        if let Some(exists) = self.cached_presence() {
+            return Ok(exists);
         }
-        let started = Instant::now();
+        let expires_at = tokio::time::Instant::now() + REFRESH_AFTER;
         let generation = self.generation.load(Ordering::Acquire);
         let exists = self.inner.any_active().await?;
-        self.remember(
-            PRESENCE,
-            "instance",
-            exists,
-            std::mem::size_of::<Cached<bool>>(),
-            started,
+        self.presence.store(Arc::new(Some(PresenceCache {
             generation,
-        )
-        .await;
+            expires_at,
+            exists,
+        })));
         Ok(exists)
     }
 

@@ -519,7 +519,7 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
     let (content, tool_calls, tool_call_id) = match msg.content {
         AnthropicContent::Text(t) => (MessageContent::Text(t.into()), None, None),
         AnthropicContent::Blocks(blocks) => {
-            let mut content_blocks: Vec<ContentBlock> = Vec::new();
+            let mut content_blocks = Vec::with_capacity(blocks.len());
             let mut tcs: Vec<ToolCall> = Vec::new();
             let mut tc_id: Option<String> = None;
             let mut thinking_texts: Vec<String> = Vec::new();

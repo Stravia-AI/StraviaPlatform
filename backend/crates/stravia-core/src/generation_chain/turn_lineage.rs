@@ -1973,7 +1973,7 @@ mod tests {
                 crate::history_retention::HistoryRetention::for_tests(),
             )),
             None,
-            crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+            crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
             crate::history_retention::HistoryRetention::for_tests(),
         )
         .with_prompt_admissions(storage.prompt_admissions())

@@ -260,7 +260,7 @@ pub async fn test_chain() -> GenerationChain {
     GenerationChain::from_turn_chain(
         std::sync::Arc::new(crate::turn_chain::test_store().await),
         None,
-        RuntimeCache::tinyufo(16 * 1024 * 1024),
+        RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
 }

@@ -59,12 +59,6 @@ let
       checksum = "5b09c027c4580a73643571953aa662429d8dab848aac6c45425f3f82b4a8eaa5"
 
       [[package]]
-      name = "TinyUFO"
-      version = "0.9.1"
-      source = "registry+https://github.com/rust-lang/crates.io-index"
-      checksum = "72518a72324e6fefaa2d456e4ac4ff950c02f12e885e1ff5aab32c8549fc518d"
-
-      [[package]]
       name = "tauri-plugin-updater"
       version = "2.14.1"
       source = "registry+https://github.com/rust-lang/crates.io-index"

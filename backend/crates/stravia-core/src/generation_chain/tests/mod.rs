@@ -29,7 +29,7 @@ fn generation_source() -> GenerationSource {
 async fn generation_store() -> GenerationChainStore {
     GenerationChainStore::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
 }
@@ -38,7 +38,7 @@ async fn generation_chain() -> GenerationChain {
     GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
 }
@@ -313,7 +313,7 @@ fn shared_window_weight_counts_deep_item_metadata() {
     let large = "reasoning-content-".repeat(16 * 1024);
     let baseline = freeze_items(vec![AiItem::output_text("body")]);
     let baseline_bytes = super::materialize::shared_window_bytes(&[baseline.as_slice()]);
-    let cache = crate::runtime_cache::RuntimeCache::tinyufo(256 * 1024);
+    let cache = crate::runtime_cache::RuntimeCache::local(256 * 1024);
     assert!(cache.can_admit::<()>("generation.materialized", "small", baseline_bytes));
     let deep = (0..70).fold(
         serde_json::json!(large.clone()),
@@ -345,7 +345,7 @@ async fn compaction_source_prefix_clear_hash_cache_restores_zero_copy_arc_unwrap
     let chain = GenerationChain::from_turn_chain(
         Arc::new(turn_chain),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(4 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(4 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let source_request_arc = Arc::new(AiRequest::new(

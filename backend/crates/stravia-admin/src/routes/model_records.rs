@@ -1,5 +1,6 @@
 use super::*;
 use crate::GatewayAdminExt;
+use crate::runtime::runtime_state_from_gateway;
 use std::collections::BTreeMap;
 use stravia_core::provider_models::ModelModalities;
 use stravia_core::proxy::security::VisibleModels;
@@ -311,10 +312,8 @@ impl RouteModule<'_> {
             .await?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut provider_disabled_cache: BTreeMap<String, bool> = BTreeMap::new();
-        let mut worker_runtime_cache: BTreeMap<
-            String,
-            Option<stravia_worker::WorkerRuntimeSnapshot>,
-        > = BTreeMap::new();
+        let mut worker_runtimes: BTreeMap<String, Option<stravia_worker::WorkerRuntimeSnapshot>> =
+            BTreeMap::new();
         let mut worker_models_cache: BTreeMap<String, Vec<stravia_worker::WorkerModelRecord>> =
             BTreeMap::new();
 
@@ -397,9 +396,9 @@ impl RouteModule<'_> {
                     let w_id = worker_id.as_str();
                     let e_id = engine_id.as_str();
                     let m_id = model_id.as_str();
-                    if !worker_runtime_cache.contains_key(w_id) {
+                    if !worker_runtimes.contains_key(w_id) {
                         let runtime = self.gw.worker_control_plane.worker_runtime_state(w_id);
-                        worker_runtime_cache.insert(w_id.to_owned(), runtime);
+                        worker_runtimes.insert(w_id.to_owned(), runtime);
                     }
                     if !worker_models_cache.contains_key(w_id) {
                         let models = self
@@ -410,7 +409,7 @@ impl RouteModule<'_> {
                             .await?;
                         worker_models_cache.insert(w_id.to_owned(), models);
                     }
-                    let runtime = worker_runtime_cache.get(w_id).and_then(Option::as_ref);
+                    let runtime = worker_runtimes.get(w_id).and_then(Option::as_ref);
                     let worker_online =
                         runtime.is_some_and(|snapshot| snapshot.connection_state.is_online());
                     let active_queue_depth = runtime
@@ -903,13 +902,10 @@ impl RouteModule<'_> {
         let Some(key) = cache_key else {
             return Ok(false);
         };
-        if let Some(cached) = self
-            .gw
-            .runtime_cache
-            .get::<bool>("route.remote_compaction", &key)
-            .await
+        if let Some(cached) =
+            runtime_state_from_gateway(&self.gw, |state| state.remote_compaction.get(&key))
         {
-            return Ok(*cached);
+            return Ok(cached);
         }
         // 复用实际执行的组件准入与纯协议选择，不探测上游，也不凭保存的协议猜能力。
         let selected = async {
@@ -951,16 +947,9 @@ impl RouteModule<'_> {
         .await;
         match selected {
             Ok(supported) => {
-                self.gw
-                    .runtime_cache
-                    .put(
-                        "route.remote_compaction",
-                        &key,
-                        std::sync::Arc::new(supported),
-                        128,
-                        std::time::Duration::from_secs(300),
-                    )
-                    .await;
+                runtime_state_from_gateway(&self.gw, |state| {
+                    state.remote_compaction.put(key, supported)
+                });
                 Ok(supported)
             }
             Err(error) => {

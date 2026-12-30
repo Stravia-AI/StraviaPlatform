@@ -1,3 +1,5 @@
+mod materializations;
+
 use super::*;
 use std::collections::HashSet;
 
@@ -456,6 +458,7 @@ pub(super) struct GenerationChainStore {
     /// 与 Turn Chain 共享的内存保留天数；缓存命中时按当前值重算有效期。
     pub(super) retention: crate::history_retention::HistoryRetention,
     runtime_cache: RuntimeCache,
+    flights: materializations::Materializations,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -833,6 +836,7 @@ impl GenerationChainStore {
             sql_turn_chain: None,
             retention,
             runtime_cache,
+            flights: Default::default(),
         }
     }
 
@@ -847,6 +851,7 @@ impl GenerationChainStore {
             sql_turn_chain: Some(sql_turn_chain),
             retention,
             runtime_cache,
+            flights: Default::default(),
         }
     }
 
@@ -1889,18 +1894,14 @@ impl GenerationChainStore {
                 .map(Arc::new)
                 .map_err(TurnUnavailable::Decode);
         }
+        // SQL 发现与直接读取都按 generation_replay_slot_plan 加载同一 Response 投影。
+        // 工作区已有的局部链和带 catalog 的投影不进入这个单飞槽。
+        if self.sql_turn_chain.is_some() {
+            return self.materialize_generation(principal, id).await;
+        }
         let principal_key = principal.continuation_key();
         if let Some(materialized) = self.materialization_cache_get(&principal_key, id).await {
             crate::performance::record_generation_cache_access(true);
-            return Ok(materialized);
-        }
-        if let Some(sql) = self.sql_turn_chain.as_deref() {
-            crate::performance::record_generation_cache_access(false);
-            let materialized = self
-                .load_pruned_generation(sql, principal, &principal_key, id)
-                .await?;
-            self.materialization_cache_insert(principal_key, id.clone(), Arc::clone(&materialized))
-                .await;
             return Ok(materialized);
         }
         crate::performance::record_generation_cache_access(false);
@@ -1928,19 +1929,38 @@ impl GenerationChainStore {
             return Ok(materialized);
         }
         crate::performance::record_generation_cache_access(false);
-        let materialized = if let Some(sql) = self.sql_turn_chain.as_deref() {
-            self.load_pruned_generation(sql, principal, &principal_key, id)
-                .await?
-        } else {
-            let chain = self.load_generation_chain(principal, id).await?;
-            Arc::new(
-                materialize_generation_nodes(chain.nodes, chain.expires_at, self.retention.days())
-                    .map_err(TurnUnavailable::Decode)?,
-            )
-        };
-        self.materialization_cache_insert(principal_key, id.clone(), Arc::clone(&materialized))
-            .await;
-        Ok(materialized)
+        let flight = self.flights.join(&principal_key, id);
+        flight
+            .value
+            .get_or_try_init(|| async {
+                // 第一次 miss 到注册之间，上一轮加载可能已经结束并退出。
+                if let Some(value) = self.materialization_cache_get(&principal_key, id).await {
+                    return Ok(value);
+                }
+                let materialized = if let Some(sql) = self.sql_turn_chain.as_deref() {
+                    self.load_pruned_generation(sql, principal, &principal_key, id)
+                        .await?
+                } else {
+                    let chain = self.load_generation_chain(principal, id).await?;
+                    Arc::new(
+                        materialize_generation_nodes(
+                            chain.nodes,
+                            chain.expires_at,
+                            self.retention.days(),
+                        )
+                        .map_err(TurnUnavailable::Decode)?,
+                    )
+                };
+                self.materialization_cache_insert(
+                    principal_key,
+                    id.clone(),
+                    Arc::clone(&materialized),
+                )
+                .await;
+                Ok(materialized)
+            })
+            .await
+            .cloned()
     }
 
     async fn load_pruned_generation(

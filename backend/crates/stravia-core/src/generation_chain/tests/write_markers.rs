@@ -13,7 +13,7 @@ async fn completed_inline_window_is_the_parent_after_cold_restore() {
     let chain = GenerationChain::from_turn_chain(
         durable.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_compaction(compaction.clone());
@@ -80,7 +80,7 @@ async fn completed_inline_window_is_the_parent_after_cold_restore() {
     let cold_chain = GenerationChain::from_turn_chain(
         durable.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_compaction(compaction.clone());
@@ -192,7 +192,7 @@ async fn completed_inline_window_is_the_parent_after_cold_restore() {
             GenerationChain::from_turn_chain(
                 durable.clone(),
                 None,
-                crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+                crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
                 crate::history_retention::HistoryRetention::for_tests(),
             )
             .with_compaction(compaction.clone())
@@ -305,7 +305,7 @@ async fn native_compaction_source_keeps_reference_and_artifact_resolution() {
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         Some(artifacts),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let original = user_message("source question");
@@ -372,7 +372,7 @@ async fn recompaction_excludes_source_prefix_and_native_window_from_new_user_del
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_compaction(compaction.clone())
@@ -567,7 +567,7 @@ async fn sourceless_compaction_requires_exact_source_displacement() {
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_compaction(compaction.clone())
@@ -668,7 +668,7 @@ async fn explicit_parent_native_compacted_continuation_reads_source_without_disc
             crate::history_retention::HistoryRetention::for_tests(),
         )),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_compaction(compaction.clone());
@@ -979,7 +979,7 @@ async fn observe_effective_persists_marker_at_ordered_projection_atom() {
     let chain = GenerationChain::from_turn_chain(
         Arc::clone(&backend),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_history_markers(Arc::clone(&marker_store));
@@ -1129,7 +1129,7 @@ async fn persisted_unavailable_marker_text_does_not_poison_a_continuation() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_history_markers(marker_store);
@@ -1241,7 +1241,7 @@ async fn persist_requires_a_staged_response() {
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -1272,7 +1272,7 @@ async fn dropping_a_staged_write_does_not_persist_a_node() {
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -1332,7 +1332,7 @@ async fn observe_effective_persists_rewritten_history() {
     let chain = GenerationChain::from_turn_chain(
         Arc::clone(&backend),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -1356,7 +1356,7 @@ async fn observe_effective_persists_rewritten_history() {
     let chain = GenerationChain::from_turn_chain(
         backend,
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
 
@@ -1383,7 +1383,7 @@ async fn automatic_parent_discovery_writes_only_a_nonempty_branch_delta() {
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -1424,7 +1424,7 @@ async fn an_identical_full_request_creates_a_new_root() {
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -1576,7 +1576,7 @@ async fn responses_thinking_marker_roundtrip_persists_append_instead_of_replace(
     let chain = GenerationChain::from_sql_turn_chain(
         Arc::clone(&sql_store),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_history_markers(Arc::clone(&marker_store));

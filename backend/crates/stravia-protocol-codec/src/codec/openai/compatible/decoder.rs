@@ -131,11 +131,11 @@ impl OpenAIDecoder {
         }
         let req: OpenAIRequest = serde_json::from_value(body)?;
 
-        let messages = req
-            .messages
-            .into_iter()
-            .map(decode_message)
-            .collect::<Result<Vec<_>>>()?;
+        // OpenAIMessage 比 AiItem 大，原地 collect 会保留整块线格式缓冲区。
+        let mut messages = Vec::with_capacity(req.messages.len());
+        for message in req.messages {
+            messages.push(decode_message(message)?);
+        }
 
         let tools = req
             .tools

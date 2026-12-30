@@ -41,7 +41,7 @@ status: accepted
 ### 3. 去强制 Redis、应用层快照与 `RuntimeCache` 分阶段演进
 
 - **取消 PostgreSQL 模式强制 Redis 依赖**：移除启动强校验；通过 **`arc-swap 1.9.5`**（无锁只读配置与路由快照）+ `PgNotifyHub`（`LISTEN/NOTIFY` 失效广播）+ `ReplicaLease`（多副本存活租约）+ `ephemeral_auth_flows` / `rpm_window_counters` / `worker_replica_routes` 实现无外部缓存的多副本完备性。文档中可选外部 L2 缓存表述统一为「Valkey / Redis-compatible」（仅在规模跨过量化阈值后按需启用）。
-- **`RuntimeCache` 边界裁决**：**Phase 1 保留现行 `LocalCache`（`TinyUFO`）内核不变**以严控 PG 18 主迁移变量；Phase 1 完成后通过独立专项 PR 执行「静动分离（剥离 4 个静态/极小域至 `ArcSwap`）+ 动态层迁移至 **`quick_cache 0.8.0`**（MIT，净增 0 个 `Cargo.lock` 第三方依赖，原生 `Lifecycle::RequestState` 锁外同步 Drop）」，彻底移除 `TinyUFO` 与 190 行跨仓本地补丁；若在 16 MiB 极小预算基准测试中发现 `quick_cache` 按分片均分 `weight_capacity` 导致超大单条 `MaterializedGeneration` 拒收率超标且无法通过调整默认预算或分片数解决，则动态层回退至约 250–350 行自研分片/单锁 S3-FIFO（同样零补丁、零 `crossbeam-epoch`、零新增依赖）。
+- **`RuntimeCache` 后续决策**：Phase 1 保留原本地内核。CE 专项 PR 1 已将定价、凭据映射存在标志、远端压缩能力和额度读数移到独立快照；PR 2 已用侵入式 S3-FIFO 替换 `TinyUFO` 并删除 CE 补丁。选择自研而不采用原计划的 `quick_cache 0.8.0`，是为了避免分片均分预算限制 16 MiB 配置下的大条目准入，并保留跨类借用、按优先级回收和锁外同步释放。详见[缓存准入与隔离](../design/data-layout-performance.md#缓存准入与隔离)。CE 合入后，EE 需同步推进 `ce` 子模块、删除补丁配置并更新锁文件。
 - **对象存储流式扩展（`object_store 0.14.3` 3 项合并前强制冒烟门禁）**：在 `PR-2.3` 采纳 `object_store 0.14.3`（仅宿主端引入、不进入 `wasm32-wasip2`）配合 `ArcSwap` 复用 S3 客户端实现 256 MiB 流式读写；合并前须实测通过 3 项硬门禁：① `default-features = false, features = ["aws-base", "reqwest", "aws-lc-rs"]` 与 `reqwest/rustls-no-provider` + 补丁 `rustls@0.23.48` 零 CryptoProvider 冲突；② 保留 `.no_proxy()`、`redirect::Policy::none()`（防 SSRF）、Path-Style 与 `(storage_endpoint, storage_bucket)` 校验；③ `aarch64-pc-windows-msvc` 实编过。任一门禁不通过时立即回退至 `ArcSwap` 复用 `reqwest::Client` 的轻量手写 S3 Multipart，不阻塞下游。
 
 ### 4. `[RESERVED]` 预留边界与服务端上线前运维闭环
@@ -68,4 +68,4 @@ status: accepted
 ## 当前实测证据与未验证项
 
 - **已实测通过**：本地隔离原生 PostgreSQL `18.7`（`builtin C.UTF-8`）上直接执行社区版 `0001_baseline.sql` 与专业版 `ee_0001_baseline.sql` 联立建表 0 报错；验证 5 项官方 contrib 可用性、0 `NOT VALID`、18 条跨社区版外键、`uuidv7()`、`VIRTUAL` 列、`WITHOUT OVERLAPS`、`INCLUDE` 覆盖索引 `Index Only Scan (Heap Fetches: 0)`、复合 GIN + 叶子索引 `gin_clean_pending_list`、`SET STORAGE EXTERNAL`、17+3 张分区表非事务 `DETACH PARTITION CONCURRENTLY`。
-- **待后续 PR 闭环验证**：`PR-2.1..PR-4.3` 的全仓业务 Store 切流与 SQLite 清理、`object_store 0.14.3` 3 项冒烟门禁、`migrate-v2`/`verify-v2` 端到端压测、服务端 `PgBouncer >= 1.26.2` 与 `pgBackRest >= 2.58` PITR 恢复演练，以及 Phase 1 后独立 PR 的 `quick_cache 0.8.0` 迁移与基准回归。
+- **待后续 PR 闭环验证**：`PR-2.1..PR-4.3` 的全仓业务 Store 切流与 SQLite 清理、`object_store 0.14.3` 3 项冒烟门禁、`migrate-v2`/`verify-v2` 端到端压测、服务端 `PgBouncer >= 1.26.2` 与 `pgBackRest >= 2.58` PITR 恢复演练。

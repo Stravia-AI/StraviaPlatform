@@ -483,6 +483,8 @@ impl InteractionObservation {
     }
     pub async fn clear_debug(&self) -> anyhow::Result<DebugState> {
         let _guard = self.inner.clearing.lock().await;
+        // 本地调试清理只等待已提交的固化动作，不依赖历史统计是否完整。
+        self.writer_barrier(WriterCommand::DrainTraces).await?;
         for trace in self.inner.active_traces.lock().values() {
             trace.mark_partial("debug_data_cleared", true);
         }
@@ -887,10 +889,17 @@ impl InteractionObservation {
     }
 
     pub async fn flush(&self) -> anyhow::Result<()> {
+        self.writer_barrier(WriterCommand::Barrier).await
+    }
+
+    async fn writer_barrier(
+        &self,
+        command: fn(oneshot::Sender<anyhow::Result<()>>) -> WriterCommand,
+    ) -> anyhow::Result<()> {
         let (sender, receiver) = oneshot::channel();
         self.inner
             .writer
-            .send(WriterCommand::Barrier(sender))
+            .send(command(sender))
             .await
             .map_err(|_| anyhow::anyhow!("observation writer unavailable"))?;
         receiver
@@ -3288,6 +3297,124 @@ mod snapshot_tests {
             },
             facts,
         )
+    }
+
+    #[tokio::test]
+    async fn clear_debug_still_clears_pins_when_usage_is_incomplete() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), true).await;
+        let run = test_run(&observation, "failed-finish", facts(Vec::new()));
+        observation.flush().await?;
+        write_fixture(&pool, "CREATE TRIGGER finish_fault BEFORE UPDATE OF finished_at ON inference_run_observations BEGIN SELECT RAISE(ABORT,'finish unavailable'); END;").await?;
+        run.finish(RunOutcome {
+            client_output_committed: true,
+            delivery: None,
+            delivery_completed_at: Some(writer::now()),
+            status: "failed".into(),
+            terminal_reason: None,
+            generation_node_id: None,
+            generation_root_id: None,
+        });
+        drop(run);
+        assert!(observation.flush().await.is_err());
+        assert!(observation.flight_recorder().pinned_bytes() > 0);
+        observation.clear_debug().await?;
+        assert_eq!(observation.flight_recorder().pinned_bytes(), 0);
+        assert!(observation.clear_history().await.is_err());
+        observation.shutdown().await;
+        assert!(observation.clear_debug().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clear_debug_drains_pending_failure_pins_before_removing_traces() -> anyhow::Result<()>
+    {
+        use tokio::time::{Duration, timeout};
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), true).await;
+        let (started, release) = observation.flight_recorder().hold_next_pin();
+        for id in ["blocked-pin", "queued-pin"] {
+            let run = test_run(&observation, id, facts(Vec::new()));
+            run.finish(RunOutcome {
+                client_output_committed: true,
+                delivery: None,
+                delivery_completed_at: Some(writer::now()),
+                status: "failed".into(),
+                terminal_reason: None,
+                generation_node_id: None,
+                generation_root_id: None,
+            });
+        }
+        timeout(Duration::from_secs(5), started).await??;
+        let mut clear = Box::pin(observation.clear_debug());
+        assert!(futures::poll!(&mut clear).is_pending());
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(5), clear).await??;
+        observation.flush().await?;
+        assert_eq!(observation.flight_recorder().pinned_bytes(), 0);
+        assert!(
+            observation
+                .flight_recorder()
+                .pinned_db_owner_ids()
+                .0
+                .is_empty()
+        );
+        observation.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_pin_does_not_block_finish_but_shutdown_drains_it() -> anyhow::Result<()> {
+        use tokio::time::{Duration, timeout};
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), true).await;
+        let (started, release) = observation.flight_recorder().hold_next_pin();
+        let delivered_at = writer::now();
+        let finish = |id: &str, status: &str| {
+            let run = test_run(&observation, id, facts(Vec::new()));
+            run.finish(RunOutcome {
+                client_output_committed: true,
+                delivery: None,
+                delivery_completed_at: Some(delivered_at),
+                status: status.into(),
+                terminal_reason: None,
+                generation_node_id: None,
+                generation_root_id: None,
+            });
+        };
+        finish("failed-pin", "failed");
+        timeout(Duration::from_secs(5), started).await??;
+        let mut updates = observation.inner.updates.subscribe();
+        for n in 1..100 {
+            finish(&format!("failed-pin-{n}"), "failed");
+        }
+        finish("after-pin", "completed");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let ObservationUpdate::Event(event) = updates.recv().await?
+                    && event.run_id.as_deref() == Some("after-pin")
+                    && event.kind == "run_finished"
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        let committed: i64 = sqlx::query_scalar("SELECT delivery_completed_at FROM inference_run_observations WHERE id='after-pin' AND finished_at IS NOT NULL")
+            .fetch_one(&pool).await?;
+        assert_eq!(committed, delivered_at);
+        let mut shutdown = Box::pin(observation.shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(60), shutdown).await?;
+        assert_eq!(
+            observation.flight_recorder().pinned_db_owner_ids().0.len(),
+            100
+        );
+        Ok(())
     }
 
     #[tokio::test]

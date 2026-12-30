@@ -1,4 +1,5 @@
 mod thinking;
+mod trace_queue;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -479,6 +480,7 @@ pub(super) enum WriterCommand {
         interaction_id: String,
         done: oneshot::Sender<()>,
     },
+    DrainTraces(oneshot::Sender<anyhow::Result<()>>),
     Barrier(oneshot::Sender<anyhow::Result<()>>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -757,7 +759,11 @@ fn outcome_bytes(outcome: &RunOutcome) -> usize {
 impl WriterCommand {
     fn logical_bytes(&self) -> usize {
         let payload = match self {
-            Self::ClearTail | Self::Purge { .. } | Self::Barrier(_) | Self::Shutdown(_) => 0,
+            Self::ClearTail
+            | Self::Purge { .. }
+            | Self::DrainTraces(_)
+            | Self::Barrier(_)
+            | Self::Shutdown(_) => 0,
             Self::ClientDisconnected { runs, .. } => runs.iter().map(String::len).sum(),
             Self::ClientToolResults { run_id, events, .. } => {
                 run_id.len() + events.iter().map(event_bytes).sum::<usize>()
@@ -848,6 +854,7 @@ fn command_kind(command: Option<&WriterCommand>) -> &'static str {
         Some(WriterCommand::Reject { .. }) => "reject",
         Some(WriterCommand::Finalize { .. }) => "finalize",
         Some(WriterCommand::FlushInteraction { .. }) => "flush_interaction",
+        Some(WriterCommand::DrainTraces(_)) => "drain_traces",
         Some(WriterCommand::Barrier(_)) => "barrier",
         Some(WriterCommand::Shutdown(_)) => "shutdown",
         None => "closed",
@@ -1066,6 +1073,7 @@ fn is_batchable_command(command: &WriterCommand) -> bool {
         command,
         WriterCommand::Purge { .. }
             | WriterCommand::FlushInteraction { .. }
+            | WriterCommand::DrainTraces(_)
             | WriterCommand::Barrier(_)
             | WriterCommand::Shutdown(_)
     )
@@ -1125,6 +1133,8 @@ struct PendingPromotion {
 }
 
 enum DeferredTraceAction {
+    Drain(oneshot::Sender<()>),
+    FlushActive(Vec<String>),
     FlushTrace {
         trace: crate::flight_recorder::FlightTraceHandle,
     },
@@ -1257,44 +1267,6 @@ async fn finalize_and_maybe_pin(
     }
 }
 
-async fn run_deferred_trace_actions(
-    actions: Vec<DeferredTraceAction>,
-    store: &ObservationStore,
-    flight_recorder: &crate::flight_recorder::FlightRecorderEngine,
-    active_traces: &Mutex<HashMap<String, crate::flight_recorder::FlightTraceHandle>>,
-) {
-    if actions.is_empty() {
-        return;
-    }
-    for action in actions {
-        match action {
-            DeferredTraceAction::FlushTrace { trace } => {
-                if let Err(error) = trace.flush().await {
-                    trace.mark_observation_gap();
-                    tracing::warn!(trace_id = trace.trace_id(), %error, "run trace flush failed");
-                }
-            }
-            DeferredTraceAction::FinalizeTrace {
-                run_id,
-                interaction_id,
-                trace,
-                promotion,
-            } => {
-                finalize_and_maybe_pin(
-                    store,
-                    flight_recorder,
-                    active_traces,
-                    run_id,
-                    interaction_id,
-                    trace,
-                    promotion.map(|p| *p),
-                )
-                .await;
-            }
-        }
-    }
-}
-
 // Writer 只保存展示，直接调用 ObservationStore 的导入/修订路径仍需自行结算。
 tokio::task_local! { pub(super) static DISPLAY_ONLY: (); }
 
@@ -1326,6 +1298,12 @@ pub(super) fn spawn(
     let mut queue_hold = TestQueueHold::new();
     let (tx, mut rx) = WriterSender::channel(capacity);
     let queued = tx.usage.clone();
+    let (traces, trace_worker) = trace_queue::TraceQueue::spawn(
+        store.clone(),
+        flight_recorder,
+        active_traces.clone(),
+        days.clone(),
+    );
     let run = async move {
         let mut attribution =
             RunAttribution::new(ObservationEvidence::new(store.clone(), generation_chains));
@@ -1411,12 +1389,7 @@ pub(super) fn spawn(
                         attribution.sweep(now());
                         if maintenance.elapsed() < Duration::from_secs(2) { continue; }
                         maintenance = tokio::time::Instant::now();
-                        flush_active_traces(
-                            &attribution,
-                            &active_traces,
-                            None,
-                        )
-                        .await;
+                        queue_active_traces(&traces, &attribution, &active_traces, None).await;
                         continue;
                     },
                     command = async {
@@ -2020,6 +1993,7 @@ pub(super) fn spawn(
                         |_, _| true,
                     )
                     .await;
+                    traces.drain().await;
                     if let Err(error) = ensure_usage_complete(failures.incomplete_usage || gap_projection_failed) {
                         let _ = done.send(Err(error));
                         return false;
@@ -2527,16 +2501,7 @@ pub(super) fn spawn(
                     );
                     let trace = active_traces.lock().get(&run_id).cloned();
                     if let Some(trace) = trace {
-                        if in_batch {
-                            let _ = BATCH_POST_COMMIT.try_with(|cell| {
-                                cell.borrow_mut()
-                                    .actions
-                                    .push(DeferredTraceAction::FlushTrace { trace });
-                            });
-                        } else if let Err(error) = trace.flush().await {
-                            trace.mark_observation_gap();
-                            tracing::warn!(%run_id, %error, "run trace flush failed");
-                        }
+                        traces.after_commit(in_batch, DeferredTraceAction::FlushTrace { trace }).await;
                     }
                     persist_finish(
                         &mut failures,
@@ -2810,38 +2775,18 @@ pub(super) fn spawn(
                     } else {
                         None
                     };
-                    let mut deferred_finalize_trace = false;
-                    if let Some(trace) = trace {
-                        if in_batch {
-                            deferred_finalize_trace = true;
-                            let _ = BATCH_POST_COMMIT.try_with(|cell| {
-                                cell.borrow_mut().actions.push(
-                                    DeferredTraceAction::FinalizeTrace {
-                                        run_id: run_id.clone(),
-                                        interaction_id,
-                                        trace,
-                                        promotion: promotion.map(Box::new),
-                                    },
-                                );
-                            });
-                        } else {
-                            finalize_and_maybe_pin(
-                                &store,
-                                &flight_recorder,
-                                &active_traces,
-                                run_id.clone(),
-                                interaction_id,
-                                trace,
-                                promotion,
-                            )
-                            .await;
-                        }
+                    if let Some(id) = &run_id {
+                        terminal_facts.remove(id);
                     }
-                    if let Some(run_id) = run_id {
-                        terminal_facts.remove(&run_id);
-                        if !deferred_finalize_trace {
-                            active_traces.lock().remove(&run_id);
-                        }
+                    if let Some(trace) = trace {
+                        traces.after_commit(in_batch, DeferredTraceAction::FinalizeTrace {
+                            run_id,
+                            interaction_id,
+                            trace,
+                            promotion: promotion.map(Box::new),
+                        }).await;
+                    } else if let Some(id) = run_id {
+                        active_traces.lock().remove(&id);
                     }
                 }
                 Some(WriterCommand::FlushInteraction {
@@ -2876,13 +2821,13 @@ pub(super) fn spawn(
                         |buffered, _| attribution.interaction_for_run(buffered) == Some(interaction_id.as_str()),
                     )
                     .await;
-                    flush_active_traces(
-                        &attribution,
-                        &active_traces,
-                        Some(&interaction_id),
-                    )
-                    .await;
+                    queue_active_traces(&traces, &attribution, &active_traces, Some(&interaction_id)).await;
+                    traces.drain().await;
                     let _ = done.send(());
+                }
+                Some(WriterCommand::DrainTraces(done)) => {
+                    traces.drain().await;
+                    let _ = done.send(Ok(()));
                 }
                 Some(WriterCommand::Barrier(done)) => {
                     commit_buffered_phases(
@@ -2903,7 +2848,8 @@ pub(super) fn spawn(
                     )
                     .await;
                     // 读己之写屏障不绕过正文限频；新订阅从当前镜像读取。
-                    flush_active_traces(&attribution, &active_traces, None).await;
+                    queue_active_traces(&traces, &attribution, &active_traces, None).await;
+                    traces.drain().await;
                     let _ = done.send(ensure_usage_complete(failures.incomplete_usage || gap_projection_failed));
                 }
                 Some(WriterCommand::Shutdown(done)) => {
@@ -2925,6 +2871,7 @@ pub(super) fn spawn(
                     )
                     .await;
                     pending_text.publish_live();
+                    traces.drain().await;
                     let _ = done.send(());
                     return true;
                 }
@@ -2981,13 +2928,9 @@ pub(super) fn spawn(
                         for update in post.live_updates {
                             live.emit(update);
                         }
-                        run_deferred_trace_actions(
-                            post.actions,
-                            &store,
-                            &flight_recorder,
-                            &active_traces,
-                        )
-                        .await;
+                        for action in post.actions {
+                            traces.submit(action).await;
+                        }
                     }
                     Err(error) => {
                         if post.had_usage {
@@ -3012,16 +2955,14 @@ pub(super) fn spawn(
                                     continue;
                                 }
                                 trace.mark_observation_gap();
-                                finalize_and_maybe_pin(
-                                    &store,
-                                    &flight_recorder,
-                                    &active_traces,
-                                    Some(run_id),
-                                    interaction_id,
-                                    trace,
-                                    promotion.map(|p| *p),
-                                )
-                                .await;
+                                traces
+                                    .submit(DeferredTraceAction::FinalizeTrace {
+                                        run_id: Some(run_id),
+                                        interaction_id,
+                                        trace,
+                                        promotion,
+                                    })
+                                    .await;
                             }
                         }
                         for (interaction_id, at) in post.touched_interactions {
@@ -3051,6 +2992,10 @@ pub(super) fn spawn(
                 break;
             }
         }
+        drop(traces);
+        if let Err(error) = trace_worker.await {
+            tracing::error!(%error, "trace worker failed");
+        }
     };
     let handle = tokio::spawn(super::partition::HINTS.scope(
         days,
@@ -3062,26 +3007,24 @@ pub(super) fn spawn(
     (tx, handle)
 }
 
-async fn flush_active_traces(
+async fn queue_active_traces(
+    traces: &trace_queue::TraceQueue,
     attribution: &RunAttribution<ObservationEvidence>,
     active_traces: &Mutex<HashMap<String, crate::flight_recorder::FlightTraceHandle>>,
     only_interaction: Option<&str>,
 ) {
-    let active: Vec<_> = active_traces
+    let runs: Vec<_> = active_traces
         .lock()
-        .iter()
-        .map(|(run_id, trace)| (run_id.clone(), trace.clone()))
+        .keys()
+        .filter(|id| {
+            attribution
+                .interaction_for_run(id)
+                .is_some_and(|interaction| only_interaction.is_none_or(|only| only == interaction))
+        })
+        .cloned()
         .collect();
-    for (run_id, trace) in active {
-        let Some(interaction_id) = attribution.interaction_for_run(&run_id) else {
-            continue;
-        };
-        if only_interaction.is_some_and(|id| id != interaction_id) {
-            continue;
-        }
-        if trace.flush().await.is_err() {
-            trace.mark_observation_gap();
-        }
+    if !runs.is_empty() {
+        traces.submit(DeferredTraceAction::FlushActive(runs)).await;
     }
 }
 

@@ -198,7 +198,7 @@ pub(crate) fn pg_behind(day: &str) -> String {
         "p.interaction_id IS NULL OR (i.status NOT IN ('running','waiting_client'))<>p.indexed_terminal OR EXISTS (SELECT FROM observation_events e WHERE e.partition_day={day} AND e.interaction_id=i.id AND e.commit_xid>p.last_commit_xid)"
     )
 }
-fn reconcile_sql(pg: bool) -> String {
+pub(super) fn reconcile_sql(pg: bool) -> String {
     let member = if pg {
         eligible_on("i", "$3")
     } else {
@@ -279,7 +279,7 @@ pub(super) async fn run_with_pressure(
             reconciliation = Some(tokio::spawn(async move {
                 let day = match &db {
                     ObservationStore::Postgres(pool, _) if historical => {
-                        sqlx::query_scalar::<_, Option<chrono::NaiveDate>>("SELECT max(partition_day) FROM interaction_observations WHERE partition_day<$1")
+                        sqlx::query_scalar::<_, Option<chrono::NaiveDate>>("SELECT max(partition_day) FROM observation_member_index WHERE partition_day<$1")
                             .bind(before).fetch_one(pool).await?
                     }
                     ObservationStore::Postgres(..) => Some(chrono::Utc::now().date_naive()),
@@ -493,7 +493,7 @@ pub async fn reconcile(
     // 显式对账覆盖所有现存分区，不受后台游标和节流影响。
     let days: Vec<chrono::NaiveDate> = tokio::select! {
         _ = cancellation.cancelled() => return Ok(()),
-        days = sqlx::query_scalar("SELECT DISTINCT partition_day FROM interaction_observations ORDER BY partition_day DESC").fetch_all(pool) => days?,
+        days = sqlx::query_scalar("SELECT DISTINCT partition_day FROM observation_member_index ORDER BY partition_day DESC").fetch_all(pool) => days?,
     };
     for day in days {
         if cancellation.is_cancelled() {
@@ -621,13 +621,35 @@ async fn behind_rows(
             .bind(limit)
             .fetch_all(pool)
             .await?),
-        ObservationStore::Postgres(pool, _) => Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(cursor)
-            .bind(limit)
-            .bind(day)
-            .fetch_all(pool)
-            .await?),
+        ObservationStore::Postgres(pool, _) => {
+            let mut conn = pool.acquire().await?;
+            behind_postgres(
+                &mut conn,
+                sql,
+                cursor,
+                limit,
+                day.expect("PG reconciliation day"),
+            )
+            .await
+        }
     }
+}
+
+// 即使最终选中自定义计划，PG 第六次执行时试建通用计划也会锁定全部日分区。
+pub(super) async fn behind_postgres(
+    conn: &mut sqlx::PgConnection<'_>,
+    sql: &str,
+    cursor: &str,
+    limit: i64,
+    day: chrono::NaiveDate,
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(cursor)
+        .bind(limit)
+        .bind(day)
+        .persistent(false)
+        .fetch_all(conn)
+        .await?)
 }
 
 async fn index_one(db: &ObservationStore, interaction: &str) -> anyhow::Result<bool> {

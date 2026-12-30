@@ -3858,7 +3858,7 @@ async fn sqlite_0007_upgrade_and_generation_v3_rebuild_find_existing_history() {
     let seed_chain = GenerationChain::from_turn_chain(
         seed_store.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut write = seed_chain
@@ -3960,7 +3960,7 @@ async fn sqlite_0007_upgrade_and_generation_v3_rebuild_find_existing_history() {
     let upgraded_chain = GenerationChain::from_turn_chain(
         store.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     upgraded_chain.rebuild_prefixes().await.unwrap();
