@@ -483,6 +483,8 @@ impl InteractionObservation {
     }
     pub async fn clear_debug(&self) -> anyhow::Result<DebugState> {
         let _guard = self.inner.clearing.lock().await;
+        // 先排空已提交的固化动作，避免清理后又写回旧 Trace。
+        self.flush().await?;
         for trace in self.inner.active_traces.lock().values() {
             trace.mark_partial("debug_data_cleared", true);
         }
@@ -3291,6 +3293,44 @@ mod snapshot_tests {
     }
 
     #[tokio::test]
+    async fn clear_debug_drains_pending_failure_pins_before_removing_traces() -> anyhow::Result<()>
+    {
+        use tokio::time::{Duration, timeout};
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), true).await;
+        let (started, release) = observation.flight_recorder().hold_next_pin();
+        for id in ["blocked-pin", "queued-pin"] {
+            let run = test_run(&observation, id, facts(Vec::new()));
+            run.finish(RunOutcome {
+                client_output_committed: true,
+                delivery: None,
+                delivery_completed_at: Some(writer::now()),
+                status: "failed".into(),
+                terminal_reason: None,
+                generation_node_id: None,
+                generation_root_id: None,
+            });
+        }
+        timeout(Duration::from_secs(5), started).await??;
+        let mut clear = Box::pin(observation.clear_debug());
+        assert!(futures::poll!(&mut clear).is_pending());
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(5), clear).await??;
+        observation.flush().await?;
+        assert_eq!(observation.flight_recorder().pinned_bytes(), 0);
+        assert!(
+            observation
+                .flight_recorder()
+                .pinned_db_owner_ids()
+                .0
+                .is_empty()
+        );
+        observation.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn slow_pin_does_not_block_finish_but_shutdown_drains_it() -> anyhow::Result<()> {
         use tokio::time::{Duration, timeout};
         let directory = tempfile::tempdir()?;
@@ -3316,7 +3356,6 @@ mod snapshot_tests {
         for n in 1..100 {
             finish(&format!("failed-pin-{n}"), "failed");
         }
-        let start = std::time::Instant::now();
         finish("after-pin", "completed");
         timeout(Duration::from_secs(5), async {
             loop {
@@ -3332,7 +3371,6 @@ mod snapshot_tests {
         let committed: i64 = sqlx::query_scalar("SELECT delivery_completed_at FROM inference_run_observations WHERE id='after-pin' AND finished_at IS NOT NULL")
             .fetch_one(&pool).await?;
         assert_eq!(committed, delivered_at);
-        eprintln!("finish during blocked pin: {:?}", start.elapsed());
         let mut shutdown = Box::pin(observation.shutdown());
         assert!(futures::poll!(&mut shutdown).is_pending());
         release.send(()).unwrap();

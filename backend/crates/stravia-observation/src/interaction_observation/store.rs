@@ -1547,20 +1547,30 @@ impl ObservationStore {
                         .execute(&mut *tx)
                         .await?
                         .rows_affected();
-                Ok(affected)
+                Ok(affected != 0)
             })?,
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let affected = sqlx::query(
-                    "UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1",
-                )
-                .bind(interaction_id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-                Ok(affected)
+                for hint in write_candidates(interaction_id) {
+                    let day: Option<NaiveDate> = sqlx::query_scalar(
+                        "UPDATE interaction_observations SET observation_gap=TRUE
+                         WHERE id=$1 AND ($2::date IS NULL OR partition_day=$2) RETURNING partition_day",
+                    )
+                    .bind(interaction_id)
+                    .bind(hint)
+                    .persistent(false)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(day) = day {
+                        if hint.is_none() {
+                            stage_day(interaction_id, day);
+                        }
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             })?,
         };
-        if affected == 0 {
+        if !affected {
             return Ok(false);
         }
         // 缺口先提交，避免统计写故障抹掉故障本身；投影失败仍向上传播，清理屏障不能放行。
@@ -7630,11 +7640,33 @@ mod tests {
         let mut tx = pool.begin().await?;
         gap_postgres(&mut tx, Some(first), "old").await?;
         let locks: i64 = sqlx::query_scalar(LEAVES).fetch_one(&mut *tx).await?;
-        eprintln!("gap leaf locks: {locks}");
         assert_eq!(locks, 1);
         let marked: bool = sqlx::query_scalar("SELECT observation_gap FROM interaction_observations WHERE partition_day=$1 AND id='old'").bind(first).fetch_one(&mut *tx).await?;
         assert!(marked);
         tx.commit().await?;
+        // 持久化重试先纠正错误提示，后续重复标记也只锁定真实分区。
+        partition::HINTS
+            .scope(Default::default(), async {
+                partition::remember("new", first);
+                assert!(store.mark_observation_gap("new").await?);
+                assert_eq!(partition::candidates("new").next(), Some(Some(today)));
+                let (writes, commit) = store
+                    .with_batch(false, async {
+                        for _ in 0..7 {
+                            assert!(store.mark_observation_gap("new").await?);
+                        }
+                        let locks: i64 = pg_read!(pool, |conn| {
+                            sqlx::query_scalar(LEAVES).fetch_one(conn).await?
+                        });
+                        assert_eq!(locks, 1);
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await;
+                writes?;
+                assert!(commit?);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
         let mut tx = pool.begin().await?;
         let sql = reconcile_sql(true);
         for _ in 0..7 {
@@ -7644,7 +7676,6 @@ mod tests {
             );
         }
         let locks: i64 = sqlx::query_scalar(LEAVES).fetch_one(&mut *tx).await?;
-        eprintln!("search leaf locks: {locks}");
         assert!(locks <= 5, "unexpected sibling locks: {locks}");
         tx.commit().await?;
         let cancellation = stravia_runtime_contract::CancellationToken::new();
