@@ -550,12 +550,13 @@ pub(super) async fn put_postgres(
                 SELECT * FROM unnest($1::bigint[], $2::bytea[], $3::smallint[], $4::bigint[], $5::bytea[])\
              ), locked AS MATERIALIZED (\
                 SELECT c.digest,c.id FROM contents c JOIN input i USING(digest) \
-                WHERE c.scope_id=$6 ORDER BY c.digest FOR KEY SHARE OF c\
+                WHERE c.scope_id=$6 AND c.gc_candidate_at IS NULL ORDER BY c.digest FOR KEY SHARE OF c\
              ), added AS (\
                 INSERT INTO contents(scope_id,digest,format,raw_len,body) \
                 SELECT $6,i.digest,i.format,i.raw_len,i.body FROM input i \
                 WHERE NOT EXISTS (SELECT 1 FROM locked l WHERE l.digest=i.digest) ORDER BY i.digest \
-                ON CONFLICT(scope_id,digest) DO NOTHING RETURNING digest,id\
+                ON CONFLICT(scope_id,digest) DO UPDATE SET gc_candidate_at=NULL,gc_mark_xid=NULL \
+                WHERE contents.gc_candidate_at IS NOT NULL AND contents.storage_kind=0 RETURNING digest,id\
              ), resolved AS (SELECT * FROM locked UNION ALL SELECT * FROM added) \
              INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) \
              SELECT $7,$6,i.ord,r.id FROM input i JOIN resolved r USING(digest) \
