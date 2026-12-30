@@ -108,7 +108,7 @@ async function copyPrompt(action: HTMLElement): Promise<void> {
       <AlertDialog.Title>
         {retry ? m.connect_agent_prompt_ready() : m.connect_agent_prompt_confirm({ client })}
       </AlertDialog.Title>
-      <AlertDialog.Description>{m.connect_agent_prompt_warning()}</AlertDialog.Description>
+      <AlertDialog.Description class="whitespace-pre-line">{m.connect_agent_prompt_warning()}</AlertDialog.Description>
     </AlertDialog.Header>
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>

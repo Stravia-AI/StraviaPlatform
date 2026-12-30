@@ -34,7 +34,7 @@ test('configured Chat offers a composer before the first request', async ({ page
 
   const main = page.getByRole('main')
   await expect(main.getByRole('textbox', { name: 'Message', exact: true })).toBeEditable()
-  await expect(main.getByRole('combobox', { name: 'API Key', exact: true })).toContainText('Client key')
+  await expect(main.getByRole('combobox', { name: 'API key', exact: true })).toContainText('Client key')
 })
 
 test('Chat does not treat a failed configuration fetch as an empty instance', async ({ page }) => {
@@ -586,10 +586,10 @@ test('Usage analytics includes cache reads once without re-counting writes or re
 
   const apiKeyUsage = page
     .locator('section')
-    .filter({ has: page.getByRole('heading', { name: 'API Key usage', exact: true }) })
-  const apiKeyTable = apiKeyUsage.getByRole('table', { name: 'API Key usage' })
+    .filter({ has: page.getByRole('heading', { name: 'API key usage', exact: true }) })
+  const apiKeyTable = apiKeyUsage.getByRole('table', { name: 'API key usage' })
   await expect(apiKeyTable.getByRole('columnheader')).toHaveText([
-    'API Key',
+    'API key',
     'Requests',
     'Token',
     'Billed usage',
@@ -694,7 +694,7 @@ test('API Keys retries a failed key list independently of project options', asyn
   await page.goto('/api-keys')
   await (await projects).finished()
   const retry = page.getByRole('button', { name: 'Retry', exact: true })
-  const action = page.getByRole('button', { name: 'Create first API Key' })
+  const action = page.getByRole('button', { name: 'Create first API key' })
   await expect(retry).toBeEnabled()
   await expect(action).toHaveCount(0)
   failing = false
@@ -709,7 +709,7 @@ test('API Keys retries a failed key list independently of project options', asyn
 })
 
 for (const scenario of [
-  { path: '/api-keys', primary: '/api-keys', dependency: '/projects', action: 'Create first API Key' },
+  { path: '/api-keys', primary: '/api-keys', dependency: '/projects', action: 'Create first API key' },
   { path: '/models', primary: '/models', dependency: '/providers', action: 'Go to providers' },
 ]) {
   test(`${scenario.path} finishes its first load when dependencies arrive first`, async ({ page }) => {
@@ -779,8 +779,8 @@ test('empty Model services, Models, API Keys, and logs speak the missing depende
   await expect(page.getByRole('link', { name: 'Add model' })).toHaveCount(0)
 
   await page.goto('/api-keys')
-  await expect(page.getByRole('button', { name: 'Create first API Key' })).toHaveCount(1)
-  await expect(page.getByRole('button', { name: 'Create API Key' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Create first API key' })).toHaveCount(1)
+  await expect(page.getByRole('button', { name: 'Create API key' })).toHaveCount(0)
 
   await page.goto('/logs')
   await expect(page.getByRole('button', { name: 'More actions' })).toBeEnabled()
@@ -793,19 +793,19 @@ test('Connect keeps client selection available while exposing missing resource r
   await expect(page.locator('#cli-tool')).toBeEnabled()
   await expect(page.locator('#cli-key')).toBeDisabled()
   await expect(page.getByRole('button', { name: 'Go to models', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Create an API Key', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Create API Key', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Create an API key', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Create API key', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(page.getByRole('link', { name: 'Continue setup', exact: true })).toBeVisible()
 })
 
 test('API Key editor keeps compact controls and help inside the editor', async ({ page }) => {
   await page.goto('/api-keys')
-  await page.getByRole('button', { name: 'Create first API Key' }).click()
+  await page.getByRole('button', { name: 'Create first API key' }).click()
 
   const overlay = page.locator('[data-slot="sheet-content"]')
   const rpm = page.locator('#api-key-rpm-limit')
-  await expect(overlay.getByRole('heading', { name: 'Create API Key' })).toBeVisible()
+  await expect(overlay.getByRole('heading', { name: 'Create API key' })).toBeVisible()
   await expect(rpm).toBeVisible()
   await expect(overlay.getByLabel('Expires at')).toBeVisible()
   // Measure all horizontal coordinates in the same frame while the Sheet can still be sliding.
@@ -840,7 +840,7 @@ test('API Key editor keeps compact controls and help inside the editor', async (
   await help.hover()
   await expect(page.locator('[data-slot="tooltip-content"]')).toBeVisible()
 
-  const save = overlay.getByRole('button', { name: 'Save API Key' })
+  const save = overlay.getByRole('button', { name: 'Save API key' })
   const cancel = overlay.getByRole('button', { name: 'Cancel' })
   const saveBox = await save.boundingBox()
   const cancelBox = await cancel.boundingBox()
@@ -876,9 +876,9 @@ test('deleting an API Key quotes the name on a solid destructive confirm', async
 
   await page.goto('/api-keys')
   await page.getByRole('button', { name: 'More actions for GPT key' }).click()
-  await page.getByRole('menuitem', { name: 'Delete API Key…' }).click()
-  await expect(page.getByRole('heading', { name: 'Delete API Key "GPT key"?' })).toBeVisible()
-  const confirm = page.getByRole('button', { name: 'Delete API Key', exact: true })
+  await page.getByRole('menuitem', { name: 'Delete API key…' }).click()
+  await expect(page.getByRole('heading', { name: 'Delete API key "GPT key"?' })).toBeVisible()
+  const confirm = page.getByRole('button', { name: 'Delete API key', exact: true })
   const background = await confirm.evaluate((element) => getComputedStyle(element).backgroundColor)
   expect(background).not.toBe('rgba(0, 0, 0, 0)')
   expect(background).not.toMatch(/rgba\([^)]+,\s*0(\.0+)?\)/)

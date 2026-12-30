@@ -349,6 +349,9 @@ test.describe('statistics request success chart', () => {
     await expect(page.locator('[data-slot="tooltip-content"][data-state$="open"]')).toContainText(
       'recovery data is incomplete',
     )
+    const definition = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
+    await expect(definition).toContainText('possible first-pass range')
+    await expect(definition).toContainText('follows the lower bound and breaks where all recovery data is missing')
   })
 
   test('the dashed line meets the lower bound even at a sharp drop between perfect buckets', async ({ page }) => {
@@ -511,6 +514,31 @@ test.describe('statistics request success chart', () => {
       // AvailabilityChart padding right is 16px; 18px from right edge lands inside the last bucket's bisect-x zone.
       return { x: box.x + box.width - 18, y: box.y + box.height / 2 }
     }
+
+    test('request success help stays within the narrow viewport', async ({ page }) => {
+      await page.clock.setFixedTime(NOW)
+      await stubStats(page)
+      await page.goto('/stats')
+      const { region } = await availability(page)
+      await region.getByRole('button', { name: 'About request success', exact: true }).tap()
+      const help = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
+      await expect(help).toContainText('Upstream attempts count each call')
+      await expect(help).toHaveCSS('white-space', 'pre-line')
+      await expect
+        .poll(() =>
+          help.evaluate((element) => {
+            const box = element.getBoundingClientRect()
+            return (
+              box.left >= 0 &&
+              box.top >= 0 &&
+              box.right <= innerWidth &&
+              box.bottom <= innerHeight &&
+              element.scrollWidth <= element.clientWidth
+            )
+          }),
+        )
+        .toBe(true)
+    })
 
     test('a touch click restores its bucket after native pointer-leave hiding', async ({ page }) => {
       await page.clock.setFixedTime(NOW)

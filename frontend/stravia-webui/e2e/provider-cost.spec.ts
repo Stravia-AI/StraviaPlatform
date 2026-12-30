@@ -279,12 +279,18 @@ test('change history shows the latest five records and says it is truncated', as
   await expect(page.getByText('Showing the latest 5 changes.')).toBeVisible()
 })
 
+function usageValue(page: Page) {
+  return page
+    .getByRole('region', { name: 'Usage value', exact: true })
+    .filter({ has: page.getByRole('heading', { name: 'Usage value', exact: true }) })
+}
+
 test('usage-based providers show their estimated cost for the chosen window', async ({ page }) => {
   const statsSpans: number[] = []
   await mockCostProvider(page, { statsSpans, stats: [statsRow({ cost: money('12.345', 4, 2) })] })
   await page.goto('/providers/cost-provider?view=cost')
 
-  const usage = page.getByRole('region', { name: 'Usage value' })
+  const usage = usageValue(page)
   await expect(usage).toContainText('Estimated cost')
   // 有未计价调用时金额只是下限。
   await expect(usage).toContainText('≥$12.35')
@@ -305,7 +311,7 @@ test('subscription providers show equivalent cost, subscription cost and value m
   })
   await page.goto('/providers/cost-provider?view=cost')
 
-  const usage = page.getByRole('region', { name: 'Usage value' })
+  const usage = usageValue(page)
   await expect(usage).toContainText('Equivalent usage cost')
   await expect(usage).toContainText('$25.00')
   await expect(usage).toContainText('Subscription cost')
@@ -443,6 +449,6 @@ test('the cost tab fits a 390px viewport without horizontal scrolling', async ({
   })
   await page.goto('/providers/cost-provider?view=cost')
   await expect(page.getByRole('region', { name: 'Detected from allowance' })).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Usage value' })).toContainText('2.50×')
+  await expect(usageValue(page)).toContainText('2.50×')
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })

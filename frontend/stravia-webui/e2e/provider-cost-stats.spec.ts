@@ -127,7 +127,7 @@ test('provider table carries one cost column and no other provider cost columns'
     const row = table.getByRole('row').filter({ hasText: name })
     await expect(row.getByRole('cell').nth(column)).toHaveText(shown)
   }
-  for (const header of ['Estimated cost', 'Subscription cost', 'Value multiple']) {
+  for (const header of ['Estimated cost', 'Subscription cost', 'Usage cost ÷ subscription cost']) {
     await expect(table.getByRole('columnheader', { name: header })).toHaveCount(0)
   }
 })

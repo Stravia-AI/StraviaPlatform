@@ -637,7 +637,7 @@ test('configured Providers table shows available inventory, upstream activity an
   await expect(alpha).toContainText('Sync failed')
   await expect(alpha).toContainText('Errors: 2')
   await expect(alpha).toContainText('$20.00 / mo')
-  await expect(alpha).toContainText('2.50× value')
+  await expect(alpha).toContainText('Usage cost ÷ subscription cost: 2.50×')
 
   // 窄屏列表有自己的搜索框（桌面宽度下隐藏），按可访问树取可见的那一个。
   const search = page.getByRole('textbox', { name: 'Search providers…' })
@@ -3997,7 +3997,7 @@ test('dependency previews allow referenced Provider deletion and explain Route d
   await page.getByRole('button', { name: `More actions for ${routeModel.model_id}` }).click()
   await page.getByRole('menuitem', { name: 'Delete model…' }).click()
   await expect(page.getByRole('alertdialog', { name: `Delete ${routeModel.model_id}?` })).toBeVisible()
-  await expect(page.getByText('1 API Key permission will be removed')).toBeVisible()
+  await expect(page.getByText('1 API key permission will be removed')).toBeVisible()
   await expect(page.getByText('Production key', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Cancel' }).click()
 })

@@ -43,6 +43,7 @@ import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '@dawnroof/ui/components/settings-section'
 import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import TechnicalValue from '#lib/components/technical-value.svelte'
+import TechnicalDetails from '#lib/components/technical-details.svelte'
 import WorkerDesktopHostAlerts from './worker-desktop-host-alerts.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -528,9 +529,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
               <TriangleAlertIcon />
               <Alert.Description class="flex flex-col gap-1">
                 <span>{updateCheckError.message}</span>
-                {#if updateCheckError.rawDetail}
-                  <span class="font-technical text-xs [overflow-wrap:anywhere]">{updateCheckError.rawDetail}</span>
-                {/if}
+                <TechnicalDetails summary={updateCheckError.message} detail={updateCheckError.rawDetail} />
               </Alert.Description>
             </Alert.Root>
           {/if}
@@ -643,9 +642,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
                   <Badge size="compact" variant="outline" class="font-technical">{installError.code}</Badge>
                 {/if}
               </div>
-              {#if installError.rawDetail}
-                <span class="font-technical text-xs [overflow-wrap:anywhere]">{installError.rawDetail}</span>
-              {/if}
+              <TechnicalDetails summary={installError.message} detail={installError.rawDetail} />
             </Alert.Description>
           </Alert.Root>
         {/if}
@@ -828,9 +825,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
                   <Badge size="compact" variant="outline" class="font-technical">{offlineError.code}</Badge>
                 {/if}
               </div>
-              {#if offlineError.rawDetail}
-                <span class="font-technical text-xs [overflow-wrap:anywhere]">{offlineError.rawDetail}</span>
-              {/if}
+              <TechnicalDetails summary={offlineError.message} detail={offlineError.rawDetail} />
             </Alert.Description>
           </Alert.Root>
         {/if}

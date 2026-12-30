@@ -181,7 +181,7 @@ test('API Key spend limit, spent amount, and reset use the display currency', as
   await expect(page.getByText('Never', { exact: true })).toHaveCount(0)
 
   await limit.fill('50')
-  await page.getByRole('button', { name: 'Save API Key', exact: true }).click()
+  await page.getByRole('button', { name: 'Save API key', exact: true }).click()
   await expect(page).toHaveURL(/\/api-keys$/)
   expect(savedInput?.spend_limit).toBe('50')
 })

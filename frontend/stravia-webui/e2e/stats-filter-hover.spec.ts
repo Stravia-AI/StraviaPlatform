@@ -197,7 +197,7 @@ test('a slow model report does not block the summary or detail sections', async 
   await page.goto('/stats')
   try {
     await expect(metric(page, 'Input')).toContainText('588')
-    const heading = page.getByRole('heading', { name: 'API Key usage' })
+    const heading = page.getByRole('heading', { name: 'API key usage' })
     await heading.scrollIntoViewIfNeeded()
     await expect(heading).toBeInViewport()
     await expect(region(page, 'Models')).not.toContainText('No model traffic')
@@ -223,7 +223,7 @@ test('the model media breakdown follows scope and layout changes', async ({ page
   const [providersBox, mediaBox, keysBox] = [
     (await region(page, 'Providers').boundingBox())!,
     (await region(page, name).boundingBox())!,
-    (await region(page, 'API Key usage').boundingBox())!,
+    (await region(page, 'API key usage').boundingBox())!,
   ]
   // Wide layout stacks Model media usage under Providers in the left column beside API Key usage.
   expect(Math.abs(providersBox.x - mediaBox.x)).toBeLessThanOrEqual(1)
@@ -271,8 +271,8 @@ test('usage panel switches between API Keys and Projects while preserving projec
 
   await page.setViewportSize({ width: 1600, height: 1000 })
   await page.goto('/stats')
-  const apiKeysRegion = region(page, 'API Key usage')
-  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toBeVisible()
+  const apiKeysRegion = region(page, 'API key usage')
+  await expect(tableRow(page, 'API key usage', 'Desktop client')).toBeVisible()
 
   await apiKeysRegion.getByRole('radio', { name: 'Projects', exact: true }).click()
   const projectsRegion = region(page, 'Project usage')
@@ -293,8 +293,8 @@ test('usage panel switches between API Keys and Projects while preserving projec
     .toBe('project-team')
 
   // Switching back to API Keys keeps the selected project filter and scopes keys to that project.
-  await projectsRegion.getByRole('radio', { name: 'API Keys', exact: true }).click()
-  await expect(region(page, 'API Key usage')).toContainText('Selected project only')
+  await projectsRegion.getByRole('radio', { name: 'API keys', exact: true }).click()
+  await expect(region(page, 'API key usage')).toContainText('Selected project only')
   await expect
     .poll(() => lastRequest(requests, 'api-keys', () => true)?.searchParams.get('project_id'))
     .toBe('project-team')
@@ -314,7 +314,7 @@ test('a late provider result never replaces the selected key or mixes old totals
   const late = page.waitForResponse((r) => r.url().includes('stats/overview') && r.url().includes('provider_ids'))
   await tableRow(page, 'Providers', 'Alpha').click()
   await expect(region(page, 'Upstream success')).toBeVisible()
-  await tableRow(page, 'API Key usage', 'Desktop client').click()
+  await tableRow(page, 'API key usage', 'Desktop client').click()
   await expect(region(page, 'Request success')).toBeVisible()
   await expect(page.getByText('588', { exact: true })).toHaveCount(0)
   key.resolve()
@@ -322,7 +322,7 @@ test('a late provider result never replaces the selected key or mixes old totals
   provider.resolve()
   await late
   await expect(metric(page, 'Input')).toContainText('210')
-  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toHaveAttribute('aria-selected', 'true')
+  await expect(tableRow(page, 'API key usage', 'Desktop client')).toHaveAttribute('aria-selected', 'true')
 })
 
 test('a bookmarked project scopes key details even without a project ranking row', async ({ page }) => {
@@ -335,13 +335,13 @@ test('a bookmarked project scopes key details even without a project ranking row
   })
   await page.goto('/stats?project_ids=team')
   await expect(page.getByText('Selected Projects: 1')).toBeVisible()
-  await expect(region(page, 'API Key usage')).toContainText('Key breakdown incomplete for this period.')
+  await expect(region(page, 'API key usage')).toContainText('API key breakdown incomplete for this period.')
   await expect(page.getByText('Desktop client')).toHaveCount(0)
   for (const endpoint of ['overview', 'series', 'models']) {
     await expect.poll(() => lastRequest(requests, endpoint, () => true)?.searchParams.get('project_ids')).toBe('team')
   }
   await page.getByRole('button', { name: 'Clear selection' }).click()
-  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toBeVisible()
+  await expect(tableRow(page, 'API key usage', 'Desktop client')).toBeVisible()
 })
 
 test('selecting Providers filters the charts and clears API Key selection, and vice versa', async ({ page }) => {
@@ -349,7 +349,7 @@ test('selecting Providers filters the charts and clears API Key selection, and v
 
   // 不渲染复选框列，也不显示「N of M row(s) selected」页脚。
   await expect(region(page, 'Providers').getByRole('checkbox')).toHaveCount(0)
-  await expect(region(page, 'API Key usage').getByRole('checkbox')).toHaveCount(0)
+  await expect(region(page, 'API key usage').getByRole('checkbox')).toHaveCount(0)
   await expect(page.getByText('row(s) selected')).toHaveCount(0)
 
   await tableRow(page, 'Providers', 'Alpha').click()
@@ -380,11 +380,11 @@ test('selecting Providers filters the charts and clears API Key selection, and v
     .toBe('provider-a,provider-b')
 
   // 选 API Key 会取消全部 Provider，图表改按 API Key 口径并恢复完整请求成功率视图。
-  await tableRow(page, 'API Key usage', 'Desktop client').click()
+  await tableRow(page, 'API key usage', 'Desktop client').click()
   await expect(tableRow(page, 'Providers', 'Alpha')).toHaveAttribute('aria-selected', 'false')
   await expect(tableRow(page, 'Providers', 'Beta')).toHaveAttribute('aria-selected', 'false')
   await expect(metric(page, 'Input')).toContainText('210')
-  await expect(page.getByRole('status').filter({ hasText: 'Selected API Keys: 1' })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: 'Selected API keys: 1' })).toBeVisible()
   await expect(region(page, 'Request success')).toBeVisible()
   expect(
     lastRequest(requests, 'overview', (url) => url.searchParams.has('api_key_ids'))?.searchParams.get('api_key_ids'),
@@ -398,7 +398,7 @@ test('selecting Providers filters the charts and clears API Key selection, and v
 
   // 反过来选 Provider 会取消 API Key。
   await tableRow(page, 'Providers', 'Beta').click()
-  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toHaveAttribute('aria-selected', 'false')
+  await expect(tableRow(page, 'API key usage', 'Desktop client')).toHaveAttribute('aria-selected', 'false')
   await expect(metric(page, 'Input')).toContainText('99')
 
   await page.getByRole('button', { name: 'Clear selection' }).click()
@@ -481,14 +481,14 @@ for (const width of [1600, 320]) {
     await first.click()
     await scope('worker_ids', 'node-a,node-b')
     await expect(region(page, 'Upstream success')).toBeVisible()
-    await region(page, 'API Key usage').getByRole('radio', { name: 'Projects' }).click()
+    await region(page, 'API key usage').getByRole('radio', { name: 'Projects' }).click()
     await row('Project usage', 'Team b').click()
     await row('Project usage', 'Team a').click()
     await scope('project_ids', 'team-a,team-b')
     await expect(second).toHaveAttribute(selected, 'false')
     await expect(region(page, 'Request success')).toBeVisible()
-    await region(page, 'Project usage').getByRole('radio', { name: 'API Keys' }).click()
-    const key = row('API Key usage', 'Desktop client')
+    await region(page, 'Project usage').getByRole('radio', { name: 'API keys' }).click()
+    const key = row('API key usage', 'Desktop client')
     const keyName = key.getByText('Desktop client')
     await keyName.click()
     await scope('api_key_ids', 'key-a')
@@ -773,7 +773,7 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
   const modelsRegion = region(page, 'Models')
   await expect(modelsRegion.getByText('Route Main')).toBeVisible()
 
-  await modelsRegion.getByRole('radio', { name: 'Upstream', exact: true }).click()
+  await modelsRegion.getByRole('radio', { name: 'Upstream model', exact: true }).click()
   const proLabel = modelsRegion.getByText('Gemini 4.0 Pro', { exact: true })
   const flashLabel = modelsRegion.getByText('Gemini 4.0 Flash', { exact: true })
   await expect(proLabel).toBeVisible()
@@ -854,7 +854,7 @@ test('horizontally scrolling a side-by-side stats table keeps the scrollbar thum
   await page.goto('/stats')
 
   const providersRegion = region(page, 'Providers')
-  const apiKeysRegion = region(page, 'API Key usage')
+  const apiKeysRegion = region(page, 'API key usage')
   await expect(providersRegion.getByRole('cell', { name: /Antigravity Google AI Ultra/ })).toBeVisible()
   await expect(apiKeysRegion.getByRole('cell', { name: 'Desktop client' })).toBeVisible()
 

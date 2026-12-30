@@ -51,7 +51,10 @@ let open = $state(false)
       onclick={() => (open = true)}>
       <CircleHelpIcon class="size-4" />
     </Tooltip.Trigger>
-    <Tooltip.Content id={hintId} role="tooltip" class="max-w-[min(24rem,calc(100vw-2rem))] text-pretty">
+    <Tooltip.Content
+      id={hintId}
+      role="tooltip"
+      class="max-h-[calc(100dvh-2rem)] max-w-[min(24rem,calc(100vw-2rem))] overflow-y-auto text-pretty whitespace-pre-line">
       {mode === 'upstream' ? m.stats_upstream_availability_definition() : m.stats_availability_definition()}
     </Tooltip.Content>
   </Tooltip.Root>

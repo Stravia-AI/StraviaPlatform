@@ -51,7 +51,7 @@ test('project shortcuts respect recent, default and description filters across n
   await expect(main.getByRole('link', { name: 'omp', exact: true })).toBeVisible()
   await recent.click()
   await main.getByRole('button', { name: /Default project/ }).click()
-  await main.getByRole('link', { name: /API Keys/ }).click()
+  await main.getByRole('link', { name: /API keys/ }).click()
   await expect(page).toHaveURL('/projects/default/api-keys')
   await page.goBack()
   await expect(main.getByRole('link', { name: 'omp', exact: true })).toHaveCount(0)
@@ -87,7 +87,7 @@ test('project summaries expose a native detail link and independent, named keybo
   await detail.focus()
   for (const [name, href] of [
     [/Usage.*omp/, /^\/projects\/omp\/stats\?start_at=\d+&end_at=\d+$/],
-    [/API Keys.*omp/, '/projects/omp/api-keys'],
+    [/API keys.*omp/, '/projects/omp/api-keys'],
     [/Available models.*omp/, '/projects/omp/models'],
     [/Connect clients.*omp/, '/projects/omp/connect'],
   ] as const) {

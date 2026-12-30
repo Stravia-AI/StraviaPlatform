@@ -1369,7 +1369,7 @@ test('reassignment during an edit preserves the saved history in its creation pr
   await first.getByRole('textbox', { name: 'Edit message', exact: true }).fill('Unsent replacement')
   catalog.keys = [{ ...key, project_id: 'second' }]
   await first.getByRole('button', { name: 'Resend', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'New conversation with another Key' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'New conversation with another API key' })).toBeVisible()
   expect(await requests(page)).toHaveLength(1)
   await page.reload()
   await expect(first).toContainText('Original question')
@@ -1397,8 +1397,8 @@ test('invalidated key makes persisted conversation read-only and offers a fresh 
   await expect(page.getByRole('menuitem', { name: 'Rename', exact: true })).toBeVisible()
   await expect(page.getByRole('menuitem', { name: /Delete/ })).toBeVisible()
   await page.goto(address)
-  await page.getByRole('button', { name: 'New conversation with another Key' }).click()
-  await expect(page.getByRole('combobox', { name: 'API Key', exact: true })).toContainText('Replacement key')
+  await page.getByRole('button', { name: 'New conversation with another API key' }).click()
+  await expect(page.getByRole('combobox', { name: 'API key', exact: true })).toContainText('Replacement key')
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeEditable()
 })
 
@@ -1477,8 +1477,8 @@ test('keyboard selection determines the identity, model and reasoning used for a
     { ...model, id: 'search-model', model_id: 'search-model', display_name: 'Search model', purpose: 'web_search' },
   ]
   await page.goto('/projects/default/chat')
-  const keySelector = page.getByRole('combobox', { name: 'API Key', exact: true })
-  await expect(keySelector).toContainText('Choose an API Key')
+  const keySelector = page.getByRole('combobox', { name: 'API key', exact: true })
+  await expect(keySelector).toContainText('Choose an API key')
   await keySelector.focus()
   await page.keyboard.press('Enter')
   await page.keyboard.press('End')
@@ -1585,7 +1585,7 @@ test.describe('UTC expiry boundaries', () => {
     await complete(page, 0, 'Preserved answer')
     await page.clock.fastForward(11_000)
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'New conversation with another Key' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'New conversation with another API key' })).toBeVisible()
     await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Preserved answer')
   })
 })
@@ -1789,7 +1789,7 @@ for (const width of [390, 320]) {
     await expect(link).toBeVisible()
     await expect(main.getByRole('link', { name: 'Seeded conversation 06', exact: true })).toHaveCount(0)
     const row = main.locator('article', { hasText: 'Seeded conversation 07' })
-    for (const label of ['API Key', 'Model', 'Messages', 'Last input'])
+    for (const label of ['API key', 'Model', 'Messages', 'Last input'])
       await expect(row.getByText(label, { exact: true })).toBeVisible()
     const menu = row.getByRole('button', { name: 'Conversation actions', exact: true })
     const [linkBox, menuBox, rowBox] = await Promise.all([link.boundingBox(), menu.boundingBox(), row.boundingBox()])

@@ -185,9 +185,12 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
         'flex min-w-0 items-center gap-2 px-(--shell-gutter) transition-[padding] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
         host.trafficLights ? 'ps-20' : '',
       ]}
-      aria-label="Stravia 观策行">
-      <BrandMark class="size-6" state={startup.status === 'starting' ? 'running' : 'static'} />
-      <BrandWordmark class="text-sm" />
+      role="img"
+      aria-label={m.common_brand_aria_label()}>
+      <div class="contents" aria-hidden="true">
+        <BrandMark class="size-6" state={startup.status === 'starting' ? 'running' : 'static'} />
+        <BrandWordmark class="text-sm" />
+      </div>
     </div>
     <div class="min-w-0 flex-1"></div>
     {#if windowChrome.controls === 'custom'}

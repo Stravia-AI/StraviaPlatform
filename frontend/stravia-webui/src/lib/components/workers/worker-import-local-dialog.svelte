@@ -9,9 +9,10 @@ import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
 
 import { admin, runWorkerWrite, workerWriteGuard } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import TechnicalDetails from '#lib/components/technical-details.svelte'
+import { backendErrorDetail, extractBackendErrorCode, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { isDesktopWorkerAvailable, pickDesktopWorkerPath } from '#lib/desktop-worker.js'
-import { localizeDesktopWorkerError } from '#lib/desktop-worker-presentation.js'
+import { formatDesktopWorkerError } from '#lib/desktop-worker-presentation.js'
 import { formatBytes } from '#lib/format.js'
 import {
   AUDIO_ENGINE,
@@ -57,16 +58,21 @@ let copyIntoPool = $state(true)
 let pickingMode = $state<'directory' | 'file' | null>(null)
 let probing = $state(false)
 let importing = $state(false)
-let probeError = $state('')
-let importError = $state('')
+interface ImportIssue {
+  summary: string
+  rawDetail?: string
+}
+
+let probeError = $state<ImportIssue>()
+let importError = $state<ImportIssue>()
 let probedOnce = $state(false)
 let candidateDrafts = $state<CandidateDraft[]>([])
 
 const selectedDrafts = $derived(candidateDrafts.filter((d) => d.selected))
 
 function clearProbe(): void {
-  probeError = ''
-  importError = ''
+  probeError = undefined
+  importError = undefined
   probedOnce = false
   candidateDrafts = []
 }
@@ -92,7 +98,8 @@ function handleOpenChange(nextOpen: boolean): void {
 async function handlePickPath(mode: 'directory' | 'file'): Promise<void> {
   if (!canPickLocalPath || pickingMode || probing || importing) return
   pickingMode = mode
-  probeError = ''
+  probeError = undefined
+  importError = undefined
   try {
     const picked = await pickDesktopWorkerPath({
       mode,
@@ -102,18 +109,24 @@ async function handlePickPath(mode: 'directory' | 'file'): Promise<void> {
       changePath(picked)
     }
   } catch (error) {
-    probeError = localizeDesktopWorkerError(error)
+    const { message, rawDetail } = formatDesktopWorkerError(error)
+    probeError = { summary: message, rawDetail: rawDetail ?? undefined }
   } finally {
     pickingMode = null
   }
 }
 
-function localModelError(error: { code: string; message: string }): string {
-  if (engineIdInput === TEXT_ENGINE) {
-    const hint = error.code === 'invalid_input' ? m.workers_text_model_invalid() : textErrorHint(error.code)
-    if (hint) return `${hint} ${error.message}`
-  }
-  return localizeBackendErrorMessage(error)
+class LocalImportError extends Error {}
+
+function localModelError(error: unknown): ImportIssue {
+  const code = extractBackendErrorCode(error)
+  const hint =
+    engineIdInput === TEXT_ENGINE
+      ? code === 'invalid_input'
+        ? m.workers_text_model_invalid()
+        : textErrorHint(code)
+      : undefined
+  return { summary: hint ?? localizeBackendErrorMessage(error), rawDetail: backendErrorDetail(error) }
 }
 
 async function handleProbe(event: SubmitEvent): Promise<void> {
@@ -128,7 +141,7 @@ async function handleProbe(event: SubmitEvent): Promise<void> {
     if (resp.error) {
       probeError = localModelError(resp.error)
     } else if (resp.candidates.some((candidate) => candidate.engine_id !== engineIdInput)) {
-      probeError = m.route_purpose_mismatch()
+      probeError = { summary: m.route_purpose_mismatch() }
     } else {
       candidateDrafts = resp.candidates.map((candidate) => ({
         candidate,
@@ -138,7 +151,7 @@ async function handleProbe(event: SubmitEvent): Promise<void> {
     }
     probedOnce = true
   } catch (error) {
-    probeError = localizeBackendErrorMessage(error)
+    probeError = localModelError(error)
     candidateDrafts = []
   } finally {
     probing = false
@@ -149,13 +162,13 @@ async function handleImport(): Promise<void> {
   if (verifying || importing || probing || !engineAvailable || !isOnline || selectedDrafts.length === 0) return
   for (const draft of selectedDrafts) {
     if (!draft.modelId.trim()) {
-      importError = m.workers_import_model_id_required()
+      importError = { summary: m.workers_import_model_id_required() }
       return
     }
   }
 
   importing = true
-  importError = ''
+  importError = undefined
   let importedCount = 0
   try {
     await runWorkerWrite(queryClient, 'worker-models', worker.id, async () => {
@@ -167,7 +180,7 @@ async function handleImport(): Promise<void> {
           copy_into_pool: copyIntoPool,
         })
         if (resp.error) {
-          throw new Error(localModelError(resp.error))
+          throw new LocalImportError('Local import failed', { cause: resp.error })
         }
         draft.selected = false
         importedCount += 1
@@ -179,7 +192,7 @@ async function handleImport(): Promise<void> {
     resetState()
     onImported?.()
   } catch (error) {
-    importError = localizeBackendErrorMessage(error)
+    importError = localModelError(error instanceof LocalImportError ? error.cause : error)
     if (importedCount > 0 && !verifying) {
       await queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })
     }
@@ -285,7 +298,8 @@ async function handleImport(): Promise<void> {
     </form>
 
     {#if probeError}
-      <p class="text-sm text-destructive" role="alert">{probeError}</p>
+      <p class="text-sm text-destructive" role="alert">{probeError.summary}</p>
+      <TechnicalDetails summary={probeError.summary} detail={probeError.rawDetail} />
     {/if}
 
     {#if engineAvailable && probedOnce && !probing && !probeError}
@@ -357,7 +371,8 @@ async function handleImport(): Promise<void> {
     {/if}
 
     {#if importError}
-      <p class="text-sm text-destructive" role="alert">{importError}</p>
+      <p class="text-sm text-destructive" role="alert">{importError.summary}</p>
+      <TechnicalDetails summary={importError.summary} detail={importError.rawDetail} />
     {/if}
 
     <Dialog.Footer class="flex-row! flex-wrap justify-end gap-2">

@@ -38,7 +38,7 @@ async function openEditor(page: Page) {
   await page.goto('/api-keys')
   await page.getByRole('button', { name: 'Draft client', exact: true }).click()
   const editor = page.locator('[data-slot="sheet-content"]')
-  await expect(editor.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
+  await expect(editor.getByRole('heading', { name: 'Edit API key' })).toBeVisible()
   return editor
 }
 
@@ -57,7 +57,7 @@ test('without a draft every close path closes the Sheet directly', async ({ page
   await expect(editor).toBeHidden()
 
   await openEditor(page)
-  await editor.getByRole('button', { name: 'Close API Key editor' }).click()
+  await editor.getByRole('button', { name: 'Close API key editor' }).click()
   await expect(editor).toBeHidden()
 
   await openEditor(page)
@@ -75,7 +75,7 @@ test('with a draft Escape, overlay, close button and Cancel confirm before disca
   const closers: Array<[string, () => Promise<void>]> = [
     ['Escape', () => page.keyboard.press('Escape')],
     ['overlay', () => page.mouse.click(8, 400)],
-    ['close button', () => editor.getByRole('button', { name: 'Close API Key editor' }).click()],
+    ['close button', () => editor.getByRole('button', { name: 'Close API key editor' }).click()],
     ['Cancel', () => editor.getByRole('button', { name: 'Cancel', exact: true }).click()],
   ]
   for (const [, close] of closers) {
@@ -108,9 +108,9 @@ test('saving locks the Sheet and a failed save keeps the draft', async ({ page }
   const editor = await openEditor(page)
   const name = editor.getByLabel('Name', { exact: true })
   await name.fill('Unsaved rename')
-  await editor.getByRole('button', { name: 'Save API Key' }).click()
+  await editor.getByRole('button', { name: 'Save API key' }).click()
 
-  await expect(editor.getByRole('button', { name: 'Close API Key editor' })).toBeDisabled()
+  await expect(editor.getByRole('button', { name: 'Close API key editor' })).toBeDisabled()
   await expect(editor.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
   await page.keyboard.press('Escape')
   await page.mouse.click(8, 400)
@@ -118,7 +118,7 @@ test('saving locks the Sheet and a failed save keeps the draft', async ({ page }
   await expect(discardDialog(page)).toHaveCount(0)
 
   release()
-  await expect(editor.getByRole('button', { name: 'Close API Key editor' })).toBeEnabled()
+  await expect(editor.getByRole('button', { name: 'Close API key editor' })).toBeEnabled()
   await expect(name).toHaveValue('Unsaved rename')
   await page.keyboard.press('Escape')
   await expect(discardDialog(page)).toBeVisible()

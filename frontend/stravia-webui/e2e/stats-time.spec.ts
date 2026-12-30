@@ -148,7 +148,7 @@ test('a bookmarked quiet project stays scoped while rankings load and after they
   await page.getByRole('button', { name: 'Previous window' }).click()
   await expectWindow(requests, { start: LIVE_END - 48 * HOUR, end: LIVE_END - 24 * HOUR })
   rankings.resolve()
-  await page.getByRole('region', { name: 'API Key usage' }).getByRole('radio', { name: 'Projects' }).click()
+  await page.getByRole('region', { name: 'API key usage' }).getByRole('radio', { name: 'Projects' }).click()
   await expect(page.getByText('No Project traffic.', { exact: true })).toBeVisible()
   await expect(page.getByText('Selected Projects: 1')).toBeVisible()
   await expect(page.getByText('No usage recorded in this time range.')).toBeVisible()
@@ -203,7 +203,7 @@ test('project usage pins every query, preserves time and separates billing from 
   await expect(metrics).toContainText('$42')
   await expect(metrics).not.toContainText('$65')
   await expect(page.getByRole('heading', { name: 'Project usage' })).toHaveCount(0)
-  await expect(page.getByText('Key breakdown incomplete for this period.')).toBeVisible()
+  await expect(page.getByText('API key breakdown incomplete for this period.')).toBeVisible()
   await page.locator('[data-slot="select-trigger"]').click()
   await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
   await held.promise
@@ -610,7 +610,7 @@ test.describe('statistics absolute time windows', () => {
 
     for (const [tableName, resourceName] of [
       ['Providers', 'Reused service name'],
-      ['API Key usage', 'Reused key name'],
+      ['API key usage', 'Reused key name'],
     ] as const) {
       const table = page.getByRole('table', { name: tableName, exact: true })
       const rows = table.getByRole('row').filter({ hasText: resourceName })
@@ -619,7 +619,7 @@ test.describe('statistics absolute time windows', () => {
       const liveRow = rows.filter({ hasNotText: /Deleted/i })
       await expect(deletedRow).toHaveCount(1)
       await expect(liveRow).toHaveCount(1)
-      if (tableName === 'API Key usage') {
+      if (tableName === 'API key usage') {
         await expect(liveRow).toContainText('key-new')
         await expect(deletedRow).toContainText('key-old')
       }
@@ -796,7 +796,7 @@ test.describe('statistics resource breakdowns', () => {
 
   for (const [name, regionName, label, suffix] of [
     ['providers', 'Providers', 'Service', ''],
-    ['API Keys', 'API Key usage', 'Client', ' · Project shared key'],
+    ['API keys', 'API key usage', 'Client', ' · Project shared key'],
   ] as const) {
     test(`more than eight ${name} are labelled as the top eight and can be viewed in full`, async ({ page }) => {
       await page.clock.setFixedTime(NOW)
@@ -1029,7 +1029,7 @@ test.describe('statistics report without traffic', () => {
       ['Token breakdown', 'No token data.'],
       ['Models', 'No model traffic.'],
       ['Providers', 'No provider traffic.'],
-      ['API Key usage', 'No API Key traffic.'],
+      ['API key usage', 'No API key traffic.'],
     ] as const) {
       const section = page.getByRole('region', { name: region, exact: true })
       await expect(section.getByText(text, { exact: true })).toBeVisible()

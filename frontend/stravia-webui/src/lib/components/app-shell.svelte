@@ -621,9 +621,12 @@ onMount(() => {
           {#if !hasNavigation || !sidebarCollapsed}
             <div
               class="shell-brand flex min-w-0 items-center gap-2 overflow-hidden ps-1 pe-2"
-              aria-label="Stravia 观策行">
-              <BrandMark class="size-7" state="launch" />
-              <BrandWordmark class="text-lg" />
+              role="img"
+              aria-label={m.common_brand_aria_label()}>
+              <div class="contents" aria-hidden="true">
+                <BrandMark class="size-7" state="launch" />
+                <BrandWordmark class="text-lg" />
+              </div>
             </div>
           {/if}
           {#if hasNavigation}{@render sidebarTrigger()}{/if}

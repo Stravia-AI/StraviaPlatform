@@ -622,7 +622,7 @@ for (const destination of ['local', 'remote'] as const) {
     })
     // 详情仍可能返回旧 active 快照；SSE 只能修正列表展示，不能代替权威回读。
     await openWorkers(page, [host, source])
-    const enable = page.getByRole('button', { name: '启用本机 Worker', exact: true })
+    const enable = page.getByRole('button', { name: '启用本地节点', exact: true })
     await enable.click()
     let recovered = false
     await page.route('**/api/v1/workers', (route) =>
@@ -630,7 +630,7 @@ for (const destination of ['local', 'remote'] as const) {
         ? route.fulfill({ json: { data: routePage([host, disabled]) } })
         : route.fulfill({ status: 503, json: { message: 'Offline' } }),
     )
-    await page.getByRole('button', { name: '停用当前远程节点并启用本机 Worker' }).click()
+    await page.getByRole('button', { name: '停用当前远程节点并启用本地节点' }).click()
     await expect(page.getByText('无法加载执行节点列表。', { exact: true })).toBeVisible()
     sse.resolve()
     const row = page.getByRole('article', { name: source.name, exact: true })
@@ -734,7 +734,7 @@ test('workers distinguish deployment and connection without inventing load; sear
   await expect(offline).toContainText('远程节点')
   await expect(offline).toContainText('离线')
   for (const worker of [online, offline]) {
-    await expect(worker).not.toContainText(/—|槽位|运行中|下载中|空闲/)
+    await expect(worker).not.toContainText(/—|并发|运行中|下载中|空闲/)
     await expect(worker.getByRole('link', { name: '模型 0' })).toBeVisible()
   }
   expect((await page.getByRole('group', { name: /搜索节点/ }).boundingBox())?.height).toBeCloseTo(32, 0)
@@ -896,9 +896,9 @@ test.describe('touch', () => {
     await openWorkers(page, [busy, { ...busy, ...remote, active_task_count: 3, active_download_count: 4 }])
     const online = page.getByRole('article', { name: busy.name })
     const offline = page.getByRole('article', { name: remote.name, exact: true })
-    await expect(online).toContainText('2/4 槽位')
+    await expect(online).toContainText('并发 2/4')
     await expect(online).toContainText(/7(?:\.0)? GiB/)
-    await expect(offline).not.toContainText(/运行中|下载中|槽位|7(?:\.0)? GiB/)
+    await expect(offline).not.toContainText(/运行中|下载中|并发|7(?:\.0)? GiB/)
     await expect(online.getByRole('button', { name: /更多操作/ })).toBeInViewport()
     await expect(online.getByRole('link', { name: '2 运行中' })).toHaveAttribute(
       'href',
@@ -1326,7 +1326,7 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
       await page.getByRole('option', { name: /文本向量化|Text Embedding/ }).click()
       await page.getByRole('button', { name: /添加请求目标|Add destination/ }).click()
       const dialog = page.getByRole('dialog')
-      await expect(dialog.getByRole('radio', { name: /模型服务|Model service/ })).toHaveCount(0)
+      await expect(dialog.getByRole('radio', { name: /供应商|Provider/ })).toHaveCount(0)
       await dialog.getByRole('combobox', { name: /节点模型|Worker model/ }).click()
       await expect(page.getByRole('option', { name: /voice|stale/ })).toHaveCount(0)
       await page.getByRole('option', { name: /dense/ }).click()
@@ -1380,13 +1380,15 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
       await page.locator('#purge-scope-engine_llama').click()
       await expect(confirmPurge).toBeDisabled()
       await expect(page.locator('[data-slot="worker-storage-purge-stop-warning"]')).toContainText(
-        /停用本机 Sidecar|Disable the local Sidecar/,
+        /停用本地节点|Disable the local node/,
       )
       await page.keyboard.press('Escape')
       await open.click()
       await text.click()
       await archive.fill('/tmp/runtime.tar.gz')
-      await expect(dialog).toContainText(/停用并停止本机 Sidecar|Disable and stop the local Sidecar/)
+      await expect(dialog).toContainText(
+        /停用本地节点，等待本地组件停止|Disable the local node and wait for the local component to stop/,
+      )
       await expect(submit).toBeDisabled()
       running = false
       await page.reload()
@@ -1623,6 +1625,83 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
       await expect(page.getByText('index-a', { exact: true })).toBeVisible()
     })
 
+    test('local model failures separate safe diagnostics and retry only unfinished imports', async ({ page }) => {
+      await openWorkers(page, [node], node.id)
+      const zh = locale === 'zh-CN'
+      const imports: string[] = []
+      const candidates = ['dense', 'second'].map((id) => ({
+        engine_id: 'llama.cpp',
+        suggested_model_id: id,
+        files: [`/models/${id}.gguf`],
+        total_bytes: 1234,
+        warnings: [],
+      }))
+      const existing = { ...embedding, model_id: 'existing' }
+      await page.route(`${api}/models`, (route) =>
+        route.fulfill({ json: { data: imports.length ? [existing, embedding] : [existing] } }),
+      )
+      await page.route(`${api}/models/probe-local`, (route) => {
+        const path = route.request().postDataJSON().path
+        const error =
+          path === '/invalid'
+            ? { code: 'invalid_input', message: 'unsupported architecture' }
+            : path === '/unknown'
+              ? { code: 'future_error', message: 'Authorization: private-diagnostic' }
+              : undefined
+        return route.fulfill({ json: { data: { candidates: error ? [] : candidates, error } } })
+      })
+      await page.route(`${api}/models/import-local`, (route) => {
+        const id = route.request().postDataJSON().worker_model_id
+        imports.push(id)
+        const data =
+          imports.length === 2
+            ? { error: { code: 'oom', message: 'allocation failed' } }
+            : { model: { ...embedding, model_id: id } }
+        return route.fulfill({ json: { data } })
+      })
+      await page.goto(`${path}?view=models`)
+      await expect(page.locator('[data-installed-model-id="existing"]')).toBeVisible()
+      await page.getByRole('button', { name: /本地导入|Import Local/ }).click()
+      const dialog = page.getByRole('dialog')
+      const input = dialog.locator('#worker-import-path')
+      const probe = dialog.getByRole('button', { name: /探测路径|Probe path/ })
+      const alert = dialog.getByRole('alert')
+      const details = dialog.locator('details')
+      await dialog.getByRole('radio', { name: 'llama.cpp' }).click()
+      await input.fill('/invalid')
+      await probe.click()
+      await expect(alert).toHaveText(
+        zh
+          ? '请选择通过引擎验证的向量化或重排 GGUF 模型，不支持普通文本生成模型。'
+          : 'Select an embedding or reranking GGUF verified by the engine. General text generation models are not supported.',
+      )
+      await expect(details).toHaveJSProperty('open', false)
+      await details.locator('summary').click()
+      await expect(details.getByText('invalid_input: unsupported architecture')).toBeVisible()
+      await input.fill('/unknown')
+      await expect(details).toHaveCount(0)
+      await expect(alert).toHaveCount(0)
+      await probe.click()
+      await expect(alert).toHaveText(zh ? '请求失败' : 'Request failed')
+      await expect(dialog).not.toContainText('private-diagnostic')
+      await input.fill('/models')
+      await probe.click()
+      const submit = dialog.getByRole('button', { name: /导入已选|Import selected/ })
+      await submit.click()
+      await expect(alert).toHaveText(
+        zh
+          ? '显存或内存不足，请释放资源或改选更小的变体。'
+          : 'Out of VRAM or memory. Free up resources or choose a smaller variant.',
+      )
+      await expect(details).toHaveJSProperty('open', false)
+      await details.locator('summary').click()
+      await expect(details.getByText('oom: allocation failed')).toBeVisible()
+      await expect(dialog.getByRole('checkbox', { name: 'dense' })).not.toBeChecked()
+      await submit.click()
+      await expect(dialog).toHaveCount(0)
+      expect(imports).toEqual(['dense', 'second', 'second'])
+    })
+
     test('probe, import and bind keep purpose, engine and compatibility metadata together', async ({ page }) => {
       await openWorkers(page, [node], node.id)
       const models = ['logit', 'yes_probability'].map((score_kind) => ({
@@ -1719,7 +1798,7 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
         { times: 1 },
       )
       await dialog.getByRole('button', { name: /确认绑定|Bind model/ }).click()
-      await expect(dialog.getByRole('alert')).toContainText(/重建索引|rebuild your index/)
+      await expect(dialog.getByRole('alert')).toContainText(/重建索引|rebuild the index/)
       const bind = page.waitForRequest('**/api/v1/models/actions/bind')
       await dialog.getByRole('button', { name: /确认绑定|Bind model/ }).click()
       expect((await bind).postDataJSON()).toMatchObject({
@@ -1933,17 +2012,17 @@ test('worker verification delayed drain never overwrites a new detail page', asy
     })
   })
   await page.goto('/admin/workers/edge')
-  await page.getByRole('button', { name: '排空', exact: true }).click()
+  await page.getByRole('button', { name: '停止接收新任务', exact: true }).click()
   await started.promise
   await visitWorkerDetail(page, b.id)
   await expect(page.getByRole('heading', { name: 'Edge A', exact: true }).first()).toBeVisible()
   await visitWorkerDetail(page, a.id)
-  await expect(page.getByRole('button', { name: '排空', exact: true })).toBeEnabled()
+  await expect(page.getByRole('button', { name: '停止接收新任务', exact: true })).toBeEnabled()
   const refreshed = page.waitForResponse('**/api/v1/workers/edge')
   release.resolve()
   await refreshed
-  await expect(page.getByRole('button', { name: '排空', exact: true })).toBeEnabled()
-  await expect(page.getByText(/已开始排空/)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '停止接收新任务', exact: true })).toBeEnabled()
+  await expect(page.getByText(/已停止接收新任务/)).toHaveCount(0)
 })
 
 for (const activate of [true, false]) {
@@ -1986,7 +2065,7 @@ for (const activate of [true, false]) {
     await page.getByRole('button', { name: '“Edge”的更多操作' }).click()
     await page.getByRole('menuitem', { name: '启用', exact: true }).click()
     const dialog = page.locator('[data-slot="worker-quota-switch-dialog"]')
-    const action = dialog.getByRole('button', { name: activate ? /停用本机 Sidecar/ : /排空当前节点/ })
+    const action = dialog.getByRole('button', { name: activate ? /停用本地节点/ : /当前节点停止接收新任务/ })
     let offline = true
     await page.route('**/api/v1/workers', (route) =>
       offline

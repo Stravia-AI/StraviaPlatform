@@ -64,10 +64,12 @@ async function submit(): Promise<void> {
 <main class="auth-page">
   <AuthShell variant="slit" stage="signin">
     {#snippet brand()}
-      <div class="flex min-w-0 items-center gap-2" aria-label="Stravia 观策行">
-        <BrandMark class="size-7 shrink-0" state={submitting ? 'running' : 'static'} />
-        <p class="text-lg"><BrandWordmark /></p>
-        <p class="text-xs tracking-[0.08em] text-muted-foreground">观策行</p>
+      <div class="flex min-w-0 items-center gap-2" role="img" aria-label={m.common_brand_aria_label()}>
+        <div class="contents" aria-hidden="true">
+          <BrandMark class="size-7 shrink-0" state={submitting ? 'running' : 'static'} />
+          <p class="text-lg"><BrandWordmark /></p>
+          <p class="text-xs tracking-[0.08em] text-muted-foreground">观策行</p>
+        </div>
       </div>
     {/snippet}
     {#snippet headerMeta()}

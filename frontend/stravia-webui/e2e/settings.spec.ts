@@ -263,7 +263,7 @@ test('inline image compression defaults to enabled, toggles immediately, and sav
 
   // Enabled by default with active policy summary.
   await expect(toggle).toBeChecked()
-  await expect(section).toContainText('Tool images and older turns above budget')
+  await expect(section).toContainText('Tool images and older images in oversized requests')
   await expect(section).toContainText('1568 px · Q80 · 24 → 16 MiB')
 
   // Disabling saves immediately and hides the nested policy row while keeping thresholds intact.
@@ -324,13 +324,13 @@ test('inline image compression defaults to enabled, toggles immediately, and sav
     target_total_bytes: 20 * 1024 * 1024,
     keep_recent_turns: 3,
   })
-  await expect(section).toContainText('Older turns above budget only')
+  await expect(section).toContainText('Only older images in oversized requests')
   await expect(section).toContainText('1280 px · Q75 · 32 → 20 MiB')
 
   // Persisted values survive reload.
   await page.reload()
   await expect(toggle).toBeChecked()
-  await expect(section).toContainText('Older turns above budget only')
+  await expect(section).toContainText('Only older images in oversized requests')
   await expect(section).toContainText('1280 px · Q75 · 32 → 20 MiB')
 
   // Narrow viewport (320px) stays overflow-free for both the section and open sheet.
@@ -385,8 +385,12 @@ for (const locale of ['en-US', 'zh-CN']) {
     await page.locator('#artifacts').getByRole('button').click()
     await expect(page.locator('#artifact-client-base-url')).toHaveValue('https://saved.example/path')
     await expect(page.locator('#artifact-upload-injection')).toHaveCount(0)
-    await expect(page.locator('#artifacts')).toContainText(locale === 'zh-CN' ? '透明注入' : 'transparent injection')
-    await expect(page.locator('#artifacts')).toContainText(locale === 'zh-CN' ? '升级' : 'upgrade')
+    await expect(page.locator('#artifacts')).toContainText(
+      locale === 'zh-CN' ? '自动开放高级功能' : 'Automatically expose advanced features',
+    )
+    await expect(page.locator('#artifacts')).toContainText(
+      locale === 'zh-CN' ? '即使升级前已关闭上传辅助' : 'even if upload assistance was off before upgrading',
+    )
     await page.setViewportSize({ width: 320, height: 900 })
     await expect(page.locator('#artifact-client-base-url')).toBeVisible()
     await expect(page.locator('#artifact-client-base-url')).toBeInViewport()
@@ -785,7 +789,9 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
     await page.setViewportSize({ width: 320, height: 640 })
     await page.goto('/admin/settings?view=advanced')
-    const summary = page.getByText(locale === 'zh-CN' ? /^滚动 .*已固化 .*条错误/ : /^Rolling .*Pinned .*errors/)
+    const summary = page.getByText(
+      locale === 'zh-CN' ? /^最近 1 小时 .*已保存 .*条错误/ : /^Last hour: .*Saved: .*errors/,
+    )
     const clear = page.getByRole('button', { name: locale === 'zh-CN' ? /清除 Debug/ : 'Clear debug data' })
     await expect(summary).toBeVisible()
     await expect(clear).toBeVisible()

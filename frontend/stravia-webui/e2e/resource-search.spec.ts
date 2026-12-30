@@ -533,7 +533,7 @@ test('batch destinations skip the unavailable provider source without clearing t
   await page.goto('/admin/models/new')
   await page.getByRole('button', { name: '批量添加', exact: true }).click()
   const source = page.getByRole('radiogroup', { name: '目标来源' })
-  await expect(source.getByRole('radio', { name: '模型服务' })).toBeDisabled()
+  await expect(source.getByRole('radio', { name: '供应商' })).toBeDisabled()
   const worker = source.getByRole('radio', { name: '执行节点' })
   await expect(worker).toBeChecked()
   for (const key of ['Home', 'ArrowUp', 'ArrowRight', 'Space']) {

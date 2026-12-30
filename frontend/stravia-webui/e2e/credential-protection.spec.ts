@@ -988,7 +988,7 @@ test.describe('hit records', () => {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/reversible-redaction')
     const dialog = await openRow(page)
-    await expect(dialog.getByRole('alert')).toContainText('located by rule')
+    await expect(dialog.getByRole('alert')).toContainText('other credentials matched by the same rule')
     await expect(
       dialog.getByText('The detected credential is not in the available text.', { exact: false }),
     ).toBeVisible()
@@ -1164,7 +1164,7 @@ test.describe('hit records', () => {
     await page.goto('/reversible-redaction')
     const unlinkable = await openRow(page, 'unlinkable-key')
     await expect(
-      unlinkable.getByText('This mapping was created before the upgrade, so later reuse cannot be linked.'),
+      unlinkable.getByText('This record predates the upgrade and cannot be linked to later uses.'),
     ).toBeVisible()
     await expect(unlinkable.getByRole('button', { name: /Later reuse/ })).toHaveCount(0)
     expect(state.reuseRequests).toEqual([])
