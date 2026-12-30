@@ -294,6 +294,20 @@ pub use sqlite::SqliteStorage;
 const ROUTE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
 const ROUTE_SNAPSHOT_MAX_STALE: std::time::Duration = std::time::Duration::from_secs(15);
+const ROUTE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn bounded_route_refresh<T>(
+    request: impl Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, sqlx::Error> {
+    tokio::time::timeout(ROUTE_REFRESH_TIMEOUT, request)
+        .await
+        .map_err(|_| {
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "route snapshot refresh timed out",
+            ))
+        })?
+}
 
 struct CachedRouteSnapshot {
     consecutive_failures: u32,
@@ -312,7 +326,7 @@ pub(crate) struct RouteSnapshotCache {
 
 impl CachedRouteSnapshot {
     fn usage(&self, now: std::time::Instant) -> RouteSchedulingUsage {
-        // stale 会触发 ObservationGap；正常单飞刷新期间仍是可信快照。
+        // 正常单飞刷新期间，未超过最大年龄的快照仍可信。
         RouteSchedulingUsage {
             targets: self.targets.clone(),
             stale: self.retry_after.is_some()
@@ -383,13 +397,14 @@ impl RouteSnapshotCache {
             + 'static,
     {
         let now = std::time::Instant::now();
-        {
+        let cold_fetch = {
             let guard = self.state.read();
             let expired = guard
                 .fetched_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= ttl);
             if guard.fetched_at.is_some() || guard.retry_after.is_some_and(|at| now < at) {
                 let usage = guard.usage(now);
+                let idle = usage.stale && guard.retry_after.is_none();
                 // 读锁下抢单飞令牌，避免在另一刷新刚发布后再次启动。
                 if expired
                     && guard.retry_after.is_none_or(|at| now >= at)
@@ -402,12 +417,28 @@ impl RouteSnapshotCache {
                         _lock: refresh,
                     };
                     let request = fetch();
-                    tokio::spawn(async move { background.finish(request.await) });
+                    tokio::spawn(
+                        async move { background.finish(bounded_route_refresh(request).await) },
+                    );
                 }
-                return usage;
+                if !idle {
+                    return usage;
+                }
+                None
+            } else {
+                Some(fetch)
             }
-        }
-        // 只有冷启动等待首个结果。
+        };
+        // 正常空闲超过最大年龄时，短暂等待同一刷新；退避期间仍立即回退。
+        let Some(fetch) = cold_fetch else {
+            if tokio::time::timeout(ROUTE_REFRESH_TIMEOUT, self.refresh_lock.lock())
+                .await
+                .is_err()
+            {
+                tracing::debug!("route snapshot refresh wait timed out");
+            }
+            return self.state.read().usage(std::time::Instant::now());
+        };
         let _refresh = self.refresh_lock.lock().await;
         let now = std::time::Instant::now();
         {
@@ -416,7 +447,7 @@ impl RouteSnapshotCache {
                 return guard.usage(now);
             }
         }
-        self.publish(fetch().await)
+        self.publish(bounded_route_refresh(fetch()).await)
     }
 
     fn record_failure(&self, error: Option<sqlx::Error>) {
@@ -549,6 +580,48 @@ mod route_snapshot_cache_tests {
         let updated = cache.get_or_refresh(|| async { unreachable!() }).await;
         assert!(!updated.stale);
         assert_eq!(updated.targets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_snapshot_burst_waits_for_one_refresh() {
+        let cache = RouteSnapshotCache::default();
+        cache.get_or_refresh(|| async { Ok(vec![]) }).await;
+        cache.state.write().fetched_at =
+            Some(std::time::Instant::now() - ROUTE_SNAPSHOT_MAX_STALE - ROUTE_SNAPSHOT_TTL);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let burst = futures::future::join_all((0..128).map(|_| {
+            let calls = calls.clone();
+            cache.get_or_refresh(move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(vec![crate::router::TargetSchedulingSnapshot::default()])
+            })
+        }))
+        .await;
+        assert!(burst.iter().all(|u| !u.stale && u.targets.len() == 1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_refresh_timeout_keeps_snapshot_and_backs_off() {
+        let cache = RouteSnapshotCache::default();
+        cache
+            .get_or_refresh(|| async {
+                Ok(vec![crate::router::TargetSchedulingSnapshot::default()])
+            })
+            .await;
+        cache.state.write().fetched_at =
+            Some(std::time::Instant::now() - ROUTE_SNAPSHOT_MAX_STALE - ROUTE_SNAPSHOT_TTL);
+        let fallback = cache.get_or_refresh(std::future::pending).await;
+        assert!(fallback.stale && fallback.targets.len() == 1);
+        drop(cache.refresh_lock.lock().await);
+        assert_eq!(cache.state.read().consecutive_failures, 1);
+        assert!(
+            cache
+                .get_or_refresh(|| async { unreachable!() })
+                .await
+                .stale
+        );
     }
 
     #[tokio::test]

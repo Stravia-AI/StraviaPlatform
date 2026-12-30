@@ -2567,7 +2567,15 @@ async fn shared_materialization_cache_preserves_arcs_deadlines_and_rebuilds_on_m
         .await
         .expect("save response");
 
-    let first = store.materialize_generation(&owner, &id).await.unwrap();
+    let burst =
+        futures::future::join_all((0..16).map(|_| store.materialize_generation(&owner, &id))).await;
+    assert_eq!(backend.reads(), 1, "concurrent cold reads must coalesce");
+    let first = burst[0].as_ref().unwrap().clone();
+    assert!(
+        burst
+            .iter()
+            .all(|v| Arc::ptr_eq(&first, v.as_ref().unwrap()))
+    );
     let warm = store.materialize_generation(&owner, &id).await.unwrap();
     assert!(
         Arc::ptr_eq(&first, &warm),
@@ -2588,8 +2596,34 @@ async fn shared_materialization_cache_preserves_arcs_deadlines_and_rebuilds_on_m
             &super::super::store::generation_cache_key(&owner.continuation_key(), &id, None),
         )
         .await;
-    let rebuilt = store.materialize_generation(&owner, &id).await.unwrap();
-    assert_eq!(backend.reads(), 2, "a shared-cache miss must re-read SQL");
+    let mut leader = Box::pin(store.materialize_generation(&owner, &id));
+    assert!(futures::poll!(&mut leader).is_pending());
+    let mut waiter = Box::pin(store.materialize_generation(&owner, &id));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert_eq!(backend.reads(), 2);
+    let other = principal("other-cache-owner");
+    let mut independent = Box::pin(store.materialize_generation(&other, &id));
+    assert!(futures::poll!(&mut independent).is_pending());
+    assert_eq!(
+        backend.reads(),
+        3,
+        "a different principal must not wait on this flight"
+    );
+    drop(independent);
+    drop(leader);
+    let rebuilt = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        backend.reads(),
+        4,
+        "a cancelled leader must release the waiter"
+    );
+    for _ in 0..2 {
+        assert!(store.materialize_generation(&other, &id).await.is_err());
+    }
+    assert_eq!(backend.reads(), 6, "errors must not populate the cache");
     assert!(!Arc::ptr_eq(&first, &rebuilt));
     assert_eq!(
         serde_json::to_value(&rebuilt.effective_items).unwrap(),

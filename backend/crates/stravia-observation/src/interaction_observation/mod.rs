@@ -3291,6 +3291,60 @@ mod snapshot_tests {
     }
 
     #[tokio::test]
+    async fn slow_pin_does_not_block_finish_but_shutdown_drains_it() -> anyhow::Result<()> {
+        use tokio::time::{Duration, timeout};
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), true).await;
+        let (started, release) = observation.flight_recorder().hold_next_pin();
+        let delivered_at = writer::now();
+        let finish = |id: &str, status: &str| {
+            let run = test_run(&observation, id, facts(Vec::new()));
+            run.finish(RunOutcome {
+                client_output_committed: true,
+                delivery: None,
+                delivery_completed_at: Some(delivered_at),
+                status: status.into(),
+                terminal_reason: None,
+                generation_node_id: None,
+                generation_root_id: None,
+            });
+        };
+        finish("failed-pin", "failed");
+        timeout(Duration::from_secs(5), started).await??;
+        let mut updates = observation.inner.updates.subscribe();
+        for n in 1..100 {
+            finish(&format!("failed-pin-{n}"), "failed");
+        }
+        let start = std::time::Instant::now();
+        finish("after-pin", "completed");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let ObservationUpdate::Event(event) = updates.recv().await?
+                    && event.run_id.as_deref() == Some("after-pin")
+                    && event.kind == "run_finished"
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        let committed: i64 = sqlx::query_scalar("SELECT delivery_completed_at FROM inference_run_observations WHERE id='after-pin' AND finished_at IS NOT NULL")
+            .fetch_one(&pool).await?;
+        assert_eq!(committed, delivered_at);
+        eprintln!("finish during blocked pin: {:?}", start.elapsed());
+        let mut shutdown = Box::pin(observation.shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(60), shutdown).await?;
+        assert_eq!(
+            observation.flight_recorder().pinned_db_owner_ids().0.len(),
+            100
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn admitted_run_exposes_writer_attribution() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_db::migrated_sqlite_pool().await?;
