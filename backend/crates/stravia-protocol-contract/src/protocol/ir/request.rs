@@ -185,16 +185,18 @@ fn protocol_native_key_owner(key: &str) -> Option<Protocol> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AiItemInternalMeta {
     pub inline_instruction: Option<bool>,
-    response_history_group: Option<Value>,
+    // 长历史的多数条目只用一两个标记。空槽不内联整个 Value，分叉快照
+    // 共用只读值，仅在移除或替换时按需交还所有权。
+    response_history_group: Option<Arc<Value>>,
     pub verified_history_replay: Option<bool>,
-    tool_result_content_kind: Option<Value>,
+    tool_result_content_kind: Option<Arc<Value>>,
     pub tool_feedback_result: Option<bool>,
-    anthropic_clear_at: Option<Value>,
+    anthropic_clear_at: Option<Arc<Value>>,
     pub history_marker_restored: Option<bool>,
-    history_marker_reference: Option<Value>,
+    history_marker_reference: Option<Arc<Value>>,
     pub current_run_projected: Option<bool>,
-    thinking_source: Option<Value>,
-    artifact_references: Option<Value>,
+    thinking_source: Option<Arc<Value>>,
+    artifact_references: Option<Arc<Value>>,
 }
 
 impl AiItemInternalMeta {
@@ -203,31 +205,33 @@ impl AiItemInternalMeta {
     }
 
     pub fn response_history_group(&self) -> Option<&str> {
-        self.response_history_group.as_ref().and_then(Value::as_str)
+        self.response_history_group
+            .as_deref()
+            .and_then(Value::as_str)
     }
 
     pub fn tool_result_content_kind(&self) -> Option<&str> {
         self.tool_result_content_kind
-            .as_ref()
+            .as_deref()
             .and_then(Value::as_str)
     }
 
     pub fn anthropic_clear_at(&self) -> Option<&str> {
-        self.anthropic_clear_at.as_ref().and_then(Value::as_str)
+        self.anthropic_clear_at.as_deref().and_then(Value::as_str)
     }
 
     pub fn history_marker_reference(&self) -> Option<&str> {
         self.history_marker_reference
-            .as_ref()
+            .as_deref()
             .and_then(Value::as_str)
     }
 
     pub fn thinking_source(&self) -> Option<&Map<String, Value>> {
-        self.thinking_source.as_ref().and_then(Value::as_object)
+        self.thinking_source.as_deref().and_then(Value::as_object)
     }
 
     pub fn artifact_references(&self) -> Option<&Value> {
-        self.artifact_references.as_ref()
+        self.artifact_references.as_deref()
     }
 
     pub fn iter_values(&self) -> impl Iterator<Item = (&'static str, &Value)> {
@@ -235,30 +239,30 @@ impl AiItemInternalMeta {
             self.inline_instruction
                 .map(|b| (INLINE_INSTRUCTION_META, bool_value_ref(b))),
             self.response_history_group
-                .as_ref()
+                .as_deref()
                 .map(|v| (RESPONSE_HISTORY_GROUP_META, v)),
             self.verified_history_replay
                 .map(|b| (VERIFIED_HISTORY_REPLAY_META, bool_value_ref(b))),
             self.tool_result_content_kind
-                .as_ref()
+                .as_deref()
                 .map(|v| (TOOL_RESULT_CONTENT_KIND_META, v)),
             self.tool_feedback_result
                 .map(|b| (TOOL_FEEDBACK_RESULT_META, bool_value_ref(b))),
             self.anthropic_clear_at
-                .as_ref()
+                .as_deref()
                 .map(|v| (ANTHROPIC_CLEAR_AT_META, v)),
             self.history_marker_restored
                 .map(|b| (HISTORY_MARKER_RESTORED_META, bool_value_ref(b))),
             self.history_marker_reference
-                .as_ref()
+                .as_deref()
                 .map(|v| (HISTORY_MARKER_REFERENCE_META, v)),
             self.current_run_projected
                 .map(|b| (CURRENT_RUN_PROJECTED_META, bool_value_ref(b))),
             self.thinking_source
-                .as_ref()
+                .as_deref()
                 .map(|v| (THINKING_SOURCE_META, v)),
             self.artifact_references
-                .as_ref()
+                .as_deref()
                 .map(|v| (ARTIFACT_REFERENCES_META, v)),
         ]
         .into_iter()
@@ -282,16 +286,16 @@ impl AiItemInternalMeta {
     fn get_value(&self, key: &str) -> Option<&Value> {
         match key {
             INLINE_INSTRUCTION_META => self.inline_instruction.map(bool_value_ref),
-            RESPONSE_HISTORY_GROUP_META => self.response_history_group.as_ref(),
+            RESPONSE_HISTORY_GROUP_META => self.response_history_group.as_deref(),
             VERIFIED_HISTORY_REPLAY_META => self.verified_history_replay.map(bool_value_ref),
-            TOOL_RESULT_CONTENT_KIND_META => self.tool_result_content_kind.as_ref(),
+            TOOL_RESULT_CONTENT_KIND_META => self.tool_result_content_kind.as_deref(),
             TOOL_FEEDBACK_RESULT_META => self.tool_feedback_result.map(bool_value_ref),
-            ANTHROPIC_CLEAR_AT_META => self.anthropic_clear_at.as_ref(),
+            ANTHROPIC_CLEAR_AT_META => self.anthropic_clear_at.as_deref(),
             HISTORY_MARKER_RESTORED_META => self.history_marker_restored.map(bool_value_ref),
-            HISTORY_MARKER_REFERENCE_META => self.history_marker_reference.as_ref(),
+            HISTORY_MARKER_REFERENCE_META => self.history_marker_reference.as_deref(),
             CURRENT_RUN_PROJECTED_META => self.current_run_projected.map(bool_value_ref),
-            THINKING_SOURCE_META => self.thinking_source.as_ref(),
-            ARTIFACT_REFERENCES_META => self.artifact_references.as_ref(),
+            THINKING_SOURCE_META => self.thinking_source.as_deref(),
+            ARTIFACT_REFERENCES_META => self.artifact_references.as_deref(),
             _ => None,
         }
     }
@@ -299,16 +303,24 @@ impl AiItemInternalMeta {
     fn remove_value(&mut self, key: &str) -> Option<Value> {
         match key {
             INLINE_INSTRUCTION_META => self.inline_instruction.take().map(Value::Bool),
-            RESPONSE_HISTORY_GROUP_META => self.response_history_group.take(),
+            RESPONSE_HISTORY_GROUP_META => {
+                self.response_history_group.take().map(Arc::unwrap_or_clone)
+            }
             VERIFIED_HISTORY_REPLAY_META => self.verified_history_replay.take().map(Value::Bool),
-            TOOL_RESULT_CONTENT_KIND_META => self.tool_result_content_kind.take(),
+            TOOL_RESULT_CONTENT_KIND_META => self
+                .tool_result_content_kind
+                .take()
+                .map(Arc::unwrap_or_clone),
             TOOL_FEEDBACK_RESULT_META => self.tool_feedback_result.take().map(Value::Bool),
-            ANTHROPIC_CLEAR_AT_META => self.anthropic_clear_at.take(),
+            ANTHROPIC_CLEAR_AT_META => self.anthropic_clear_at.take().map(Arc::unwrap_or_clone),
             HISTORY_MARKER_RESTORED_META => self.history_marker_restored.take().map(Value::Bool),
-            HISTORY_MARKER_REFERENCE_META => self.history_marker_reference.take(),
+            HISTORY_MARKER_REFERENCE_META => self
+                .history_marker_reference
+                .take()
+                .map(Arc::unwrap_or_clone),
             CURRENT_RUN_PROJECTED_META => self.current_run_projected.take().map(Value::Bool),
-            THINKING_SOURCE_META => self.thinking_source.take(),
-            ARTIFACT_REFERENCES_META => self.artifact_references.take(),
+            THINKING_SOURCE_META => self.thinking_source.take().map(Arc::unwrap_or_clone),
+            ARTIFACT_REFERENCES_META => self.artifact_references.take().map(Arc::unwrap_or_clone),
             _ => None,
         }
     }
@@ -328,7 +340,10 @@ impl AiItemInternalMeta {
             },
             RESPONSE_HISTORY_GROUP_META => {
                 if value.is_string() {
-                    Ok(self.response_history_group.replace(value))
+                    Ok(self
+                        .response_history_group
+                        .replace(Arc::new(value))
+                        .map(Arc::unwrap_or_clone))
                 } else {
                     self.response_history_group = None;
                     Err(value)
@@ -343,7 +358,10 @@ impl AiItemInternalMeta {
             },
             TOOL_RESULT_CONTENT_KIND_META => {
                 if value.is_string() {
-                    Ok(self.tool_result_content_kind.replace(value))
+                    Ok(self
+                        .tool_result_content_kind
+                        .replace(Arc::new(value))
+                        .map(Arc::unwrap_or_clone))
                 } else {
                     self.tool_result_content_kind = None;
                     Err(value)
@@ -358,7 +376,10 @@ impl AiItemInternalMeta {
             },
             ANTHROPIC_CLEAR_AT_META => {
                 if matches!(value.as_str(), Some("next_user_message" | "never")) {
-                    Ok(self.anthropic_clear_at.replace(value))
+                    Ok(self
+                        .anthropic_clear_at
+                        .replace(Arc::new(value))
+                        .map(Arc::unwrap_or_clone))
                 } else {
                     self.anthropic_clear_at = None;
                     Err(value)
@@ -373,7 +394,10 @@ impl AiItemInternalMeta {
             },
             HISTORY_MARKER_REFERENCE_META => {
                 if value.as_str().is_some_and(|s| !s.is_empty()) {
-                    Ok(self.history_marker_reference.replace(value))
+                    Ok(self
+                        .history_marker_reference
+                        .replace(Arc::new(value))
+                        .map(Arc::unwrap_or_clone))
                 } else {
                     self.history_marker_reference = None;
                     Err(value)
@@ -388,13 +412,19 @@ impl AiItemInternalMeta {
             },
             THINKING_SOURCE_META => {
                 if value.is_object() {
-                    Ok(self.thinking_source.replace(value))
+                    Ok(self
+                        .thinking_source
+                        .replace(Arc::new(value))
+                        .map(Arc::unwrap_or_clone))
                 } else {
                     self.thinking_source = None;
                     Err(value)
                 }
             }
-            ARTIFACT_REFERENCES_META => Ok(self.artifact_references.replace(value)),
+            ARTIFACT_REFERENCES_META => Ok(self
+                .artifact_references
+                .replace(Arc::new(value))
+                .map(Arc::unwrap_or_clone)),
             _ => Err(value),
         }
     }
@@ -3598,6 +3628,32 @@ mod tests {
             assert!(!forged_item.is_custom_tool_call());
             assert!(forged_item.meta.is_none());
         }
+    }
+
+    #[test]
+    fn internal_metadata_forks_return_owned_values_without_changing_the_original() {
+        let raw = json!({
+            "__stravia_response_history_group": "first",
+            "__stravia_artifact_references": [{"id": "art_1"}]
+        });
+        let original = AiItemMetadata::from(raw.clone());
+        let mut fork = original.clone();
+        assert_eq!(
+            fork.insert_extension("__stravia_response_history_group", json!("second"))
+                .unwrap(),
+            Some(json!("first"))
+        );
+        let mut removed = fork
+            .remove_extension("__stravia_artifact_references")
+            .unwrap()
+            .unwrap();
+        assert_eq!(removed, raw["__stravia_artifact_references"]);
+        removed[0]["id"] = json!("edited");
+        assert_eq!(serde_json::to_value(&original).unwrap(), raw);
+        assert_eq!(
+            serde_json::to_value(fork).unwrap(),
+            json!({"__stravia_response_history_group":"second"})
+        );
     }
 
     #[test]

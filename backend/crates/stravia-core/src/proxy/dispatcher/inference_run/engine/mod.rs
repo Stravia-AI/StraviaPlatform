@@ -699,7 +699,6 @@ fn prepare_orchestration<'a>(
             ));
         }
         let mut request = Arc::new(request);
-        let client_request = Arc::clone(&request);
         ctx.auth_subject = Some(crate::proxy::context::AuthSubject {
             api_key_id: Some(key_id.to_owned()),
             label: Some(api_key_name.clone()),
@@ -723,7 +722,9 @@ fn prepare_orchestration<'a>(
         } else {
             None
         };
-        let mut generation_chain_write = if !compact {
+        // 普通生成由 begin 保存不可变入口快照。提前克隆 Arc 会让参数归一化
+        // 触发一次完整历史的写时复制，随后设置会话又分叉一次。
+        let (mut generation_chain_write, client_request) = if !compact {
             match begin_generation_chain(&gw, principal.clone(), request, &ctx).await {
                 Ok(mut write) => {
                     if crate::generation_chain::generation_session_fingerprint(write.request())
@@ -736,7 +737,8 @@ fn prepare_orchestration<'a>(
                         );
                     }
                     request = write.request_shared();
-                    Some(write)
+                    let client_request = Arc::clone(write.admission_input());
+                    (Some(write), client_request)
                 }
                 Err(rejection) => {
                     return OrchestrationPreparation::Finished(reject_before_admission(
@@ -748,7 +750,7 @@ fn prepare_orchestration<'a>(
                 }
             }
         } else {
-            None
+            (None, Arc::clone(&request))
         };
         let (
             compact_parent_id,
