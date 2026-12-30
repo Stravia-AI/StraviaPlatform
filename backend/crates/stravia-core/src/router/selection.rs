@@ -22,7 +22,7 @@ use tokio::time::Instant;
 
 use crate::db::identity::TargetDestination;
 use crate::db::models::{RouteConfig, RoutePurpose, TargetConfig};
-use crate::interaction_observation::{RunEvent, RunObserver};
+use crate::interaction_observation::RunObserver;
 use crate::plugin::manager::VendorPlugins;
 use crate::rpm::runtime::WaitVersion;
 use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
@@ -1453,9 +1453,11 @@ impl RouteSelector {
         if usage.stale
             && let Some(observer) = observer
         {
-            observer.record(RunEvent::ObservationGap {
-                reason: "usage_stats_snapshot_stale".into(),
-            });
+            // 路由统计回退不是本次 Run 的观测丢失。刷新失败由快照缓存按次告警。
+            tracing::debug!(
+                run_id = observer.run_id(),
+                "using stale route scheduling snapshot"
+            );
         }
         let mut snapshot = RouteSchedulingSnapshot {
             pg18,
