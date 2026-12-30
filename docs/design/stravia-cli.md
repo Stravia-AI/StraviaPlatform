@@ -63,6 +63,10 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 `cli_auth_supported` 表示该静态 HTTP 路径是否接受 CLI OAuth，不代表旧版桥接命令的可用性。`request_body_required` 区分可省略正文与必填正文；`error_codes` 列出已声明的错误码。`shared_key_allowed` 为 `false` 时，个人密钥操作仍可用，但不能操作共享密钥。实际执行仍会检查目标资源和当前权限。
 
+`provider copy` 和 `provider allowance-reset` 可用 `--idempotency-key <UUID>` 设置 JSON 正文的 `request_id`。新操作请使用新的 UUID v4。正文已提供 `request_id` 时，两者必须相同。结果未知时请先核对原操作，不要换一个标识重新提交。
+
+`logs interaction-bundle`、`logs rejection-bundle` 和 `logs platform-error-bundle` 需要确认。用 `--output <新文件>` 兑换一次性票据并保存诊断 ZIP，或用 `--to-file <新文件>` 只保存票据 JSON。两者不能同时使用，也不会覆盖已有文件。票据和诊断内容可能包含敏感信息，请妥善保管。
+
 读取现有 API 密钥明文时，CLI OAuth 不能自行批准。仅在你发起请求且密钥、项目和请求者均符合预期时批准。批准后，发起请求的 CLI 可以获取一次完整密钥。
 
 1. 以 CLI OAuth 向 `POST /api/v1/cli/v2/approvals` 提交 `operation_id: api_key_reveal`、`target_key`（密钥 ID）和可选 `project_id`。只在内存中保留返回的 `credential`，不要把它放入 URL、日志或命令历史。

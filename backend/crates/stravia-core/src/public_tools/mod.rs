@@ -339,6 +339,7 @@ pub trait PublicTool: Send + Sync + 'static {
     /// Resolves description and schemas together so a tool can share one scoped snapshot.
     async fn resolve_metadata(&self, context: &ToolContext) -> Result<ResolvedTool, ToolError> {
         Ok(ResolvedTool {
+            timeout_hint_secs: None,
             exposed_name: self.name().to_owned(),
             description: self.description_for(context).await,
             input_schema: self.input_schema_for(context).await,
@@ -545,6 +546,8 @@ impl PublicToolRegistry {
 /// 同一授权作用域内的动态描述及参数、结果约束，不能用作后续调用凭据。
 #[derive(Debug, Clone)]
 pub struct ResolvedTool {
+    /// CLI 单次调用的建议超时；未声明时沿用客户端默认值。
+    pub timeout_hint_secs: Option<u64>,
     pub exposed_name: String,
     pub description: Option<String>,
     pub input_schema: Value,

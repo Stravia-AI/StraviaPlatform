@@ -234,10 +234,27 @@ fn tool_error(error: ToolError) -> Response {
     }
 }
 
+#[test]
+fn cli_tool_timeout_is_scoped_to_the_resolved_name() {
+    let tool = ResolvedTool {
+        exposed_name: "example".into(),
+        description: None,
+        input_schema: json!({}),
+        output_schema: None,
+        timeout_hint_secs: Some(130),
+    };
+    assert_eq!(metadata(tool.clone())["timeout_hint_secs"], 130);
+    let catalog = commands::catalog("example", vec![tool]);
+    let entries = &catalog["commands"];
+    assert_eq!(entries[0]["timeout_hint_secs"], 15);
+    assert_eq!(entries[2]["timeout_hint_secs"], 75);
+    assert_eq!(entries[2]["action"]["tool_timeouts"]["example"], 130);
+}
+
 fn metadata(tool: ResolvedTool) -> Value {
     let mut entry = json!({"name": tool.exposed_name, "description": tool.description,
         "input_schema": tool.input_schema, "output_schema": tool.output_schema});
-    commands::delivery(&mut entry, Some(&tool.exposed_name));
+    commands::delivery(&mut entry, Some(&tool));
     entry
 }
 

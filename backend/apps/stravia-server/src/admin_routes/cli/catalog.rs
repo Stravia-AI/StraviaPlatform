@@ -1377,6 +1377,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cli_extension_uses_builtin_discovery_and_resource_permissions() -> Result<()> {
+        #[utoipa::path(get, path="/example/{id}", operation_id="example_get", params(("id"=String,Path)), responses((status=200,body=String)))]
+        async fn example() -> &'static str {
+            "ok"
+        }
+        let mut extra = crate::operations::OperationRegistry::default()
+            .routes(utoipa_axum::routes!(example))?;
+        extra.operations.push(OperationMeta {
+            operation_id: "example_get",
+            command: &["example", "get"],
+            permissions: &[Permission {
+                resource: "example",
+                action: Action::Read,
+            }],
+            guard: Guard::Direct,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: &[],
+        });
+        let mounted = crate::MountedHttpRoutes::default().with_extra_operations(extra)?;
+        let catalog = mounted.operations.unwrap().1;
+        let op = catalog
+            .commands
+            .iter()
+            .find(|op| op.meta.operation_id == "example_get")
+            .unwrap();
+        assert!(op.candidate(&op.path).is_none());
+        let web = catalog
+            .commands
+            .iter()
+            .find(|op| op.meta.operation_id == "web_provider_get")
+            .unwrap();
+        assert!(matches!(
+            web.candidate(&web.path),
+            Some(("{id}", Candidate::WebProvider))
+        ));
+        let (_dir, admin, user) = fixture().await?;
+        let all = catalog
+            .view(&user, &SingleAdminAuthorizer, None, &admin)
+            .await?;
+        let groups = all.discovery(true, None, None);
+        assert!(groups["groups"]["project"].is_object());
+        assert_eq!(groups["groups"]["example"]["count"], 1);
+        let selected = catalog
+            .selected_view(
+                &user,
+                &SingleAdminAuthorizer,
+                None,
+                &admin,
+                Some("example_get"),
+                true,
+            )
+            .await?;
+        assert_eq!(
+            selected.description("skeleton", None).unwrap()["operation_id"],
+            "example_get"
+        );
+        assert_eq!(
+            selected.description("all", None).unwrap()["response_schema"]["type"],
+            "string"
+        );
+        struct DenyExample;
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for DenyExample {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                _: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if resource.kind == "example" {
+                    Err(AuthorizationDenied::forbidden("denied", "Access denied"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let filtered = catalog.view(&user, &DenyExample, None, &admin).await?;
+        assert!(
+            filtered.discovery(true, None, None)["groups"]
+                .get("example")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    // --nocapture 输出可与 WebUI SDK 按方法和路径对账；空实例未披露不等于未注册。
+    #[tokio::test]
+    async fn cli_management_parity_inventory() -> Result<()> {
+        let (_dir, admin, user) = fixture().await?;
+        let catalog = crate::admin_routes::operations().into_registered()?.1;
+        let global = catalog
+            .view(&user, &SingleAdminAuthorizer, None, &admin)
+            .await?;
+        let projects = admin.list_projects().await?;
+        let scope = Some(projects[0].id.as_str());
+        let project = catalog
+            .view(&user, &SingleAdminAuthorizer, scope, &admin)
+            .await?;
+        admin
+            .create_worker(stravia_admin::workers::CreateWorkerRequest {
+                name: "parity".into(),
+                ..Default::default()
+            })
+            .await?;
+        let populated = catalog
+            .view(&user, &SingleAdminAuthorizer, scope, &admin)
+            .await?;
+        for op in &catalog.commands {
+            let id = op.meta.operation_id;
+            if op.meta.guard != Guard::ChannelOnly {
+                assert!(
+                    op.cli_auth_supported
+                        && populated.commands.iter().any(|c| c.operation_id == id),
+                    "{id}"
+                );
+            }
+            println!(
+                "PARITY\t{id}\t{}\t{}\t{}\t{:?}\t{}\t{}",
+                op.method,
+                op.path,
+                op.meta.command.join(" "),
+                op.meta.guard,
+                global.commands.iter().any(|c| c.operation_id == id),
+                project.commands.iter().any(|c| c.operation_id == id)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn progressive_discovery_limits_catalog_and_schema_closure() -> Result<()> {
         let (_dir, admin, user) = fixture().await?;
         let catalog = crate::admin_routes::operations().into_registered()?.1;

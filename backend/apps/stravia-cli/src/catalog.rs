@@ -92,6 +92,8 @@ enum Action {
     Call {
         tool: Option<String>,
         #[serde(default)]
+        tool_timeouts: BTreeMap<String, u64>,
+        #[serde(default)]
         fixed: BTreeMap<String, String>,
     },
 }
@@ -183,6 +185,7 @@ impl Parameter {
                 name,
                 "yes"
                     | "dry-run"
+                    | "idempotency-key"
                     | "read-only"
                     | "to-file"
                     | "json"
@@ -311,7 +314,7 @@ impl Entry {
             Action::Admin(op) => !project && op.valid(&self.args),
             Action::List => project && self.args.is_empty(),
             Action::Describe => project && self.args.len() == 1 && self.named(),
-            Action::Call { tool, fixed } => {
+            Action::Call { tool, fixed, .. } => {
                 project && tools::valid(&self.args, tool.as_deref(), self.named(), fixed)
             }
         }
@@ -1074,7 +1077,17 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         Action::Describe => {
             tools::Command::Describe(leaf.get_one::<String>("name").ok_or(INVALID)?)
         }
-        Action::Call { tool, fixed } => {
+        Action::Call {
+            tool,
+            fixed,
+            tool_timeouts,
+        } => {
+            if tool.is_none()
+                && let Some(seconds) =
+                    tool_timeouts.get(leaf.get_one::<String>("name").ok_or(INVALID)?)
+            {
+                preferences.timeout_hint_secs = Some(*seconds);
+            }
             if read_only {
                 return Err(Error::Denied);
             }

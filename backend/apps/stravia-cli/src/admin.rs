@@ -44,6 +44,7 @@ pub(super) struct CommandMeta<'a> {
     secret_output: bool,
     permissions: Vec<Permission<'a>>,
     params: Vec<Param<'a>>,
+    idempotency: Option<&'a str>,
     request_schema: Option<serde::de::IgnoredAny>,
     timeout_hint_secs: Option<u64>,
     #[serde(default)]
@@ -74,6 +75,7 @@ pub(super) struct Operation {
     scope: Scope,
     guard: Guard,
     secret: bool,
+    request_key: bool,
     timeout_hint_secs: Option<u64>,
     write: bool,
 }
@@ -161,6 +163,9 @@ impl Operation {
             route,
             guard,
             secret,
+            request_key: write
+                && meta.idempotency == Some("request_key")
+                && meta.request_schema.is_some(),
             timeout_hint_secs: meta.timeout_hint_secs,
             write,
         };
@@ -303,7 +308,22 @@ impl Operation {
             } else {
                 cmd
             };
-        let cmd = if matches!(
+        let cmd =
+            if self.request_key {
+                cmd.arg(Arg::new("idempotency-key").long("idempotency-key").value_name("UUID")
+                .help("Set request_id in the JSON body. Use a fresh UUID v4 for a new operation."))
+            } else {
+                cmd
+            };
+        let cmd = if self.profile == Profile::Diagnostic && self.method == Method::POST {
+            cmd.arg(
+                Arg::new("output")
+                    .long("output")
+                    .conflicts_with("to-file")
+                    .value_parser(clap::value_parser!(PathBuf))
+                    .help("Redeem the one-time ticket and save the ZIP to a new private file."),
+            )
+        } else if matches!(
             self.route.as_str(),
             "performance/snapshot" | "performance/timeline" | "performance/export"
         ) {
@@ -493,6 +513,11 @@ impl Operation {
                     source.read()?
                 }
             };
+            if self.request_key
+                && let Some(key) = matches.get_one::<String>("idempotency-key")
+            {
+                set_request_key(&mut value, key)?;
+            }
             if changes {
                 let filters = value
                     .get_mut("filters")
@@ -586,9 +611,17 @@ impl Operation {
                 yes,
             )?;
         }
+        let bundle = diagnostic
+            && self.method == Method::POST
+            && matches.get_one::<PathBuf>("output").is_some();
+        let output = if bundle {
+            matches.get_one::<PathBuf>("output")
+        } else {
+            output
+        };
         if diagnostic && self.secret && output.is_none() {
             return Err(Error::Usage(
-                "Save the one-time ticket with --to-file PATH.",
+                "Save the one-time ticket with --to-file PATH or download the ZIP with --output PATH.",
             ));
         }
         // 两个只读入口默认返回安全摘要；显式 --to-file 仍使用原有私有文件交付。
@@ -649,7 +682,11 @@ impl Operation {
             };
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
             if diagnostic {
-                let output = matches.try_get_one::<PathBuf>("output").ok().flatten();
+                let output = matches
+                    .try_get_one::<PathBuf>("output")
+                    .ok()
+                    .flatten()
+                    .filter(|_| !bundle);
                 break diagnostic_response(
                     response,
                     &self.route,
@@ -902,6 +939,9 @@ impl Operation {
             data: &data,
         };
         if let Some(file) = file {
+            if bundle {
+                return download_bundle(ctx.api, &data, file).await;
+            }
             return file.publish(&output, self.write || approve);
         }
         if crate::output::quiet() {
@@ -924,6 +964,20 @@ impl Operation {
         .map_err(|_| Error::Failed("Cannot write command output."))
     }
 }
+// RequestKey 操作的服务端去重依据是 JSON request_id，而非 HTTP 头。
+fn set_request_key(body: &mut Value, key: &str) -> Result<()> {
+    let fields = body.as_object_mut().ok_or(Error::Usage(
+        "Expected a JSON object for --idempotency-key.",
+    ))?;
+    if key.trim().is_empty() || fields.get("request_id").is_some_and(|v| v != key) {
+        return Err(Error::Usage(
+            "Provide a non-empty --idempotency-key matching request_id.",
+        ));
+    }
+    fields.insert("request_id".into(), json!(key));
+    Ok(())
+}
+
 fn placeholder(segment: &str) -> Option<&str> {
     segment.strip_prefix('{')?.strip_suffix('}')
 }
@@ -2257,10 +2311,7 @@ fn diagnostic_data(mut result: Value, route: &str, write: bool) -> Result<Value>
         | "observations/rejections/{id}/debug-bundle-tickets"
         | "observations/platform-errors/{id}/debug-bundle-tickets" => {
             data.as_object().is_some_and(|o| o.len() == 3)
-                && data["download_url"]
-                    .as_str()
-                    .and_then(|v| v.strip_prefix("/api/v1/observations/debug-bundles/"))
-                    .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                && bundle_ticket(&data).is_some()
                 && counts(&["expires_at", "through_sequence"])
         }
         _ => false,
@@ -2426,8 +2477,72 @@ fn metric_samples(prefix: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-async fn diagnostic_response(
+fn bundle_ticket(data: &Value) -> Option<&str> {
+    data["download_url"]
+        .as_str()?
+        .strip_prefix("/api/v1/observations/debug-bundles/")
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+async fn download_bundle(api: &Api, data: &Value, destination: Destination<'_>) -> Result<()> {
+    // 票据本身即凭据。只访问当前实例固定路径，不附加管理 Bearer，不跟随重定向。
+    let ticket = bundle_ticket(data).ok_or(INVALID)?;
+    let (request, _) = api.admin_request(
+        Method::GET,
+        &["observations", "debug-bundles", ticket],
+        std::iter::empty(),
+    )?;
+    let failed = || {
+        Error::Management(
+            6,
+            "Ticket issued but archive delivery failed. Request a new ticket.".into(),
+        )
+    };
+    let response = request.send().await.map_err(|_| failed())?;
+    if response.status() != StatusCode::OK
+        || !content_type(&response).is_some_and(|m| m.essence_str() == "application/zip")
+    {
+        return Err(failed());
+    }
+    let mut file = tempfile::tempfile().map_err(|_| failed())?;
+    diagnostic_bytes(response, Some(&mut file), true)
+        .await
+        .map_err(|_| failed())?;
+    destination.publish_file(file).map_err(|_| failed())
+}
+
+async fn diagnostic_bytes(
     mut response: reqwest::Response,
+    mut file: Option<&mut std::fs::File>,
+    zip: bool,
+) -> Result<(u64, Vec<u8>)> {
+    let mut prefix = vec![0; if zip { 9 } else { 16384 }];
+    let mut filled = 0;
+    let mut size = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|_| unknown(false))? {
+        if let Some(file) = &mut file {
+            file.write_all(&chunk).map_err(|_| {
+                Error::Failed("Cannot save diagnostic. Choose a new writable --output path.")
+            })?;
+        }
+        size += chunk.len() as u64;
+        let n = chunk.len().min(prefix.len() - filled);
+        prefix[filled..filled + n].copy_from_slice(&chunk[..n]);
+        filled += n;
+    }
+    prefix.truncate(filled);
+    if !(if zip {
+        prefix.starts_with(b"PK\x03\x04") && size >= 22
+    } else {
+        prefix.starts_with(b"# ") || prefix.starts_with(b"stravia_")
+    }) {
+        return Err(unknown(false));
+    }
+    Ok((size, prefix))
+}
+
+async fn diagnostic_response(
+    response: reqwest::Response,
     route: &str,
     write: bool,
     wait: bool,
@@ -2488,28 +2603,10 @@ async fn diagnostic_response(
                     .collect::<Vec<_>>()
             );
         }
-        let mut prefix = vec![0; if zip { 9 } else { 16384 }];
-        let mut filled = 0;
-        let mut size = 0u64;
-        while let Some(chunk) = response.chunk().await.map_err(|_| unknown(false))? {
-            if let Some(file) = &mut file {
-                file.write_all(&chunk).map_err(save_error)?;
-            }
-            size += chunk.len() as u64;
-            let n = chunk.len().min(prefix.len() - filled);
-            prefix[filled..filled + n].copy_from_slice(&chunk[..n]);
-            filled += n;
-        }
-        if !(if zip {
-            prefix.starts_with(b"PK\x03\x04") && size >= 22
-        } else {
-            prefix.starts_with(b"# ") || prefix.starts_with(b"stravia_")
-        }) {
-            return Err(unknown(false));
-        }
+        let (size, prefix) = diagnostic_bytes(response, file.as_mut(), zip).await?;
         summary["bytes"] = json!(size);
         if !zip {
-            summary["samples"] = json!(metric_samples(&prefix[..filled]));
+            summary["samples"] = json!(metric_samples(&prefix));
         }
         return finish(file, summary);
     }
@@ -3156,7 +3253,10 @@ mod tests {
             refresh_token: String::new(),
             device_id: String::new(),
         };
-        let router = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        let router = axum::Router::new().route("/api/v1/observations/debug-bundles/{ticket}", axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            assert!(!headers.contains_key("authorization"));
+            ([("content-type", "application/zip")], b"PK\x03\x04fixture diagnostic archive".as_slice())
+        })).fallback(|uri: axum::http::Uri| async move {
             use axum::response::IntoResponse;
             let mut data = json!({
                 "name":"Basic Models", "Headers":{"X-Custom":"PLACEHOLDER"},
@@ -3191,6 +3291,18 @@ mod tests {
             axum::Json(json!({"data":data})).into_response()
         });
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.zip");
+        let data = json!({"download_url": format!("/api/v1/observations/debug-bundles/{}", "a".repeat(64))});
+        download_bundle(&api, &data, Destination::prepare(&path).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"PK\x03\x04fixture diagnostic archive"
+        );
+        assert!(Destination::prepare(&path).is_err());
+        assert!(bundle_ticket(&json!({"download_url":format!("https://example.invalid{}", data["download_url"].as_str().unwrap())})).is_none());
         for route in [
             "vendor-plugins",
             "web-providers",
@@ -3207,6 +3319,7 @@ mod tests {
                 profile: Profile::resolve("GET", route, "host"),
                 scope: Scope::Global,
                 guard: Guard::Direct,
+                request_key: false,
                 timeout_hint_secs: None,
                 secret: false,
                 write: false,
@@ -4107,6 +4220,30 @@ mod tests {
         }
     }
     #[test]
+    fn request_key_only_decorates_declared_writes_and_preserves_request_id() {
+        let mut meta = json!({"command_path":["example"],"cli_auth_supported":true,"operation_id":"example","method":"POST","path_template":"/example","params":[],"guard":"confirm","secret_output":false,"permissions":[{"action":"write"}], "request_schema":{}, "idempotency":"request_key"});
+        let parse = |v: &Value| {
+            let (op, _) = Operation::parse(&CommandMeta::deserialize(v).unwrap()).unwrap();
+            op.decorate(Command::new("example")).try_get_matches_from([
+                "example",
+                "--idempotency-key",
+                "first",
+            ])
+        };
+        let args = parse(&meta).unwrap();
+        let mut body = json!({});
+        set_request_key(
+            &mut body,
+            args.get_one::<String>("idempotency-key").unwrap(),
+        )
+        .unwrap();
+        assert!(set_request_key(&mut body, "other").is_err());
+        assert_eq!(body["request_id"], "first");
+        meta["idempotency"] = json!("none");
+        assert!(parse(&meta).is_err());
+    }
+
+    #[test]
     fn diagnostic_ticket_cannot_be_downgraded_by_catalog() {
         for (resource, kind) in [
             ("interactions", "interaction"),
@@ -4116,6 +4253,22 @@ mod tests {
             let meta = json!({"command_path":["bundle"],"cli_auth_supported":true,"operation_id":format!("observation_{kind}_bundle"),"method":"POST","path_template":format!("/observations/{resource}/{{id}}/debug-bundle-tickets"),"params":[],"guard":"confirm","secret_output":false,"permissions":[{"action":"manage_security"}]});
             let (op, _) = Operation::parse(&CommandMeta::deserialize(&meta).unwrap()).unwrap();
             assert!(op.secret && op.write);
+            let cmd = op.decorate(Command::new("bundle"));
+            assert!(
+                cmd.clone()
+                    .try_get_matches_from(["bundle", "--output", "out.zip"])
+                    .is_ok()
+            );
+            assert!(
+                cmd.try_get_matches_from([
+                    "bundle",
+                    "--output",
+                    "out.zip",
+                    "--to-file",
+                    "out.json"
+                ])
+                .is_err()
+            );
         }
     }
 

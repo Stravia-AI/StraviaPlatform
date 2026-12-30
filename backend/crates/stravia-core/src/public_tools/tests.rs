@@ -51,6 +51,7 @@ impl ToolCatalogContributor for Contribution {
         }
         Ok(vec![
             ResolvedTool {
+                timeout_hint_secs: None,
                 exposed_name: self.name.into(),
                 description: None,
                 input_schema: json!({"type":"object"}),
