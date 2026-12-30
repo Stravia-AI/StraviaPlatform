@@ -57,17 +57,22 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
   }) => {
     await prepareLocalePage(page, [locale], locale)
     const name = locale === 'en-US' ? 'Stravia' : 'Stravia 观策行'
-    const brand = page.getByRole('img', { name, exact: true })
-    const authBrand = brand.and(page.locator('main.auth-page div'))
+    const authBrand = page.locator('main.auth-page').getByRole('img')
+    const shellBrand = page.locator('.shell-brand')
     await page.goto('/admin')
-    await expect(brand.and(page.locator('.shell-brand'))).toBeVisible()
+    await expect(shellBrand).toBeVisible()
+    await expect(shellBrand).toHaveRole('img')
+    await expect(shellBrand).toHaveAccessibleName(name)
+    await expect(shellBrand.getByRole('img')).toHaveCount(0)
     await page.goto('/cli/authorize?device')
     await expect(authBrand).toBeVisible()
+    await expect(authBrand).toHaveAccessibleName(name)
     await page.route('**/api/v1/auth/state', (route) =>
       route.fulfill({ json: { mode: 'server', authenticated: false, setup_authorized: false, username: null } }),
     )
     await page.goto('/login')
     await expect(authBrand).toBeVisible()
+    await expect(authBrand).toHaveAccessibleName(name)
   })
 }
 

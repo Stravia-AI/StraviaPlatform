@@ -623,8 +623,10 @@ onMount(() => {
               class="shell-brand flex min-w-0 items-center gap-2 overflow-hidden ps-1 pe-2"
               role="img"
               aria-label={m.common_brand_aria_label()}>
-              <BrandMark class="size-7" state="launch" />
-              <BrandWordmark class="text-lg" />
+              <div class="contents" aria-hidden="true">
+                <BrandMark class="size-7" state="launch" />
+                <BrandWordmark class="text-lg" />
+              </div>
             </div>
           {/if}
           {#if hasNavigation}{@render sidebarTrigger()}{/if}

@@ -187,8 +187,10 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
       ]}
       role="img"
       aria-label={m.common_brand_aria_label()}>
-      <BrandMark class="size-6" state={startup.status === 'starting' ? 'running' : 'static'} />
-      <BrandWordmark class="text-sm" />
+      <div class="contents" aria-hidden="true">
+        <BrandMark class="size-6" state={startup.status === 'starting' ? 'running' : 'static'} />
+        <BrandWordmark class="text-sm" />
+      </div>
     </div>
     <div class="min-w-0 flex-1"></div>
     {#if windowChrome.controls === 'custom'}

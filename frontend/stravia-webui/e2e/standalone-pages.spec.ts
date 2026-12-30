@@ -760,11 +760,9 @@ test.describe('Desktop startup', () => {
     test(`startup brand has a localized accessible name (${locale})`, async ({ page }) => {
       await installDesktop(page, { state: desktopFailure, locale })
       await page.goto('/')
-      await expect(
-        page
-          .getByRole('img', { name: locale === 'en-US' ? 'Stravia' : 'Stravia 观策行', exact: true })
-          .and(page.locator('header > div')),
-      ).toBeVisible()
+      const brand = page.locator('header').getByRole('img')
+      await expect(brand).toBeVisible()
+      await expect(brand).toHaveAccessibleName(locale === 'en-US' ? 'Stravia' : 'Stravia 观策行')
     })
   }
   test('shows only the real operation and progress while starting', async ({ page }) => {
