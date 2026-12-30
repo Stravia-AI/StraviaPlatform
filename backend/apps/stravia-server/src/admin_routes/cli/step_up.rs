@@ -125,6 +125,8 @@ struct CatalogSelection {
     project_id: Option<String>,
     #[serde(default)]
     global: bool,
+    schemas: Option<String>,
+    operation: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -297,7 +299,7 @@ async fn decide(
     }
 }
 
-#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query),("global"=Option<bool>,Query)),responses((status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
+#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query),("global"=Option<bool>,Query),("schemas"=Option<String>,Query,description="Use none to omit component schemas."),("operation"=Option<String>,Query,description="Select one operation by operation_id.")),responses((status=304,description="Catalog unchanged"),(status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
 async fn management_catalog(
     State(flow): State<Flow>,
     Extension(catalog): Extension<Arc<Catalog>>,
@@ -325,18 +327,33 @@ async fn management_catalog(
             Err(e) => return failure(e),
         }
     };
+    if !matches!(selection.schemas.as_deref(), None | Some("none")) {
+        return failure(CliError::InvalidRequest);
+    }
     let Ok(view) = catalog
-        .view(
+        .selected_view(
             &session.user,
             flow.state.authorizer.as_ref(),
             selected,
             &flow.gateway.admin(),
+            selection.operation.as_deref(),
+            selection.schemas.is_none(),
         )
         .await
     else {
         return storage_unavailable();
     };
-    success(view)
+    if selection.operation.is_some() && view.commands.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            success(ErrorEnvelope::new(
+                "operation_not_found",
+                "Operation not found.",
+            )),
+        )
+            .into_response();
+    }
+    super::conditional_json(&headers, view)
 }
 
 #[derive(Clone)]
@@ -479,6 +496,7 @@ pub(in crate::admin_routes) async fn authorize(
             return failure(CliError::Forbidden);
         }
         request.extensions_mut().insert(user);
+        request.extensions_mut().insert(super::CliRequest);
         let mut response = next.run(request).await;
         response.headers_mut().insert(
             header::CACHE_CONTROL,

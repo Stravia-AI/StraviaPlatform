@@ -181,6 +181,53 @@ pub(super) fn parameter(name: &str, kind: &str, help: &str, required: bool) -> s
     json!({"name":name,"kind":kind,"help":help,"required":required})
 }
 
+/// 仅在 CLI OAuth 管理操作鉴权成功后标记，避免混淆桌面会话与 CLI 输出。
+#[derive(Clone)]
+pub(super) struct CliRequest;
+
+/// 保留服务地址与普通查询参数，不把 URL 中的登录凭据带入 CLI 状态或配置模板。
+pub(super) fn public_url(raw: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    if url.query_pairs().any(|(name, _)| {
+        stravia_api_contract::credential_text::secret_name(&name)
+            || matches!(name.as_ref(), "code" | "state" | "user_code")
+    }) {
+        url.set_query(None);
+    }
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+pub(super) fn conditional_json(headers: &HeaderMap, value: impl serde::Serialize) -> Response {
+    let bytes = match serde_json::to_vec(&value) {
+        Ok(bytes) => bytes,
+        Err(error) => return failure(CliError::Unavailable(error.into())),
+    };
+    let etag = format!("\"{}\"", stravia_worker::crypto::sha256_hex(&bytes));
+    let response = if super::request_matches_etag(headers, &etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+    };
+    (
+        [
+            (header::ETAG, etag.as_str()),
+            (header::CACHE_CONTROL, "private, no-cache"),
+            (
+                header::VARY,
+                "Authorization, X-Stravia-Disabled-Capabilities",
+            ),
+        ],
+        response,
+    )
+        .into_response()
+}
+
 pub(super) fn success(value: impl serde::Serialize) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }

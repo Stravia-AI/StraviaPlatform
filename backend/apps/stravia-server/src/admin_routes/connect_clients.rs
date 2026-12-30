@@ -1,6 +1,6 @@
 use super::media_schema::*;
 media_operations! { "connect-clients";
-    preview_connect_client_handler, "connect_clients_preview", "connect_clients", "connect-clients", "preview", Read, Direct, true;
+    preview_connect_client_handler, "connect_clients_preview", "connect_clients", "connect-clients", "preview", Read, Direct, false;
     omp_options_handler, "connect_clients_omp_options", "connect_clients", "connect-clients", "omp-options", Read, Direct, false;
     issue_prompt, "connect_clients_prompts", "connect_clients", "connect-clients", "prompts", Write, Confirm, true;
 }
@@ -194,14 +194,28 @@ request_body=ClientInput,responses((status=200,description="connect clients prev
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn preview_connect_client_handler(
     State(gw): State<Gateway>,
+    cli: Option<axum::Extension<super::cli::CliRequest>>,
     Json(mut input): Json<ConnectClientApplyInput>,
 ) -> axum::response::Response {
     match gw
         .admin()
         .prepare_connect_client(&mut input, false)
         .await
-        .and_then(|()| preview_connect_client_apply(&input))
-    {
+        .and_then(|()| {
+            // 扩展选项必须先用真实 Key 校验，再从占位符生成所有文件，避免遗漏转义后的凭据。
+            if cli.is_some() {
+                input.host = super::cli::public_url(&input.host).ok_or_else(|| {
+                    stravia_core::connect_client_apply::ConnectClientApplyError {
+                        code: "invalid_input",
+                        message: "Invalid host URL.".into(),
+                        path: None,
+                    }
+                })?;
+                stravia_core::connect_client_apply::AGENT_KEY_PLACEHOLDER
+                    .clone_into(&mut input.api_key);
+            }
+            preview_connect_client_apply(&input)
+        }) {
         Ok(plan) => (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
             Json(MediaData { data: plan }),
