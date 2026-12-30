@@ -181,6 +181,29 @@ pub(super) struct ManagementCommand<'a> {
 }
 
 impl ManagementCatalog<'_> {
+    pub(super) fn execution(mut self, prefix: &str, paths_only: bool) -> Value {
+        let words: Vec<_> = prefix.split(' ').collect();
+        let visible = |cmd: &ManagementCommand<'_>| {
+            cmd.cli_auth_supported
+                && cmd.guard != Guard::ChannelOnly
+                && cmd.command_path.starts_with(&words)
+        };
+        if paths_only && !self.commands.iter().any(visible) {
+            return self.discovery(true, None, None);
+        }
+        self.commands.retain(visible);
+        if paths_only {
+            let paths: Vec<_> = self
+                .commands
+                .iter()
+                .map(|cmd| cmd.command_path.join(" "))
+                .collect();
+            serde_json::json!({"version":self.version,"capabilities":self.capabilities,"commands":[],"paths":paths})
+        } else {
+            serde_json::json!({"version":self.version,"capabilities":self.capabilities,"commands":self.commands})
+        }
+    }
+
     pub(super) fn discovery(
         &self,
         groups_only: bool,
@@ -240,26 +263,20 @@ impl ManagementCatalog<'_> {
     }
 }
 
-fn describe_parameter(path: &str, mut param: Value) -> Value {
+fn describe_parameter(path: &str, param: &mut Value, report: bool) {
     if param["description"].as_str().is_some_and(|s| !s.is_empty()) {
-        return param;
+        return;
     }
     let description = match param["name"].as_str().unwrap_or_default() {
-        "start_at" | "end_at" if path.starts_with("/stats/") => {
-            "Unix time in milliseconds. Supply both bounds aligned to 15-minute boundaries (multiples of 900000 ms)."
-        }
-        "bucket" if path == "/stats/series" => {
-            "Bucket width in seconds, a positive multiple of 900."
-        }
         "group_by" if path == "/stats/models" => "Group by route (default) or upstream.",
         "limit" => "Maximum number of items to return.",
         "offset" => "Number of items to skip.",
         "cursor" => "Opaque cursor from the previous page. Omit for the first page.",
+        "project_id" if report && param["in"] == "query" => "Current project; --global = all.",
         "project_id" => "Project ID, not the display name.",
-        _ => return param,
+        _ => return,
     };
     param["description"] = description.into();
-    param
 }
 
 // 在装配期计算每个命令的引用闭包，按名称去重也允许自引用 schema。
@@ -737,7 +754,7 @@ impl Catalog {
             {
                 collect_schemas(value, &document["components"]["schemas"], &mut schemas)?;
             }
-            commands.push(Registered {
+            let mut command = Registered {
                 target: Target::bind(meta, path),
                 meta,
                 method: method.to_ascii_uppercase().parse()?,
@@ -758,10 +775,7 @@ impl Catalog {
                     })
                     .map(str::to_owned)
                     .unwrap_or_else(|| meta.operation_id.replace('_', " ")),
-                params: params
-                    .into_iter()
-                    .map(|(_, v)| describe_parameter(path, v.clone()))
-                    .collect(),
+                params: params.into_iter().map(|(_, v)| v.clone()).collect(),
                 request_body_required: body
                     .get("required")
                     .map(bool::deserialize)
@@ -776,7 +790,12 @@ impl Catalog {
                     .flatten()
                     .any(|mode| mode.get("cliOAuth").is_some()),
                 error_codes: serde_json::from_value(op["x-stravia-error-codes"].clone())?,
-            });
+            };
+            let report = command.global_report() || command.observation_report();
+            for param in &mut command.params {
+                describe_parameter(path, param, report);
+            }
+            commands.push(command);
         }
         Ok(Self {
             commands,
@@ -1529,6 +1548,106 @@ mod tests {
                 project.commands.iter().any(|c| c.operation_id == id)
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cli_execution_and_stats_skeleton_are_bounded() -> Result<()> {
+        let (_dir, admin, user) = fixture().await?;
+        let catalog = crate::admin_routes::operations().into_registered()?.1;
+        let view = async || {
+            catalog
+                .selected_view(
+                    &user,
+                    &SingleAdminAuthorizer,
+                    Some("default"),
+                    &admin,
+                    None,
+                    false,
+                )
+                .await
+        };
+        for path in [
+            "stats overview",
+            "project list",
+            "provider list",
+            "project capabilities get",
+        ] {
+            let paths = view()
+                .await?
+                .execution(path.split_once(' ').unwrap().0, true);
+            let op = view().await?.execution(path, false);
+            assert!(paths["paths"].as_array().unwrap().iter().any(|v| v == path));
+            assert_eq!(op["commands"].as_array().unwrap().len(), 1);
+            let bytes = paths.to_string().len() + op.to_string().len();
+            println!("{path}: {bytes} B");
+            assert!(bytes <= 5000);
+        }
+        for (path, global) in [
+            ("stats overview", true),
+            ("logs interactions", true),
+            ("logs client-error-groups", false),
+        ] {
+            let skeleton = catalog
+                .selected_view(
+                    &user,
+                    &SingleAdminAuthorizer,
+                    Some("default"),
+                    &admin,
+                    Some(path),
+                    true,
+                )
+                .await?
+                .description("skeleton", None)
+                .unwrap();
+            let project = skeleton["params"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == "project_id")
+                .unwrap();
+            assert_eq!(
+                project["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--global"),
+                global,
+                "{path}"
+            );
+        }
+        let mut checked = 0;
+        for command in view().await?.commands {
+            if command.path_template.starts_with("/stats/")
+                && command.path_template != "/stats/runtime-resources"
+            {
+                let skeleton = catalog
+                    .selected_view(
+                        &user,
+                        &SingleAdminAuthorizer,
+                        Some("default"),
+                        &admin,
+                        Some(command.operation_id),
+                        true,
+                    )
+                    .await?
+                    .description("skeleton", None)
+                    .unwrap();
+                for name in ["start_at", "end_at"] {
+                    let p = skeleton["params"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|p| p["name"] == name)
+                        .unwrap();
+                    let desc = p["description"].as_str().unwrap();
+                    for rule in ["Unix ms", "900000", "[start_at,end_at)", "Example:"] {
+                        assert!(desc.contains(rule), "{desc}");
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 8);
         Ok(())
     }
 

@@ -552,7 +552,7 @@ impl Operation {
             }
             request = request.json(&value);
             if self.secret {
-                value = json!("[redacted]");
+                value = secret_preview(&self.method, &self.route, &value);
             } else if self.profile.account() {
                 account::preview(&self.route, &mut value);
             } else if plugin {
@@ -852,6 +852,16 @@ impl Operation {
             {
                 approve = true;
                 continue;
+            }
+            // 项目子资源（例如规则）自身也可能不存在；只有项目是唯一目标时才把无业务码的 404 归为项目拒绝。
+            if let Some(tail) = self.route.strip_prefix("projects/{project_id}")
+                && let Some(rejection) = project_rejection(
+                    status,
+                    &error,
+                    status == StatusCode::FORBIDDEN || !tail.contains('{'),
+                )
+            {
+                return Err(rejection);
             }
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
             if plugin {
@@ -2073,7 +2083,39 @@ fn rejection_exit(status: StatusCode) -> u8 {
     }
 }
 
+pub(super) fn project_rejection(
+    status: StatusCode,
+    payload: &Value,
+    project_target: bool,
+) -> Option<Error> {
+    if !matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+        || payload
+            .get("commit_state")
+            .is_some_and(|state| state != "none")
+    {
+        return None;
+    }
+    match payload["code"].as_str() {
+        Some("project_required") => Some(Error::ProjectRequired),
+        Some("project_key_mismatch") => Some(Error::Remote(
+            4,
+            json!({"code":"project_key_mismatch","message":"Project unavailable for this identity.","commit_state":"none"}),
+        )),
+        Some(
+            "project_access_denied"
+            | "project_not_found"
+            | "PROJECT_NOT_FOUND"
+            | "project_forbidden",
+        ) => Some(Error::ProjectDenied),
+        _ if project_target => Some(Error::ProjectDenied),
+        _ => None,
+    }
+}
+
 pub(super) fn http_error(status: StatusCode, mut payload: Value, write: bool) -> Error {
+    if let Some(error) = project_rejection(status, &payload, false) {
+        return error;
+    }
     if !payload["code"].is_string() || !payload["message"].is_string() {
         return failure(status, payload, write);
     }
@@ -3082,6 +3124,17 @@ fn worker_credential_metadata(value: &mut Value) {
         *value = Value::String("[redacted]".into());
     }
 }
+fn secret_preview(method: &Method, route: &str, body: &Value) -> Value {
+    // 只展示创建密钥时明确指定的归属，不复制未经校验的字段名或内容。
+    if method == Method::POST
+        && route == "api-keys"
+        && let Some(ownership @ ("personal" | "shared")) = body["ownership"].as_str()
+    {
+        return json!({"ownership": ownership, "other_fields": "[redacted]"});
+    }
+    json!("[redacted]")
+}
+
 fn redact(value: &mut Value) {
     redact_fields(value, false, true);
 }
@@ -3911,6 +3964,34 @@ mod tests {
         assert_eq!(data[0]["model_id"], "org/repo@main");
         assert_eq!(data[0]["card"], card);
         assert!(!data.to_string().contains("private"));
+    }
+
+    #[test]
+    fn secret_preview_only_discloses_explicit_key_ownership() {
+        for ownership in ["shared", "personal"] {
+            let body = json!({"ownership": ownership, "key": "private", "token": "private",
+                "secret": "private", "secrets": {"nested": "private"}, "unknown": "private"});
+            assert_eq!(
+                secret_preview(&Method::POST, "api-keys", &body),
+                json!({"ownership": ownership, "other_fields": "[redacted]"})
+            );
+            assert_eq!(
+                secret_preview(&Method::PATCH, "api-keys", &body),
+                "[redacted]"
+            );
+            assert_eq!(secret_preview(&Method::POST, "grant", &body), "[redacted]");
+        }
+        for body in [
+            json!("shared"),
+            json!({}),
+            json!({"ownership":"shared extra"}),
+            json!({"ownership": ["shared"]}),
+        ] {
+            assert_eq!(
+                secret_preview(&Method::POST, "api-keys", &body),
+                "[redacted]"
+            );
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ async fn discovery_and_binding() {
             if uri.path() == "/api/v1/api-keys" && requests.iter().any(|(url,_): &(String,bool)| url.starts_with("/api/v1/api-keys")) { return StatusCode::CONFLICT.into_response(); }
             requests.push((uri.to_string(), cached));
             if cached { return StatusCode::NOT_MODIFIED.into_response(); }
-            let body = match uri.path() {
+            let mut body = match uri.path() {
                 "/api/v1/cli/me" => json!({"user":{"id":"user"},"default_project_id":"demo","projects":[{"id":"demo","name":"Demo"}]}),
                 "/api/v1/cli/projects/demo/commands" => json!({"version":2,"project_id":"demo","commands":[
                     {"path":"tools list","about":"List","action":{"kind":"list"}},
@@ -60,6 +60,15 @@ async fn discovery_and_binding() {
                 "/api/v1/api-keys" => json!({"data":{"id":"id","project_id":"demo","key":format!("{:032x}",rand::random::<u128>())}}),
                 _ => return StatusCode::NOT_FOUND.into_response(),
             };
+            if uri.path() == "/api/v1/cli/v2/catalog" {
+                let query = uri.query().unwrap_or_default();
+                if query.contains("command=project&view=paths") {
+                    body = json!({"version":2,"commands":[],"paths":["project create"]});
+                } else if query.ends_with("command=project+create") {
+                    body = json!({"version":2,"commands":[body["commands"][0]]});
+                }
+                if query.contains("command=project") { assert!(body.to_string().len() < 5000); }
+            }
             ([("etag", "\"test\"")], Json(body)).into_response()
         }
     });
@@ -105,6 +114,25 @@ async fn discovery_and_binding() {
             serde_json::from_slice(&out.stderr).unwrap()
         }
     };
+    let unbound = tokio::process::Command::new(env!("CARGO_BIN_EXE_stravia"))
+        .env_remove("STRAVIA_PROFILE")
+        .env(
+            "STRAVIA_API_KEY",
+            format!("{:032x}", rand::random::<u128>()),
+        )
+        .env("STRAVIA_INSTANCE", &instance)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .current_dir(home.path())
+        .args(["tools", "list"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(unbound.status.code(), Some(4));
+    let error: Value = serde_json::from_slice(&unbound.stderr).unwrap();
+    assert_eq!(error["code"], "project_required");
+    assert_eq!(error["suggested_cmd"], "stravia init");
+    assert!(requests.lock().unwrap().is_empty());
     cli(&["init"], 2).await;
     let unconfirmed = cli(&["init", "--project", "demo", "--create-key"], 2).await;
     assert!(unconfirmed["message"].as_str().unwrap().contains("--yes"));
@@ -139,6 +167,21 @@ async fn discovery_and_binding() {
             .unwrap()
             .iter()
             .any(|(url, cached)| url.ends_with("/commands") && *cached)
+    );
+    let before = requests.lock().unwrap().len();
+    for args in [
+        vec!["commands", "--project", "missing"],
+        vec!["describe", "project", "create", "--project", "missing"],
+        vec!["stats", "overview", "--project", "missing"],
+    ] {
+        let rejected = cli(&args, 4).await;
+        assert_eq!(rejected["code"], "project_access_denied");
+        assert_eq!(rejected["suggested_cmd"], "stravia project list");
+    }
+    assert!(
+        !requests.lock().unwrap()[before..]
+            .iter()
+            .any(|(path, _)| path.contains("/catalog"))
     );
     let groups = cli(&["commands"], 0).await;
     assert_eq!(groups["groups"]["project"]["count"], 1);
@@ -199,7 +242,17 @@ async fn discovery_and_binding() {
     cli(&["describe", "project"], 2).await;
     let bad = cli(&["projec", "create", "--json"], 2).await;
     assert_eq!(bad["did_you_mean"], "project");
+    let before = requests.lock().unwrap().len();
     cli(&["project", "creat"], 2).await;
+    assert_eq!(
+        requests.lock().unwrap()[before..]
+            .iter()
+            .filter(|(url, _)| url.contains("/catalog"))
+            .map(|(url, _)| url.as_str())
+            .collect::<Vec<_>>(),
+        ["/api/v1/cli/v2/catalog?project_id=demo&command=project&view=paths"]
+    );
+    let cold = requests.lock().unwrap().len();
     let dry = cli(
         &[
             "project",
@@ -214,6 +267,23 @@ async fn discovery_and_binding() {
     )
     .await;
     assert_eq!(dry, json!({"body":{"name":"test"}}));
+    assert_eq!(
+        requests.lock().unwrap()[cold..]
+            .iter()
+            .filter(|(url, _)| url.contains("/catalog"))
+            .map(|(url, cached)| (url.as_str(), *cached))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "/api/v1/cli/v2/catalog?project_id=demo&command=project&view=paths",
+                true
+            ),
+            (
+                "/api/v1/cli/v2/catalog?project_id=demo&command=project+create",
+                false
+            )
+        ]
+    );
     let preview = cli(
         &[
             "project",

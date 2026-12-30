@@ -106,6 +106,24 @@ pub fn clap_error(error: &clap::Error) -> Error {
     )
 }
 
+fn project_recovery(code: &str) -> Option<(&'static str, &'static str)> {
+    match code {
+        "project_required" => Some((
+            "Specify --project ID or bind an existing project with OAuth.",
+            "stravia init",
+        )),
+        "project_key_mismatch" => Some((
+            "Check the active profile and use the key's own project.",
+            "stravia status",
+        )),
+        "project_access_denied" => Some((
+            "Check the profile and list visible projects with OAuth before retrying.",
+            "stravia project list",
+        )),
+        _ => None,
+    }
+}
+
 pub fn envelope(error: &Error) -> (u8, Value) {
     let (exit, message) = match error {
         Error::Usage(s) => (2, *s),
@@ -115,6 +133,10 @@ pub fn envelope(error: &Error) -> (u8, Value) {
         ),
         Error::Denied => (4, "Access denied."),
         Error::ProjectDenied => (4, "Project not found or access denied."),
+        Error::ProjectRequired => (
+            4,
+            "A project API key requires --project ID or a local binding.",
+        ),
         Error::ToolDisabled => (4, "Tool disabled locally. Check [tools] preferences."),
         Error::Management(code, s) => (*code, s.as_str()),
         Error::ToolFailed(s) => (1, s.as_str()),
@@ -152,6 +174,27 @@ pub fn envelope(error: &Error) -> (u8, Value) {
             }
         }
     }
+    if matches!(error, Error::ProjectRequired) {
+        value["code"] = json!("project_required");
+        value["commit_state"] = json!("none");
+    }
+    if matches!(error, Error::ProjectDenied) {
+        value["code"] = json!("project_access_denied");
+        value["commit_state"] = json!("none");
+    }
+    if exit == 4
+        && let Some((hint, cmd)) = value["code"].as_str().and_then(project_recovery)
+    {
+        value["hint"] = json!(hint);
+        value["suggested_cmd"] = json!(cmd);
+    }
+    if matches!(
+        value["code"].as_str(),
+        Some("invalid_stats_query" | "invalid_observation_window")
+    ) && let Some(hint) = value["params"]["hint"].as_str()
+    {
+        value["hint"] = json!(hint);
+    }
     if (5..=7).contains(&exit) {
         value["hint"] = json!(hint);
         value["retryable"] = json!(false);
@@ -172,6 +215,85 @@ mod tests {
             json!({"a":1,"b":[{"c":2}]})
         );
     }
+    #[test]
+    fn project_recovery_uses_only_local_commands() {
+        use reqwest::StatusCode;
+        for (status, code, cmd) in [
+            (
+                StatusCode::FORBIDDEN,
+                "project_key_mismatch",
+                "stravia status",
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "project_not_found",
+                "stravia project list",
+            ),
+            (StatusCode::FORBIDDEN, "project_required", "stravia init"),
+        ] {
+            let error = crate::admin::http_error(
+                status,
+                json!({"code":code,"message":"private-id","params":{"project":"private-id"},"hint":"private-id","suggested_cmd":"private-id"}),
+                false,
+            );
+            let (exit, body) = envelope(&error);
+            assert_eq!(exit, 4);
+            assert_eq!(body["suggested_cmd"], cmd);
+            assert!(!body.to_string().contains("private-id"));
+        }
+        assert_eq!(
+            envelope(&Error::ProjectRequired).1["suggested_cmd"],
+            "stravia init"
+        );
+        assert_eq!(
+            envelope(&Error::ProjectDenied).1["suggested_cmd"],
+            "stravia project list"
+        );
+        assert_eq!(
+            envelope(&crate::admin::http_error(
+                StatusCode::NOT_FOUND,
+                json!({"code":"not_found","message":"Other resource"}),
+                false
+            ))
+            .0,
+            1
+        );
+    }
+    #[test]
+    fn project_visibility_and_absence_are_indistinguishable() {
+        const FORBIDDEN: reqwest::StatusCode = reqwest::StatusCode::FORBIDDEN;
+        const NOT_FOUND: reqwest::StatusCode = reqwest::StatusCode::NOT_FOUND;
+        let expected = envelope(&Error::ProjectDenied);
+        for (status, body, scoped) in [
+            (FORBIDDEN, json!({"error":"forbidden"}), true),
+            (NOT_FOUND, json!({"code":"HTTP_404"}), true),
+            (FORBIDDEN, json!({"code":"project_forbidden"}), false),
+            (
+                NOT_FOUND,
+                json!({"code":"PROJECT_NOT_FOUND","params":{"project_id":"private"}}),
+                false,
+            ),
+            (NOT_FOUND, json!({"code":"project_not_found"}), false),
+        ] {
+            let error = crate::admin::project_rejection(status, &body, scoped).unwrap();
+            assert_eq!(envelope(&error), expected);
+        }
+        for state in ["committed", "unknown", "partial"] {
+            assert!(
+                crate::admin::project_rejection(FORBIDDEN, &json!({"commit_state":state}), true)
+                    .is_none()
+            );
+        }
+        assert!(
+            crate::admin::project_rejection(
+                NOT_FOUND,
+                &json!({"code":"custom_credential_rule_not_found"}),
+                false
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn preserves_details() {
         let e = crate::admin::http_error(

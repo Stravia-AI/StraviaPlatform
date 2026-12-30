@@ -742,6 +742,11 @@ async fn worker_stats_and_observation_worker_filter_http_endpoints() -> anyhow::
         )
         .await?;
     assert_eq!(bad_window.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(bad_window.into_body(), 4096).await?)?;
+    assert_eq!(body["params"]["alignment_ms"], 900000);
+    assert_eq!(body["params"]["suggested"]["start_at"], 900000);
+    assert_eq!(body["params"]["suggested"]["end_at"], 1800000);
 
     // 3) GET /api/v1/stats/overview?worker_ids=w1 and /stats/series?worker_ids=w1 succeed
     let overview = app

@@ -298,9 +298,7 @@ impl Credentials {
             let project = explicit
                 .or_else(|| binding.map(|b| b.project_id.as_str()))
                 .or(profile.project_id.as_deref())
-                .ok_or(Error::Usage(
-                    "A project API key requires --project ID or a local binding.",
-                ))?;
+                .ok_or(Error::ProjectRequired)?;
             let saved = if let Some(key) = env {
                 if key.is_empty() || key.chars().any(char::is_whitespace) {
                     return Err(Error::Usage("Invalid STRAVIA_API_KEY."));

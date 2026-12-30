@@ -402,9 +402,12 @@ fn sanitize(mut envelope: ErrorEnvelope) -> ErrorEnvelope {
             "gated",
             "gated_token_configured",
         ],
+        "invalid_stats_query" => &["hint", "alignment_ms", "suggested"],
+        "invalid_observation_window" => &["hint", "suggested"],
         "component_preflight_failed" => &["passed", "available_disk_bytes"],
         "worker_quota_exceeded" => &["max_online_workers", "current_online_worker"],
         "PROVIDER_NAME_CONFLICT" => &["name"],
+        "ROUTE_ID_CONFLICT" => &["route_id"],
         "BATCH_BIND_INVALID_SIZE" => &["min", "max"],
 
         "ROUTE_BIND_FAILED"
@@ -465,6 +468,19 @@ fn sanitize(mut envelope: ErrorEnvelope) -> ErrorEnvelope {
                     }
                     continue;
                 }
+                "hint" => matches!(
+                    value.as_str(),
+                    Some(
+                        crate::admin_routes::STATS_WINDOW
+                            | crate::admin_routes::STATS_BUCKET
+                            | crate::admin_routes::LOG_WINDOW
+                    )
+                ),
+                "alignment_ms" => value == stravia_core::db::models::StatsWindow::BASE_BUCKET_MS,
+                "suggested" => value.as_object().is_some_and(|fields| {
+                    (fields.len() == 2 && value["start_at"].is_i64() && value["end_at"].is_i64())
+                        || (fields.len() == 1 && value["bucket"].is_u64())
+                }),
                 "passed" | "gated" | "gated_token_configured" => value.is_boolean(),
                 "available_disk_bytes" | "item_index" | "min" | "max" | "max_online_workers" => {
                     value.is_u64()
@@ -660,6 +676,9 @@ fn error_codes<'a>(id: &str, non_get: bool, write: bool, domain: &'a [String]) -
                 "worker_in_reconnect_grace",
             ]);
         }
+    }
+    if matches!(id, "route_create" | "route_update") {
+        codes.push("ROUTE_ID_CONFLICT");
     }
     if id.starts_with("route_") {
         codes.push("ROUTE_NOT_FOUND");
@@ -1065,7 +1084,19 @@ impl OperationRegistry {
             }
         }
         // Option<Json<T>> 允许省略正文，但显式 JSON null 不会通过 T 的反序列化。
-        for item in doc.paths.paths.values_mut() {
+        for (path, item) in &mut doc.paths.paths {
+            if let Some(params) = item.get.as_mut().and_then(|op| op.parameters.as_mut()) {
+                for param in params {
+                    if let utoipa::openapi::RefOr::T(param) = param
+                        && let Some(description) =
+                            crate::admin_routes::time_parameter(path, &param.name)
+                    {
+                        param
+                            .description
+                            .get_or_insert_with(|| description.to_owned());
+                    }
+                }
+            }
             if let Some(op) = &mut item.post
                 && matches!(
                     op.operation_id.as_deref(),
@@ -1176,6 +1207,28 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn route_conflict_only_exposes_the_public_id() {
+        for id in ["route_create", "route_update"] {
+            assert!(error_codes(id, true, true, &[]).contains(&"ROUTE_ID_CONFLICT"));
+        }
+        let mut envelope = ErrorEnvelope::new("ROUTE_ID_CONFLICT", "Conflict");
+        envelope.params = Some(serde_json::json!({"route_id":"public-model", "internal":"hidden"}));
+        assert_eq!(
+            sanitize(envelope).params,
+            Some(serde_json::json!({"route_id":"public-model"}))
+        );
+    }
+
+    #[test]
+    fn window_hints_reject_raw_messages_and_nested_fields() {
+        let mut error = ErrorEnvelope::new("invalid_stats_query", "Invalid window");
+        error.params = Some(
+            serde_json::json!({"hint":"untrusted", "alignment_ms":"wrong type", "suggested":{"start_at":900000,"end_at":1800000,"other":"untrusted"}}),
+        );
+        assert!(sanitize(error).params.is_none());
     }
 
     #[test]
