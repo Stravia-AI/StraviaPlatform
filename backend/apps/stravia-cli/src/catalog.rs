@@ -632,6 +632,10 @@ struct Item {
     method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     guard: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_hint_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_mode: Option<String>,
 }
 impl Filter {
     fn apply(&self, entries: &mut Vec<Item>) -> Option<usize> {
@@ -762,6 +766,8 @@ pub(super) async fn list(
                 operation_id: None,
                 method: None,
                 guard: None,
+                timeout_hint_secs: None,
+                response_mode: None,
             });
         }
     }

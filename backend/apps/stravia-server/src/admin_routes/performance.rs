@@ -28,6 +28,8 @@ pub(super) fn operations() -> OperationRegistry {
                 guard: Guard::$guard,
                 secret_output: $secret,
                 idempotency: Idempotency::$idem,
+                timeout_hint_secs: None,
+                response_mode: None,
                 dry_run: false,
                 sources: &[],
             });

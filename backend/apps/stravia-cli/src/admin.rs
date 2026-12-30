@@ -46,6 +46,7 @@ pub(super) struct CommandMeta<'a> {
     params: Vec<Param<'a>>,
     idempotency: Option<&'a str>,
     request_schema: Option<serde::de::IgnoredAny>,
+    response_mode: Option<&'a str>,
     timeout_hint_secs: Option<u64>,
     #[serde(default)]
     request_body_required: bool,
@@ -76,6 +77,7 @@ pub(super) struct Operation {
     guard: Guard,
     secret: bool,
     request_key: bool,
+    binary: bool,
     timeout_hint_secs: Option<u64>,
     write: bool,
 }
@@ -166,6 +168,7 @@ impl Operation {
             request_key: write
                 && meta.idempotency == Some("request_key")
                 && meta.request_schema.is_some(),
+            binary: meta.response_mode == Some("binary"),
             timeout_hint_secs: meta.timeout_hint_secs,
             write,
         };
@@ -315,36 +318,40 @@ impl Operation {
             } else {
                 cmd
             };
-        let cmd = if self.profile == Profile::Diagnostic && self.method == Method::POST {
-            cmd.arg(
-                Arg::new("output")
-                    .long("output")
-                    .conflicts_with("to-file")
-                    .value_parser(clap::value_parser!(PathBuf))
-                    .help("Redeem the one-time ticket and save the ZIP to a new private file."),
-            )
-        } else if matches!(
-            self.route.as_str(),
-            "performance/snapshot" | "performance/timeline" | "performance/export"
-        ) {
-            cmd.arg(
-                Arg::new("output")
-                    .long("output")
-                    .value_parser(clap::value_parser!(PathBuf))
-                    .help("Save the diagnostic to a new private file."),
-            )
-        } else {
-            cmd
-        };
-        if self.secret {
+        let help =
+            if self.profile == Profile::Diagnostic && self.method == Method::POST && !self.binary {
+                "Redeem the one-time ticket and save the ZIP to a new private file."
+            } else if matches!(
+                self.route.as_str(),
+                "performance/snapshot" | "performance/timeline" | "performance/export"
+            ) {
+                "Save the diagnostic to a new private file."
+            } else {
+                "Save a binary response to a new private file."
+            };
+        let cmd = cmd.arg(
+            Arg::new("output")
+                .long("output")
+                .value_parser(clap::value_parser!(PathBuf))
+                .help(help),
+        );
+        if self.secret && !self.binary {
             cmd.arg(
                 Arg::new("to-file")
+                    .conflicts_with("output")
                     .long("to-file")
                     .value_parser(clap::value_parser!(PathBuf))
                     .help("Save secret JSON to a new private file."),
             )
         } else {
             cmd
+        }
+    }
+
+    fn apply_timeout(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match crate::timeout(self.timeout_hint_secs) {
+            Some(duration) => request.timeout(duration),
+            None => request,
         }
     }
 
@@ -475,9 +482,7 @@ impl Operation {
         let (mut request, url) =
             ctx.api
                 .admin_request(self.method.clone(), &path, query.iter().copied())?;
-        if let Some(duration) = crate::timeout(self.timeout_hint_secs) {
-            request = request.timeout(duration);
-        }
+        request = self.apply_timeout(request);
         let mut may_write = self.write;
         let mut body = None;
         let input = matches.try_get_one::<PathBuf>("input").ok().flatten();
@@ -611,13 +616,18 @@ impl Operation {
                 yes,
             )?;
         }
-        let bundle = diagnostic
-            && self.method == Method::POST
-            && matches.get_one::<PathBuf>("output").is_some();
-        let output = if bundle {
-            matches.get_one::<PathBuf>("output")
+        let binary_path = matches.get_one::<PathBuf>("output");
+        let bundle = diagnostic && self.method == Method::POST && binary_path.is_some();
+        let output = if bundle { binary_path } else { output };
+        let binary_file = if !diagnostic || self.binary {
+            binary_path
+                .map(|path| Destination::prepare(path))
+                .transpose()
+                .map_err(|_| {
+                    Error::Failed("Choose a new writable --output path without symlinks.")
+                })?
         } else {
-            output
+            None
         };
         if diagnostic && self.secret && output.is_none() {
             return Err(Error::Usage(
@@ -632,7 +642,7 @@ impl Operation {
                 "oauth/sessions/{session_id}/status" | "connect-clients/preview"
             );
         let file = destination(
-            self.secret && !summary_only,
+            self.secret && !summary_only && binary_file.is_none() && !self.binary,
             output.map(PathBuf::as_path),
             !media && io::stdout().is_terminal(),
         )?;
@@ -681,6 +691,19 @@ impl Operation {
                 attempt.bearer_auth(&ctx.credentials.access_token)
             };
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
+            if response.status().is_success()
+                && (self.binary || (!diagnostic && binary_content(&response)))
+            {
+                let summary = binary_response(response, binary_file, may_write).await?;
+                if crate::output::quiet() {
+                    return Ok(());
+                }
+                if ctx.json {
+                    return print_json(&summary);
+                }
+                return writeln!(stdout, "{summary:#}")
+                    .map_err(|_| Error::Failed("Cannot write command output."));
+            }
             if diagnostic {
                 let output = matches
                     .try_get_one::<PathBuf>("output")
@@ -698,6 +721,12 @@ impl Operation {
             }
             let status = response.status();
             if status.is_success() {
+                if binary_file.is_some() {
+                    return Err(delivery_error(
+                        may_write,
+                        "Expected a binary response for --output. No file was saved.",
+                    ));
+                }
                 if let Profile::System(_, receipt) = self.profile {
                     if event_stream(&response) {
                         return receipt_stream(
@@ -1403,6 +1432,49 @@ fn content_type(response: &reqwest::Response) -> Option<mime::Mime> {
         .ok()?
         .parse()
         .ok()
+}
+
+fn binary_content(response: &reqwest::Response) -> bool {
+    content_type(response).is_some_and(|m| {
+        m.type_() == mime::IMAGE
+            || matches!(
+                m.essence_str(),
+                "application/octet-stream" | "application/zip"
+            )
+    })
+}
+
+fn delivery_error(write: bool, message: &'static str) -> Error {
+    if write {
+        Error::Management(
+            6,
+            format!("commit_state=committed. {message} Do not retry blindly."),
+        )
+    } else {
+        Error::Failed(message)
+    }
+}
+
+async fn binary_response(
+    response: reqwest::Response,
+    destination: Option<Destination<'_>>,
+    write: bool,
+) -> Result<Value> {
+    let failed = |_| delivery_error(write, "Cannot save binary response to --output.");
+    let mut file = destination
+        .as_ref()
+        .map(|_| tempfile::tempfile())
+        .transpose()
+        .map_err(failed)?;
+    let (bytes, _) = copy_response(response, file.as_mut(), 0, write).await?;
+    if let (Some(destination), Some(file)) = (destination, file) {
+        destination.publish_file(file).map_err(failed)?;
+        Ok(json!({"bytes":bytes,"saved":true}))
+    } else {
+        Ok(
+            json!({"bytes":bytes,"saved":false,"hint":"Binary response not displayed. Use --output PATH to save it to a new private file."}),
+        )
+    }
 }
 
 fn event_stream(response: &reqwest::Response) -> bool {
@@ -2511,18 +2583,22 @@ async fn download_bundle(api: &Api, data: &Value, destination: Destination<'_>) 
     destination.publish_file(file).map_err(|_| failed())
 }
 
-async fn diagnostic_bytes(
+async fn copy_response(
     mut response: reqwest::Response,
     mut file: Option<&mut std::fs::File>,
-    zip: bool,
+    prefix_len: usize,
+    write: bool,
 ) -> Result<(u64, Vec<u8>)> {
-    let mut prefix = vec![0; if zip { 9 } else { 16384 }];
+    let mut prefix = vec![0; prefix_len];
     let mut filled = 0;
     let mut size = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(|_| unknown(false))? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? {
         if let Some(file) = &mut file {
             file.write_all(&chunk).map_err(|_| {
-                Error::Failed("Cannot save diagnostic. Choose a new writable --output path.")
+                delivery_error(
+                    write,
+                    "Cannot save response. Choose a new writable --output path.",
+                )
             })?;
         }
         size += chunk.len() as u64;
@@ -2531,6 +2607,15 @@ async fn diagnostic_bytes(
         filled += n;
     }
     prefix.truncate(filled);
+    Ok((size, prefix))
+}
+
+async fn diagnostic_bytes(
+    response: reqwest::Response,
+    file: Option<&mut std::fs::File>,
+    zip: bool,
+) -> Result<(u64, Vec<u8>)> {
+    let (size, prefix) = copy_response(response, file, if zip { 9 } else { 16384 }, false).await?;
     if !(if zip {
         prefix.starts_with(b"PK\x03\x04") && size >= 22
     } else {
@@ -3320,6 +3405,7 @@ mod tests {
                 scope: Scope::Global,
                 guard: Guard::Direct,
                 request_key: false,
+                binary: false,
                 timeout_hint_secs: None,
                 secret: false,
                 write: false,
@@ -4219,6 +4305,21 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn management_timeout_uses_catalog_hint_on_the_request() {
+        let mut meta = json!({"command_path":["example"],"cli_auth_supported":true,"operation_id":"example","method":"GET","path_template":"/example","params":[],"guard":"direct","secret_output":false,"permissions":[{"action":"read"}]});
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for seconds in [None, Some(60), Some(130)] {
+            meta["timeout_hint_secs"] = json!(seconds);
+            let (op, _) = Operation::parse(&CommandMeta::deserialize(&meta).unwrap()).unwrap();
+            let request = op
+                .apply_timeout(client.get("http://127.0.0.1/"))
+                .build()
+                .unwrap();
+            assert_eq!(request.timeout().copied(), seconds.map(Duration::from_secs));
+        }
+    }
+
     #[test]
     fn request_key_only_decorates_declared_writes_and_preserves_request_id() {
         let mut meta = json!({"command_path":["example"],"cli_auth_supported":true,"operation_id":"example","method":"POST","path_template":"/example","params":[],"guard":"confirm","secret_output":false,"permissions":[{"action":"write"}], "request_schema":{}, "idempotency":"request_key"});

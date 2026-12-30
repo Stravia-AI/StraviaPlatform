@@ -113,6 +113,8 @@ pub(super) fn operations() -> OperationRegistry {
                 guard,
                 idempotency,
                 secret_output,
+                timeout_hint_secs: None,
+                response_mode: None,
                 dry_run: false,
             }
         };

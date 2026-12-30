@@ -40,6 +40,8 @@ pub(super) fn operations() -> OperationRegistry {
                 guard: Guard::Direct,
                 secret_output: false,
                 idempotency: Idempotency::Idempotent,
+                timeout_hint_secs: None,
+                response_mode: None,
                 dry_run: false,
                 sources: &[],
             });
@@ -114,6 +116,8 @@ pub(super) fn operations() -> OperationRegistry {
                 guard: Guard::$guard,
                 secret_output: $secret,
                 idempotency: Idempotency::$idem,
+                timeout_hint_secs: None,
+                response_mode: None,
                 dry_run: false,
                 sources: &[],
             });

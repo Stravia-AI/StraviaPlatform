@@ -27,7 +27,7 @@ use models::*;
 use nodes::*;
 
 macro_rules! worker_meta {
- ($id:literal,[$($cmd:literal),+],$action:ident,$guard:ident,$secret:literal)=>{ OperationMeta{operation_id:$id,command:&[$($cmd),+],permissions:&[Permission{resource:"worker",action:Action::$action}],guard:Guard::$guard,secret_output:$secret,idempotency:Idempotency::None,dry_run:false,sources:&[]}};
+ ($id:literal,[$($cmd:literal),+],$action:ident,$guard:ident,$secret:literal)=>{ OperationMeta{operation_id:$id,command:&[$($cmd),+],permissions:&[Permission{resource:"worker",action:Action::$action}],guard:Guard::$guard,secret_output:$secret,idempotency:Idempotency::None,timeout_hint_secs:None,response_mode:None,dry_run:false,sources:&[]}};
 }
 
 pub(super) fn operations() -> OperationRegistry {
@@ -389,6 +389,8 @@ pub(super) fn operations() -> OperationRegistry {
         guard: Guard::Confirm,
         secret_output: false,
         idempotency: Idempotency::None,
+        timeout_hint_secs: None,
+        response_mode: None,
         dry_run: false,
         sources: &[],
     });

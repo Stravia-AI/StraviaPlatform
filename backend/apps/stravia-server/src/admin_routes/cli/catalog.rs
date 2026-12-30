@@ -161,6 +161,10 @@ pub(super) struct ManagementCommand<'a> {
     request_body_required: bool,
     request_schema: &'a Value,
     response_schema: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_hint_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_mode: Option<&'static str>,
     guard: Guard,
     secret_output: bool,
     idempotency: Idempotency,
@@ -217,7 +221,14 @@ impl ManagementCatalog<'_> {
             }) {
                 continue;
             }
-            items.push(serde_json::json!({"path":path,"operation_id":command.operation_id,"summary":command.summary.chars().take(128).collect::<String>(),"method":command.method,"guard":command.guard}));
+            let mut item = serde_json::json!({"path":path,"operation_id":command.operation_id,"summary":command.summary.chars().take(128).collect::<String>(),"method":command.method,"guard":command.guard});
+            if let Some(seconds) = command.timeout_hint_secs {
+                item["timeout_hint_secs"] = seconds.into();
+            }
+            if let Some(mode) = command.response_mode {
+                item["response_mode"] = mode.into();
+            }
+            items.push(item);
         }
         serde_json::json!({"version":self.version,"capabilities":self.capabilities,"commands":[],"groups":groups,"items":items})
     }
@@ -1296,6 +1307,8 @@ impl Catalog {
                 request_body_required: command.request_body_required,
                 request_schema: &command.request_schema,
                 response_schema: &command.response_schema,
+                timeout_hint_secs: meta.timeout_hint_secs,
+                response_mode: meta.response_mode,
                 guard: meta.guard,
                 secret_output: meta.secret_output,
                 idempotency: meta.idempotency,
@@ -1386,6 +1399,8 @@ mod tests {
             .routes(utoipa_axum::routes!(example))?;
         extra.operations.push(OperationMeta {
             operation_id: "example_get",
+            timeout_hint_secs: Some(130),
+            response_mode: Some("binary"),
             command: &["example", "get"],
             permissions: &[Permission {
                 resource: "example",
@@ -1439,6 +1454,15 @@ mod tests {
             selected.description("all", None).unwrap()["response_schema"]["type"],
             "string"
         );
+        let index = all.discovery(false, Some("example"), None);
+        for entry in [
+            &index["items"][0],
+            &selected.description("skeleton", None).unwrap(),
+            &selected.description("all", None).unwrap(),
+        ] {
+            assert_eq!(entry["timeout_hint_secs"], 130);
+            assert_eq!(entry["response_mode"], "binary");
+        }
         struct DenyExample;
         #[async_trait::async_trait]
         impl AdminAuthorizer for DenyExample {

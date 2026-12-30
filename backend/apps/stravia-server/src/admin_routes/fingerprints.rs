@@ -44,6 +44,8 @@ pub(super) fn operations() -> OperationRegistry {
         guard: if write { Guard::Confirm } else { Guard::Direct },
         secret_output: false,
         idempotency,
+        timeout_hint_secs: None,
+        response_mode: None,
         dry_run: false,
         sources,
     };

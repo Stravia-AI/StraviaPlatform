@@ -96,6 +96,7 @@ macro_rules! media_operations {
                 operation_id: $id, command: &[$group, $cmd],
                 permissions: &[Permission { resource: $resource, action: Action::$action } $(, Permission {resource:$resource,action:Action::$extra})?],
                 guard: Guard::$guard, secret_output: $secret,
+                timeout_hint_secs: None, response_mode: None,
                 idempotency: Idempotency::None, dry_run: false, sources: &[],
             });)*
             registry.tasks.push(TaskSpec::Executable(ExecutableTask {

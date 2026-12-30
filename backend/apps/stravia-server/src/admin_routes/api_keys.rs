@@ -40,6 +40,8 @@ pub(super) fn operations() -> OperationRegistry {
         .expect("invalid API key routes");
     registry.operations = vec![
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "api_key_list",
             command: &["api-key", "list"],
             permissions: &[Permission {
@@ -53,6 +55,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: &[PROJECT],
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "api_key_create",
             command: &["api-key", "create"],
             permissions: &[
@@ -72,6 +76,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: &[PROJECT],
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "api_key_get",
             command: &["api-key", "get"],
             permissions: &[Permission {
@@ -85,6 +91,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: &[PROJECT, KEY],
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "api_key_update",
             command: &["api-key", "update"],
             permissions: &[
@@ -104,6 +112,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: &[PROJECT, KEY],
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "api_key_delete",
             command: &["api-key", "delete"],
             permissions: &[
@@ -123,6 +133,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: &[PROJECT, KEY],
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "api_key_rotate",
             command: &["api-key", "rotate"],
             permissions: &[
@@ -142,6 +154,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: &[PROJECT, KEY],
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "api_key_rebind",
             command: &["api-key", "rebind"],
             permissions: &[
@@ -165,6 +179,8 @@ pub(super) fn operations() -> OperationRegistry {
             ..API_KEY_REVEAL
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "api_key_reset_spend",
             command: &["api-key", "reset-spend"],
             permissions: &[
