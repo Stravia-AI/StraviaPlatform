@@ -36,6 +36,8 @@ pub(super) struct BatchSlot<DB: sqlx::Database> {
     opened: parking_lot::Mutex<Option<std::time::Instant>>,
     batch_usage: bool,
     activity: parking_lot::Mutex<activity::ActivityBatch>,
+    // 归属读可能早于首写（会重置 activity），也可能是纯读批次。
+    generation_days: parking_lot::Mutex<HashMap<(String, String), NaiveDate>>,
     point: parking_lot::Mutex<SavepointState>,
 }
 
@@ -142,6 +144,7 @@ async fn scoped_batch<DB: sqlx::Database, T, F: Future<Output = anyhow::Result<b
         tx: tokio::sync::Mutex::new(None),
         opened: parking_lot::Mutex::new(None),
         activity: parking_lot::Mutex::default(),
+        generation_days: parking_lot::Mutex::default(),
         point: parking_lot::Mutex::new(SavepointState::Empty),
     });
     let output = key.scope(Arc::clone(&slot), work).await;
@@ -159,6 +162,11 @@ async fn scoped_batch<DB: sqlx::Database, T, F: Future<Output = anyhow::Result<b
         }
         None => Ok(false),
     };
+    if result.is_ok() {
+        for (key, day) in slot.generation_days.lock().drain() {
+            partition::remember_generation(key, day);
+        }
+    }
     (output, result)
 }
 
@@ -219,6 +227,10 @@ async fn begin_postgres_write(
     Ok(tx)
 }
 
+// 同名 Run 可跨日重复；SQLite 证据没有分区日。
+pub(super) type ReferenceRow = (String, String, String, Option<NaiveDate>);
+pub(super) type SourceRow = (String, String, Option<String>, Option<NaiveDate>);
+
 #[derive(sqlx::FromRow)]
 struct RunOwner {
     partition_day: NaiveDate,
@@ -242,6 +254,14 @@ fn publish_day(id: String, day: NaiveDate) {
     } else {
         // 独立写由 batch_write! 在返回前提交。
         partition::remember(&id, day);
+    }
+}
+
+fn publish_generation_day(key: (String, String), day: NaiveDate) {
+    if let Some(slot) = current_postgres_batch() {
+        slot.generation_days.lock().insert(key, day);
+    } else {
+        partition::remember_generation(key, day);
     }
 }
 
@@ -713,17 +733,27 @@ impl ObservationStore {
                     qb.build_query_scalar().fetch_all(pool).await?
                 }
                 Self::Postgres(pool, _) => {
-                    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT DISTINCT c.digest FROM contents c WHERE c.digest IN (",
-                    );
-                    let mut sep = qb.separated(",");
-                    for d in chunk {
-                        sep.push_bind(d.as_slice());
+                    // 这里只读已提交的保护引用。提示只加速正命中，未决摘要仍须跨日复核。
+                    let mut pending: HashSet<&[u8]> = chunk.iter().map(|d| d.as_slice()).collect();
+                    let mut found = Vec::new();
+                    for day in partition::candidates(interaction_id) {
+                        let keys: Vec<_> = pending.iter().copied().collect();
+                        let hits: Vec<Vec<u8>> = sqlx::query_scalar(
+                            "SELECT DISTINCT c.digest FROM contents c WHERE c.digest=ANY($1::bytea[])
+                             AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e
+                               ON e.sequence=ec.sequence AND ec.partition_day=e.partition_day
+                               WHERE ec.content_id=c.id AND e.interaction_id=$2
+                                 AND ($3::date IS NULL OR e.partition_day=$3))",
+                        ).bind(keys).bind(interaction_id).bind(day).persistent(false).fetch_all(pool).await?;
+                        for hit in hits {
+                            pending.remove(hit.as_slice());
+                            found.push(hit);
+                        }
+                        if pending.is_empty() {
+                            break;
+                        }
                     }
-                    sep.push_unseparated(") AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=c.id AND e.interaction_id=");
-                    qb.push_bind(interaction_id);
-                    qb.push(")");
-                    qb.build_query_scalar().fetch_all(pool).await?
+                    found
                 }
             };
             for d in rows {
@@ -967,7 +997,7 @@ impl ObservationStore {
         excluding: &str,
         hashes: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
+    ) -> anyhow::Result<Vec<SourceRow>> {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
@@ -976,7 +1006,7 @@ impl ObservationStore {
         Ok(match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT run_id,interaction_id,generation_node_id FROM observation_tail_sources s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
+                    "SELECT run_id,interaction_id,generation_node_id,NULL FROM observation_tail_sources s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
                 builder.push_bind(principal);
                 builder
@@ -998,7 +1028,7 @@ impl ObservationStore {
             Self::Postgres(pool, _) => pg_read!(pool, |conn| {
                 // 全局投影已按同日归属写入项目；单语句快照包含同批次尚未提交的写入。
                 sqlx::query_as(
-                    "SELECT run_id,interaction_id,generation_node_id
+                    "SELECT run_id,interaction_id,generation_node_id,partition_day
                      FROM observation_tail_source_index
                      WHERE principal=$1 AND last_unit_hash=ANY($5::text[]) AND expires_at>$4
                        AND project_id IS NOT DISTINCT FROM $2 AND run_id<>$3
@@ -1022,14 +1052,14 @@ impl ObservationStore {
         project_id: Option<&str>,
         tool_ids: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, String, String)>> {
+    ) -> anyhow::Result<Vec<ReferenceRow>> {
         if tool_ids.is_empty() {
             return Ok(Vec::new());
         }
         Ok(match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT tool_id,run_id,interaction_id FROM observation_pending_tools s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
+                    "SELECT tool_id,run_id,interaction_id,NULL FROM observation_pending_tools s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
                 builder.push_bind(principal);
                 builder
@@ -1047,7 +1077,7 @@ impl ObservationStore {
             }),
             Self::Postgres(pool, _) => pg_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT s.ref_key,run_id,interaction_id FROM observation_ephemeral_refs s JOIN interaction_observations i ON i.id=s.interaction_id AND i.partition_day=s.partition_day WHERE s.ref_kind=2 AND s.principal=",
+                    "SELECT s.ref_key,run_id,interaction_id,s.partition_day FROM observation_ephemeral_refs s JOIN interaction_observations i ON i.id=s.interaction_id AND i.partition_day=s.partition_day WHERE s.ref_kind=2 AND s.principal=",
                 );
                 builder.push_bind(principal);
                 builder
@@ -1073,14 +1103,14 @@ impl ObservationStore {
         excluding: &str,
         marker_references: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, String, String)>> {
+    ) -> anyhow::Result<Vec<ReferenceRow>> {
         if marker_references.is_empty() {
             return Ok(Vec::new());
         }
         Ok(match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT marker_reference,run_id,interaction_id FROM observation_delivered_markers s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
+                    "SELECT marker_reference,run_id,interaction_id,NULL FROM observation_delivered_markers s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
                 builder.push_bind(principal);
                 builder
@@ -1100,7 +1130,7 @@ impl ObservationStore {
             }),
             Self::Postgres(pool, _) => pg_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT s.ref_key,run_id,interaction_id FROM observation_ephemeral_refs s JOIN interaction_observations i ON i.id=s.interaction_id AND i.partition_day=s.partition_day WHERE s.ref_kind=1 AND s.principal=",
+                    "SELECT s.ref_key,run_id,interaction_id,s.partition_day FROM observation_ephemeral_refs s JOIN interaction_observations i ON i.id=s.interaction_id AND i.partition_day=s.partition_day WHERE s.ref_kind=1 AND s.principal=",
                 );
                 builder.push_bind(principal);
                 builder
@@ -1126,12 +1156,12 @@ impl ObservationStore {
         principal: &str,
         project_id: Option<&str>,
         tool_ids: &[String],
-    ) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    ) -> anyhow::Result<Vec<SourceRow>> {
         if tool_ids.is_empty() {
             return Ok(Vec::new());
         }
         // 保留部分索引的 IN 谓词；完整输入证明由 Attribution 校验，不能按 ID 全局去重。
-        const SELECT: &str = "SELECT DISTINCT r.id,r.generation_node_id
+        const SELECT: &str = "SELECT DISTINCT r.id,r.interaction_id,r.generation_node_id,NULL
             FROM observation_events e
             JOIN inference_run_observations r ON r.id=e.run_id
             JOIN interaction_observations i ON i.id=r.interaction_id
@@ -1155,7 +1185,12 @@ impl ObservationStore {
                 builder.build_query_as().fetch_all(conn).await?
             }),
             Self::Postgres(pool, _) => pg_read!(pool, |conn| {
-                let mut builder = sqlx::QueryBuilder::new(SELECT);
+                let mut builder = sqlx::QueryBuilder::new("SELECT DISTINCT r.id,r.interaction_id,r.generation_node_id,r.partition_day
+                    FROM observation_events e
+                    JOIN inference_run_observations r ON r.id=e.run_id AND r.partition_day=e.partition_day
+                    JOIN interaction_observations i ON i.id=r.interaction_id AND i.partition_day=r.partition_day
+                    JOIN observation_event_contents tr ON tr.sequence=e.sequence AND tr.partition_day=e.partition_day AND tr.tool_id IS NOT NULL
+                    WHERE e.kind='client_tool_result' AND i.principal=");
                 builder.push_bind(principal);
                 builder
                     .push(" AND i.project_id IS NOT DISTINCT FROM ")
@@ -1176,6 +1211,9 @@ impl ObservationStore {
     pub(super) async fn tail_generation_node(
         &self,
         run_id: &str,
+        principal: &str,
+        interaction_id: &str,
+        day: Option<NaiveDate>,
     ) -> anyhow::Result<Option<String>> {
         Ok(match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
@@ -1188,13 +1226,20 @@ impl ObservationStore {
                 .flatten()
             }),
             Self::Postgres(pool, _) => pg_read!(pool, |conn| {
-                sqlx::query_scalar(
-                    "SELECT generation_node_id FROM observation_tail_sources WHERE run_id=$1",
-                )
-                .bind(run_id)
-                .fetch_optional(conn)
-                .await?
-                .flatten()
+                if let Some(day) = day {
+                    sqlx::query_scalar("SELECT generation_node_id FROM observation_tail_source_index
+                        WHERE partition_day=$1 AND run_id=$2 AND principal=$3 AND interaction_id=$4")
+                        .bind(day).bind(run_id).bind(principal).bind(interaction_id)
+                        .fetch_optional(conn).await?.flatten()
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT generation_node_id FROM observation_tail_sources WHERE run_id=$1",
+                    )
+                    .bind(run_id)
+                    .fetch_optional(conn)
+                    .await?
+                    .flatten()
+                }
             }),
         })
     }
@@ -3032,10 +3077,10 @@ impl ObservationStore {
                     bool,
                     bool,
                 );
-                let day = run_owner(&mut tx, interaction_id, run_id, false)
+                let owner = run_owner(&mut tx, interaction_id, run_id, false)
                     .await?
-                    .ok_or(sqlx::Error::RowNotFound)?
-                    .partition_day;
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                let day = owner.partition_day;
                 let (interrupted, recorded_at, committed, parent, status, reason, delivered_at, background,only_run,first_finish): FinishedRunRow = sqlx::query_as(
                     "UPDATE inference_run_observations SET \
                         status=CASE \
@@ -3141,7 +3186,7 @@ impl ObservationStore {
                         None,
                     );
                 }
-                Ok(event(
+                Ok((event(
                     seq,
                     recorded_at,
                     Some(interaction_id),
@@ -3149,7 +3194,12 @@ impl ObservationStore {
                     None,
                     "run_finished",
                     payload,
-                ))
+                ), owner.principal, day))
+            }).map(|(event, principal, day)| {
+                if let Some(node) = &outcome.generation_node_id {
+                    publish_generation_day((principal, node.clone()), day);
+                }
+                event
             }),
         }
     }
@@ -3265,10 +3315,36 @@ impl ObservationStore {
                 sqlx::query_as("SELECT i.project_id,r.interaction_id,r.id AS run_id,r.delivery_completed_at AS delivery_completed_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.generation_node_id=? AND i.principal=? LIMIT 1")
                     .bind(generation_node_id).bind(principal).fetch_optional(conn).await?
             })),
-            Self::Postgres(pool, _) => Ok(pg_read!(pool, |conn| {
-                sqlx::query_as("SELECT i.project_id,r.interaction_id,r.id AS run_id,(extract(epoch from r.delivery_completed_at)*1000)::bigint AS delivery_completed_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.generation_node_id=$1 AND i.principal=$2 LIMIT 1")
-                    .bind(generation_node_id).bind(principal).fetch_optional(conn).await?
-            })),
+            Self::Postgres(pool, _) => {
+                let key = (principal.to_owned(), generation_node_id.to_owned());
+                let hint = current_postgres_batch()
+                    .and_then(|slot| slot.generation_days.lock().get(&key).copied())
+                    .or_else(|| partition::generation_day(&key));
+                let parent = pg_read!(pool, |conn| {
+                    let mut parent = None;
+                    for day in hint.into_iter().map(Some).chain(std::iter::once(None)) {
+                        parent = sqlx::query_as::<_, super::grouping::ObservedParent>(
+                            "SELECT r.partition_day,i.project_id,r.interaction_id,r.id AS run_id,
+                                    (extract(epoch from r.delivery_completed_at)*1000)::bigint AS delivery_completed_at
+                             FROM inference_run_observations r JOIN interaction_observations i
+                               ON i.id=r.interaction_id AND i.partition_day=r.partition_day
+                             WHERE r.generation_node_id=$1 AND i.principal=$2
+                               AND ($3::date IS NULL OR r.partition_day=$3) LIMIT 1",
+                        ).bind(generation_node_id).bind(principal).bind(day).persistent(false)
+                            .fetch_optional(&mut *conn).await?;
+                        if parent.is_some() {
+                            break;
+                        }
+                    }
+                    parent
+                });
+                if let Some(day) = parent.as_ref().and_then(|p| p.partition_day)
+                    && hint != Some(day)
+                {
+                    publish_generation_day(key, day);
+                }
+                Ok(parent)
+            }
         }
     }
 
@@ -7602,6 +7678,122 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_protected_digests_recheck_partial_hits_without_cross_day_sequence_matches()
+    -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let today = chrono::Utc::now().date_naive();
+        let old = today.pred_opt().unwrap();
+        partition::HINTS.scope(Default::default(), async {
+            let mut digests = Vec::new();
+            for (day, id, text) in [(old, "owner", "first"), (today, "owner", "second"), (today, "other", "unprotected")] {
+                let at = day.and_hms_opt(0,0,1).unwrap().and_utc().timestamp_millis();
+                admit_tool_run_at(&store, id, None, "alice", at).await?;
+                store.persist_run_event(id, id, &RunEvent::ClientVisibleContent {
+                    text: text.into(), parts: Vec::new(), block_id: "block:item:0".into(), item: Value::Null, complete: true,
+                }, at+1).await?;
+                let (seq, bytes): (i64, Vec<u8>) = sqlx::query_as("SELECT e.sequence,c.digest FROM observation_events e
+                    JOIN observation_event_contents ec USING(partition_day,sequence) JOIN contents c ON c.id=ec.content_id
+                    WHERE e.partition_day=$1 AND e.interaction_id=$2 AND e.kind='client_visible_content'")
+                    .bind(day).bind(id).fetch_one(&pool).await?;
+                digests.push(<[u8;32]>::try_from(bytes).unwrap());
+                if id == "other" {
+                    // 另一日同序号的事件本身没有引用，不能把它当成 owner 的保护。
+                    sqlx::query("INSERT INTO observation_events(partition_day,sequence,occurred_at,interaction_id,kind)
+                        OVERRIDING SYSTEM VALUE VALUES($1,$2,now(),'owner','run_admitted')")
+                        .bind(old).bind(seq).execute(&pool).await?;
+                }
+            }
+            let expected = HashSet::from([super::super::hex(&digests[0]), super::super::hex(&digests[1])]);
+            for hint in [today, old, today.succ_opt().unwrap()] {
+                partition::remember("owner", hint);
+                assert_eq!(store.content_digests_protected_by_interaction("owner", &digests).await?, expected);
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await?;
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_attribution_rechecks_days_and_publishes_only_committed_routes()
+    -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let now = chrono::Utc::now();
+        let today = now.date_naive();
+        let old = today.pred_opt().unwrap();
+        let id = "same-run";
+        let key = ("alice".to_owned(), "old-node".to_owned());
+        let outcome = |node: &str| RunOutcome {
+            client_output_committed: true,
+            delivery: None,
+            delivery_completed_at: None,
+            status: "completed".into(),
+            terminal_reason: None,
+            generation_node_id: Some(node.into()),
+            generation_root_id: None,
+        };
+        partition::HINTS.scope(Default::default(), async {
+            let at = old.and_hms_opt(1, 0, 0).unwrap().and_utc().timestamp_millis();
+            admit_tool_run_at(&store, id, None, "alice", at).await?;
+            persist_tail(&store, id, "alice", "old", &[]).await?;
+            let lookup = || store.tail_generation_node(id, "alice", id, Some(old));
+            assert_eq!(lookup().await?, None);
+            let (writes, commit) = store.with_batch(false, async {
+                store.finish_run(id, id, &outcome("old-node"), at+2, false).await?;
+                assert_eq!(lookup().await?.as_deref(), Some("old-node"));
+                assert_eq!(store.observed_generation_parent("old-node", "alice").await?.unwrap().partition_day, Some(old));
+                assert_eq!(partition::generation_day(&key), None);
+                pg_write!(pool, |tx| {
+                    sqlx::raw_sql("CREATE TEMP TABLE reject_route (v int UNIQUE DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP; INSERT INTO reject_route VALUES (1),(1)")
+                        .execute(&mut *tx).await?;
+                    Ok(())
+                })
+            }).await;
+            writes?;
+            let error = commit.expect_err("deferred uniqueness must reject the batch");
+            assert!(error.downcast_ref::<sqlx::Error>().and_then(sqlx::Error::as_database_error).is_some_and(|e| e.is_unique_violation()));
+            assert_eq!(partition::generation_day(&key), None);
+            assert_eq!(lookup().await?, None);
+            assert!(store.observed_generation_parent("old-node", "alice").await?.is_none());
+            let (write, commit) = store.with_batch(false, store.finish_run(id, id, &outcome("old-node"), at+2, false)).await;
+            write?;
+            assert!(commit?);
+            assert_eq!(partition::generation_day(&key), Some(old));
+            admit_tool_run_at(&store, id, None, "bob", now.timestamp_millis()).await?;
+            persist_tail(&store, id, "bob", "new", &[]).await?;
+            store.finish_run(id, id, &outcome("new-node"), now.timestamp_millis()+2, false).await?;
+            let current = || store.tail_generation_node(id, "bob", id, Some(today));
+            assert_eq!(current().await?.as_deref(), Some("new-node"));
+            assert_eq!(lookup().await?.as_deref(), Some("old-node"));
+            assert_eq!(store.tail_generation_node(id, "alice", "other", Some(old)).await?, None);
+            assert_eq!(store.tail_generation_node(id, "bob", id, Some(old)).await?, None);
+            assert!(store.observed_generation_parent("old-node", "bob").await?.is_none());
+            partition::remember_generation(key.clone(), today);
+            let (parent, read) = store.with_batch(false, store.observed_generation_parent("old-node", "alice")).await;
+            assert!(!read?);
+            assert_eq!(parent?.unwrap().partition_day, Some(old));
+            assert_eq!(partition::generation_day(&key), Some(old));
+            // 生产清理要求先结清归属日的统计 outbox，不能绕过 detach 守卫。
+            let worker = crate::pg18::rollup_worker::StatsRollupWorker::from_pool(pool.clone());
+            worker.fold_once().await?;
+            let removed = db.pool().partition_maintainer().drop_history_day(old, now, std::time::Duration::from_secs(10)).await?;
+            assert_eq!(removed.unwrap().0, [id]);
+            assert_eq!(lookup().await?, None);
+            assert!(store.observed_generation_parent("old-node", "alice").await?.is_none());
+            assert_eq!(current().await?.as_deref(), Some("new-node"));
+            Ok::<_, anyhow::Error>(())
+        }).await?;
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
     async fn pg18_admission_routes_publish_only_after_commit() -> anyhow::Result<()> {
         let (_cluster, db) = crate::test_db::pg18().await?;
         let pool = PgPool::from_native(db.pool().primary().clone());
@@ -8076,8 +8268,10 @@ mod tests {
     async fn delivered_markers_replacement_scenario(
         store: &ObservationStore,
     ) -> anyhow::Result<()> {
-        admit_tool_run(store, "marker-root", None, "alice").await?;
-        admit_tool_run(store, "marker-foreign", None, "bob").await?;
+        let day = matches!(store, ObservationStore::Postgres(..))
+            .then_some(chrono::DateTime::UNIX_EPOCH.date_naive());
+        admit_tool_run_at(store, "marker-root", None, "alice", 1).await?;
+        admit_tool_run_at(store, "marker-foreign", None, "bob", 1).await?;
         let markers: Vec<String> = (0..367)
             .map(|index| format!("markerref{index:019}"))
             .collect();
@@ -8099,7 +8293,7 @@ mod tests {
             actual,
             markers
                 .iter()
-                .map(|m| (m.clone(), "marker-root".into(), "marker-root".into()))
+                .map(|m| (m.clone(), "marker-root".into(), "marker-root".into(), day))
                 .collect::<Vec<_>>()
         );
         // Self run must be excluded.
@@ -8133,7 +8327,7 @@ mod tests {
             remaining,
             markers[359..]
                 .iter()
-                .map(|m| (m.clone(), "marker-root".into(), "marker-root".into()))
+                .map(|m| (m.clone(), "marker-root".into(), "marker-root".into(), day))
                 .collect::<Vec<_>>()
         );
         // Expiry boundary & principal isolation.
@@ -8150,15 +8344,18 @@ mod tests {
             [(
                 markers[0].clone(),
                 "marker-foreign".into(),
-                "marker-foreign".into()
+                "marker-foreign".into(),
+                day
             )]
         );
         Ok(())
     }
 
     async fn pending_tools_replacement_scenario(store: &ObservationStore) -> anyhow::Result<()> {
-        admit_tool_run(store, "pending-root", None, "alice").await?;
-        admit_tool_run(store, "pending-foreign", None, "bob").await?;
+        let day = matches!(store, ObservationStore::Postgres(..))
+            .then_some(chrono::DateTime::UNIX_EPOCH.date_naive());
+        admit_tool_run_at(store, "pending-root", None, "alice", 1).await?;
+        admit_tool_run_at(store, "pending-foreign", None, "bob", 1).await?;
         let tools: Vec<String> = (0..367).map(|index| format!("call-{index:03}")).collect();
         persist_tail(store, "pending-root", "alice", "first", &tools).await?;
         persist_tail(store, "pending-foreign", "bob", "foreign", &tools[..1]).await?;
@@ -8168,7 +8365,12 @@ mod tests {
             actual,
             tools
                 .iter()
-                .map(|id| (id.clone(), "pending-root".into(), "pending-root".into()))
+                .map(|id| (
+                    id.clone(),
+                    "pending-root".into(),
+                    "pending-root".into(),
+                    day
+                ))
                 .collect::<Vec<_>>()
         );
         persist_tail(store, "pending-root", "alice", "second", &tools[359..]).await?;
@@ -8184,14 +8386,19 @@ mod tests {
             remaining,
             tools[359..]
                 .iter()
-                .map(|id| (id.clone(), "pending-root".into(), "pending-root".into()))
+                .map(|id| (
+                    id.clone(),
+                    "pending-root".into(),
+                    "pending-root".into(),
+                    day
+                ))
                 .collect::<Vec<_>>()
         );
         assert_eq!(
             store
                 .tail_sources_by_hashes("alice", None, "other-run", &["second".into()], 9)
                 .await?,
-            [("pending-root".into(), "pending-root".into(), None)]
+            [("pending-root".into(), "pending-root".into(), None, day)]
         );
         assert!(
             store
@@ -8211,7 +8418,8 @@ mod tests {
             [(
                 tools[0].clone(),
                 "pending-foreign".into(),
-                "pending-foreign".into()
+                "pending-foreign".into(),
+                day
             )]
         );
         Ok(())
@@ -9886,7 +10094,8 @@ mod tests {
                 [(
                     "pending-root".into(),
                     "pending-root".into(),
-                    Some("final-node".into())
+                    Some("final-node".into()),
+                    Some(chrono::DateTime::UNIX_EPOCH.date_naive())
                 )]
             );
             assert!(committed?);

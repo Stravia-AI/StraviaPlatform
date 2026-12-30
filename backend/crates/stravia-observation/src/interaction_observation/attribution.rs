@@ -18,7 +18,7 @@ use crate::seam::{AncestorHistorySource, AncestorVisitWorkspace};
 
 use super::{
     grouping::{AssignInput, DiagnosticKind, DiagnosticSource, GroupingIndex, ObservedParent},
-    store::ObservationStore,
+    store::{ObservationStore, ReferenceRow, SourceRow},
     tail::{MAX_CANDIDATES, TailIndex, Window},
     types::{RunEvent, RunStart},
 };
@@ -148,6 +148,19 @@ pub(super) enum SourceWindow {
     ResourceLimit,
 }
 
+pub(super) struct WindowSource<'a> {
+    run: &'a str,
+    interaction: &'a str,
+    day: Option<chrono::NaiveDate>,
+    node: Option<&'a str>,
+}
+
+fn reference_day(rows: &[ReferenceRow], run: &str, interaction: &str) -> Option<chrono::NaiveDate> {
+    rows.iter()
+        .find(|(_, r, i, _)| r == run && i == interaction)
+        .and_then(|row| row.3)
+}
+
 /// Persisted attribution evidence. `ObservationEvidence` is backed by the
 /// observation tables plus Generation Chain ancestor items; tests drive the
 /// same production merge path through an in-memory adapter.
@@ -160,7 +173,7 @@ pub(super) trait AttributionEvidence {
         project_id: Option<&str>,
         tool_ids: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, Option<String>)>>;
+    ) -> anyhow::Result<Vec<SourceRow>>;
 
     async fn pending_tool_sources(
         &self,
@@ -168,7 +181,7 @@ pub(super) trait AttributionEvidence {
         project_id: Option<&str>,
         tool_ids: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, String, String)>>;
+    ) -> anyhow::Result<Vec<ReferenceRow>>;
 
     async fn delivered_marker_sources(
         &self,
@@ -177,9 +190,9 @@ pub(super) trait AttributionEvidence {
         excluding: &str,
         marker_references: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, String, String)>>;
+    ) -> anyhow::Result<Vec<ReferenceRow>>;
 
-    /// `(run_id, interaction_id, generation_node_id)` rows whose retained
+    /// `(run_id, interaction_id, generation_node_id, partition_day)` rows whose retained
     /// last-unit hash appears in the admitted window.
     async fn tail_sources_by_hashes(
         &self,
@@ -188,7 +201,7 @@ pub(super) trait AttributionEvidence {
         excluding: &str,
         hashes: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, String, Option<String>)>>;
+    ) -> anyhow::Result<Vec<SourceRow>>;
 
     /// Windows behind persisted sources, in exactly the requested order.
     /// `received_input_only` captures the client-input boundary before that
@@ -199,7 +212,7 @@ pub(super) trait AttributionEvidence {
     async fn source_windows(
         &self,
         principal: &str,
-        sources: &[(&str, Option<&str>)],
+        sources: &[WindowSource<'_>],
         preferred_head: Option<&str>,
         received_input_only: bool,
         workspace: &mut Option<AncestorVisitWorkspace>,
@@ -239,7 +252,7 @@ impl AttributionEvidence for ObservationEvidence {
         project_id: Option<&str>,
         tool_ids: &[String],
         _now: i64,
-    ) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    ) -> anyhow::Result<Vec<SourceRow>> {
         self.store
             .client_tool_result_sources(principal, project_id, tool_ids)
             .await
@@ -251,7 +264,7 @@ impl AttributionEvidence for ObservationEvidence {
         project_id: Option<&str>,
         tool_ids: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, String, String)>> {
+    ) -> anyhow::Result<Vec<ReferenceRow>> {
         self.store
             .pending_tool_sources(principal, project_id, tool_ids, now)
             .await
@@ -264,7 +277,7 @@ impl AttributionEvidence for ObservationEvidence {
         excluding: &str,
         marker_references: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, String, String)>> {
+    ) -> anyhow::Result<Vec<ReferenceRow>> {
         self.store
             .delivered_marker_sources(principal, project_id, excluding, marker_references, now)
             .await
@@ -277,7 +290,7 @@ impl AttributionEvidence for ObservationEvidence {
         excluding: &str,
         hashes: &[String],
         now: i64,
-    ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
+    ) -> anyhow::Result<Vec<SourceRow>> {
         self.store
             .tail_sources_by_hashes(principal, project_id, excluding, hashes, now)
             .await
@@ -286,18 +299,18 @@ impl AttributionEvidence for ObservationEvidence {
     async fn source_windows(
         &self,
         principal: &str,
-        sources: &[(&str, Option<&str>)],
+        sources: &[WindowSource<'_>],
         preferred_head: Option<&str>,
         received_input_only: bool,
         workspace: &mut Option<AncestorVisitWorkspace>,
     ) -> anyhow::Result<Vec<SourceWindow>> {
         let mut resolved_nodes = Vec::with_capacity(sources.len());
-        for (source_run_id, node) in sources {
-            resolved_nodes.push(match node {
-                Some(node) => Some(Cow::Borrowed(*node)),
+        for source in sources {
+            resolved_nodes.push(match source.node {
+                Some(node) => Some(Cow::Borrowed(node)),
                 None => self
                     .store
-                    .tail_generation_node(source_run_id)
+                    .tail_generation_node(source.run, principal, source.interaction, source.day)
                     .await?
                     .map(Cow::Owned),
             });
@@ -538,8 +551,20 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         {
             let source = diagnostic
                 .as_ref()
-                .map(|source| source.run_id.as_str())
-                .or_else(|| parent.as_ref().map(|parent| parent.run_id.as_str()));
+                .map(|s| WindowSource {
+                    run: &s.run_id,
+                    interaction: &s.interaction_id,
+                    day: s.partition_day,
+                    node: None,
+                })
+                .or_else(|| {
+                    parent.as_ref().map(|p| WindowSource {
+                        run: &p.run_id,
+                        interaction: &p.interaction_id,
+                        day: p.partition_day,
+                        node: None,
+                    })
+                });
             match source {
                 Some(source) => {
                     self.historical_user(&start.principal, source, input, now, &mut history)
@@ -620,6 +645,9 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         now: i64,
         workspace: &mut Option<AncestorVisitWorkspace>,
     ) -> ToolResultRelation {
+        if !input.has_received_items() {
+            return ToolResultRelation::Unproven;
+        }
         let Some(ids) = input.current_tail_tool_ids() else {
             return ToolResultRelation::Unproven;
         };
@@ -642,7 +670,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         }
         let mut relation = ToolResultRelation::Unproven;
         let mut unloaded = Vec::new();
-        for (run, node) in &sources {
+        for (run, interaction, node, day) in &sources {
             if let Some(old) = self.tail.received_input(run, now) {
                 if old.is_received_prefix_with_only_new_users(input) {
                     return ToolResultRelation::UserOnlyReplay;
@@ -651,7 +679,12 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                     relation = ToolResultRelation::EditedUserBranch;
                 }
             } else {
-                unloaded.push((run.as_str(), node.as_deref()));
+                unloaded.push(WindowSource {
+                    run,
+                    interaction,
+                    node: node.as_deref(),
+                    day: *day,
+                });
             }
         }
         if unloaded.is_empty() {
@@ -717,15 +750,18 @@ impl<E: AttributionEvidence> RunAttribution<E> {
     async fn historical_user(
         &self,
         principal: &str,
-        source: &str,
+        source: WindowSource<'_>,
         input: &Window,
         now: i64,
         workspace: &mut Option<AncestorVisitWorkspace>,
     ) -> bool {
-        if let Some(old) = self.tail.received_input(source, now) {
+        if !input.has_received_items() {
+            return false;
+        }
+        if let Some(old) = self.tail.received_input(source.run, now) {
             return old.is_received_prefix_with_tool_continuation(input);
         }
-        let sources = [(source, None)];
+        let sources = [source];
         match self
             .evidence
             .source_windows(principal, &sources, None, true, workspace)
@@ -776,7 +812,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         let mut source = None;
         for id in &ids {
             let mut matches: Vec<(String, String)> = self.tail.pending_runs(id, key, now);
-            for (tool_id, run, interaction) in &rows {
+            for (tool_id, run, interaction, _) in &rows {
                 if tool_id == id && !matches.iter().any(|(existing, _)| existing == run) {
                     matches.push((run.clone(), interaction.clone()));
                 }
@@ -796,6 +832,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             return None;
         }
         Some(DiagnosticSource {
+            partition_day: reference_day(&rows, &run_id, &interaction_id),
             run_id,
             interaction_id,
             delivery_completed_at: Some(delivery_completed_at),
@@ -853,49 +890,50 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             };
             loaded.push((run, interaction.to_owned(), window.clone()));
         }
-        match self
+        let Ok(rows) = self
             .evidence
             .tail_sources_by_hashes(principal, project_id, run_id, &input.unit_hash_hexes(), now)
             .await
-        {
-            Ok(rows) => {
-                for (run, interaction, node) in rows {
-                    if !seen.insert(run.clone()) {
-                        continue;
-                    }
-                    if let Some(window) = self.tail.window(&run) {
-                        loaded.push((run, interaction, window.clone()));
-                    } else {
-                        unloaded.push((run, interaction, node));
-                    }
-                }
+        else {
+            if generation_parent_id.is_some() {
+                return (None, None);
             }
-            Err(_) => {
-                if generation_parent_id.is_some() {
-                    return (None, None);
-                }
-                return (None, Some(tail_status_event("index_unavailable")));
+            return (None, Some(tail_status_event("index_unavailable")));
+        };
+        for (run, interaction, node, day) in &rows {
+            if !seen.insert(run.clone()) {
+                continue;
+            }
+            if let Some(window) = self.tail.window(run) {
+                loaded.push((run.clone(), interaction.clone(), window.clone()));
+            } else {
+                unloaded.push(WindowSource {
+                    run,
+                    interaction,
+                    node: node.as_deref(),
+                    day: *day,
+                });
             }
         }
         if loaded.len() + unloaded.len() > MAX_CANDIDATES {
             return (None, Some(tail_status_event("resource_limit")));
         }
         if !unloaded.is_empty() {
-            let sources: Vec<_> = unloaded
-                .iter()
-                .map(|(run, _, node)| (run.as_str(), node.as_deref()))
-                .collect();
             let windows = match self
                 .evidence
-                .source_windows(principal, &sources, generation_parent_id, false, workspace)
+                .source_windows(principal, &unloaded, generation_parent_id, false, workspace)
                 .await
             {
                 Ok(windows) if windows.len() == unloaded.len() => windows,
                 _ => return (None, Some(tail_status_event("index_unavailable"))),
             };
-            for ((run, interaction, _), window) in unloaded.into_iter().zip(windows) {
+            for (source, window) in unloaded.into_iter().zip(windows) {
                 match window {
-                    SourceWindow::Captured(window) => loaded.push((run, interaction, *window)),
+                    SourceWindow::Captured(window) => loaded.push((
+                        source.run.to_owned(),
+                        source.interaction.to_owned(),
+                        *window,
+                    )),
                     SourceWindow::Unavailable => {
                         return (None, Some(tail_status_event("index_unavailable")));
                     }
@@ -944,6 +982,10 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                         .ok()
                         .flatten();
                     Some(DiagnosticSource {
+                        partition_day: rows
+                            .iter()
+                            .find(|row| &row.0 == source_run_id && &row.1 == source_interaction_id)
+                            .and_then(|row| row.3),
                         run_id: source_run_id.clone(),
                         interaction_id: source_interaction_id.clone(),
                         delivery_completed_at,
@@ -995,7 +1037,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         for reference in &markers.references {
             let mut matches = self.tail.marker_runs(reference, key, now);
             matches.retain(|(candidate, _)| candidate != run_id);
-            for (marker_ref, candidate_run, interaction) in &rows {
+            for (marker_ref, candidate_run, interaction, _) in &rows {
                 if marker_ref == reference
                     && candidate_run != run_id
                     && !matches
@@ -1045,6 +1087,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             }
         }
         let (source_run_id, source_interaction_id) = resolved?;
+        let partition_day = reference_day(&rows, &source_run_id, &source_interaction_id);
         let delivery_completed_at = match self.evidence.delivery_completed_at(&source_run_id).await
         {
             Ok(Some(delivered_at)) if delivered_at <= ingress_received_at => delivered_at,
@@ -1060,7 +1103,12 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         let source_window = if let Some(window) = self.tail.window(&source_run_id) {
             window.clone()
         } else {
-            let sources = [(source_run_id.as_str(), None)];
+            let sources = [WindowSource {
+                run: &source_run_id,
+                interaction: &source_interaction_id,
+                day: partition_day,
+                node: None,
+            }];
             match self
                 .evidence
                 .source_windows(principal, &sources, generation_parent_id, false, workspace)
@@ -1091,6 +1139,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             input_start: Some(markers.input_start),
         };
         let diagnostic = generation_parent_id.is_none().then_some(DiagnosticSource {
+            partition_day,
             run_id: source_run_id,
             interaction_id: source_interaction_id,
             delivery_completed_at: Some(delivery_completed_at),
@@ -1154,6 +1203,8 @@ mod tests {
         parents: HashMap<String, (String, ObservedParent)>,
         fail_tail_sources: bool,
         fail_parent_lookup: bool,
+        receipt_queries: std::sync::atomic::AtomicUsize,
+        receipt_windows: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
@@ -1164,7 +1215,9 @@ mod tests {
             _project_id: Option<&str>,
             tool_ids: &[String],
             now: i64,
-        ) -> anyhow::Result<Vec<(String, Option<String>)>> {
+        ) -> anyhow::Result<Vec<SourceRow>> {
+            self.receipt_queries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self
                 .received_results
                 .iter()
@@ -1174,7 +1227,7 @@ mod tests {
                         && ids.iter().any(|id| tool_ids.contains(id))
                 })
                 .take(MAX_CANDIDATES + 1)
-                .map(|(run, _)| (run.clone(), Some(run.clone())))
+                .map(|(run, _)| (run.clone(), run.clone(), Some(run.clone()), None))
                 .collect())
         }
 
@@ -1184,14 +1237,14 @@ mod tests {
             _project_id: Option<&str>,
             tool_ids: &[String],
             _now: i64,
-        ) -> anyhow::Result<Vec<(String, String, String)>> {
+        ) -> anyhow::Result<Vec<ReferenceRow>> {
             Ok(self
                 .pending_tools
                 .iter()
                 .filter(|(_, _, _, owner)| owner == principal)
                 .filter(|(tool_id, _, _, _)| tool_ids.contains(tool_id))
                 .map(|(tool_id, run, interaction, _)| {
-                    (tool_id.clone(), run.clone(), interaction.clone())
+                    (tool_id.clone(), run.clone(), interaction.clone(), None)
                 })
                 .collect())
         }
@@ -1203,7 +1256,7 @@ mod tests {
             excluding: &str,
             marker_references: &[String],
             _now: i64,
-        ) -> anyhow::Result<Vec<(String, String, String)>> {
+        ) -> anyhow::Result<Vec<ReferenceRow>> {
             if self.fail_tail_sources {
                 anyhow::bail!("delivered marker query failed");
             }
@@ -1213,7 +1266,7 @@ mod tests {
                 .filter(|(_, run, _, owner)| owner == principal && run.as_str() != excluding)
                 .filter(|(reference, _, _, _)| marker_references.contains(reference))
                 .map(|(reference, run, interaction, _)| {
-                    (reference.clone(), run.clone(), interaction.clone())
+                    (reference.clone(), run.clone(), interaction.clone(), None)
                 })
                 .collect())
         }
@@ -1225,7 +1278,7 @@ mod tests {
             excluding: &str,
             hashes: &[String],
             _now: i64,
-        ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
+        ) -> anyhow::Result<Vec<SourceRow>> {
             if self.fail_tail_sources {
                 anyhow::bail!("tail source query failed");
             }
@@ -1239,7 +1292,7 @@ mod tests {
                     owner == principal && run.as_str() != excluding && hashes.contains(hash)
                 })
                 .map(|(run, (_, interaction, _, _))| {
-                    (run.clone(), interaction.clone(), Some(run.clone()))
+                    (run.clone(), interaction.clone(), Some(run.clone()), None)
                 })
                 .collect())
         }
@@ -1247,37 +1300,45 @@ mod tests {
         async fn source_windows(
             &self,
             principal: &str,
-            sources: &[(&str, Option<&str>)],
+            sources: &[WindowSource<'_>],
             _preferred_head: Option<&str>,
             received_input_only: bool,
             _workspace: &mut Option<AncestorVisitWorkspace>,
         ) -> anyhow::Result<Vec<SourceWindow>> {
+            if received_input_only {
+                self.receipt_windows
+                    .fetch_add(sources.len(), std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(sources
                 .iter()
-                .map(|(source_run_id, _)| {
-                    let items = if received_input_only {
-                        self.received_results
-                            .get(*source_run_id)
-                            .filter(|(owner, _, _, _)| owner == principal)
-                            .map(|(_, _, items, _)| items.as_slice())
-                    } else {
-                        self.tail_sources
-                            .get(*source_run_id)
-                            .filter(|(owner, _, _, _)| owner == principal)
-                            .and_then(|(_, _, _, items)| items.as_deref())
-                    };
-                    match items {
-                        Some(items) => if received_input_only {
-                            Window::capture_received_input(items)
+                .map(
+                    |WindowSource {
+                         run: source_run_id, ..
+                     }| {
+                        let items = if received_input_only {
+                            self.received_results
+                                .get(*source_run_id)
+                                .filter(|(owner, _, _, _)| owner == principal)
+                                .map(|(_, _, items, _)| items.as_slice())
                         } else {
-                            Window::capture(items)
+                            self.tail_sources
+                                .get(*source_run_id)
+                                .filter(|(owner, _, _, _)| owner == principal)
+                                .and_then(|(_, _, _, items)| items.as_deref())
+                        };
+                        match items {
+                            Some(items) => if received_input_only {
+                                Window::capture_received_input(items)
+                            } else {
+                                Window::capture(items)
+                            }
+                            .map(Box::new)
+                            .map(SourceWindow::Captured)
+                            .unwrap_or(SourceWindow::ResourceLimit),
+                            None => SourceWindow::Unavailable,
                         }
-                        .map(Box::new)
-                        .map(SourceWindow::Captured)
-                        .unwrap_or(SourceWindow::ResourceLimit),
-                        None => SourceWindow::Unavailable,
-                    }
-                })
+                    },
+                )
                 .collect())
         }
 
@@ -1382,6 +1443,7 @@ mod tests {
 
     fn observed_parent(interaction: &str, run: &str, delivered_at: Option<i64>) -> ObservedParent {
         ObservedParent {
+            partition_day: None,
             project_id: None,
             interaction_id: interaction.into(),
             run_id: run.into(),
@@ -1405,6 +1467,132 @@ mod tests {
             principal.to_owned(),
             interaction_id.to_owned(),
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_input_skips_only_receipt_proofs() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (mut items, complete) in [
+            (vec![user("task"); 510], true),
+            (vec![user("task"); 511], false),
+            (vec![user(&"x".repeat(1 << 20)), user("task")], false),
+        ] {
+            items.extend([tool_call("call"), tool_result("call")]);
+            let input = Window::capture_received_input(&items).unwrap();
+            assert_eq!(input.has_received_items(), complete);
+            assert!(input.current_tail_tool_ids().is_some());
+            for hot in [false, true] {
+                let mut evidence = MemoryEvidence::default();
+                evidence.parents.insert(
+                    "node".into(),
+                    (
+                        "owner".into(),
+                        observed_parent("interaction", "source", Some(1)),
+                    ),
+                );
+                // 旧输入有同样的用户消息，但尚未收到此工具结果。
+                let previous = items[..items.len() - 2].to_vec();
+                evidence.received_results.insert(
+                    "source".into(),
+                    ("owner".into(), vec![], previous.clone(), i64::MAX),
+                );
+                let mut attribution = RunAttribution::new(evidence);
+                if hot {
+                    attribution.cache_received_input(
+                        "source".into(),
+                        Window::capture_received_input(&previous).unwrap(),
+                        i64::MAX,
+                    );
+                }
+                let mut request = facts(items.clone());
+                request.generation_parent_id = Some("node".into());
+                request.has_new_user = true;
+                let assigned = attribution
+                    .admit(
+                        None,
+                        &start("child"),
+                        &mut request.prepare("child"),
+                        10_000,
+                        10_000,
+                    )
+                    .await;
+                assert_eq!(assigned.parent_run_id.as_deref(), Some("source"));
+                assert!(assigned.diagnostic_event.is_some());
+                assert_eq!(assigned.has_new_user, !complete);
+                assert_eq!(
+                    attribution.evidence.receipt_queries.load(Relaxed),
+                    usize::from(complete)
+                );
+                assert_eq!(
+                    attribution.evidence.receipt_windows.load(Relaxed),
+                    usize::from(complete && !hot)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_historical_user_only_loads_complete_receipts() -> anyhow::Result<()> {
+        use super::super::content_refs;
+        use crate::flight_recorder::FlightRecorderEngine;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        // 用单个祖先替代宿主的 Generation Chain；尾源查找和正文读取仍走实际 PG 路径。
+        struct History(ObservationStore, AtomicUsize);
+        #[async_trait]
+        impl AncestorHistorySource for History {
+            async fn visit_ancestor_client_items(
+                &self,
+                _: &Principal,
+                node: &str,
+                _: &mut Option<AncestorVisitWorkspace>,
+                visit: &mut (dyn for<'a> FnMut(&'a str, &'a [Cow<'a, AiItem>], usize) + Send),
+            ) -> anyhow::Result<bool> {
+                self.1.fetch_add(1, Relaxed);
+                let id = node.parse()?;
+                let bodies = content_refs::read_scoped(&self.0, "owner", &[id]).await?;
+                let items = [Cow::Owned(user(bodies.get(id).unwrap().text()?))];
+                visit(node, &items, items.len());
+                Ok(true)
+            }
+        }
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let history = Arc::new(History(store.clone(), AtomicUsize::new(0)));
+        let attribution = RunAttribution::new(ObservationEvidence::new(store, history.clone()));
+        let mut tx = pool.begin_write().await?;
+        let ids = content_refs::intern_postgres(
+            &mut tx,
+            "owner",
+            &mut [crate::content_store::Content::text("task")],
+        )
+        .await?;
+        sqlx::query("INSERT INTO observation_tail_source_index(partition_day,run_id,interaction_id,principal,last_unit_hash,expires_at,generation_node_id)
+            VALUES('1970-01-01','source','interaction','owner','hash','epoch',$1)")
+            .bind(ids[0].to_string()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        for (padding, expected) in [(510, false), (509, true)] {
+            let mut items = vec![AiItem::output_text("answer"); padding];
+            items.extend([user("task"), tool_call("call"), tool_result("call")]);
+            let input = Window::capture_received_input(&items).unwrap();
+            let source = WindowSource {
+                run: "source",
+                interaction: "interaction",
+                day: Some(chrono::DateTime::UNIX_EPOCH.date_naive()),
+                node: None,
+            };
+            assert_eq!(
+                attribution
+                    .historical_user("owner", source, &input, 1, &mut None)
+                    .await,
+                expected
+            );
+            assert_eq!(history.1.swap(0, Relaxed), usize::from(expected));
+        }
+        db.cleanup().await?;
+        Ok(())
     }
 
     #[tokio::test]

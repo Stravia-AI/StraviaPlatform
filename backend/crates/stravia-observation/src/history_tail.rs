@@ -476,6 +476,11 @@ fn capture_last_assistant_markers<T: std::borrow::Borrow<AiItem>>(
 }
 
 impl Window {
+    /// 尾窗口可截断；只有完整收到的输入才能参与逐项身份证明。
+    pub(crate) fn has_received_items(&self) -> bool {
+        self.received_items.is_some()
+    }
+
     /// Existing bounded capture length, not an allocation/heap measurement.
     pub fn logical_bytes(&self) -> usize {
         self.bytes
@@ -1668,8 +1673,9 @@ mod tests {
         let mut overflow = items.clone();
         overflow.push(user("reminder"));
         let truncated = Window::capture_received_input(&overflow).unwrap();
+        assert!(old.has_received_items());
         assert!(!old.is_received_prefix_with_only_new_users(&truncated));
-        assert!(truncated.received_items.is_none());
+        assert!(!truncated.has_received_items());
 
         let mut instructions = user(&"s".repeat(MAX_WINDOW_BYTES));
         instructions.role = stravia_runtime_contract::protocol::ir::Role::System;
