@@ -508,6 +508,159 @@ fn responses_decoder_rejects_empty_function_call_names() {
     assert!(error.to_string().contains("non-empty call_id and name"));
 }
 
+fn tool_search_history(execution: &str) -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"type":"tool_search_call","id":"ts_1","call_id":"pair","execution":execution,"status":"completed","arguments":{"query":"weather","future":[1,null]}}),
+        serde_json::json!({"type":"tool_search_output","id":"ts_2","call_id":"pair","execution":execution,"tools":[{"type":"function","name":"forecast","future":{"flag":true}}]}),
+    ]
+}
+
+#[test]
+fn tool_search_client_history_preserves_order_and_payload() {
+    let history = tool_search_history("client");
+    let request = ResponsesDecoder
+        .decode_request(serde_json::json!({"model":"model","input":history}))
+        .unwrap();
+    let (encoded, _) = ResponsesEncoder.encode_request(request).unwrap();
+    assert_eq!(encoded["input"], serde_json::json!(history));
+}
+
+#[test]
+fn tool_search_native_outputs_match_across_transports() {
+    use crate::codec::open_responses::{
+        formatter::response_resource_snapshot, stream::ResponsesStreamFormatter,
+    };
+    for execution in ["client", "server"] {
+        let mut output = tool_search_history(execution);
+        if execution == "client" {
+            output.truncate(1);
+        }
+        let resource = |status, items| {
+            response_resource_snapshot(
+                "resp_test",
+                "model",
+                status,
+                items,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            )
+        };
+        let completed = resource("completed", output.clone());
+        let parsed = ResponsesResponseParser
+            .parse_response(completed.clone())
+            .unwrap();
+        assert_eq!(
+            ResponsesResponseFormatter.format_response(&parsed)["output"],
+            json!(output)
+        );
+        let mut events =
+            vec![json!({"type":"response.created","response":resource("in_progress",vec![])})];
+        for (index, item) in output.iter().enumerate() {
+            for event in ["response.output_item.added", "response.output_item.done"] {
+                events.push(json!({"type":event,"output_index":index,"item":item}));
+            }
+        }
+        events.push(json!({"type":"response.completed","response":completed}));
+        for (seq, event) in events.iter_mut().enumerate() {
+            event["sequence_number"] = json!(seq);
+        }
+        for ws in [false, true] {
+            let mut parser = ResponsesStreamParser::new();
+            let mut formatter = ResponsesStreamFormatter::new();
+            let mut accumulator = crate::accumulator::StreamResponseAccumulator::default();
+            let mut emitted = vec![];
+            let mut terminal_seen = false;
+            for event in &events {
+                let deltas = if ws {
+                    parser.parse_websocket_event(event)
+                } else {
+                    parser.parse_chunk(&format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    ))
+                }
+                .unwrap();
+                accumulator.apply_all(&deltas);
+                for frame in formatter.format_deltas(&deltas) {
+                    let wire: Value = serde_json::from_str(&frame.data).unwrap();
+                    assert_ne!(wire.get("item"), Some(&Value::Null));
+                    if wire["type"] == "response.output_item.done" {
+                        emitted.push(wire["item"].clone());
+                    }
+                    if wire["type"] == "response.completed" {
+                        terminal_seen = true;
+                        assert_eq!(wire["response"]["output"], json!(output));
+                    }
+                }
+            }
+            assert!(terminal_seen);
+            assert_eq!(emitted, output);
+            assert_eq!(
+                ResponsesResponseFormatter.format_response(&accumulator.into_ai_response())["output"],
+                json!(output)
+            );
+        }
+        let mut mismatch = events[2].clone();
+        mismatch["item"]["call_id"] = json!("changed");
+        let mut parser = ResponsesStreamParser::new();
+        for event in &events[..2] {
+            parser.parse_websocket_event(event).unwrap();
+        }
+        assert!(parser.parse_websocket_event(&mismatch).is_err());
+        let mut parser = ResponsesStreamParser::new();
+        let mut terminal = events.pop().unwrap();
+        for event in events {
+            parser.parse_websocket_event(&event).unwrap();
+        }
+        terminal["response"]["output"][0]["call_id"] = json!("changed");
+        assert!(parser.parse_websocket_event(&terminal).is_err());
+    }
+}
+
+#[test]
+fn unknown_bare_output_item_is_a_protocol_error() {
+    let response = crate::codec::open_responses::formatter::response_resource_snapshot(
+        "resp_test",
+        "model",
+        "completed",
+        vec![json!({"type":"future_unknown_call","id":"test"})],
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    let pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    assert!(matches!(
+        pair.decode_response(response),
+        Err(crate::transform::TransformError::Protocol { .. })
+    ));
+}
+
+#[test]
+fn tool_search_is_omitted_without_breaking_regular_tool_history() {
+    let [call, result] = tool_search_history("server").try_into().unwrap();
+    let request = ResponsesDecoder.decode_request(json!({"model":"model","input":[{"role":"user","content":"hello"},call,result,{"type":"function_call","name":"lookup","call_id":"regular","arguments":"{}"},{"type":"function_call_output","call_id":"regular","output":"sunny"}]})).unwrap();
+    for target in [
+        ANTHROPIC_MESSAGES_2023_06_01,
+        OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+    ] {
+        let body = ProtocolTransform::global()
+            .bind(OPEN_RESPONSES_2026_04_24, target)
+            .unwrap()
+            .encode_request(request.clone())
+            .unwrap()
+            .body
+            .to_string();
+        assert!(!body.contains("tool_search") && !body.contains("weather"));
+        for text in ["hello", "lookup", "sunny"] {
+            assert!(body.contains(text), "{body}");
+        }
+    }
+}
+
 #[test]
 fn responses_configuration_update_round_trips_in_place_preserving_prefix() {
     let payload = serde_json::json!({

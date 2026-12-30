@@ -126,7 +126,10 @@ pub fn descriptor() -> VendorDescriptor {
                     // 会话头已由宿主归一为统一 session 字段，安装与 turn 身份由插件私有状态生成。
                     client_header_names: BTreeSet::new(),
                     inference_caps: stravia_vendor_sdk::ChannelInferenceCaps::new(
-                        [stravia_vendor_sdk::ChannelFeature::NativeCustomTool],
+                        [
+                            stravia_vendor_sdk::ChannelFeature::NativeCustomTool,
+                            stravia_vendor_sdk::ChannelFeature::ToolSearch,
+                        ],
                         stravia_vendor_sdk::CapabilitySupport::Unsupported,
                     ),
                     supports_native_agent_message: true,

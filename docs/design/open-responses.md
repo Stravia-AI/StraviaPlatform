@@ -69,6 +69,8 @@ omp、pi、OpenCode、OpenClaw、DeepSeek Harness 和 Hermes Agent 的动态插�
 正文、拒答、媒体、annotation、思考和 tool arguments 使用有类型的语义载体。用量与 typed error 属于响应／流事实，不凭缺失字段补造。
 工具结果的字符串、原生 content-array 和显式业务 JSON 保留不同语义。业务数组不因形似媒体块而转换为 content-array。
 
+`tool_search_call` 与 `tool_search_output` 是独立的 Responses 原生项。客户端执行时可跨轮次返回结果，服务端执行时两项可在同一响应内出现。回放按原顺序保留完整 JSON 对象（含 `id`、`call_id` 和扩展字段），不把它们当作普通函数调用。只有声明 `tool_search` 通道能力的 Responses 目标接收这两项；跨协议或切换到未声明能力的通道时，出站投影省略这两项，不改写原始历史。
+
 ### 指令与推理
 
 顶层 `instructions` 是独立控制，不等于 System 或 Developer message。Responses 出站将 System message 编为 `developer`；不改 canonical role，不合并或移动条目，也不复制到顶层 `instructions`。

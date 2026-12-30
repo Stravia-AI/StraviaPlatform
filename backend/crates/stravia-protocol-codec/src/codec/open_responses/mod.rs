@@ -80,6 +80,20 @@ pub(super) fn stream_error_kind(error: &AiError) -> AiErrorKind {
 
 const REGISTERED_EXTENSION_ITEM_TYPES: &[&str] = &["stravia:agent_result"];
 
+/// Standalone wire types shared by streamed and buffered Responses.
+fn native_output_kind(name: &str) -> Option<crate::ir_semantics::AiItemKind> {
+    use crate::ir_semantics::AiItemKind::*;
+    Some(match name {
+        "agent_message" => AgentMessage,
+        "compaction" => Compaction,
+        "compaction_trigger" => CompactionTrigger,
+        "configuration_update" => ConfigurationUpdate,
+        "tool_search_call" => ToolSearchCall,
+        "tool_search_output" => ToolSearchOutput,
+        _ => return None,
+    })
+}
+
 pub(crate) fn is_registered_extension_item(item_type: &str) -> bool {
     REGISTERED_EXTENSION_ITEM_TYPES.contains(&item_type)
 }

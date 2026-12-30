@@ -13,6 +13,20 @@ use stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_MET
 
 pub struct ResponsesResponseFormatter;
 
+pub(super) fn native_output(item: &AiItem) -> Option<Value> {
+    item.tool_search_payload()
+        .cloned()
+        .or_else(|| {
+            item.agent_message_ref()
+                .map(super::encoder::encode_agent_message)
+        })
+        .or_else(|| native_compaction_item(item))
+        .or_else(|| {
+            item.configuration_update_ref()
+                .map(|update| super::encoder::encode_configuration_update_item(item, update))
+        })
+}
+
 impl ResponsesResponseFormatter {
     pub(crate) fn format_output_items(&self, items: &[AiItem], resp_id: &str) -> Vec<Value> {
         let mut output: Vec<Value> = Vec::new();
@@ -23,18 +37,8 @@ impl ResponsesResponseFormatter {
                 .as_deref()
                 .unwrap_or(std::slice::from_ref(original))
             {
-                if let Some(message) = item.agent_message_ref() {
-                    output.push(super::encoder::encode_agent_message(message));
-                    continue;
-                }
-                if let Some(native) = native_compaction_item(item) {
+                if let Some(native) = native_output(item) {
                     output.push(native);
-                    continue;
-                }
-                if let Some(update) = item.configuration_update_ref() {
-                    output.push(super::encoder::encode_configuration_update_item(
-                        item, update,
-                    ));
                     continue;
                 }
                 if item.role == Role::Assistant

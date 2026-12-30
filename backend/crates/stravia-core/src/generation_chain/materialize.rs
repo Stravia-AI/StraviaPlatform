@@ -1364,7 +1364,9 @@ fn block_retained_bytes(block: &ContentBlock) -> usize {
             .saturating_add(id.as_ref().map_or(0, String::len)),
         ContentBlock::ContainerUpload { file_id, .. } => bytes.saturating_add(file_id.len()),
         ContentBlock::Refusal { refusal } => bytes.saturating_add(refusal.len()),
-        ContentBlock::Unknown { raw } => bytes.saturating_add(json_retained_bytes(raw)),
+        ContentBlock::ToolSearchCall { raw }
+        | ContentBlock::ToolSearchOutput { raw }
+        | ContentBlock::Unknown { raw } => bytes.saturating_add(json_retained_bytes(raw)),
     }
 }
 

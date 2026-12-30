@@ -59,7 +59,7 @@ fn openai_descriptor() -> ProviderDescriptor {
             capabilities: capabilities.clone(),
             client_header_names: BTreeSet::new(),
             inference_caps: stravia_vendor_sdk::ChannelInferenceCaps::new(
-                [],
+                [stravia_vendor_sdk::ChannelFeature::ToolSearch],
                 stravia_vendor_sdk::CapabilitySupport::Supported,
             ),
             supports_native_agent_message: true,

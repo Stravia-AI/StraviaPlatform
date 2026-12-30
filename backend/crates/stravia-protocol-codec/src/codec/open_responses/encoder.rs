@@ -34,6 +34,10 @@ impl ResponsesEncoder {
 
         for mut item in std::mem::take(&mut req.items) {
             observe_gap(input.len());
+            if let Some(raw) = item.tool_search_payload() {
+                input.push(raw.clone());
+                continue;
+            }
             if let Some(message) = item.agent_message_ref() {
                 anyhow::ensure!(!message.is_sealed(), "sealed_agent_message_unsupported");
                 input.push(encode_agent_message(message));

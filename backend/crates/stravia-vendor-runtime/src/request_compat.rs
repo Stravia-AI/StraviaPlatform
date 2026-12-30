@@ -222,15 +222,18 @@ pub fn project_guest_request<'a>(
     let mut projected = std::borrow::Cow::Borrowed(request);
     let join_results =
         Protocol::from_identifier(&provider.protocol) != Some(Protocol::OpenResponses);
-    let project_agents = !descriptor
+    let channel = descriptor
         .provider(&provider.provider_id)
         .and_then(|profile| {
             profile
                 .channels
                 .iter()
                 .find(|channel| channel.id == provider.channel)
-        })
-        .is_some_and(|channel| channel.supports_native_agent_message);
+        });
+    let project_agents = !channel.is_some_and(|channel| channel.supports_native_agent_message);
+    let strip_search = !channel.is_some_and(|channel| {
+        channel.has_feature(descriptor, &stravia_vendor_sdk::ChannelFeature::ToolSearch)
+    });
     for (index, item) in request.items.iter().enumerate() {
         if project_agents && item.agent_message_ref().is_some() {
             projected.to_mut().items[index]
@@ -246,6 +249,17 @@ pub fn project_guest_request<'a>(
         {
             projected.to_mut().items[index].join_custom_tool_text();
         }
+    }
+    if strip_search
+        && request
+            .items
+            .iter()
+            .any(|item| item.tool_search_payload().is_some())
+    {
+        projected
+            .to_mut()
+            .items
+            .retain(|item| item.tool_search_payload().is_none());
     }
     Ok(projected)
 }

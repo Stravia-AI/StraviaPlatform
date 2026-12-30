@@ -122,6 +122,9 @@ fn project(body: &mut Value) -> Result<(), PluginError> {
     Ok(())
 }
 fn project_history(request: &mut AiRequest) -> Result<(), PluginError> {
+    request
+        .items
+        .retain(|item| item.tool_search_payload().is_none());
     for item in &mut request.items {
         item.project_agent_message().map_err(unsupported)?;
         item.join_custom_tool_text();
@@ -299,6 +302,8 @@ mod tests {
         assert!(crate::descriptor().providers[0].channels[0].supports_native_agent_message);
         let request = ResponsesDecoder.decode_request(json!({"model":"test","input":[
             {"type":"agent_message","id":"amsg_test","author":"a","recipient":"b","content":[{"type":"input_text","text":"hello"}]},
+            {"type":"tool_search_call","call_id":"search"},
+            {"type":"tool_search_output","call_id":"search","tools":[]},
             {"type":"custom_tool_call","call_id":"call_1","name":"test","input":"text"},
             {"type":"custom_tool_call_output","call_id":"call_1","output":[{"type":"input_text","text":"abc"},{"type":"input_text","text":"def"}]}
         ]})).unwrap();

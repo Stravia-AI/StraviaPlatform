@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, HashMap};
 use super::formatter::{format_usage, gateway_item_id, response_resource_snapshot};
 use crate::SseEvent;
 use stravia_runtime_contract::protocol::ir::AiItemStatus;
-use stravia_runtime_contract::protocol::ir::canonical::native_compaction_item;
 use stravia_runtime_contract::protocol::ir::usage::Usage;
 use stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_META;
 use stravia_runtime_contract::protocol::ir::vendor_ext::OPEN_RESPONSES_PROVIDER_STORE_META;
@@ -2363,16 +2362,7 @@ impl ResponsesStreamFormatter {
                         self.completed_item_fields
                             .insert(target_output_index, fields.clone());
                     }
-                    if let Some(native) = item
-                        .agent_message_ref()
-                        .map(super::encoder::encode_agent_message)
-                        .or_else(|| native_compaction_item(item))
-                        .or_else(|| {
-                            item.configuration_update_ref().map(|update| {
-                                super::encoder::encode_configuration_update_item(item, update)
-                            })
-                        })
-                    {
+                    if let Some(native) = super::formatter::native_output(item) {
                         self.finish_unindexed_message(&mut events);
                         self.ensure_started(&mut events);
                         self.seal_reasoning_item(&mut events);
