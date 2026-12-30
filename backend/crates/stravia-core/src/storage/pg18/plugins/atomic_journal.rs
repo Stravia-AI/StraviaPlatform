@@ -181,19 +181,31 @@ impl Pg18DomainStore {
             return Err(PluginError::Limit);
         }
         let scope = super::super::turn_nodes::resolve_scope(&mut tx, j.lease.principal).await?;
-        let content: i64 = sqlx::query_scalar(
-            "INSERT INTO contents(scope_id,digest,format,raw_len,body) VALUES($1,$2,$3,$4,$5) ON \
-             CONFLICT(scope_id,digest) DO UPDATE SET gc_candidate_at=NULL WHERE \
-             contents.storage_kind=0 RETURNING id",
-        )
-        .bind(scope)
-        .bind(body.digest().as_slice())
-        .bind(i16::from(content_store::format_code(body.format())))
-        .bind(size)
-        .bind(encoded)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(PluginError::Stale)?;
+        let mut content = None;
+        for _ in 0..4 {
+            content = sqlx::query_scalar(
+                "WITH hit AS MATERIALIZED (
+                    SELECT id FROM contents WHERE scope_id=$1 AND digest=$2 AND storage_kind=0
+                    AND gc_candidate_at IS NULL FOR KEY SHARE
+                ), added AS (
+                    INSERT INTO contents(scope_id,digest,format,raw_len,body)
+                    SELECT $1,$2,$3,$4,$5 WHERE NOT EXISTS (SELECT FROM hit)
+                    ON CONFLICT(scope_id,digest) DO UPDATE SET gc_candidate_at=NULL,gc_mark_xid=NULL
+                    WHERE contents.gc_candidate_at IS NOT NULL AND contents.storage_kind=0 RETURNING id
+                ) SELECT id FROM hit UNION ALL SELECT id FROM added",
+            )
+            .bind(scope)
+            .bind(body.digest().as_slice())
+            .bind(i16::from(content_store::format_code(body.format())))
+            .bind(size)
+            .bind(&encoded)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if content.is_some() {
+                break;
+            }
+        }
+        let content: i64 = content.ok_or(PluginError::Stale)?;
         sqlx::query(
             "INSERT INTO \
              vendor_atomic_journal_nodes(node_id,principal,vendor_id,provider_id,data_epoch,\

@@ -70,6 +70,10 @@ async fn expired_history_day_rolls_back_then_releases_only_exclusive_content() -
             INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id) SELECT $1,sequence,n-1,content FROM e CROSS JOIN unnest($3::bigint[]) WITH ORDINALITY AS t(content,n)")
             .bind(date).bind(id).bind(refs).execute(pool).await?;
     }
+    stravia_core::content_store::postgres::wait_for_fixture_watermark(&sqlx::PgPool::from_native(
+        pool.clone(),
+    ))
+    .await?;
     let drop_day = || maintainer.drop_history_day(day, cutoff, Duration::from_secs(1));
     let mut busy = pool.begin().await?;
     sqlx::query("SELECT id FROM inference_run_observations LIMIT 1")
@@ -478,18 +482,25 @@ async fn gc_workers_skip_locked_recheck_references_and_isolate_fk_errors() -> an
     let pool = db.pool().primary();
     let p = scope("owner");
     let (node, _) = store.append_turn(&p, &turn("holder", None)).await?;
-    sqlx::query("INSERT INTO contents(scope_id,digest,format,raw_len,body,gc_candidate_at)
-        SELECT s.id,sha256(i::text::bytea),0,0,''::bytea,now() FROM content_scopes s CROSS JOIN generate_series(1,33) i
+    sqlx::query("INSERT INTO contents(scope_id,digest,format,raw_len,body)
+        SELECT s.id,sha256(i::text::bytea),0,0,''::bytea FROM content_scopes s CROSS JOIN generate_series(1,33) i
         WHERE s.principal=$1").bind(p.canonical_storage_key()).execute(pool).await?;
+    sqlx::query("INSERT INTO content_gc_dirty_scopes(scope_id) SELECT id FROM content_scopes")
+        .execute(pool)
+        .await?;
+    stravia_core::content_store::postgres::wait_for_fixture_watermark(&sqlx::PgPool::from_native(
+        pool.clone(),
+    ))
+    .await?;
     let mut writer = pool.begin().await?;
     let pinned: i64 = sqlx::query_scalar(
-        "INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id)
-        SELECT $1,scope_id,0,id FROM contents ORDER BY id LIMIT 1 RETURNING content_id",
+        "WITH locked AS (SELECT id FROM contents WHERE gc_candidate_at IS NULL ORDER BY id LIMIT 1 FOR KEY SHARE)
+         UPDATE turn_nodes SET content_ids=ARRAY(SELECT id FROM locked),created_xid=pg_current_xact_id() WHERE node_pk=$1 RETURNING content_ids[1]",
     )
     .bind(node)
     .fetch_one(&mut *writer)
     .await?;
-    // 写事务尚未提交，其 FK 键共享锁必须使两个领取者都跳过这一行。
+    // 数组不再有外键，写方的显式键共享锁必须使两个领取者都跳过这一行。
     let barrier = Barrier::new(2);
     let worker = async || {
         barrier.wait().await;
@@ -501,9 +512,12 @@ async fn gc_workers_skip_locked_recheck_references_and_isolate_fk_errors() -> an
         (16, 16, 16, 16)
     );
     writer.commit().await?;
+    assert_eq!(store.collect_domain3(10, Duration::ZERO).await?.claimed, 0);
     assert_eq!(
-        store.collect_domain3(10, Duration::ZERO).await?.referenced,
-        1
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM content_gc_dirty_scopes")
+            .fetch_one(pool)
+            .await?,
+        0
     );
     assert_eq!(
         sqlx::query_as::<_, (i64, bool)>("SELECT id,gc_candidate_at IS NULL FROM contents")
@@ -616,7 +630,11 @@ async fn release_is_compatible_with_fk_readers_and_respects_parent_floor() -> an
     store.retain_turn_until(&p, "child", Utc::now()).await?;
     sqlx::query("WITH body AS (INSERT INTO contents(scope_id,digest,format,raw_len,body)
         SELECT scope_id,sha256(''::bytea),0,0,'' FROM turn_nodes WHERE node_pk=$1 RETURNING scope_id,id)
-        INSERT INTO turn_node_contents SELECT $1,scope_id,0,id FROM body").bind(child).execute(pool).await?;
+        UPDATE turn_nodes SET content_ids=ARRAY(SELECT id FROM body),created_xid=pg_current_xact_id() WHERE node_pk=$1").bind(child).execute(pool).await?;
+    stravia_core::content_store::postgres::wait_for_fixture_watermark(&sqlx::PgPool::from_native(
+        pool.clone(),
+    ))
+    .await?;
     let mut reader = pool.begin().await?;
     sqlx::query("SELECT id FROM turn_nodes WHERE id='parent' FOR KEY SHARE")
         .fetch_one(&mut *reader)
@@ -645,6 +663,10 @@ async fn deferred_fk_rolls_back_only_pinned_external_key() -> anyhow::Result<()>
     sqlx::query("WITH s AS (INSERT INTO content_scopes(principal) VALUES('owner') RETURNING id)
         INSERT INTO contents(scope_id,digest,format,raw_len,storage_kind,external_key,gc_candidate_at)
         SELECT s.id,sha256(k::bytea),0,0,1,k,now() FROM s CROSS JOIN unnest(ARRAY['held','free']) k").execute(pool).await?;
+    stravia_core::content_store::postgres::wait_for_fixture_watermark(&sqlx::PgPool::from_native(
+        pool.clone(),
+    ))
+    .await?;
     sqlx::query("INSERT INTO delayed_pin SELECT id FROM contents WHERE external_key='held'")
         .execute(pool)
         .await?;

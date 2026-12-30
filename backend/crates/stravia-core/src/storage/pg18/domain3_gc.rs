@@ -1,6 +1,7 @@
 //! 每表一批，按依赖关系释放边。领取和复查分两条语句，READ COMMITTED 下
 //! 第二条语句能看见刚提交的引用；持有行锁后新的 FK 引用不能越过删除。
 use super::Pg18DomainStore;
+use crate::content_store::postgres;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -23,28 +24,6 @@ impl GcStats {
     pub fn made_progress(&self) -> bool {
         self.deleted + self.referenced + self.deferred > 0
     }
-}
-
-// 仅复查本批释放的 scope。锁定和判空必须分语句，以观察刚提交的新引用。
-async fn prune_scopes(conn: &mut PgConnection<'_>, scopes: &[i64]) -> sqlx::Result<()> {
-    if scopes.is_empty() {
-        return Ok(());
-    }
-    let locked: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM content_scopes WHERE id=ANY($1) ORDER BY id FOR UPDATE SKIP LOCKED",
-    )
-    .bind(scopes)
-    .fetch_all(&mut *conn)
-    .await?;
-    sqlx::query(
-        "DELETE FROM content_scopes s WHERE s.id=ANY($1)
-         AND NOT EXISTS (SELECT FROM turn_nodes WHERE scope_id=s.id)
-         AND NOT EXISTS (SELECT FROM contents WHERE scope_id=s.id)",
-    )
-    .bind(&locked)
-    .execute(conn)
-    .await?;
-    Ok(())
 }
 
 // 全部 SQL 片段均为静态 schema 常量；候选键和保留时间只通过绑定参数传入。
@@ -85,11 +64,6 @@ const TURN_NODE: Entity = Entity {
             "reference",
             "SELECT reference FROM turn_node_redaction_mappings WHERE node_pk=ANY($1::text[]::bigint[])",
         ),
-        (
-            "contents",
-            "id",
-            "SELECT unnest(content_ids) FROM turn_nodes WHERE node_pk=ANY($1::text[]::bigint[])",
-        ),
     ],
 };
 const COMPACTION: Entity = Entity {
@@ -120,21 +94,13 @@ const ENTITIES: &[Entity] = &[TURN_NODE, COMPACTION,
         deadline:"CASE WHEN e.pending_until IS NOT NULL OR e.published_at IS NOT NULL THEN
             greatest(coalesce(e.pending_until,e.published_at + $2::bigint * interval '1 millisecond'),
             CASE WHEN e.execution_state IN ('pending','running') THEN greatest(e.lease_expires_at,e.execution_deadline) END) END",
-        releases:&[("contents","id","SELECT content_id FROM history_marker_contents WHERE reference=ANY($1)")],
+        releases:&[],
     },
     Entity {
         table:"reversible_redaction_mappings",key:"reference",id_type:"text",
         referenced:"EXISTS(SELECT FROM turn_node_redaction_mappings WHERE reference=e.reference)",
         deadline:"CASE WHEN e.published_at IS NULL THEN e.pending_until ELSE e.last_detected_at + $2::bigint * interval '1 millisecond' END",
         releases:&[],
-    },
-    Entity {
-        table:"contents",key:"id",id_type:"bigint",
-        referenced:"EXISTS(SELECT FROM turn_nodes WHERE e.id=ANY(content_ids))
-                 OR EXISTS(SELECT FROM history_marker_contents WHERE content_id=e.id)
-                 OR EXISTS(SELECT FROM vendor_atomic_journal_nodes WHERE content_id=e.id)
-                 OR EXISTS(SELECT FROM observation_event_contents WHERE content_id=e.id)",
-        deadline:"e.gc_candidate_at",releases:&[],
     },
 ];
 
@@ -180,13 +146,11 @@ impl Entity {
             self.table,
             self.filter()
         );
-        let mut query = sqlx::query_as::<_, (String, bool, Option<DateTime<Utc>>)>(AssertSqlSafe(
+        let query = sqlx::query_as::<_, (String, bool, Option<DateTime<Utc>>)>(AssertSqlSafe(
             check.as_str(),
         ))
-        .bind(ids);
-        if self.table != "contents" {
-            query = query.bind(retention_ms);
-        }
+        .bind(ids)
+        .bind(retention_ms);
         let mut ready = Vec::new();
         let mut deferred = Vec::new();
         let mut deadlines = Vec::new();
@@ -213,7 +177,7 @@ impl Entity {
         conn: &mut PgConnection<'_>,
         ids: &[String],
         now: DateTime<Utc>,
-    ) -> sqlx::Result<Vec<(Option<String>, Option<i64>)>> {
+    ) -> sqlx::Result<u64> {
         let filter = self.filter();
         // 仅在同一保存点内补标即将释放的引用。与别批次相遇时不等待,
         // 不能跳过补标直接删边，否则另一个事务可能已按旧引用清空标记。
@@ -228,23 +192,31 @@ impl Entity {
                 .execute(&mut *conn)
                 .await?;
         }
-        let external = if self.table == "contents" {
-            "external_key"
-        } else {
-            "NULL::text"
+        let scopes = match self.table {
+            "turn_nodes" => Some(
+                "SELECT DISTINCT scope_id FROM turn_nodes WHERE node_pk=ANY($1::text[]::bigint[])",
+            ),
+            "history_markers" => Some(
+                "SELECT DISTINCT c.scope_id FROM history_marker_contents r JOIN contents c ON c.id=r.content_id WHERE r.reference=ANY($1)",
+            ),
+            _ => None,
         };
-        let scope = match self.table {
-            "turn_nodes" | "contents" => "scope_id",
-            _ => "NULL::bigint",
-        };
-        let delete = format!(
-            "DELETE FROM {} WHERE {filter} RETURNING {external},{scope}",
-            self.table
-        );
-        sqlx::query_as(AssertSqlSafe(delete.as_str()))
+        if let Some(query) = scopes {
+            let scopes: Vec<i64> = sqlx::query_scalar(query)
+                .bind(ids)
+                .fetch_all(&mut *conn)
+                .await?;
+            sqlx::query(postgres::DIRTY_SCOPES)
+                .bind(scopes)
+                .execute(&mut *conn)
+                .await?;
+        }
+        let delete = format!("DELETE FROM {} WHERE {filter}", self.table);
+        Ok(sqlx::query(AssertSqlSafe(delete.as_str()))
             .bind(ids)
-            .fetch_all(conn)
-            .await
+            .execute(conn)
+            .await?
+            .rows_affected())
     }
 }
 
@@ -255,14 +227,15 @@ impl Pg18DomainStore {
         limit: u32,
         retention: Duration,
     ) -> anyhow::Result<GcStats> {
-        Self::collect(
-            &sqlx::PgPool::from_native(self.pool.primary().clone()),
-            limit,
-            retention,
-            ENTITIES,
-            None,
-        )
-        .await
+        let pool = sqlx::PgPool::from_native(self.pool.primary().clone());
+        let mut stats = Self::collect(&pool, limit, retention, ENTITIES, None).await?;
+        let bodies = postgres::collect(&pool, limit as usize).await?;
+        stats.claimed += bodies.deleted + bodies.referenced + bodies.blocked;
+        stats.deleted += bodies.deleted;
+        stats.referenced += bodies.referenced;
+        stats.blocked += bodies.blocked;
+        stats.external_keys = bodies.external_keys;
+        Ok(stats)
     }
     pub(crate) async fn collect_compactions(
         pool: &sqlx::PgPool,
@@ -328,7 +301,6 @@ impl Pg18DomainStore {
             sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
                 .execute(&mut *tx)
                 .await?;
-            let mut scopes = Vec::new();
             // 历史维护按本轮保留期筛选，不能把尚未到期的行推迟到旧保留期末，否则缩短保留期会漏删。
             let (now, mut due) = match history_now {
                 Some(now) => (
@@ -383,11 +355,7 @@ impl Pg18DomainStore {
                 match entity.remove(&mut row, batch, now).await {
                     Ok(rows) => {
                         row.commit().await?;
-                        stats.deleted += rows.len();
-                        for (key, scope) in rows {
-                            stats.external_keys.extend(key);
-                            scopes.extend(scope);
-                        }
+                        stats.deleted += rows as usize;
                     }
                     Err(sqlx::Error::Database(error))
                         if matches!(error.code().as_deref(), Some("23001" | "23503" | "55P03")) =>
@@ -412,7 +380,6 @@ impl Pg18DomainStore {
                 }
             }
             entity.reschedule(&mut tx, &blocked, &deadlines).await?;
-            prune_scopes(&mut tx, &scopes).await?;
             tx.commit().await?;
         }
         Ok(stats)

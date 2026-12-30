@@ -6,11 +6,9 @@
 //! 紧凑 serde JSON；`format` 计入摘要，字节相同的文本与 JSON 不会合并。`body` 经
 //! `storage_codec` 编码，压缩只发生在这一层。
 //!
-//! 引用方删除引用时，必须在同一事务内调用 [`enqueue_unreferenced`]，把失去最后引用的
-//! 内容登记进 `content_gc`；最终删除只发生在 [`sweep_sqlite`] / [`sweep_postgres`]，
-//! 它在锁协议内重检历史、Observation 与 journal 的反向引用；旧迁移阶段尚无 journal
-//! 表时跳过该项。写入方没有固定先后角色：先到的一方插入正文，其余
-//! 方按摘要命中已有行、只写引用。摘要命中只是提示，事务内重检。
+//! 删除引用与登记回收必须在同一事务内完成。SQLite 逐项登记 `content_gc`；PostgreSQL
+//! 仅刷新脏 scope，按快照找出孤儿，再核验水位后的新引用。复用方在事务内锁定正文，
+//! 已标记的正文必须条件清标后才能复用。
 
 use std::collections::HashMap;
 use std::sync::LazyLock;

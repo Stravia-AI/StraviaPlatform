@@ -594,12 +594,13 @@ pub(super) async fn put_postgres(
                 SELECT * FROM unnest($1::bigint[], $2::bytea[], $3::smallint[], $4::bigint[], $5::bytea[])\
              ), locked AS MATERIALIZED (\
                 SELECT c.digest,c.id FROM contents c JOIN input i USING(digest) \
-                WHERE c.scope_id=$6 ORDER BY c.digest FOR KEY SHARE OF c\
+                WHERE c.scope_id=$6 AND c.gc_candidate_at IS NULL ORDER BY c.digest FOR KEY SHARE OF c\
              ), added AS (\
                 INSERT INTO contents(scope_id,digest,format,raw_len,body) \
                 SELECT $6,i.digest,i.format,i.raw_len,i.body FROM input i \
                 WHERE NOT EXISTS (SELECT 1 FROM locked l WHERE l.digest=i.digest) ORDER BY i.digest \
-                ON CONFLICT(scope_id,digest) DO NOTHING RETURNING digest,id\
+                ON CONFLICT(scope_id,digest) DO UPDATE SET gc_candidate_at=NULL,gc_mark_xid=NULL \
+                WHERE contents.gc_candidate_at IS NOT NULL AND contents.storage_kind=0 RETURNING digest,id\
              ), resolved AS (SELECT * FROM locked UNION ALL SELECT * FROM added) \
              SELECT r.id FROM input i JOIN resolved r USING(digest) ORDER BY i.ord",
         )
@@ -1203,14 +1204,16 @@ mod envelope_tests {
                 serde_json::to_vec(&restored[0].payload)?,
                 serde_json::to_vec(&payload)?
             );
-            let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM contents c JOIN content_scopes s ON s.id=c.scope_id WHERE s.principal=$1",
+            let (count, nodes): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM contents WHERE scope_id=s.id), \
+                        (SELECT count(*) FROM turn_nodes WHERE scope_id=s.id) \
+                 FROM content_scopes s WHERE s.principal=$1",
             )
             .bind(principal.continuation_key())
             .fetch_one(&pool)
             .await?;
-            eprintln!("{name}: {count} contents");
-            assert_eq!(count, expected, "{name}");
+            eprintln!("{name}: {count} contents, {nodes} turn_nodes");
+            assert_eq!((count, nodes), (expected, 1), "{name}");
         }
         db.cleanup().await
     }

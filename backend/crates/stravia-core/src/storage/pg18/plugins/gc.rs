@@ -54,7 +54,12 @@ const CHECKPOINT: Target = Target {
            atomic_checkpoint_id=e.checkpoint_id)",
 };
 impl Target {
-    async fn remove(&self, conn: &mut Connection, principal: &str, id: &str) -> sqlx::Result<bool> {
+    async fn remove(
+        &self,
+        conn: &mut Connection,
+        principal: &str,
+        id: &str,
+    ) -> sqlx::Result<(bool, Option<i64>)> {
         let Self { table, key, free } = self;
         // 升级行锁不能排队等待正在安装引用的事务。升锁后使用新快照复核。
         let lock = format!("SELECT FROM {table} WHERE principal=$1 AND {key}=$2 FOR UPDATE NOWAIT");
@@ -96,7 +101,7 @@ impl Target {
             .fetch_optional(&mut *conn)
             .await?
         else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if self.table == LINEAGE.table {
             sqlx::query(
@@ -108,20 +113,7 @@ impl Target {
             .execute(&mut *conn)
             .await?;
         }
-        if let Some(content) = body {
-            sqlx::query("SELECT FROM contents WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
-                .bind(content)
-                .fetch_one(&mut *conn)
-                .await?;
-            sqlx::query(
-                "UPDATE contents SET gc_candidate_at=coalesce(gc_candidate_at,clock_timestamp()) \
-                 WHERE id=$1",
-            )
-            .bind(content)
-            .execute(&mut *conn)
-            .await?;
-        }
-        Ok(true)
+        Ok((true, body))
     }
     async fn collect(
         &self,
@@ -155,6 +147,7 @@ impl Target {
             claim = claim.bind(age);
         }
         let rows = claim.fetch_all(&mut *tx).await?;
+        let mut released = Vec::new();
         for (p, id, backoff) in rows {
             // SKIP LOCKED 读取的快照可能早于上一批提交的退避标记。
             if sqlx::query(
@@ -171,8 +164,9 @@ impl Target {
             stats.claimed += 1;
             let mut row = tx.begin().await?;
             match self.remove(&mut row, &p, &id).await {
-                Ok(deleted) => {
+                Ok((deleted, body)) => {
                     row.commit().await?;
+                    released.extend(body);
                     stats.deleted += u64::from(deleted);
                     sqlx::query("DELETE FROM settings WHERE name=$1")
                         .bind(backoff)
@@ -195,6 +189,17 @@ impl Target {
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+        if !released.is_empty() {
+            let scopes: Vec<i64> =
+                sqlx::query_scalar("SELECT DISTINCT scope_id FROM contents WHERE id=ANY($1)")
+                    .bind(released)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            sqlx::query(crate::content_store::postgres::DIRTY_SCOPES)
+                .bind(scopes)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())
