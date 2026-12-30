@@ -2485,7 +2485,7 @@ test('Provider Model editor uses structured fields and preserves exact decimal i
   const modelEditor = page.locator('section[aria-labelledby="provider-model-editor-title"]')
   await expect(modelEditor.getByRole('heading', { name: 'GPT Test', exact: true })).toBeVisible()
   await expect(modelEditor.getByRole('button', { name: 'gpt-test', exact: true })).toBeVisible()
-  const extensionFields = page.getByRole('button', { name: 'Extension fields (read only) · 1', exact: true })
+  const extensionFields = page.getByRole('button', { name: 'Other details · 1', exact: true })
   await expect(extensionFields).toHaveAttribute('aria-expanded', 'false')
   await extensionFields.click()
   await expect(extensionFields).toHaveAttribute('aria-expanded', 'true')

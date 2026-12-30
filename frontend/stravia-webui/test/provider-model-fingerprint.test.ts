@@ -11,6 +11,7 @@ import {
 import {
   actionError,
   automaticLabel,
+  bankVersionLabel,
   canRefreshBank,
   dirty,
   stateOf,
@@ -18,6 +19,7 @@ import {
   targetForm,
   valid,
 } from '../src/lib/components/provider-model-fingerprint/state'
+import { formatLogTime } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
 
 const detail: FingerprintDetail = {
@@ -52,7 +54,10 @@ test('edits are scoped to one model and keep the original revision until save or
   expect(valid({ ...draft, min_confidence: 1.1 })).toBe(false)
 })
 test('uses the server automatic target and only reports the supplied probe state', () => {
-  expect(automaticLabel(detail.status)).toContain('remote-id')
+  expect(automaticLabel(detail.status)).toBe(`${m.fp_auto()} · remote-id`)
+  expect(automaticLabel({ ...detail.status, automatic_target_id: null, automatic_match_kind: 'unmatched' })).toBe(
+    `${m.fp_auto()} · ${m.fp_unmatched()}`,
+  )
   expect(stateOf()).toBe('untested')
   expect(stateOf(detail.status)).toBe('untested')
   expect(states[stateOf({ ...detail.status, active_probe: { run_id: 'r', started_at_unix_ms: 1 } })]()).toBe(
@@ -75,7 +80,14 @@ test('only a loaded and writable reference bank can be refreshed', () => {
   expect(canRefreshBank({ ...bank, isFetching: true })).toBe(false)
   expect(canRefreshBank({ ...bank, isError: true })).toBe(false)
   expect(canRefreshBank({ ...bank, data: { read_only: true } })).toBe(false)
-  expect(actionError({ code: 'fingerprint_probe_in_progress' }, true)).toBe(m.fp_refreshing())
+  expect(actionError({ code: 'fingerprint_probe_in_progress' }, true)).toBe(m.fp_bank_busy())
+})
+
+test('bank versions localize timestamps but preserve opaque identifiers and invalid dates', () => {
+  const version = '2026-12-27T08:59:18.383Z'
+  expect(bankVersionLabel(version, 'zh-CN')).toBe(formatLogTime(version, 'zh-CN'))
+  expect(bankVersionLabel('2026-12-27T16:59:18.383+08:00', 'en-US')).toBe(formatLogTime(version, 'en-US'))
+  for (const id of ['v3', '2026', '2026-02-30T00:00:00Z']) expect(bankVersionLabel(id, 'en-US')).toBe(id)
 })
 
 test('model slots export typed props and contribute nothing without capabilities', () => {
