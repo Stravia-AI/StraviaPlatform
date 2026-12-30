@@ -53,18 +53,22 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
             assert "extract" in cli("help", "notebook").stdout
             if option == "page":
                 rejected(cli("notebook", "extract", "--entry", ref), 2)
-            assert all(method == "GET" and path in ("/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default",
-                                                    "/api/v1/cli/projects/default/commands") for method, path in requests)
+            assert all(method == "GET" and path in (
+                "/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default&schemas=none",
+                "/api/v1/cli/projects/default/commands",
+            ) for method, path in requests)
             result = success(cli("notebook", "extract", "--" + option, ref))
             assert result["structured_content"]["content"] == "saved page"
             assert [path for method, path in requests if method == "POST"] == ["/api/v1/cli/projects/default/tools/StraviaRead"]
         requests.clear()
         option = None
-        rejected(cli("notebook", "extract", "--page", ref), 4)
+        missing = cli("notebook", "extract", "--page", ref)
+        rejected(missing, 2)
+        assert json.loads(missing.stderr)["code"] == "usage_error"
         assert all(method == "GET" for method, _ in requests)
         requests.clear()
         assert success(cli("stats", "overview", "--global"))["project_id"] is None
-        assert ("GET", "/api/v1/cli/v2/catalog?global=true") in requests
+        assert ("GET", "/api/v1/cli/v2/catalog?global=true&schemas=none") in requests
         (tmp_path / "home/.stravia-cli/config.toml").write_text("[broken")
         assert success(cli("system", "status"))["project_id"] is None
         rejected(cli("commands"), 1)
@@ -240,7 +244,7 @@ def test_untrusted_catalog_cannot_select_local_files_or_override_guards(cli, adm
             result = cli("project", "create", "--yes")
             rejected(result, 1)
             assert "not for discovery" not in result.stderr and not destination.exists()
-            assert requests == ["/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default"]
+            assert requests == ["/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default&schemas=none"]
 
 
 def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_path):
@@ -302,15 +306,31 @@ def test_read_only_secret_delivery_race_is_not_a_commit(cli, admin_env, tmp_path
         base = admin_env["admin"]
 
         def do_GET(self):
+            if self.path.startswith("/api/v1/cli/v2/catalog"):
+                catalog = self.forward().json()
+                status = next(c for c in catalog["commands"] if c["operation_id"] == "oauth_status")
+                assert status["secret_output"] is False
+                # 另模拟声明为秘密输出的只读操作，保留文件发布竞争的覆盖。
+                if secret:
+                    status["secret_output"] = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(catalog).encode())
+                return
             if self.path != "/api/v1/oauth/sessions/example/status":
                 return super().do_GET()
-            dest.write_text("other writer")
+            if secret:
+                dest.write_text("other writer")
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b'{"data":{"status":"pending"}}')
 
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
+        secret = False
+        assert success(cli("oauth", "status", "example"))["data"] == {"status": "pending"}
+        assert not dest.exists()
+        secret = True
         result = cli("oauth", "status", "example", "--to-file", dest)
         rejected(result, 1)
         assert "--to-file" in result.stderr and "committed" not in result.stderr
