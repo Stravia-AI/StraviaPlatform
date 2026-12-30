@@ -10,7 +10,6 @@ pub const DIRECT: &[&str] = &[
     "contents",
     "vendor_atomic_cells",
     "vendor_atomic_checkpoint_cells",
-    "turn_node_contents",
     "history_marker_contents",
     "turn_node_markers",
     "vendor_atomic_lineages",
@@ -18,7 +17,6 @@ pub const DIRECT: &[&str] = &[
     "vendor_atomic_checkpoints",
     "history_markers",
     "instance_window_counts",
-    "turn_nodes",
     "model_turn_observations",
     "target_attempt_observations",
     "observation_tail_sources",
@@ -26,18 +24,8 @@ pub const DIRECT: &[&str] = &[
     "observation_event_contents",
 ];
 
-pub const NODE_PARTS: &[&str] = &[
-    "turn_node_payloads",
-    "turn_node_retention",
-    "turn_node_atomic_checkpoints",
-    "turn_node_gc",
-];
-
 fn joins(table: &str) -> &'static str {
     match table {
-        "turn_nodes" => {
-            "LEFT JOIN turn_node_payloads p USING(node_pk) LEFT JOIN turn_node_retention r USING(node_pk) LEFT JOIN turn_node_atomic_checkpoints a USING(node_pk)"
-        }
         "model_turn_observations" | "target_attempt_observations" | "observation_tail_sources" => {
             "LEFT JOIN interaction_observations i ON i.id=s.interaction_id"
         }
@@ -60,13 +48,6 @@ fn expression(table: &str, col: &str, source: &[String]) -> Result<String> {
         ("history_markers", "gc_candidate_at") => {
             "CASE WHEN s.reference IN (SELECT reference FROM history_marker_gc) THEN 1 END"
         }
-        ("turn_nodes", "gc_candidate_at") => {
-            "CASE WHEN s.node_pk IN (SELECT node_pk FROM turn_node_gc) THEN 1 END"
-        }
-        ("turn_nodes", "payload") => "p.payload",
-        ("turn_nodes", "deleting") => "coalesce(r.deleting,0)",
-        ("turn_nodes", "atomic_checkpoint_principal") => "a.principal",
-        ("turn_nodes", "atomic_checkpoint_id") => "a.checkpoint_id",
         ("observation_events", "partition_day") => {
             "coalesce(i.started_at,r.occurred_at,s.occurred_at)"
         }
@@ -252,7 +233,7 @@ pub async fn direct(
     migrate: bool,
     stop: &AtomicBool,
 ) -> Result<(String, Fingerprint)> {
-    let cols:Vec<(String,String)>=sqlx::query_as("SELECT attname::text,format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped AND attgenerated='' AND attname NOT IN ('storage_kind','external_key') ORDER BY attnum").bind(table).fetch_all(&mut *db).await?;
+    let cols:Vec<(String,String)>=sqlx::query_as("SELECT attname::text,format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped AND attgenerated='' AND attname NOT IN ('storage_kind','external_key','created_xid','gc_mark_xid') ORDER BY attnum").bind(table).fetch_all(&mut *db).await?;
     let source: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
         .bind(table)
         .fetch_all(&mut *src)

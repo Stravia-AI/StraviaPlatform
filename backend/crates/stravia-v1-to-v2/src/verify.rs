@@ -273,10 +273,7 @@ async fn tail_projection_rejects_missing_rows_and_orphan_days() -> Result<()> {
     Ok(())
 }
 
-pub async fn integrity(
-    db: &mut Pg,
-    mut sqlite: Option<&mut sqlx::SqliteConnection<'_>>,
-) -> Result<()> {
+pub async fn integrity(db: &mut Pg) -> Result<()> {
     // 先按日核对，随后才能用事件键检查序列，避免 MAX 打开所有事件叶。
     observation_indexes(db).await?;
     // 在同一只读快照内按保存点释放分区及其索引锁，避免跨校验累计。
@@ -290,8 +287,27 @@ pub async fn integrity(
     sequences.rollback().await?;
     // 来源和归属表已分别对照 v1 指纹；再查投影的缺行、孤儿和可空列差异。
     tail_index(db).await?;
+    // 0017 移除了两条复合外键；节点归属已在投影前检查，正文归属在导入完成后检查。
+    let dangling: bool = sqlx::query_scalar(
+        "SELECT count(*)<>0 FROM turn_nodes n CROSS JOIN LATERAL unnest(n.content_ids) r(id)
+         WHERE NOT EXISTS (SELECT FROM contents c WHERE c.id=r.id AND c.scope_id=n.scope_id)",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    ensure!(
+        !dangling,
+        crate::MigrationError::VerifyFailed {
+            table: "turn_nodes".into(),
+            message: "missing or out-of-scope content".into(),
+        }
+    );
     // 独立核对折叠前后的基数，不以投影视图作为唯一证据。
     for (source, target, expression) in [
+        (
+            "turn_node_contents",
+            "turn_nodes",
+            "coalesce(sum(cardinality(content_ids)),0)",
+        ),
         ("turn_node_payloads", "turn_nodes", "count(payload)"),
         (
             "turn_node_atomic_checkpoints",
@@ -378,26 +394,11 @@ pub async fn integrity(
         ("turn_node_gc", "turn_nodes", "count(gc_candidate_at)"),
     ] {
         let mut check = sqlx::Connection::begin(&mut *db).await?;
-        let matches: bool = if target == "turn_nodes"
-            && let Some(src) = sqlite.as_deref_mut()
-        {
-            let raw = source
-                .strip_suffix(" WHERE deleting::boolean")
-                .map_or_else(|| source.to_owned(), |t| format!("{t} WHERE deleting=1"));
-            let count: i64 = sqlx::query_scalar(Safe(format!("SELECT count(*) FROM {raw}")))
-                .fetch_one(src)
-                .await?;
-            sqlx::query_scalar(Safe(format!("SELECT {expression}=$1 FROM {target}")))
-                .bind(count)
-                .fetch_one(&mut *check)
-                .await?
-        } else {
-            sqlx::query_scalar(Safe(format!(
+        let matches: bool = sqlx::query_scalar(Safe(format!(
             "SELECT (SELECT count(*) FROM _stravia_v1_{source})=(SELECT {expression} FROM {target})"
         )))
         .fetch_one(&mut *check)
-        .await?
-        };
+        .await?;
         check.rollback().await?;
         ensure!(
             matches,

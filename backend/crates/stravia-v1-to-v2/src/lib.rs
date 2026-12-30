@@ -722,7 +722,7 @@ async fn execute_connected(
         let staged: Vec<_> = same
             .clone()
             .chain(mapping::EXTRA.split_whitespace())
-            .filter(|t| !(direct.contains(t) || sqlite.is_some() && copy::NODE_PARTS.contains(t)))
+            .filter(|t| !direct.contains(t))
             .collect();
         // 先导出 FTS，再连续报告按表加载，避免加载进度中途回跳。
         let warnings = src
@@ -822,7 +822,7 @@ async fn execute_connected(
             .map_err(|e| verify::failure(table, e))?;
             rows.insert(table.into(), summary);
         }
-        verify::integrity(&mut snapshot, source_db.as_mut())
+        verify::integrity(&mut snapshot)
             .await
             .map_err(|e| match MigrationError::sanitize(e) {
                 error @ MigrationError::VerifyFailed { .. } => error,
