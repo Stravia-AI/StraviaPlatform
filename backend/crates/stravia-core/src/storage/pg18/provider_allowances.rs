@@ -25,7 +25,7 @@ pub struct AllowanceSample {
 const EXPIRED: &str =
     "DELETE FROM provider_allowance_samples WHERE sampled_at < to_timestamp($1::bigint/1000.0)";
 impl AllowanceSample {
-    pub async fn record(pool: &sqlx::PgPool, samples: Vec<Self>, cutoff: i64) -> sqlx::Result<()> {
+    pub async fn record(pool: &sqlx::PgPool, samples: Vec<Self>) -> sqlx::Result<()> {
         let mut transaction = pool.begin().await?;
         for sample in samples {
             sqlx::query(
@@ -49,10 +49,7 @@ impl AllowanceSample {
                     .execute(&mut *transaction)
                     .await?;
         }
-        sqlx::query(EXPIRED)
-            .bind(cutoff)
-            .execute(&mut *transaction)
-            .await?;
+        // 过期数据由独立的 cleanup 周期回收，不延长快照写事务。
         transaction.commit().await?;
         Ok(())
     }

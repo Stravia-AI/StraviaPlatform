@@ -111,19 +111,6 @@ impl Pg18DomainStore {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(PluginError::MissingLineage)?;
-                sqlx::query(
-                    "INSERT INTO \
-                     vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,\
-                     revision,payload,journal_head) SELECT \
-                     vendor_id,provider_id,principal,$3,cell_key,revision,payload,journal_head \
-                     FROM vendor_atomic_checkpoint_cells WHERE principal=$1 AND checkpoint_id=$2 \
-                     ORDER BY provider_id,vendor_id,cell_key",
-                )
-                .bind(&a.principal)
-                .bind(checkpoint)
-                .bind(&a.id)
-                .execute(&mut *tx)
-                .await?;
             }
         } else {
             sqlx::query(
@@ -152,36 +139,40 @@ impl Pg18DomainStore {
                 return Ok(false);
             }
         }
-        // 租约标识即使重用，也不能继承上个持有者尚未被 GC 清理的 pin。
-        sqlx::query(
-            "DELETE FROM vendor_atomic_journal_pins WHERE principal=$1 AND admission_id=$2 AND \
-             lease_id=$3",
+        // 已有准入不得再次复制。FK 触发器延至整条语句末尾，须先按原顺序锁住复制涉及
+        // 的 provider，避免阻塞在 provider 时已经起租。RETURNING 聚合保证空集也按序执行。
+        let granted = sqlx::query(
+            "WITH copied AS (
+                INSERT INTO vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,
+                    cell_key,revision,payload,journal_head)
+                SELECT vendor_id,provider_id,principal,$2,cell_key,revision,payload,journal_head
+                FROM vendor_atomic_checkpoint_cells WHERE principal=$1 AND checkpoint_id=$4
+                ORDER BY provider_id,vendor_id,cell_key RETURNING provider_id
+             ), protected AS (
+                SELECT id FROM providers WHERE id IN (SELECT provider_id FROM copied)
+                ORDER BY id FOR KEY SHARE
+             ), cleared AS (
+                DELETE FROM vendor_atomic_journal_pins
+                WHERE principal=$1 AND admission_id=$2 AND lease_id=$3
+                  AND (SELECT count(*) FROM protected)>=0 RETURNING 1
+             ), active AS (
+                SELECT count(*) AS leases FROM vendor_atomic_leases
+                WHERE principal=$1 AND admission_id=$2 AND expires_at>clock_timestamp()
+                  AND (SELECT count(*) FROM cleared)>=0
+             )
+             INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at)
+             SELECT $1,$2,$3,clock_timestamp()+interval '120 seconds' FROM active WHERE leases<$5",
         )
         .bind(&a.principal)
         .bind(&a.id)
         .bind(lease)
+        .bind(parent.filter(|_| inserted))
+        .bind(i64::from(limit))
         .execute(&mut *tx)
         .await?;
-        let active: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND \
-             expires_at>clock_timestamp()",
-        )
-        .bind(&a.principal)
-        .bind(&a.id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if active >= i64::from(limit) {
+        if granted.rows_affected() == 0 {
             return Err(PluginError::Limit.into());
         }
-        sqlx::query(
-            "INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at) \
-             VALUES($1,$2,$3,clock_timestamp()+interval '120 seconds')",
-        )
-        .bind(&a.principal)
-        .bind(&a.id)
-        .bind(lease)
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
         Ok(inserted)
     }

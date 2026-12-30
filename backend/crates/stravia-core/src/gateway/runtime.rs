@@ -337,6 +337,7 @@ impl Gateway {
     /// 宿主停止接收请求后调用，排空请求后仍须等待 `shutdown` 完成清理。
     pub fn request_shutdown(&self) {
         self.lifecycle.cancellation.cancel();
+        self.instance_window.request_shutdown();
         self.observation.close_subscriptions();
         self.worker_control_plane.request_shutdown();
     }
@@ -353,6 +354,7 @@ impl Gateway {
             .await;
         self.worker_control_plane.flush_pending_telemetry().await;
         self.lifecycle.shutdown().await;
+        self.instance_window.shutdown().await;
         self.observation.shutdown().await;
         if let Some(lease) = &self.gateway_lease {
             use stravia_runtime_contract::replica_lease::ReplicaLease;
@@ -1146,6 +1148,32 @@ impl Gateway {
                 gw.observation
                     .search_index_task(sweep_receiver, cancellation.clone()),
             );
+            // 首轮日表维护释放咨询锁后再启动月表任务，避免两个立即 tick 互斥。
+            let mut start_monthly = partitions.clone().map(|(lease, pool)| {
+                let (start, ready) = tokio::sync::oneshot::channel();
+                let stop = cancellation.clone();
+                gw.lifecycle.spawn(async move {
+                    if ready.await.is_err() {
+                        return;
+                    }
+                    let (shutdown, rx) = tokio::sync::watch::channel(false);
+                    let maintainer = pool.partition_maintainer();
+                    let runner = maintainer.run_until_shutdown(
+                        std::sync::Arc::new(lease),
+                        stravia_observation::pg18::retention::monthly_and_gin(),
+                        rx,
+                    );
+                    tokio::pin!(runner);
+                    tokio::select! {
+                        _ = &mut runner => {},
+                        _ = stop.cancelled() => {
+                            shutdown.send_replace(true);
+                            runner.await;
+                        }
+                    }
+                });
+                start
+            });
             gw.lifecycle.spawn(async move {
                 let mut interval = tokio::time::interval(STORE_SWEEP_INTERVAL);
                 loop {
@@ -1154,7 +1182,19 @@ impl Gateway {
                         _ = interval.tick() => {}
                     }
 
-                    let now = chrono::Utc::now().timestamp_millis();
+                    let now = chrono::Utc::now();
+                    if let Some((lease, pool)) = &partitions {
+                        let days = std::num::NonZeroU32::new(maintenance.retention.days())
+                            .unwrap_or(std::num::NonZeroU32::MIN);
+                        let result = tokio::select! {
+                            _ = cancellation.cancelled() => return,
+                            result = maintenance.observation.maintain_partitions(pool, lease, now, days) => result,
+                        };
+                        if let Err(error) = result {
+                            tracing::warn!(?error, "observation partition maintenance failed; falling back to row sweep");
+                        }
+                    }
+                    let now = now.timestamp_millis();
                     let sweep = tokio::select! {
                         _ = cancellation.cancelled() => return,
                         result = maintenance.sweep_history(now) => result,
@@ -1162,19 +1202,8 @@ impl Gateway {
                     if let Err(error) = sweep {
                         tracing::warn!(error = ?error, "history retention sweep failed");
                     }
-                    if let Some((lease, pool)) = &partitions {
-                        let days = std::num::NonZeroU32::new(maintenance.retention.days())
-                            .unwrap_or(std::num::NonZeroU32::MIN);
-                        if let Err(error) = stravia_observation::pg18::retention::maintain(
-                            pool,
-                            lease,
-                            chrono::Utc::now(),
-                            days,
-                        )
-                        .await
-                        {
-                            tracing::warn!(?error, "observation partition maintenance failed");
-                        }
+                    if let Some(start) = start_monthly.take() {
+                        let _ = start.send(());
                     }
                     // 满队列表示已有对账通知，合并即可，不能阻塞回收或关闭。
                     match sweep_sender.try_send(()) {

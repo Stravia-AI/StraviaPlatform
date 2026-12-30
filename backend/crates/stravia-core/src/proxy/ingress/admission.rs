@@ -26,6 +26,7 @@ pub(crate) async fn authenticate(
         auth.principal.api_key_id().expect("authenticated API key"),
         &auth.api_key_name,
     );
+    ingress.set_authenticated_key_owner(auth.owner_user_id.as_deref());
     ingress.set_authenticated_project(&auth.project_id, &auth.project_name);
     Ok(auth)
 }

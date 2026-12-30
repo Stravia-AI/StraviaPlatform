@@ -146,8 +146,48 @@ fn display_status(interaction: &str, status: &str) -> String {
 // 独立工具执行不是对话，不能把 CLI 或 MCP 的私有结果通过项目回看再次交付。
 // 一次扫描该 Interaction 的 Run：2 表示有已提交输出，1 表示只有失败请求。
 pub fn eligible(alias: &str) -> String {
+    eligible_for(alias, None)
+}
+
+/// PG 日期分区只用作正向证据：root_run_id 没有同日外键，id 也不跨分区唯一。
+/// 同日没有可见根或已提交输出时，仍按原条件检查全部分区。
+pub(crate) fn eligible_for(alias: &str, day: Option<&str>) -> String {
+    eligibility(alias, day.map(EligibilityDay::Hint))
+}
+
+/// 索引写入和分日对账只处理目标分区内的交互及所属 Run，避免锁定其他日期。
+pub(crate) fn eligible_on(alias: &str, day: &str) -> String {
+    eligibility(alias, Some(EligibilityDay::Exact(day)))
+}
+
+enum EligibilityDay<'a> {
+    Hint(&'a str),
+    Exact(&'a str),
+}
+
+fn eligibility(alias: &str, day: Option<EligibilityDay<'_>>) -> String {
+    let root = format!(
+        "SELECT 1 FROM inference_run_observations root_run WHERE root_run.id={alias}.root_run_id AND root_run.ingress_protocol NOT IN ('mcp','cli')"
+    );
+    let (local_root, local_output, root_day, run_day) = match day {
+        Some(EligibilityDay::Hint(day)) => (
+            format!("EXISTS ({root} AND root_run.partition_day={day} OFFSET 0) OR "),
+            format!(
+                "EXISTS (SELECT 1 FROM inference_run_observations r WHERE r.partition_day={day} AND r.interaction_id={alias}.id AND r.client_output_committed OFFSET 0) OR "
+            ),
+            String::new(),
+            String::new(),
+        ),
+        Some(EligibilityDay::Exact(day)) => (
+            String::new(),
+            String::new(),
+            format!(" AND root_run.partition_day={day}"),
+            format!(" AND r.partition_day={day}"),
+        ),
+        None => Default::default(),
+    };
     format!(
-        "{alias}.principal NOT IN ('','anonymous') AND EXISTS (SELECT 1 FROM inference_run_observations root_run WHERE root_run.id={alias}.root_run_id AND root_run.ingress_protocol NOT IN ('mcp','cli')) AND ({alias}.status IN ('running','waiting_client') OR COALESCE((SELECT MAX(CASE WHEN r.client_output_committed THEN 2 WHEN {} THEN 1 ELSE 0 END) FROM inference_run_observations r WHERE r.interaction_id={alias}.id),0)<>1)",
+        "{alias}.principal NOT IN ('','anonymous') AND ({local_root}EXISTS ({root}{root_day})) AND ({alias}.status IN ('running','waiting_client') OR {local_output}COALESCE((SELECT MAX(CASE WHEN r.client_output_committed THEN 2 WHEN {} THEN 1 ELSE 0 END) FROM inference_run_observations r WHERE r.interaction_id={alias}.id{run_day}),0)<>1)",
         failed_run()
     )
 }
@@ -166,7 +206,10 @@ fn listed(pg: bool, alias: &str, root: Option<&str>) -> String {
     };
     format!(
         "{alias}.project_id=$1 AND {alias}.last_active_at>{cutoff}{root} AND {}",
-        eligible(alias)
+        eligible_for(
+            alias,
+            pg.then(|| format!("{alias}.partition_day")).as_deref()
+        )
     )
 }
 

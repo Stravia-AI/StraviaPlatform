@@ -151,6 +151,7 @@ WS 文本帧承载事件 JSON，不使用 SSE 的字段、分帧或 `[DONE]`。�
 | Bearer 缺失或无效 | 401 |
 | Origin 不在允许范围 | 403 或拒绝 WS upgrade |
 | 申请的父响应或 item 不可见 | `400 previous_response_not_found` / `item_reference_not_found` |
+| 原生压缩的来源读取或状态登记遇到存储故障 | `503 compaction_storage_failed`（`error.type` 为 `server_error`）；状态冲突或解码失败仍返回 400 |
 | 当前 WS 已有 response | WS 409 `response_in_progress` |
 
 HTTP 状态和 WebSocket 上报的 `status` 表达同一个原因。已开始的流以 response 终态表达失败，不再承诺新的 HTTP 状态。通用认证与 RPM、额度和错误归属由[路由](architecture.md#路由与访问控制)与[交互观察](interaction-observation.md)负责。

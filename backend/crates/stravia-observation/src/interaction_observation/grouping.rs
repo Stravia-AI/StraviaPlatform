@@ -43,6 +43,7 @@ pub(super) enum DiagnosticKind {
 
 #[derive(Debug, Clone)]
 pub(super) struct DiagnosticSource {
+    pub partition_day: Option<chrono::NaiveDate>,
     pub run_id: String,
     pub interaction_id: String,
     pub delivery_completed_at: Option<i64>,
@@ -62,6 +63,8 @@ impl DiagnosticSource {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(super) struct ObservedParent {
+    #[sqlx(default)]
+    pub partition_day: Option<chrono::NaiveDate>,
     pub project_id: Option<String>,
     pub interaction_id: String,
     pub run_id: String,
@@ -670,6 +673,7 @@ mod tests {
         delivered_at: Option<i64>,
     ) -> DiagnosticSource {
         DiagnosticSource {
+            partition_day: None,
             run_id: "source-run".into(),
             interaction_id: "source-interaction".into(),
             delivery_completed_at: delivered_at,
@@ -780,6 +784,7 @@ mod tests {
         input.has_new_user = false;
         input.generation_parent_id = Some("node");
         let parent = ObservedParent {
+            partition_day: None,
             project_id: None,
             interaction_id: "exec-interaction".into(),
             run_id: "exec-run".into(),

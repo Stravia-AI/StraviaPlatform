@@ -428,6 +428,8 @@ pub(super) enum WriterCommand {
     },
     Purge {
         expired_before: Option<i64>,
+        reset: Arc<super::PurgeReset>,
+        day: Option<(stravia_db::PartitionMaintainer, chrono::NaiveDate)>,
         done: oneshot::Sender<anyhow::Result<PurgeProgress>>,
     },
     ClientCompletion {
@@ -1293,7 +1295,13 @@ async fn run_deferred_trace_actions(
     }
 }
 
-pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<()>) {
+// Writer 只保存展示，直接调用 ObservationStore 的导入/修订路径仍需自行结算。
+tokio::task_local! { pub(super) static DISPLAY_ONLY: (); }
+
+pub(super) fn spawn(
+    days: super::partition::DayHints,
+    deps: WriterDeps,
+) -> (WriterSender, tokio::task::JoinHandle<()>) {
     let WriterDeps {
         attempt_usage_sink,
         model_rollup,
@@ -2000,6 +2008,8 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 }
                 Some(WriterCommand::Purge {
                     expired_before,
+                    reset,
+                    day,
                     done,
                 }) => {
                     commit_buffered_completions(
@@ -2017,7 +2027,15 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     let result = async {
                         let (removed, counts, has_more) = match expired_before {
                             Some(at) => {
-                                let batch = store.purge_expired_batch(at).await?;
+                                let batch = if let Some((maintainer, day)) = &day {
+                                    let cutoff = chrono::DateTime::from_timestamp_millis(at)
+                                        .ok_or_else(|| anyhow::anyhow!("invalid retention cutoff"))?;
+                                    let (removed_interactions, removed_rejections) = maintainer
+                                        .drop_history_day(*day, cutoff, crate::pg18::retention::DAY_DDL_BUDGET).await?.unwrap_or_default();
+                                    super::retention::RetentionBatch { removed_interactions, removed_rejections, has_more: false }
+                                } else {
+                                    store.purge_expired_batch(at).await?
+                                };
                                 let counts = ClearHistoryResult {
                                     deleted_interactions: batch.removed_interactions.len() as u64,
                                     deleted_rejections: batch.removed_rejections,
@@ -2033,9 +2051,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         // 每批提交后立即失效；续批由调用方重新排队，不能独占 writer。
                         live.invalidate(&removed);
                         if !removed.is_empty() || expired_before.is_none() {
-                            let _ = updates.send(ObservationUpdate::ResetRequired {
-                                snapshot_sequence: trace_sequence.load(Ordering::Acquire),
-                            });
+                            reset.pending.store(true, Ordering::Release);
                         }
                         attribution.forget_interactions(&removed);
                         failures.gaps.retain(|interaction, _| !removed.contains(interaction));
@@ -2047,7 +2063,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             attribution.clear_tail();
                             store.remove_orphan_manifests().await?;
                         }
-                        if !has_more && expired_before.is_some() {
+                        if !has_more && expired_before.is_some() && day.is_none() {
                             store.remove_orphan_manifests().await?;
                         }
                         Ok::<_, anyhow::Error>(PurgeProgress {
@@ -2056,6 +2072,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         })
                     }
                     .await;
+                    drop(reset);
                     let _ = done.send(result);
                 }
                 Some(WriterCommand::ClientCompletion {
@@ -2198,7 +2215,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     }
                     follow_ups.extend(decision.diagnostic_event.take());
                     match store
-                        .admit(Admission {
+                        .admit_assigned(Admission {
                             start: &start,
                             metadata: Some(&metadata),
                             interaction_id: &decision.interaction_id,
@@ -3035,7 +3052,13 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
             }
         }
     };
-    let handle = tokio::spawn(super::attempt_usage::SINK.scope(attempt_usage_sink, Box::pin(run)));
+    let handle = tokio::spawn(super::partition::HINTS.scope(
+        days,
+        DISPLAY_ONLY.scope(
+            (),
+            super::attempt_usage::SINK.scope(attempt_usage_sink, Box::pin(run)),
+        ),
+    ));
     (tx, handle)
 }
 
@@ -3064,7 +3087,7 @@ async fn flush_active_traces(
 
 /// Persistence errors may echo SQL statements, bind values or payload text;
 /// only the driver error class and database error code are safe diagnostics.
-pub(super) fn redacted_persist_cause(error: &anyhow::Error) -> String {
+pub(crate) fn redacted_persist_cause(error: &anyhow::Error) -> String {
     for cause in error.chain() {
         match cause.downcast_ref::<sqlx::Error>() {
             Some(sqlx::Error::Database(database)) => {

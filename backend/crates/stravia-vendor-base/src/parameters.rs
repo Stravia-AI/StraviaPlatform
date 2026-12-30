@@ -10,6 +10,7 @@ use stravia_protocol_contract::protocol::ids::{MidConversationSystem, Protocol, 
 use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_common::EncodedRequest;
 use stravia_vendor_common::origin::{ANTHROPIC, official_openai_origin, official_openai_transport};
+use stravia_vendor_sdk::codec::EncodedBody;
 use stravia_vendor_sdk::{PluginError, ProviderSnapshot};
 
 fn instruction_capability(
@@ -64,12 +65,24 @@ pub(crate) fn encode(
 pub(crate) fn encode_for_transport(
     provider: &ProviderSnapshot,
     protocol: &str,
-    mut request: AiRequest,
+    request: AiRequest,
     websocket_url: Option<&str>,
 ) -> Result<EncodedRequest, PluginError> {
+    encode_deferred(provider, protocol, request, websocket_url)?
+        .into_json()
+        .map_err(|err| err.into_request_plugin_error())
+}
+
+pub(crate) fn encode_deferred(
+    provider: &ProviderSnapshot,
+    protocol: &str,
+    mut request: AiRequest,
+    websocket_url: Option<&str>,
+) -> Result<EncodedRequest<EncodedBody>, PluginError> {
     request.normalize_parameters();
     legalize_model_controls(provider, &mut request);
-    let sampling = compatible_sampling(provider, protocol, &mut request);
+    let endpoint = stravia_vendor_common::common::endpoint(protocol).ok();
+    let sampling = compatible_sampling(provider, endpoint, &mut request);
     let official = matches!(
         provider.provider_id.as_str(),
         "openai" | "azure" | "azure-cognitive-services"
@@ -82,33 +95,42 @@ pub(crate) fn encode_for_transport(
         .and_then(|compat| compat.get("supportsSamplingParams"))
         .and_then(Value::as_bool)
         == Some(true);
-    let endpoint = stravia_vendor_common::common::endpoint(protocol).ok();
     if endpoint == Some(stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01) {
         stravia_vendor_common::common::apply_anthropic_egress_metadata(provider, &mut request);
     }
-    let mut encoded = match endpoint {
+    let encoded = match endpoint {
         Some(id)
             if matches!(
                 id.protocol,
                 Protocol::OpenAICompatible | Protocol::OpenResponses | Protocol::AnthropicMessages
             ) =>
         {
-            stravia_vendor_sdk::codec::encode_with_instruction_capability(
+            stravia_vendor_sdk::codec::encode_deferred_with_instruction_capability(
                 protocol,
                 &request,
                 instruction_capability(provider, id, websocket_url),
             )
             .map_err(|err| err.into_request_plugin_error())?
         }
-        _ => crate::encode_inference_request(protocol, request, provider.model_metadata.as_ref())?,
+        _ => crate::encode_inference_request(protocol, request, provider.model_metadata.as_ref())?
+            .map_body(EncodedBody::Json),
     };
+    let deepseek_chat = provider.provider_id == "deepseek"
+        && endpoint
+            == Some(
+                stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            );
+    let official_responses = official
+        && endpoint == Some(stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24);
+    if sampling.is_empty() && !deepseek_chat && !official_responses && !reasoning_model {
+        return Ok(encoded);
+    }
+    let mut encoded = encoded
+        .into_json()
+        .map_err(|err| err.into_request_plugin_error())?;
     if let Some(body) = encoded.body.as_object_mut() {
         body.extend(sampling);
-        if provider.provider_id == "deepseek"
-            && endpoint
-                == Some(
-                    stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
-                )
+        if deepseek_chat
             && body.get("tool_choice").is_some_and(|choice| {
                 choice == "required"
                     || choice.get("type").and_then(Value::as_str) == Some("function")
@@ -119,9 +141,7 @@ pub(crate) fn encode_for_transport(
             body.remove("reasoning_effort");
             body.insert("thinking".into(), serde_json::json!({"type": "disabled"}));
         }
-        if official
-            && endpoint == Some(stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
-        {
+        if official_responses {
             body.remove("frequency_penalty");
             body.remove("presence_penalty");
         }
@@ -140,18 +160,18 @@ pub(crate) fn encode_for_transport(
             }
         }
     }
-    Ok(encoded)
+    Ok(encoded.map_body(EncodedBody::Json))
 }
 
 fn compatible_sampling(
     provider: &ProviderSnapshot,
-    protocol: &str,
+    endpoint: Option<ProtocolEndpoint>,
     request: &mut AiRequest,
 ) -> Map<String, Value> {
     let mut projected = Map::new();
     // Compatibility is not authority: only advertised, known wire controls qualify.
     // In particular, the official OpenAI and Azure contracts do not define these.
-    if stravia_vendor_common::common::endpoint(protocol).ok()
+    if endpoint
         != Some(stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1)
         || matches!(
             provider.provider_id.as_str(),

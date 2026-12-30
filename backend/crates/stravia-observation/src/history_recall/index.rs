@@ -575,28 +575,66 @@ pub async fn index_sqlite_batch(
 
 /// 使用 PG18 事务水位消费同一交互；按项目授权的检索仍由 search_store 负责。
 pub async fn index_postgres(pool: &PgPool, interaction: &str) -> anyhow::Result<bool> {
+    index_postgres_on(pool, interaction, None).await
+}
+
+pub(crate) async fn index_postgres_on(
+    pool: &PgPool,
+    interaction: &str,
+    partition: Option<chrono::NaiveDate>,
+) -> anyhow::Result<bool> {
+    use crate::interaction_observation::{eligible_on, partition};
     use crate::pg18::history_search::{BATCH, InteractionKey, PgTsvectorSearchBackend};
-    let sql = format!(
-        "SELECT i.partition_day,i.principal FROM interaction_observations i WHERE i.id=$1 AND ({})",
-        eligible("i")
-    );
-    let key: Option<(chrono::NaiveDate, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(interaction)
-        .fetch_optional(pool)
+    let mut tx = pool.begin().await?;
+    sqlx::query(crate::pg18::CUSTOM_PLAN)
+        .execute(&mut *tx)
         .await?;
-    let Some((day, principal)) = key else {
-        let mut tx = pool.begin().await?;
-        sqlx::query("DELETE FROM history_search_segments WHERE interaction_id=$1")
+    // 命中但不符合检索条件也有可信的分区日，不应当作提示失效重扫全历史。
+    let mut key: Option<(chrono::NaiveDate, String, bool)> = None;
+    for hint in partition::candidates(interaction) {
+        // 分日对账传递的是确定的日期，不得回退到其他分区的同名交互。
+        let hint = partition.or(hint);
+        let sql = format!(
+            "SELECT i.partition_day,i.principal,({}) FROM interaction_observations i WHERE i.id=$1 AND ($2::date IS NULL OR i.partition_day=$2)",
+            eligible_on(
+                "i",
+                if hint.is_some() {
+                    "$2"
+                } else {
+                    "i.partition_day"
+                }
+            )
+        );
+        key = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(interaction)
-            .execute(&mut *tx)
+            .bind(hint)
+            .fetch_optional(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM history_search_interactions WHERE interaction_id=$1")
-            .bind(interaction)
-            .execute(&mut *tx)
-            .await?;
+        if key.is_some() || partition.is_some() {
+            break;
+        }
+    }
+    let Some((day, principal, true)) = key else {
+        // 只有未指定日期且回退后仍找不到交互时，才在所有日期清理孤立的索引。
+        let day = key.map(|(day, _, _)| day).or(partition);
+        for sql in [
+            "DELETE FROM history_search_segments WHERE interaction_id=$1 AND ($2::date IS NULL OR partition_day=$2)",
+            "DELETE FROM history_search_interactions WHERE interaction_id=$1 AND ($2::date IS NULL OR partition_day=$2)",
+        ] {
+            sqlx::query(sql)
+                .bind(interaction)
+                .bind(day)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
+        if let Some(day) = day {
+            partition::remember(interaction, day);
+        }
         return Ok(false);
     };
+    tx.commit().await?;
+    partition::remember(interaction, day);
     let n = PgTsvectorSearchBackend::consume(
         pool,
         InteractionKey {
@@ -610,25 +648,32 @@ pub async fn index_postgres(pool: &PgPool, interaction: &str) -> anyhow::Result<
         return Ok(true);
     }
     // 短页甚至空页也可能被全库 xmin 挡住，终态之后未必再有通知。
-    let behind = crate::interaction_observation::search_index_task::PG_BEHIND;
+    let behind = crate::interaction_observation::search_index_task::pg_behind("$1");
+    let mut tx = pool.begin().await?;
+    sqlx::query(crate::pg18::CUSTOM_PLAN)
+        .execute(&mut *tx)
+        .await?;
     let sql = format!("SELECT EXISTS(SELECT FROM interaction_observations i
         LEFT JOIN history_search_interactions p ON (p.partition_day,p.interaction_id)=(i.partition_day,i.id)
         WHERE i.partition_day=$1 AND i.id=$2 AND ({behind}))");
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let pending = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(day)
         .bind(interaction)
-        .fetch_one(pool)
-        .await?)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(pending)
 }
 
-pub(crate) async fn index_postgres_batch(
+pub(crate) async fn index_postgres_batch_on(
     pool: &PgPool,
     interactions: &[String],
+    partition: Option<chrono::NaiveDate>,
 ) -> anyhow::Result<Vec<String>> {
     let mut remaining = Vec::new();
     let mut seen = HashSet::new();
     for id in interactions {
-        if seen.insert(id) && index_postgres(pool, id).await? {
+        if seen.insert(id) && index_postgres_on(pool, id, partition).await? {
             remaining.push(id.clone());
         }
     }
@@ -636,8 +681,12 @@ pub(crate) async fn index_postgres_batch(
 }
 #[cfg(test)]
 mod tests {
-    use super::{IndexWork, PREPARE_BYTES, Rebuild, index_postgres_batch, segments};
+    use super::{IndexWork, PREPARE_BYTES, PgPool, Rebuild, index_postgres_batch_on, segments};
     use crate::interaction_observation::ObservationEvent;
+
+    async fn index_postgres_batch(pool: &PgPool, ids: &[String]) -> anyhow::Result<Vec<String>> {
+        index_postgres_batch_on(pool, ids, None).await
+    }
 
     #[test]
     fn segments_overlap_and_preserve_source_ranges() {

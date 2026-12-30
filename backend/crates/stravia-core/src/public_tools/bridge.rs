@@ -133,7 +133,10 @@ impl StandaloneToolObservationScope {
                     None => None,
                 };
                 let api_key_name =
-                    if let Some((key_id, (key_name, project_id, project_name))) = auth_snapshot {
+                    if let Some((key_id, (key_name, project_id, project_name, owner))) =
+                        auth_snapshot
+                    {
+                        ingress.set_authenticated_key_owner(owner.as_deref());
                         ingress.set_authenticated_source(key_id, &key_name);
                         ingress.set_authenticated_project(&project_id, &project_name);
                         Some(key_name)
@@ -206,7 +209,7 @@ impl StandaloneToolObservationScope {
 async fn resolve_standalone_auth_snapshot(
     gateway: &Gateway,
     api_key_id: &str,
-) -> Option<(String, String, String)> {
+) -> Option<(String, String, String, Option<String>)> {
     let auth = gateway.storage.auth()?;
     let key = match auth.find_api_key_by_id(api_key_id).await {
         Ok(Some(key)) => key,
@@ -238,5 +241,5 @@ async fn resolve_standalone_auth_snapshot(
             String::new()
         }
     };
-    Some((key.name, project_id, project_name))
+    Some((key.name, project_id, project_name, key.owner_user_id))
 }

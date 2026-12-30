@@ -106,10 +106,29 @@ impl Pg18DomainStore {
             maxima.push(i64::from(limit));
         }
         let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
-        sqlx::query("INSERT INTO rpm_window_counters(scope,subject_id,window_start,request_count)
-            SELECT scope,subject_id,'-infinity',0 FROM unnest($1::smallint[],$2::text[]) s(scope,subject_id)
-            ORDER BY scope,subject_id ON CONFLICT(scope,subject_id,window_start) DO UPDATE SET request_count=0")
-            .bind(&scopes).bind(&ids).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        // 逐个按主键顺序补缺再锁，避免先锁高序号哨兵再补低序号导致逆序。
+        let mut keys: Vec<_> = scopes.iter().zip(&ids).collect();
+        keys.sort_unstable();
+        for (scope, id) in keys {
+            const LOCK: &str = "SELECT 1 FROM rpm_window_counters WHERE scope=$1 AND subject_id=$2 AND window_start='-infinity' FOR UPDATE";
+            if sqlx::query(LOCK)
+                .bind(scope)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?
+                .is_none()
+            {
+                sqlx::query("INSERT INTO rpm_window_counters(scope,subject_id,window_start,request_count) VALUES ($1,$2,'-infinity',0) ON CONFLICT DO NOTHING")
+                    .bind(scope).bind(id).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+                sqlx::query(LOCK)
+                    .bind(scope)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+            }
+        }
         let denied: Option<(i64,i64)> = sqlx::query_as(
             "WITH subjects AS (
                 SELECT * FROM unnest($1::smallint[],$2::text[],$3::bigint[]) WITH ORDINALITY s(scope,subject_id,cap,pos)

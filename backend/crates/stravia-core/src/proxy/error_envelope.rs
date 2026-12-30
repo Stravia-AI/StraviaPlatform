@@ -175,9 +175,10 @@ impl Code {
             | Self::TargetRpmExceeded
             | Self::TargetRpmQueueFull
             | Self::TargetRpmBusy => "rate_limit_error",
-            Self::InstanceClockAnomaly | Self::InstanceWindowUnavailable | Self::RequestTimeout => {
-                "server_error"
-            }
+            Self::InstanceClockAnomaly
+            | Self::InstanceWindowUnavailable
+            | Self::CompactionStorageFailed
+            | Self::RequestTimeout => "server_error",
             _ if protocol == Protocol::OpenResponses => match self {
                 Self::InvalidAuthentication => "authentication_error",
                 Self::OriginNotAllowed => "permission_denied",

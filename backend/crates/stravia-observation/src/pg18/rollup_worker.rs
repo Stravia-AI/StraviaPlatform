@@ -155,7 +155,9 @@ impl StatsRollupWorker {
     /// 避免跨子批乱序加桶锁；原始 payload 与 SQLSTATE 留在队列，可修复后清除重试标记再投递。
     pub async fn fold_once(&self) -> Result<usize, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(super::TIER_B).execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL synchronous_commit = on")
+            .execute(&mut *tx)
+            .await?;
         let ids: Vec<i64> = sqlx::query_scalar(CLAIM).fetch_all(&mut *tx).await?;
         let mut batch = &ids[..];
         while !batch.is_empty() {

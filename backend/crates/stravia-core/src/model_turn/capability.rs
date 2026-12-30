@@ -720,7 +720,7 @@ impl ProviderOperation for CapabilityOperation<'_> {
                 } else {
                     attempt.record_unreported_usage();
                 }
-                attempt.finish("completed", None, None, None, None);
+                attempt.complete(None, None).await?;
                 let target_id = selected_target_key(target);
                 policy
                     .state()

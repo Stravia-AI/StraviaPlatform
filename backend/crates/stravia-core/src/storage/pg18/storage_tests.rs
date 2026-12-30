@@ -70,7 +70,7 @@ async fn pg18_allowance_snapshot_roundtrip() -> Result<()> {
         currency: None,
         reset_at: Some(now + 86400000),
     };
-    AllowanceSample::record(&pool, vec![sample("account", now), sample("model", now)], 0).await?;
+    AllowanceSample::record(&pool, vec![sample("account", now), sample("model", now)]).await?;
     assert_eq!(AllowanceSample::latest(&pool, "p", now).await?.len(), 2);
     assert!(
         AllowanceSample::latest(&pool, "p", now + 1)
@@ -78,7 +78,7 @@ async fn pg18_allowance_snapshot_roundtrip() -> Result<()> {
             .is_empty()
     );
     assert!(AllowanceSample::latest(&pool, "other", 0).await?.is_empty());
-    AllowanceSample::record(&pool, vec![sample("account", now + 1)], 0).await?;
+    AllowanceSample::record(&pool, vec![sample("account", now + 1)]).await?;
     assert_eq!(
         AllowanceSample::latest(&pool, "p", 0).await?,
         vec![sample("account", now + 1)]

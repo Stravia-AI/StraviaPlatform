@@ -243,6 +243,9 @@ pub(super) fn shared_inline_compaction_boundary(
     items: &[FrozenItem],
     fresh_states: &[AiItem],
 ) -> Option<usize> {
+    if fresh_states.is_empty() {
+        return None;
+    }
     let boundary = stravia_protocol_codec::codec::open_responses::inline_compaction_boundary;
     items
         .iter()
@@ -285,7 +288,7 @@ pub(super) struct DiscoveryHashCache {
     pub(super) hashed_items: usize,
     pub(super) tail_hash: [u8; 32],
     pub(super) tail_units: usize,
-    pub(super) prefixes: Vec<(i64, String)>,
+    pub(super) prefixes: Vec<(i64, [u8; 32])>,
 }
 
 impl DiscoveryHashCache {
@@ -430,6 +433,17 @@ impl std::fmt::Display for BeginError {
             Self::CompactionUnavailable => "compaction_unavailable",
             Self::CompactionStorageFailed => "compaction_storage_failed",
         })
+    }
+}
+
+impl BeginError {
+    fn compaction_read(error: TurnUnavailable) -> Self {
+        match error {
+            TurnUnavailable::Storage(_) => Self::CompactionStorageFailed,
+            TurnUnavailable::Decode(_) | TurnUnavailable::Unavailable => {
+                Self::CompactionUnavailable
+            }
+        }
     }
 }
 
@@ -834,7 +848,7 @@ impl GenerationChain {
             .store
             .discover_prefix_from(principal, &mut probe, min_len, true, workspace)
             .await
-            .map_err(|_| BeginError::CompactionUnavailable)?
+            .map_err(BeginError::compaction_read)?
             .and_then(|prefix| {
                 prefix
                     .active
@@ -916,7 +930,10 @@ impl GenerationChain {
                 self.store
                     .source_parent(principal, parent, workspace)
                     .await
-                    .map_err(|_| BeginError::PreviousResponseNotFound)?;
+                    .map_err(|error| match error {
+                        TurnUnavailable::Storage(_) => BeginError::CompactionStorageFailed,
+                        _ => BeginError::PreviousResponseNotFound,
+                    })?;
             }
             if let Some(source) = native
                 .as_ref()
@@ -966,7 +983,7 @@ impl GenerationChain {
             .turn_chain
             .materialize(principal, TurnNodeKind::Response, &TurnNodeId::new(parent))
             .await
-            .map_err(|_| BeginError::CompactionUnavailable)?;
+            .map_err(BeginError::compaction_read)?;
         tracing::Span::current().record("node_count", nodes.len() as u64);
         if nodes.iter().any(|node| node.id.as_str() == source) {
             Ok(())
@@ -1084,7 +1101,7 @@ impl GenerationChain {
                 .store
                 .discover_parent(&principal, &mut discovered_request, workspace)
                 .await
-                .map_err(|_| BeginError::CompactionUnavailable)?;
+                .map_err(BeginError::compaction_read)?;
             let retained_discovered_source = discovered.as_ref().is_some_and(|prefix| {
                 prefix.matched_items <= native_range.start
                     && prefix.active.parent_id.as_deref() == native.source_generation_id.as_deref()
@@ -1155,7 +1172,7 @@ impl GenerationChain {
                         .store
                         .source_parent(&principal, id, workspace)
                         .await
-                        .map_err(|_| BeginError::CompactionUnavailable)?,
+                        .map_err(BeginError::compaction_read)?,
                     None => ActiveGenerationChain::default(),
                 };
                 parent.replace_effective_history = true;
@@ -1373,7 +1390,7 @@ impl GenerationChain {
             .store
             .source_parent(&write.principal, &source_id, workspace)
             .await
-            .map_err(|_| BeginError::CompactionUnavailable)?;
+            .map_err(BeginError::compaction_read)?;
         if write.parent.parent_id.as_deref() == Some(source_id.as_str()) {
             if write.parent.parent_atomic_checkpoint_id.is_some() {
                 parent.parent_atomic_checkpoint_id =
@@ -1650,15 +1667,29 @@ struct ActiveGenerationChain {
     parent_target_key: Option<String>,
     parent_expires_at: Option<std::time::Instant>,
     pub media_turn_messages: Vec<(usize, Vec<String>)>,
-    parent_effective_items: Vec<FrozenItem>,
+    parent_effective_items: Arc<Vec<FrozenItem>>,
     processed_input_items: usize,
-    parent_client_items: Vec<FrozenItem>,
+    parent_client_items: Arc<Vec<FrozenItem>>,
+    // 仅来自物化后按实际客户端窗口重算的摘要，不使用 Provider 的状态指纹。
+    parent_client_context: Option<([u8; 32], usize)>,
     replace_effective_history: bool,
     replacement_client_items: Option<Vec<FrozenItem>>,
     compaction_input_range: Option<std::ops::Range<usize>>,
     fresh_inline_states: Vec<AiItem>,
     compaction_record_ids: Vec<String>,
 }
+
+impl ActiveGenerationChain {
+    /// Hook、工具 ID 映射或脱敏都可能改写执行请求。只有完整规范前缀相等才续算。
+    fn request_context_hash(&self, items: &[AiItem]) -> [u8; 32] {
+        let prefix = self.parent_client_context.and_then(|(hash, units)| {
+            let len = self.parent_client_items.len();
+            items_equal(items.get(..len)?, &self.parent_client_items).then_some((len, hash, units))
+        });
+        history_context_hash_from_prefix(items, prefix).0
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DiscoveredGenerationPrefix {
     pub active: ActiveGenerationChain,

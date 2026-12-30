@@ -33,13 +33,52 @@ pub(crate) const IMPORT_COMPONENT_TYPE: [u8; bindings::__WIT_BINDGEN_COMPONENT_T
 
 /// Encoded upstream HTTP request returned by the host protocol codec.
 #[derive(Debug, Clone)]
-pub struct EncodedRequest {
+pub struct EncodedRequest<B = Value> {
     pub path: String,
     pub headers: Vec<(String, String)>,
-    pub body: Value,
+    pub body: B,
     /// Optional JSON object carrying protocol- or option-specific metadata
     /// (e.g. `{"input_gaps": [...]}` when requested via `encode_request_with_options`).
     pub metadata: Option<Value>,
+}
+
+/// Keep the host codec's serialized body until a guest actually needs to edit it.
+pub enum EncodedBody {
+    Wire(Vec<u8>),
+    Json(Value),
+}
+
+impl<B> EncodedRequest<B> {
+    pub fn map_body<T>(self, map: impl FnOnce(B) -> T) -> EncodedRequest<T> {
+        EncodedRequest {
+            path: self.path,
+            headers: self.headers,
+            body: map(self.body),
+            metadata: self.metadata,
+        }
+    }
+}
+
+impl EncodedRequest<EncodedBody> {
+    pub fn into_json(self) -> Result<EncodedRequest, CodecError> {
+        let EncodedRequest {
+            path,
+            headers,
+            metadata,
+            body,
+        } = self;
+        let body = match body {
+            EncodedBody::Json(value) => value,
+            EncodedBody::Wire(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| CodecError::invalid(format!("invalid encoded request body: {e}")))?,
+        };
+        Ok(EncodedRequest {
+            path,
+            headers,
+            metadata,
+            body,
+        })
+    }
 }
 
 /// Framed canonical stream delta returned by the host wire decoder.
@@ -316,9 +355,8 @@ mod imp {
 
     fn decode_encoded_request(
         raw: transform::EncodedRequest,
-    ) -> Result<EncodedRequest, CodecError> {
-        let body = serde_json::from_slice(&raw.body)
-            .map_err(|e| CodecError::invalid(format!("invalid encoded request body: {e}")))?;
+    ) -> Result<EncodedRequest<EncodedBody>, CodecError> {
+        let body = EncodedBody::Wire(raw.body);
         let metadata = raw
             .metadata_json
             .as_deref()
@@ -430,6 +468,14 @@ mod imp {
         request: &AiRequest,
         options: Option<&Value>,
     ) -> Result<EncodedRequest, CodecError> {
+        encode_deferred(egress_protocol, request, options)?.into_json()
+    }
+
+    pub(super) fn encode_deferred(
+        egress_protocol: &str,
+        request: &AiRequest,
+        options: Option<&Value>,
+    ) -> Result<EncodedRequest<EncodedBody>, CodecError> {
         let bytes = stravia_protocol_contract::json::to_vec(request)
             .map_err(|e| CodecError::invalid(format!("failed to serialize AiRequest: {e}")))?;
         let opts_bytes = options.map(serde_json::to_vec).transpose().map_err(|e| {
@@ -746,8 +792,21 @@ pub fn encode_with_instruction_capability(
     request: &AiRequest,
     capability: MidConversationSystem,
 ) -> Result<EncodedRequest, CodecError> {
+    encode_deferred_with_instruction_capability(protocol, request, capability)?.into_json()
+}
+
+/// Like `encode_with_instruction_capability`, but allows forwarding unmodified HTTP bodies.
+pub fn encode_deferred_with_instruction_capability(
+    protocol: &str,
+    request: &AiRequest,
+    capability: MidConversationSystem,
+) -> Result<EncodedRequest<EncodedBody>, CodecError> {
     let options = json!({ "mid_conversation_system": capability });
+    #[cfg(target_arch = "wasm32")]
+    return imp::encode_deferred(protocol, request, Some(&options));
+    #[cfg(not(target_arch = "wasm32"))]
     encode_request_with_options(protocol, request, Some(&options))
+        .map(|r| r.map_body(EncodedBody::Json))
 }
 
 pub fn encode_open_responses_with_gaps(
@@ -786,6 +845,35 @@ pub fn decode_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_body_preserves_transport_fields_and_rejects_invalid_json_on_edit() {
+        let encoded = EncodedRequest {
+            path: "/messages".into(),
+            headers: vec![("x-adapter".into(), "example".into())],
+            body: json!({"text":"a\n\"b", "count":9007199254740993u64}),
+            metadata: Some(json!({"input_gaps":[1]})),
+        };
+        let wire = encoded
+            .clone()
+            .map_body(|body| EncodedBody::Wire(serde_json::to_vec(&body).unwrap()));
+        let decoded = wire.into_json().unwrap();
+        assert_eq!(decoded.path, encoded.path);
+        assert_eq!(decoded.headers, encoded.headers);
+        assert_eq!(decoded.metadata, encoded.metadata);
+        assert_eq!(decoded.body, encoded.body);
+        assert_eq!(
+            encoded
+                .clone()
+                .map_body(EncodedBody::Json)
+                .into_json()
+                .unwrap()
+                .body,
+            decoded.body
+        );
+        let invalid = encoded.map_body(|_| EncodedBody::Wire(b"{\"text\":".to_vec()));
+        assert!(invalid.into_json().is_err());
+    }
 
     #[test]
     fn response_codec_error_distinguishes_protocol_violation_from_retryable_server_error() {

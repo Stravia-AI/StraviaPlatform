@@ -204,25 +204,36 @@ impl AttemptObservation {
                 )
             })
             .unwrap_or_default();
+        let started_wall = chrono::Utc::now();
         if let Some(observer) = &observer {
-            observer.record(RunEvent::TargetAttemptStarted {
-                model_turn_id: model_turn_id.clone(),
-                attempt_id: id.clone(),
-                target_id,
-                backend_kind: crate::db::identity::BackendKind::Provider,
-                provider_id: Some(provider_id),
-                provider_name: Some(provider_name),
-                worker_id: None,
-                worker_name: None,
-                engine_id: None,
-                upstream_model: actual_model,
-                protocol,
-                upstream_url: upstream_base_url,
-                route_purpose: cost.route_purpose,
-                cost_basis: cost.cost_basis.attempt_basis(),
-            });
+            observer.record_at(
+                RunEvent::TargetAttemptStarted {
+                    model_turn_id: model_turn_id.clone(),
+                    attempt_id: id.clone(),
+                    target_id,
+                    backend_kind: crate::db::identity::BackendKind::Provider,
+                    provider_id: Some(provider_id),
+                    provider_name: Some(provider_name),
+                    worker_id: None,
+                    worker_name: None,
+                    engine_id: None,
+                    upstream_model: actual_model,
+                    protocol,
+                    upstream_url: upstream_base_url,
+                    route_purpose: cost.route_purpose,
+                    cost_basis: cost.cost_basis.attempt_basis(),
+                },
+                started_wall.timestamp_millis(),
+            );
         }
-        Self::build(observer, id, model_turn_id, first_token_timed_out, cost)
+        Self::build(
+            observer,
+            id,
+            model_turn_id,
+            first_token_timed_out,
+            cost,
+            started_wall,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -246,25 +257,29 @@ impl AttemptObservation {
                 )
             })
             .unwrap_or_default();
+        let started_wall = chrono::Utc::now();
         if let Some(observer) = &observer {
-            observer.record(RunEvent::TargetAttemptStarted {
-                model_turn_id: model_turn_id.clone(),
-                attempt_id: id.clone(),
-                target_id,
-                backend_kind: crate::db::identity::BackendKind::Worker,
-                provider_id: None,
-                provider_name: None,
-                worker_id: Some(worker_id),
-                worker_name: Some(worker_name),
-                engine_id: Some(engine_id),
-                upstream_model: worker_model,
-                protocol,
-                upstream_url,
-                route_purpose: cost.route_purpose,
-                cost_basis: cost.cost_basis.attempt_basis(),
-            });
+            observer.record_at(
+                RunEvent::TargetAttemptStarted {
+                    model_turn_id: model_turn_id.clone(),
+                    attempt_id: id.clone(),
+                    target_id,
+                    backend_kind: crate::db::identity::BackendKind::Worker,
+                    provider_id: None,
+                    provider_name: None,
+                    worker_id: Some(worker_id),
+                    worker_name: Some(worker_name),
+                    engine_id: Some(engine_id),
+                    upstream_model: worker_model,
+                    protocol,
+                    upstream_url,
+                    route_purpose: cost.route_purpose,
+                    cost_basis: cost.cost_basis.attempt_basis(),
+                },
+                started_wall.timestamp_millis(),
+            );
         }
-        Self::build(observer, id, model_turn_id, None, cost)
+        Self::build(observer, id, model_turn_id, None, cost, started_wall)
     }
 
     fn build(
@@ -273,6 +288,7 @@ impl AttemptObservation {
         model_turn_id: String,
         first_token_timed_out: Option<Arc<AtomicBool>>,
         cost: AttemptCostContext,
+        started_wall: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let observed = observer.is_some();
         let duration_span = tracing::info_span!(target: "stravia::perf", "model_turn.attempt.duration", status = tracing::field::Empty);
@@ -286,7 +302,7 @@ impl AttemptObservation {
                 String::new()
             },
             started_at: Instant::now(),
-            started_wall: chrono::Utc::now(),
+            started_wall,
             cost,
             duration_span: Mutex::new(Some(duration_span)),
             first_token_span: Mutex::new(Some(first_token_span)),
@@ -492,6 +508,19 @@ impl AttemptObservation {
         }
     }
 
+    pub(crate) async fn complete(
+        &self,
+        status_code: Option<u16>,
+        first_token_ms: Option<i64>,
+    ) -> anyhow::Result<()> {
+        if let Some(event) = self.finish_event("completed", status_code, None, first_token_ms, None)
+            && let Some(observer) = &self.observer
+        {
+            observer.record_settled(event).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish(
         &self,
         status: &str,
@@ -500,6 +529,22 @@ impl AttemptObservation {
         first_token_ms: Option<i64>,
         diagnostic: Option<&FailureDiagnostic>,
     ) {
+        if let Some(event) =
+            self.finish_event(status, status_code, error_code, first_token_ms, diagnostic)
+            && let Some(observer) = &self.observer
+        {
+            observer.record(event);
+        }
+    }
+
+    fn finish_event(
+        &self,
+        status: &str,
+        status_code: Option<u16>,
+        error_code: Option<String>,
+        first_token_ms: Option<i64>,
+        diagnostic: Option<&FailureDiagnostic>,
+    ) -> Option<RunEvent> {
         let error_code = if status != "completed"
             && self
                 .first_token_timed_out
@@ -511,7 +556,7 @@ impl AttemptObservation {
             error_code
         };
         if self.finished.swap(true, Ordering::AcqRel) {
-            return;
+            return None;
         }
         if let Some(span) = self.duration_span.lock().take() {
             span.record(
@@ -551,7 +596,7 @@ impl AttemptObservation {
                 items.record(self, ordinal, item, status == "completed");
             }
         }
-        if let Some(observer) = &self.observer {
+        self.observer.as_ref().map(|_| {
             let usage = self.confirmed_usage.lock().clone();
             let currency = self.cost.currency.as_deref();
             // A finished attempt carries a cost basis unless the Provider is
@@ -591,7 +636,7 @@ impl AttemptObservation {
                 status_code,
                 upstream_code: diagnostic.upstream_code.clone(),
             });
-            observer.record(RunEvent::TargetAttemptFinished {
+            RunEvent::TargetAttemptFinished {
                 model_turn_id: self.model_turn_id.clone(),
                 attempt_id: self.id.clone(),
                 status: status.to_owned(),
@@ -602,8 +647,8 @@ impl AttemptObservation {
                 first_token_ms,
                 usage,
                 amounts: Some(amounts),
-            });
-        }
+            }
+        })
     }
 }
 
@@ -683,6 +728,90 @@ mod diagnostic_tests {
     };
 
     use stravia_runtime_contract::protocol::ir::{AiItemMetadata, AiRequest, AiStreamDelta, Usage};
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_billing_rejection_closes_attempt() -> anyhow::Result<()> {
+        let template = stravia_db::test_harness::TemplateDb::shared(&[]).await?;
+        let db = template.clone_isolated().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let directory = tempfile::tempdir()?;
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            directory.path().into(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::generation_chain::test_chain().await,
+        )
+        .await;
+        let run = observation
+            .observe_ingress(IngressStart {
+                id: "run".into(),
+                method: "POST".into(),
+                path: "/v1/responses".into(),
+                protocol: "responses".into(),
+            })
+            .admit(
+                RunStart {
+                    id: "run".into(),
+                    principal: "owner".into(),
+                    api_key_id: None,
+                    api_key_name: None,
+                    route_id: "route".into(),
+                    model_display_name: None,
+                    ingress_protocol: "responses".into(),
+                },
+                AdmissionFacts {
+                    client_request: AiRequest::new("model", Vec::new()).into(),
+                    has_new_user: true,
+                    has_matching_pending_tool_result: false,
+                    generation_root_id: None,
+                    generation_parent_id: None,
+                },
+            );
+        run.record(RunEvent::ModelTurnStarted {
+            retention_detached: false,
+            model_turn_id: "turn".into(),
+            route_id: "route".into(),
+            model_display_name: None,
+            route_purpose: None,
+            estimated_input_tokens: None,
+        });
+        let attempt = AttemptObservation::new(
+            Some(run.clone()),
+            "turn".into(),
+            "target".into(),
+            "provider".into(),
+            "Provider".into(),
+            "model".into(),
+            "responses".into(),
+            "http://localhost".into(),
+            None,
+            super::AttemptCostContext::default(),
+        );
+        observation.flush().await?;
+        sqlx::query("ALTER TABLE billing_entries ADD CONSTRAINT reject_attempt CHECK (false)")
+            .execute(&pool)
+            .await?;
+        assert!(attempt.complete(Some(200), None).await.is_err());
+        run.record(RunEvent::ModelTurnFinished {
+            retention_detached: false,
+            model_turn_id: "turn".into(),
+            status: "failed".into(),
+        });
+        observation.flush().await?;
+        let row:(String,Option<String>,i64)=sqlx::query_as("SELECT status,error_code,(SELECT count(*) FROM billing_entries) FROM target_attempt_observations WHERE id=$1").bind(&attempt.id).fetch_one(&pool).await?;
+        assert_eq!(
+            row,
+            ("interrupted".into(), Some("billing_failed".into()), 0)
+        );
+        drop(attempt);
+        drop(run);
+        observation.shutdown().await;
+        db.cleanup().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn terminal_attempt_retains_reported_usage_without_inventing_unknown_counts()

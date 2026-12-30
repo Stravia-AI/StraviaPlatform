@@ -37,18 +37,52 @@ async fn postgres_prefix_batch(
     namespace: &str,
     lookup: PrefixLookup<'_>,
 ) -> Result<PrefixRows, sqlx::Error> {
-    let pairs = match lookup {
+    let mut sql = postgres_prefix_pairs(match lookup {
         PrefixLookup::Exact(query) => &query.fingerprints,
         PrefixLookup::Projection(query) => &query.context_fingerprints,
-    };
+    });
+    sql.push("SELECT q.id,q.prefix_item_count,(extract(epoch FROM q.prefix_completed_at)*1000)::bigint FROM (");
+    push_postgres_prefix_scan(&mut sql, principal, kind, namespace, lookup);
+    sql.push(PG_PREFIX_ORDER);
+    sql.build_query_as().fetch_all(pool).await
+}
+
+const PG_PREFIX_ORDER: &str =
+    ") q ORDER BY q.prefix_item_count DESC,q.prefix_completed_at DESC,q.id DESC";
+
+fn push_prefix_inputs(sql: &mut sqlx::QueryBuilder<sqlx::Postgres>, pairs: &[(String, u32)]) {
     let (hashes, lengths): (Vec<_>, Vec<_>) = pairs
         .iter()
         .map(|(hash, n)| (hash.as_str(), i64::from(*n)))
         .unzip();
-    let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT q.id,q.prefix_item_count,(extract(epoch FROM q.prefix_completed_at)*1000)::bigint FROM (SELECT DISTINCT * FROM unnest(",
-    );
-    sql.push_bind(hashes).push("::text[],").push_bind(lengths).push("::bigint[]) AS p(hash,items)) u \
+    sql.push("unnest(")
+        .push_bind(hashes)
+        .push("::text[],")
+        .push_bind(lengths)
+        .push("::bigint[])");
+}
+
+fn postgres_prefix_pairs(pairs: &[(String, u32)]) -> sqlx::QueryBuilder<sqlx::Postgres> {
+    // 普通指纹、投影证明和跨会话查找共享同一批输入，只传输、去重一次。
+    let mut sql = sqlx::QueryBuilder::new("WITH pairs AS (SELECT DISTINCT * FROM ");
+    push_prefix_inputs(&mut sql, pairs);
+    sql.push(" AS p(hash,items)) ");
+    sql
+}
+
+fn push_postgres_prefix_scan(
+    sql: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    principal: &str,
+    kind: TurnNodeKind,
+    namespace: &str,
+    lookup: PrefixLookup<'_>,
+) {
+    sql.push("SELECT q.*,")
+        .push(match lookup {
+            PrefixLookup::Exact(_) => "false",
+            PrefixLookup::Projection(_) => "true",
+        })
+        .push(" AS projected FROM pairs u \
         CROSS JOIN LATERAL (SELECT n.id,n.prefix_item_count,n.prefix_completed_at FROM turn_nodes n \
         WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=")
         .push_bind(principal).push(") AND n.kind=").push_bind(kind.as_str())
@@ -69,27 +103,56 @@ async fn postgres_prefix_batch(
                 .as_ref()
                 .filter(|p| p.version == REUSABLE_PREFIX_PROJECTION_VERSION)
             {
-                let (hashes, lengths): (Vec<_>, Vec<_>) = proof
-                    .context_fingerprints
-                    .iter()
-                    .map(|(hash, n)| (hash.as_str(), i64::from(*n)))
-                    .unzip();
                 sql.push(" AND (n.prefix_projection_version IS NULL OR n.prefix_projection_version<>")
                     .push_bind(i64::from(proof.version))
                     .push(" OR n.prefix_controls_fingerprint IS NULL OR n.prefix_context_fingerprint IS NULL OR (n.prefix_controls_fingerprint=")
                     .push_bind(&proof.controls_fingerprint)
-                    .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (SELECT * FROM unnest(")
-                    .push_bind(hashes).push("::text[],").push_bind(lengths).push("::bigint[]))))");
+                    .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (SELECT * FROM ");
+                if proof.context_fingerprints == query.fingerprints {
+                    sql.push("pairs");
+                } else {
+                    // 同会话查询的主指纹是会话标识，不能当作上下文证明。
+                    push_prefix_inputs(sql, &proof.context_fingerprints);
+                }
+                sql.push(")))");
             }
         }
     }
     // 保留参数化内层扫描；否则规划器可能拉平 JOIN，退回整段命名空间扫描。
-    sql.push(" OFFSET 0) q ORDER BY q.prefix_item_count DESC,q.prefix_completed_at DESC,q.id DESC");
-    sql.build_query_as().fetch_all(pool).await
+    sql.push(" OFFSET 0) q");
+}
+
+fn prefix_candidate(
+    (id, count, completed_at): (String, i64, i64),
+) -> Result<ReusablePrefixCandidate, TurnUnavailable> {
+    Ok(ReusablePrefixCandidate {
+        node_id: TurnNodeId::new(id),
+        item_count: u32::try_from(count).map_err(storage)?,
+        completed_at,
+    })
 }
 
 fn storage(error: impl std::fmt::Display) -> TurnUnavailable {
     TurnUnavailable::Storage(error.to_string())
+}
+
+fn read_sql(operation: &'static str) -> impl Fn(sqlx::Error) -> TurnUnavailable {
+    move |error| {
+        crate::storage::sql::warn_sql_error(operation, &error);
+        match error {
+            sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. } => {
+                TurnUnavailable::Decode(error.to_string())
+            }
+            _ => storage(error),
+        }
+    }
+}
+
+fn restore_error(error: anyhow::Error) -> TurnUnavailable {
+    match error.downcast::<sqlx::Error>() {
+        Ok(error) => read_sql("turn_chain.restore")(error),
+        Err(error) => error.downcast::<TurnUnavailable>().unwrap_or_else(storage),
+    }
 }
 
 fn commit_storage(error: impl std::fmt::Display) -> TurnCommitError {
@@ -186,7 +249,7 @@ macro_rules! insert_node {
 const INSERT_NODE_POSTGRES: &str = "INSERT INTO turn_nodes(id,scope_id,kind,parent_pk,payload_version,created_at,\
     prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,\
     prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,payload,gc_candidate_at) \
-    VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,clock_timestamp()) \
+    VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,to_timestamp($15::bigint/1000.0)) \
     ON CONFLICT(id) DO NOTHING RETURNING node_pk";
 
 macro_rules! live_node {
@@ -292,6 +355,63 @@ impl SqlTurnChainStore {
         }
     }
 
+    /// 同会话优先查完后，普通指纹与跨会话投影总是成对查询。长批共用一次
+    /// 快照和往返，保留来源供调用方按原规则排除已验证的会话候选。
+    #[tracing::instrument(
+        target = "stravia::perf",
+        name = "turn_chain.generation_prefix_batch",
+        skip_all,
+        fields(candidate_count = 0_u64)
+    )]
+    pub(crate) async fn generation_prefix_batch(
+        &self,
+        principal: &Principal,
+        exact: &ReusablePrefixQuery,
+        session_namespace: &str,
+    ) -> Result<Option<(Vec<ReusablePrefixCandidate>, Vec<ReusablePrefixCandidate>)>, TurnUnavailable>
+    {
+        let (Backend::Postgres(pool), Some(projection)) = (&self.backend, &exact.projection) else {
+            return Ok(None);
+        };
+        if exact.fingerprints.len() < PG_PREFIX_BATCH
+            || projection.context_fingerprints != exact.fingerprints
+            || projection.version != REUSABLE_PREFIX_PROJECTION_VERSION
+        {
+            return Ok(None);
+        }
+        let principal = principal.continuation_key();
+        let mut sql = postgres_prefix_pairs(&exact.fingerprints);
+        sql.push("SELECT q.id,q.prefix_item_count,(extract(epoch FROM q.prefix_completed_at)*1000)::bigint,q.projected FROM (");
+        push_postgres_prefix_scan(
+            &mut sql,
+            &principal,
+            TurnNodeKind::Response,
+            &exact.namespace,
+            PrefixLookup::Exact(exact),
+        );
+        sql.push(" UNION ALL ");
+        push_postgres_prefix_scan(
+            &mut sql,
+            &principal,
+            TurnNodeKind::Response,
+            session_namespace,
+            PrefixLookup::Projection(projection),
+        );
+        sql.push(PG_PREFIX_ORDER);
+        let rows = sql
+            .build_query_as::<(String, i64, i64, bool)>()
+            .fetch_all(pool)
+            .await
+            .map_err(read_sql("turn_chain.generation_prefix_batch"))?;
+        tracing::Span::current().record("candidate_count", rows.len() as u64);
+        let (mut direct, mut cross) = (Vec::new(), Vec::new());
+        for (id, count, at, projected) in rows {
+            let candidates = if projected { &mut cross } else { &mut direct };
+            candidates.push(prefix_candidate((id, count, at))?);
+        }
+        Ok(Some((direct, cross)))
+    }
+
     /// 共享正文回收句柄，供 `HistoryMaintenance` 在所有引用方回收之后使用。
     pub(crate) fn content_gc(&self) -> crate::history_retention::ContentGc {
         match &self.backend {
@@ -367,7 +487,7 @@ impl SqlTurnChainStore {
                 "::jsonb))"
             ),
         }
-        .map_err(storage)?;
+        .map_err(read_sql("turn_chain.select_ancestors"))?;
         tracing::Span::current().record("node_count", rows.len() as u64);
         order_ancestors(rows, id)
     }
@@ -442,6 +562,7 @@ impl SqlTurnChainStore {
                 .prepare_node(node, expires_at)
                 .map_err(anyhow::Error::new)
         };
+        let storage = read_sql("turn_chain.acquire");
         let restored = match &self.backend {
             Backend::Sqlite(pool) => {
                 content::restore_sqlite_context_filtered(
@@ -466,7 +587,7 @@ impl SqlTurnChainStore {
         };
         let nodes = restored.map_err(|error| {
             context.begin_read();
-            error.downcast::<TurnUnavailable>().unwrap_or_else(storage)
+            restore_error(error)
         })?;
         // 整条链共用头节点的计时：缓存前缀来自更早的头节点，不能把链的有效期拉回祖先自己的期限。
         prefix.expires_at = expires_at;
@@ -556,6 +677,7 @@ impl SqlTurnChainStore {
         expires_at: std::time::Instant,
         filter: Option<content::RestoreFilter>,
     ) -> Result<MaterializedTurnChain, TurnUnavailable> {
+        let storage = read_sql("turn_chain.acquire");
         let nodes = match &self.backend {
             Backend::Sqlite(pool) => {
                 content::restore_sqlite_context_filtered(
@@ -578,7 +700,7 @@ impl SqlTurnChainStore {
                 .await
             }
         }
-        .map_err(storage)?;
+        .map_err(restore_error)?;
         Ok(MaterializedTurnChain { nodes, expires_at })
     }
 
@@ -588,26 +710,57 @@ impl SqlTurnChainStore {
         skip_all,
         fields(node_count = 0_u64)
     )]
-    pub(crate) async fn materialize_in_context_filtered(
+    pub(crate) async fn materialize_in_context_filtered<T>(
         &self,
         principal: &Principal,
         kind: TurnNodeKind,
         id: &TurnNodeId,
         context: &mut TurnReadContext,
         filter: content::SlotFilter,
-    ) -> Result<SharedMaterializedTurnChain, TurnUnavailable> {
+        cached_parent: impl FnOnce(&TurnNodeId) -> Option<T>,
+    ) -> Result<(SharedMaterializedTurnChain, Option<T>), TurnUnavailable> {
         context.begin_read();
         if !context.matches(principal, kind) {
             return Err(TurnUnavailable::Unavailable);
         }
         if let Some(chain) = context.get(id) {
-            return Ok(chain);
+            return Ok((chain, None));
         }
         let known = serde_json::to_string(&context.validated_ids()).map_err(storage)?;
-        let rows = self
+        let mut rows = self
             .select_ancestors(principal, kind, id, Some(&known))
             .await?;
         tracing::Span::current().record("node_count", rows.len() as u64);
+        // 仅在 SQL 已独立核验到根时截断正文恢复。命中工作区边界的链仍走原来的
+        // 到期重检；只恢复头部时，调用者不能将后缀作为完整链放回工作区。
+        if rows.first().is_some_and(|row| row.parent_pk.is_none())
+            && let Some(parent) = rows
+                .last()
+                .and_then(|row| row.parent_id.as_ref())
+                .and_then(|id| cached_parent(&TurnNodeId::new(id)))
+        {
+            let head = rows.pop().expect("verified nonempty chain");
+            let expires_at = deadline_from_unix_millis(
+                self.retention.deadline(head.created_at),
+                chrono::Utc::now().timestamp_millis(),
+            );
+            let suffix = self
+                .restore_stored_chain(
+                    vec![head.into_stored(kind)?],
+                    expires_at,
+                    Some(content::RestoreFilter::Slot(filter)),
+                )
+                .await?;
+            let nodes = suffix
+                .nodes
+                .into_iter()
+                .map(|node| context.prepare_node(node, expires_at))
+                .collect::<Result<_, _>>()?;
+            return Ok((
+                SharedMaterializedTurnChain { nodes, expires_at },
+                Some(parent),
+            ));
+        }
         self.finish_context_read_filtered(
             principal,
             kind,
@@ -617,6 +770,7 @@ impl SqlTurnChainStore {
             Some(filter),
         )
         .await
+        .map(|chain| (chain, None))
     }
 }
 
@@ -1051,14 +1205,17 @@ impl SqlTurnChainStore {
         &self,
         mut commit: TurnCommit,
         inline_checkpoint: Option<InlineAtomicCheckpoint>,
+        generation: Option<content::GenerationWrite>,
     ) -> Result<TurnNodeId, TurnCommitError> {
         let principal = commit.principal.continuation_key();
         let now = chrono::Utc::now().timestamp_millis();
         let raw = commit.payload.take();
-        let mut encoded = tokio::task::spawn_blocking(move || content::encode(raw))
-            .await
-            .map_err(commit_storage)?
-            .map_err(commit_storage)?;
+        let validated_parent = generation.as_ref().is_some_and(|g| g.parent.is_some());
+        let mut encoded =
+            tokio::task::spawn_blocking(move || content::encode_for_commit(raw, generation))
+                .await
+                .map_err(commit_storage)?
+                .map_err(commit_storage)?;
         tracing::Span::current().record("reference_count", encoded.contents.len() as u64);
         if !encoded.contents.is_empty() {
             macro_rules! hint {
@@ -1074,7 +1231,16 @@ impl SqlTurnChainStore {
                     .map_err(commit_storage)?
                 }};
             }
-            let ids = if encoded.probe_before_encoding {
+            // PG 热续接的小批可合并正文与引用，限定预编码量，长历史仍先探查去重。
+            let inline_budget = if validated_parent && matches!(self.backend, Backend::Postgres(_))
+            {
+                64 * 1024
+            } else {
+                4096
+            };
+            let ids = if encoded.contents.len() > content::INLINE_CONTENT_LIMIT
+                || encoded.raw_bytes > inline_budget
+            {
                 match &self.backend {
                     Backend::Sqlite(pool) => hint!(pool, lookup_sqlite),
                     Backend::Postgres(pool) => hint!(pool, lookup_postgres),
@@ -1107,7 +1273,7 @@ impl SqlTurnChainStore {
             Backend::Postgres(pool) => {
                 let mut tx = pool.begin_write().await.map_err(commit_storage)?;
                 prepared
-                    .write(CommitConnection::Postgres(&mut tx), false)
+                    .write(CommitConnection::Postgres(&mut tx, validated_parent), false)
                     .await?;
                 tx.commit().await.map_err(commit_storage)?;
                 Ok(prepared.commit.id)
@@ -1126,7 +1292,7 @@ struct PreparedTurn {
 
 enum CommitConnection<'a, 'c> {
     Sqlite(&'a mut sqlx::SqliteConnection<'c>),
-    Postgres(&'a mut sqlx::PgConnection<'c>),
+    Postgres(&'a mut sqlx::PgConnection<'c>, bool),
 }
 
 impl PreparedTurn {
@@ -1139,10 +1305,49 @@ impl PreparedTurn {
         let principal = self.principal.as_str();
         let prefix = commit.reusable_prefix.as_ref();
         let projection = prefix.and_then(|prefix| prefix.projection.as_ref());
+        // 动态保留期可能缩短；两种写入均按下限排期，回收时复核当轮配置。
+        let gc_candidate_at = self.now.saturating_add(
+            i64::from(crate::history_retention::MIN_RETENTION_DAYS)
+                * crate::history_retention::DAY_MILLIS,
+        );
         macro_rules! persist {
-            ($conn:expr, $backend:ident, $lock:literal, $checkpoint_lock:literal, $inline_lock:literal, $postgres:expr, $lineage_lock:literal, $checkpoint_share:literal, $resolve_scope:path, $deps:ident, $put:ident, $apply_turns:path, $inline_ckpt:path) => {{
+            ($conn:expr, $backend:ident, $validated:expr, $checkpoint_lock:literal, $inline_lock:literal, $postgres:expr, $lineage_lock:literal, $checkpoint_share:literal, $resolve_scope:path, $deps:ident, $put:ident, $apply_turns:path, $inline_ckpt:path) => {{
                 let transaction = $conn;
-                if !$lock.is_empty() { sqlx::query($lock).execute(&mut *transaction).await.map_err(commit_storage)?; }
+                // 已验证的不可变父链只需复查直接父边。GC 只回收无子节点的叶子；
+                // 在同一语句锁定 scope 和父行，INSERT 自动取得 ROW EXCLUSIVE 表锁。
+                let (scope, node_pk) = if $validated && let Some(parent) = &commit.parent_id {
+                    let inserted = sqlx::query_as::<_,(i64,i64)>(
+                        "WITH scope AS (SELECT id FROM content_scopes WHERE principal=$2 FOR KEY SHARE), \
+                         parent AS (SELECT n.scope_id,n.node_pk FROM turn_nodes n JOIN scope s ON n.scope_id=s.id \
+                            WHERE n.id=$4 AND n.kind=$3 AND NOT n.deleting FOR SHARE OF n) \
+                         INSERT INTO turn_nodes(id,scope_id,kind,parent_pk,payload_version,created_at,\
+                         prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,\
+                         prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,payload,gc_candidate_at) \
+                         SELECT $1,scope_id,$3,node_pk,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,\
+                         to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,to_timestamp($15::bigint/1000.0) FROM parent \
+                         ON CONFLICT(id) DO NOTHING RETURNING scope_id,node_pk"
+                    ).bind(commit.id.as_str()).bind(principal).bind(commit.kind.as_str()).bind(parent.as_str())
+                    .bind(i64::from(commit.payload_version)).bind(self.now)
+                    .bind(prefix.map(|p| p.namespace.as_str()))
+                    .bind(prefix.map(|p| p.fingerprint.as_str()))
+                    .bind(prefix.map(|p| i64::from(p.item_count)))
+                    .bind(prefix.map(|p| p.completed_at))
+                    .bind(projection.map(|p| i64::from(p.version)))
+                    .bind(projection.map(|p| p.controls_fingerprint.as_str()))
+                    .bind(projection.map(|p| p.context_fingerprint.as_str()))
+                    .bind(std::mem::take(&mut self.encoded.payload))
+                    .bind(gc_candidate_at)
+                    .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
+                    let Some(ids) = inserted else {
+                        let duplicate: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM turn_nodes WHERE id=$1)")
+                            .bind(commit.id.as_str()).fetch_one(&mut *transaction).await.map_err(commit_storage)?;
+                        return Err(if duplicate { TurnCommitError::AlreadyExists } else { TurnCommitError::ParentUnavailable });
+                    };
+                    ids
+                } else {
+                if $postgres && !$validated {
+                    sqlx::query("LOCK TABLE turn_nodes IN ROW EXCLUSIVE MODE").execute(&mut *transaction).await.map_err(commit_storage)?;
+                }
                 // 共享正文存储的 scope 协议：已有 scope 加 `FOR KEY SHARE`，防止清理方在提交前删除它。
                 let scope = $resolve_scope(transaction, principal)
                     .await.map_err(commit_storage)?;
@@ -1186,7 +1391,7 @@ impl PreparedTurn {
                     .bind(projection.map(|proof| i64::from(proof.version)))
                     .bind(projection.map(|proof| proof.controls_fingerprint.as_str()))
                     .bind(projection.map(|proof| proof.context_fingerprint.as_str()));
-                let node_pk = if $postgres { insert.bind(std::mem::take(&mut self.encoded.payload)) } else { insert }
+                let node_pk = if $postgres { insert.bind(std::mem::take(&mut self.encoded.payload)).bind(gc_candidate_at) } else { insert }
                     .fetch_optional(&mut *transaction).await.map_err(commit_storage)?
                     .ok_or(TurnCommitError::AlreadyExists)?;
                 if !$postgres {
@@ -1195,6 +1400,8 @@ impl PreparedTurn {
                     sqlx::query("INSERT INTO turn_node_retention(node_pk,deleting) VALUES($1,FALSE)")
                         .bind(node_pk).execute(&mut *transaction).await.map_err(commit_storage)?;
                 }
+                (scope,node_pk)
+                };
                 $deps(transaction, node_pk, principal, &commit.marker_references,
                       &commit.redaction_references, &commit.compaction_record_ids).await?;
                 if let Some(inline) = self.inline_checkpoint.as_ref() {
@@ -1279,7 +1486,7 @@ impl PreparedTurn {
                 persist!(
                     conn,
                     sqlite,
-                    "",
+                    false,
                     "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
                     "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
                     false,
@@ -1292,10 +1499,10 @@ impl PreparedTurn {
                     crate::plugin::store::checkpoint_atomic_state_in_tx_sqlite
                 )
             }
-            CommitConnection::Postgres(conn) => persist!(
+            CommitConnection::Postgres(conn, validated_parent) => persist!(
                 conn,
                 postgres,
-                "LOCK TABLE turn_nodes IN ROW EXCLUSIVE MODE",
+                validated_parent,
                 "",
                 "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
                 true,
@@ -1413,6 +1620,7 @@ impl TurnChainStore for SqlTurnChainStore {
             .into_iter()
             .map(|row| row.into_stored(kind))
             .collect::<Result<Vec<_>, _>>()?;
+        let storage = read_sql("turn_chain.acquire");
         let nodes = match &self.backend {
             Backend::Sqlite(pool) => {
                 content::restore_sqlite(&mut *pool.acquire().await.map_err(storage)?, nodes).await
@@ -1421,7 +1629,7 @@ impl TurnChainStore for SqlTurnChainStore {
                 content::restore_postgres(&mut *pool.acquire().await.map_err(storage)?, nodes).await
             }
         }
-        .map_err(storage)?;
+        .map_err(restore_error)?;
         Ok(MaterializedTurnChain { nodes, expires_at })
     }
 
@@ -1553,7 +1761,7 @@ impl TurnChainStore for SqlTurnChainStore {
     }
 
     async fn commit(&self, commit: TurnCommit) -> Result<TurnNodeId, TurnCommitError> {
-        self.commit_with_atomic_checkpoint(commit, None).await
+        self.commit_with_atomic_checkpoint(commit, None, None).await
     }
 
     #[tracing::instrument(
@@ -1622,17 +1830,9 @@ impl TurnChainStore for SqlTurnChainStore {
             }
             Backend::Postgres(pool) => select!(pool, sqlx::Postgres, postgres, ""),
         }
-        .map_err(storage)?;
+        .map_err(read_sql("turn_chain.find_reusable_prefixes"))?;
         tracing::Span::current().record("candidate_count", rows.len() as u64);
-        rows.into_iter()
-            .map(|(id, count, completed_at)| {
-                Ok(ReusablePrefixCandidate {
-                    node_id: TurnNodeId::new(id),
-                    item_count: u32::try_from(count).map_err(storage)?,
-                    completed_at,
-                })
-            })
-            .collect()
+        rows.into_iter().map(prefix_candidate).collect()
     }
 
     #[tracing::instrument(
@@ -1709,17 +1909,9 @@ impl TurnChainStore for SqlTurnChainStore {
             }
             Backend::Postgres(pool) => select!(pool, sqlx::Postgres, postgres, ""),
         }
-        .map_err(storage)?;
+        .map_err(read_sql("turn_chain.find_reusable_prefixes_by_projection"))?;
         tracing::Span::current().record("candidate_count", rows.len() as u64);
-        rows.into_iter()
-            .map(|(id, count, completed_at)| {
-                Ok(ReusablePrefixCandidate {
-                    node_id: TurnNodeId::new(id),
-                    item_count: u32::try_from(count).map_err(storage)?,
-                    completed_at,
-                })
-            })
-            .collect()
+        rows.into_iter().map(prefix_candidate).collect()
     }
 
     async fn list_child_prefixes(

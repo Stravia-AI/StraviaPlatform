@@ -195,6 +195,13 @@ async fn pg18_observation_and_billing() -> Result<()> {
         .map(|name| format!("{name}_p{suffix}"))
         .collect();
     assert_eq!(report.detached_partitions, expected);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS (SELECT FROM observation_tail_source_index WHERE run_id='r')"
+        )
+        .fetch_one(pool.primary())
+        .await?
+    );
     for table in expected {
         assert!(
             sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NULL")
@@ -347,6 +354,9 @@ async fn cross_midnight(pool: &DbPool, midnight: DateTime<Utc>) -> Result<Run> {
     tx.commit().await?;
     let key = Interaction::load(pool, start.date_naive(), "i").await?;
     assert_eq!(key.partition_day(), start.date_naive());
+    assert!(sqlx::query_scalar::<_,bool>("SELECT interaction_id='i' AND principal='p' AND project_id IS NULL AND last_unit_hash='hash' AND expires_at=$2
+        FROM observation_tail_source_index WHERE partition_day=$1 AND run_id='r'")
+        .bind(key.partition_day()).bind(end).fetch_one(pool.primary()).await?);
     let (attrs,envelope,at):(Vec<u8>,Vec<u8>,DateTime<Utc>)=sqlx::query_as("SELECT e.attrs,e.envelope,i.last_active_at FROM interaction_observations i
         JOIN observation_events e ON (i.partition_day,i.id)=(e.partition_day,e.interaction_id)
         JOIN observation_event_contents c ON (c.sequence,c.partition_day)=(e.sequence,e.partition_day) WHERE i.partition_day=$1 AND e.sequence=$2")
@@ -423,6 +433,42 @@ fn usage(now: DateTime<Utc>, id: usize) -> AttemptUsage {
             })),
         },
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn shared_project_and_key_reconcile_exactly() -> Result<()> {
+    let db = TemplateDb::shared(&[]).await?.clone_isolated().await?;
+    let pool = db.pool();
+    let now = Utc::now();
+    let settled = try_join_all((0..100).map(|i| async move {
+        let mut item = usage(now, i);
+        item.api_key_id = Some("shared-key".into());
+        item.project_id = Some("shared-project".into());
+        if i % 2 == 0 {
+            item.amounts.billing = Some(BillingOutcome::Charged(Amount {
+                custom_nanos: None,
+                usd_nanos: 2,
+            }));
+        }
+        settle(pool, &[item]).await
+    }))
+    .await?;
+    assert_eq!(settled, vec![1; 100]);
+    let sums: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(DISTINCT attempt_id), sum(billing_custom_nanos)::bigint,
+        sum(billing_usd_unconverted_nanos)::bigint FROM billing_entries",
+    )
+    .fetch_one(pool.primary())
+    .await?;
+    assert_eq!(sums, (100, 350, 100));
+    let ledgers: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT spent_custom_nanos, spent_usd_unconverted_nanos FROM spend_ledgers")
+            .fetch_all(pool.primary())
+            .await?;
+    assert_eq!(ledgers, vec![(sums.1, sums.2); 3]);
+    db.cleanup().await?;
+    Ok(())
 }
 
 async fn concurrent_writes(pool: &DbPool, run: &Run, now: DateTime<Utc>) -> Result<()> {

@@ -72,6 +72,33 @@ pub(super) fn render_hook_control(
     }
 }
 
+pub(super) fn generation_rejection(
+    error: crate::generation_chain::BeginError,
+) -> Box<PreAdmissionRejection> {
+    let code = error.to_string();
+    Box::new(PreAdmissionRejection {
+        stage: "protocol",
+        response: generation_error_response(&code, &code),
+        code,
+    })
+}
+
+pub(super) fn generation_error_response(code: &str, message: &str) -> Response {
+    let status = compaction_status(&Code::from(code)).unwrap_or(StatusCode::BAD_REQUEST);
+    coded_error_response(status, code, message)
+}
+
+fn compaction_status(code: &Code) -> Option<StatusCode> {
+    match code {
+        Code::CompactionStorageFailed => Some(StatusCode::SERVICE_UNAVAILABLE),
+        Code::CompactionUnsupported
+        | Code::CompactionTargetMismatch
+        | Code::InvalidCompactionState
+        | Code::CompactionConflict => Some(StatusCode::BAD_REQUEST),
+        _ => None,
+    }
+}
+
 pub(super) fn coded_error_response(status: StatusCode, code: &str, message: &str) -> Response {
     coded_error_response_with_diagnostic(status, code, message, message)
 }
@@ -202,7 +229,11 @@ pub(super) fn model_turn_error_status(
     {
         return status;
     }
-    match Code::from(error.code.as_str()) {
+    let code = Code::from(error.code.as_str());
+    if let Some(status) = compaction_status(&code) {
+        return status;
+    }
+    match code {
         Code::Cancelled => StatusCode::from_u16(499).expect("valid cancellation status"),
         Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
         Code::ModelNotFound | Code::Missing => StatusCode::NOT_FOUND,
@@ -216,12 +247,8 @@ pub(super) fn model_turn_error_status(
         }
         Code::InputModalityUnsupported
         | Code::NativeImageGenerationUnsupported
-        | Code::CompactionUnsupported
-        | Code::CompactionTargetMismatch
-        | Code::InvalidCompactionState
         | Code::VendorRequestInvalid
         | Code::UpstreamInvalidRequest
-        | Code::CompactionConflict
         | Code::SealedAgentMessageUnsupported
         | Code::ToolNamespaceCollision
         | Code::InvalidRequest => StatusCode::BAD_REQUEST,
@@ -342,6 +369,28 @@ pub(super) fn model_turn_execute_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_rejections_distinguish_storage_from_invalid_state() {
+        use crate::{compaction::CompactionError, generation_chain::BeginError};
+        use stravia_runtime_contract::model_turn::ModelTurnError;
+
+        for (error, expected) in [
+            (CompactionError::Storage, StatusCode::SERVICE_UNAVAILABLE),
+            (CompactionError::Invalid, StatusCode::BAD_REQUEST),
+            (CompactionError::Conflict, StatusCode::BAD_REQUEST),
+        ] {
+            let code = error.code();
+            assert_eq!(generation_error_response(code, code).status(), expected);
+            assert_eq!(
+                model_turn_error_status(&ModelTurnError::new(code, code)),
+                expected
+            );
+        }
+        let rejected = generation_rejection(BeginError::CompactionUnavailable);
+        assert_eq!(rejected.response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(rejected.code, "compaction_unavailable");
+    }
 
     #[tokio::test]
     async fn offline_search_hook_rejection_preserves_422_and_unsupported_feature() {

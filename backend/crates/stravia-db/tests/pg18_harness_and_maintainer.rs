@@ -26,6 +26,77 @@ use tokio::sync::watch;
 
 #[tokio::test]
 #[ignore = "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL"]
+async fn pg18_billing_detach_guards() {
+    let template = TemplateDb::shared(&[]).await.unwrap();
+    let db = template.clone_isolated().await.unwrap();
+    let maintainer = db.pool().partition_maintainer();
+    for parent in ["billing_entries", "audit_events"] {
+        let child = format!("{parent}_p202601");
+        for result in [
+            maintainer
+                .detach_and_drop_partition_concurrently(parent, &child)
+                .await,
+            maintainer.finalize_pending_detach(parent, &child).await,
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("protected partition parent")
+            );
+        }
+    }
+    let day = NaiveDate::from_ymd_opt(2025, 1, 31).unwrap();
+    for spec in stravia_db::CE_DAILY_PARTITION_SPECS {
+        maintainer
+            .ensure_daily_partitions(spec, day, day)
+            .await
+            .unwrap();
+    }
+    let spec = PartitionMaintenancePlan::ce_default()
+        .daily_specs
+        .into_iter()
+        .find(|s| s.parent_table == "observation_event_contents")
+        .unwrap();
+    let child = "observation_event_contents_p20250131";
+    let pool = db.pool().primary();
+    sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload) VALUES (3,'attempt','2025-01-31 23:45:00+00','{}')").execute(pool).await.unwrap();
+    assert!(
+        maintainer
+            .detach_and_drop_partition_concurrently(spec.parent_table, child)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pending rollup outbox")
+    );
+    assert!(
+        maintainer
+            .drop_history_day(
+                day,
+                day.succ_opt()
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc(),
+                std::time::Duration::from_secs(1)
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pending rollup outbox")
+    );
+    sqlx::query("UPDATE stats_rollup_outbox SET payload=jsonb_build_object('_dead',true) WHERE source_id='attempt'")
+        .execute(pool)
+        .await
+        .unwrap();
+    maintainer
+        .detach_and_drop_partition_concurrently(spec.parent_table, child)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL"]
 async fn partition_maintenance_survives_closed_primary() {
     let template = TemplateDb::shared(&[]).await.expect("create TemplateDb");
     let url = template.admin_url();
@@ -201,6 +272,75 @@ async fn pg18_three_layer_harness_speed_and_isolation() {
     eprintln!(
         "[harness-bench] template_seed_ms={first_seed_ms}, cache_hit_ms={cache_hit_ms}, clone_ms={clone_a_ms}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 18"]
+async fn pg18_partition_maintainer_preserves_same_day_foreign_keys() {
+    let tpl = TemplateDb::shared(&[]).await.unwrap();
+    let db = tpl.clone_isolated().await.unwrap();
+    let pool = db.pool();
+    let maintainer = pool.partition_maintainer();
+    let today = Utc::now().date_naive();
+    let future = today + chrono::Days::new(60);
+    let history = today - chrono::Days::new(60);
+    for spec in stravia_db::CE_DAILY_PARTITION_SPECS {
+        maintainer
+            .ensure_daily_partitions(spec, future, future)
+            .await
+            .unwrap();
+        maintainer
+            .ensure_import_partitions(spec, &[history])
+            .await
+            .unwrap();
+    }
+    // 迁移、滚动预建和 v1 离线补建必须得到完全相同的列、目标和级联行为。
+    const EDGES: &str =
+        "SELECT p.relname::text, q.relname::text, replace(pg_get_constraintdef(k.oid), $1, '')
+         FROM pg_constraint k JOIN pg_inherits i ON i.inhrelid=k.conrelid
+         JOIN pg_inherits j ON j.inhrelid=k.confrelid
+         JOIN pg_class p ON p.oid=i.inhparent JOIN pg_class q ON q.oid=j.inhparent
+         WHERE k.contype='f' AND k.convalidated AND k.confdeltype='c' AND k.conparentid=0
+           AND k.conrelid=to_regclass(p.relname||$1) AND k.confrelid=to_regclass(q.relname||$1)
+         ORDER BY 1,2,3";
+    let edges = |day: NaiveDate| {
+        sqlx::query_as::<_, (String, String, String)>(EDGES)
+            .bind(format!("_p{}", day.format("%Y%m%d")))
+            .fetch_all(pool.direct())
+    };
+    let migrated = edges(today).await.unwrap();
+    assert_eq!(migrated.len(), 17);
+    assert_eq!(edges(future).await.unwrap(), migrated);
+    assert_eq!(edges(history).await.unwrap(), migrated);
+    // 旧维护器留下无 FK 的现有表，IF NOT EXISTS 不得将其视为预建成功。
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE observation_events_p{} DROP CONSTRAINT fk_obs_run_id",
+        future.format("%Y%m%d")
+    )))
+    .execute(pool.direct())
+    .await
+    .unwrap();
+    let events = stravia_db::CE_DAILY_PARTITION_SPECS
+        .iter()
+        .find(|s| s.parent_table == "observation_events")
+        .unwrap();
+    let error = maintainer
+        .ensure_daily_partitions(events, future, future)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing validated observation FK"),
+        "{error}"
+    );
+    let error = sqlx::query("INSERT INTO observation_events(partition_day,interaction_id,occurred_at,kind) VALUES($1,'missing',now(),'meta')")
+        .bind(history).execute(pool.primary()).await.unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("23503")
+    );
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]

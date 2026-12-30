@@ -127,21 +127,37 @@ pub(super) async fn change_user(
 }
 
 async fn lock(conn: &mut Connection, kind: i16, id: &str) -> anyhow::Result<UserSpend> {
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO spend_ledgers(owner_kind,owner_id) VALUES ($1,$2)
-        ON CONFLICT(owner_kind,owner_id) DO UPDATE SET updated_at=now() RETURNING {COLUMNS}"
-    )))
+    let select = || {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM spend_ledgers WHERE owner_kind=$1 AND owner_id=$2 FOR UPDATE"
+        )))
+        .bind(kind)
+        .bind(id)
+    };
+    if let Some(row) = select()
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx_error)?
+    {
+        return Ok(row);
+    }
+    sqlx::query(
+        "INSERT INTO spend_ledgers(owner_kind,owner_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+    )
     .bind(kind)
     .bind(id)
-    .fetch_one(conn)
+    .execute(&mut *conn)
     .await
-    .map_err(map_sqlx_error)?)
+    .map_err(map_sqlx_error)?;
+    Ok(select().fetch_one(conn).await.map_err(map_sqlx_error)?)
 }
 
 async fn save(conn: &mut Connection, kind: i16, id: &str, row: &UserSpend) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE spend_ledgers SET spent_custom_nanos=$3,spent_usd_unconverted_nanos=$4,
-        reset_at=$5::text::timestamptz,reset_policy=$6,next_reset_at=to_timestamp($7::bigint),spend_limit_nanos=$8
+        reset_at=$5::text::timestamptz,reset_policy=$6,updated_at=now(),
+        next_reset_at=CASE WHEN next_reset_at IS DISTINCT FROM to_timestamp($7::bigint)
+                           THEN to_timestamp($7::bigint) ELSE next_reset_at END,spend_limit_nanos=$8
         WHERE owner_kind=$1 AND owner_id=$2",
     )
     .bind(kind)

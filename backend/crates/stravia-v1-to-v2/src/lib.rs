@@ -693,14 +693,15 @@ async fn execute_connected(
                 .map_err(|_| MigrationError::database("target CE migration ledger unavailable"))?,
             "target CE migration mismatch"
         );
-        // 投影只针对 PG 0111/0112 或 SQLite 0112 ↔ CE 0001..0008。后续运行时增量不能悄悄改变迁移目标。
+        // v1 投影只支持明确核验过的 CE 版本，不能随运行时自动扩大目标。
         let versions: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM _stravia_migrations ORDER BY version")
                 .fetch_all(&mut *db)
                 .await?;
         ensure!(
-            versions.into_iter().eq(1..=8),
-            "Expected CE baseline 0001..0008"
+            versions.into_iter().eq(1..=mapping::CE_TARGET_VERSION),
+            "Expected CE baseline 0001..{:04}",
+            mapping::CE_TARGET_VERSION
         );
         // 只读复核的暂存对象只在此连接中可见。迁移期间双方必须离线，失败禁止切流。
         exec(
@@ -755,11 +756,12 @@ async fn execute_connected(
             Source::Sqlite(db) => Some(db),
         };
         let deferred = if migrate {
-            let deferred = ddl::Deferred::take(&mut db, &tables).await?;
+            // 0013 的外键定义在同日叶子上。必须在所有历史日期建齐后才捕获，
+            // 否则并行 TRUNCATE / COPY 时仍有约束，或恢复时遗漏历史叶子。
             partitions(&mut db, &pool, progress, source_db.as_mut())
                 .await
                 .context("precreating historical partitions")?;
-            Some(deferred)
+            Some(ddl::Deferred::take(&mut db, &tables).await?)
         } else {
             None
         };
@@ -770,6 +772,10 @@ async fn execute_connected(
             staging::import(&pool, &mut db, plan, sqlite.as_deref(), migrate, progress).await?;
         if let Some(deferred) = deferred {
             deferred.restore(&pool, &mut db, progress).await?;
+            // 两种导入都保留 0015 日叶触发器；只有 0014 需要显式构建。
+            mapping::build_tail_index(&mut db)
+                .await
+                .context("building observation_tail_source_index")?;
             reset(&mut db).await.context("resetting sequences")?;
         }
         let mut rows = serde_json::Map::new();
@@ -922,7 +928,7 @@ async fn reset(db: &mut Pg) -> Result<()> {
  FOR col IN SELECT r.relname AS table_name,a.attname AS column_name FROM pg_class r
  JOIN pg_attribute a ON a.attrelid=r.oid WHERE r.relnamespace=pg_catalog.quote_ident(current_schema())::regnamespace
  AND NOT r.relispartition AND a.attidentity<>'' AND NOT a.attisdropped LOOP
- EXECUTE format('SELECT max(%I) FROM %I',col.column_name,col.table_name) INTO maximum;
+ EXECUTE format('SELECT max(%I) FROM %I',col.column_name,CASE WHEN col.table_name='observation_events' THEN 'observation_event_keys' ELSE col.table_name END) INTO maximum;
  PERFORM setval(pg_get_serial_sequence(quote_ident(col.table_name),col.column_name),greatest(maximum,1),coalesce(maximum>=1,false));
  END LOOP;
  SELECT greatest((SELECT max(generation::bigint) FROM _stravia_v1_vendor_plugin_check_sequence),(SELECT max(check_generation) FROM vendor_plugin_sources),

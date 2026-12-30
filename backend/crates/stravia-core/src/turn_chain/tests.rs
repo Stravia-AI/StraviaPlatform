@@ -1979,6 +1979,32 @@ async fn assert_projection_lookup_and_recent_ids_contract(store: &SqlTurnChainSt
         .unwrap();
     assert_eq!(expanded, hits);
 
+    if matches!(&store.backend, Backend::Postgres(_)) {
+        // 一次读取的两路必须分别与独立读相同，包括重复输入、同一节点
+        // 同时命中两路、投影不兼容和其他 Principal 的节点。
+        long.context_fingerprints.extend([
+            ("fp-proj-short".into(), 2),
+            ("fp-proj-other-ctrl".into(), 4),
+            ("fp-proj-other-owner".into(), 4),
+        ]);
+        let exact = ReusablePrefixQuery {
+            namespace: "generation:session-a".into(),
+            fingerprints: long.context_fingerprints.clone(),
+            projection: Some(long),
+        };
+        let direct = store
+            .find_reusable_prefixes(&owner, TurnNodeKind::Response, &exact)
+            .await
+            .unwrap();
+        assert_eq!(direct, hits[1..]);
+        let batch = store
+            .generation_prefix_batch(&owner, &exact, "generation:session-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch, (direct, hits));
+    }
+
     let unknown_version_hits = store
         .find_reusable_prefixes_by_projection(
             &owner,
@@ -2081,6 +2107,165 @@ async fn assert_child_prefixes_contract(store: &SqlTurnChainStore) {
 #[tokio::test]
 async fn sqlite_child_prefixes_contract() {
     assert_child_prefixes_contract(&crate::turn_chain::test_store().await).await;
+}
+
+#[tokio::test]
+async fn pg18_large_history_keeps_ordinals_and_shared_bodies_across_batches() -> anyhow::Result<()>
+{
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let store = SqlTurnChainStore::postgres(
+        pool.clone(),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("large-history");
+    let mut items: Vec<_> = (0..8200)
+        .map(|i| serde_json::json!({"opaque": i}))
+        .collect();
+    items.push(items[0].clone());
+    // 同一 Principal 下第二个根以相反槽序复用所有正文，不得串位或缺引用。
+    for _ in 0..2 {
+        let payload = serde_json::json!({"items": items});
+        let id = store
+            .commit(TurnCommit {
+                atomic_checkpoint_id: None,
+                id: TurnNodeId::response(),
+                kind: TurnNodeKind::Response,
+                parent_id: None,
+                principal: owner.clone(),
+                payload_version: 1,
+                payload: payload.clone(),
+                marker_references: vec![],
+                redaction_references: vec![],
+                compaction_record_ids: vec![],
+                reusable_prefix: None,
+            })
+            .await?;
+        let chain = store
+            .materialize(&owner, TurnNodeKind::Response, &id)
+            .await?;
+        assert_eq!(chain[0].payload, payload);
+        items.reverse();
+    }
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(DISTINCT r.content_id) FROM turn_node_contents r \
+         JOIN content_scopes s ON s.id=r.scope_id WHERE s.principal=$1",
+    )
+    .bind(owner.continuation_key())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (16400, 8200));
+    drop((store, pool));
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn pg18_inline_contents_reread_conflicts_and_replace_deleted_rows() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let store = SqlTurnChainStore::postgres(
+        pool.clone(),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    for deleting in [false, true] {
+        let owner = principal(if deleting { "gc-race" } else { "insert-race" });
+        let mut setup = pool.begin_write().await?;
+        let scope =
+            crate::content_store::postgres::resolve_scope(&mut setup, &owner.continuation_key())
+                .await?;
+        setup.commit().await?;
+
+        // 一个正文正在并发提交/回收，另一个由本次写入新建。冲突时不得先写部分引用。
+        let payload = serde_json::json!({"system":"shared", "tools":[{"name":"new"}]});
+        let mut shared = content::encode(serde_json::json!({"system":"shared"}))?.contents;
+        let mut blocker = pool.begin_write().await?;
+        let old = content::intern_postgres(&mut blocker, scope, &mut shared).await?[0];
+        if deleting {
+            blocker.commit().await?;
+            blocker = pool.begin_write().await?;
+            // 模拟 GC 已删除尚无引用的正文、但尚未提交的窗口。
+            assert_eq!(
+                sqlx::query("DELETE FROM contents WHERE id=$1")
+                    .bind(old)
+                    .execute(&mut *blocker)
+                    .await?
+                    .rows_affected(),
+                1
+            );
+        }
+        let id = TurnNodeId::response();
+        let write = store.commit(TurnCommit {
+            atomic_checkpoint_id: None,
+            id: id.clone(),
+            kind: TurnNodeKind::Response,
+            parent_id: None,
+            principal: owner.clone(),
+            payload_version: 1,
+            payload: payload.clone(),
+            marker_references: vec![],
+            redaction_references: vec![],
+            compaction_record_ids: vec![],
+            reusable_prefix: None,
+        });
+        // 看到数据库真实锁等待再释放：INSERT 冲突方此时已持有看不到新行的语句快照。
+        tokio::pin!(write);
+        tokio::select! {
+            result = &mut write => panic!("writer finished before content lock: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))")
+                    .fetch_one(&mut *blocker).await? {}
+                Ok::<_, sqlx::Error>(())
+            }) => result??,
+        }
+        blocker.commit().await?;
+        assert_eq!(write.await?, id);
+        let current: i64 =
+            sqlx::query_scalar("SELECT id FROM contents WHERE scope_id=$1 AND digest=$2")
+                .bind(scope)
+                .bind(shared[0].digest().as_slice())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(current != old, deleting);
+        let chain = store
+            .materialize(&owner, TurnNodeKind::Response, &id)
+            .await?;
+        assert_eq!(chain[0].payload, payload);
+    }
+    drop((store, pool));
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn pg18_shortened_retention_collects_existing_turn() -> anyhow::Result<()> {
+    use crate::history_retention::{HistoryRetention, MIN_RETENTION_DAYS};
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let store = SqlTurnChainStore::postgres(
+        sqlx::PgPool::from_native(db.pool().primary().clone()),
+        HistoryRetention::new(30),
+    );
+    let id = TurnNodeId::response();
+    store
+        .commit(TurnCommit {
+            atomic_checkpoint_id: None,
+            id: id.clone(),
+            kind: TurnNodeKind::Response,
+            parent_id: None,
+            principal: principal("shortened-retention"),
+            payload_version: 1,
+            payload: serde_json::json!({"system": "short lived"}),
+            marker_references: Vec::new(),
+            redaction_references: Vec::new(),
+            compaction_record_ids: Vec::new(),
+            reusable_prefix: None,
+        })
+        .await
+        .unwrap();
+    let now = now_millis() + crate::history_retention::DAY_MILLIS * i64::from(MIN_RETENTION_DAYS);
+    assert_eq!(store.sweep_history(now).await.unwrap(), 0);
+    store.retention.set_days(MIN_RETENTION_DAYS);
+    assert_eq!(store.sweep_history(now).await.unwrap(), 1);
+    assert_eq!(scoped_node_count(&store, &id).await, 0);
+    db.cleanup().await
 }
 
 #[tokio::test]

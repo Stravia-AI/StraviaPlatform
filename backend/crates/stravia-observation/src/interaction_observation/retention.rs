@@ -8,17 +8,18 @@ async fn remember_deleted_sequences(
     tx: &mut sqlx::PgConnection<'_>,
     interactions: &[String],
     rejected_max: Option<i64>,
+    day: Option<chrono::NaiveDate>,
 ) -> anyhow::Result<()> {
     if interactions.is_empty() && rejected_max.is_none() {
         return Ok(());
     }
     sqlx::query("WITH watermark AS (
-            SELECT greatest(max(sequence), $2::bigint) AS position FROM observation_events WHERE interaction_id=ANY($1)
+            SELECT greatest(max(sequence), $2::bigint) AS position FROM observation_events WHERE interaction_id=ANY($1) AND ($3::date IS NULL OR partition_day=$3)
         ) INSERT INTO history_retention_watermarks AS w (name, position)
         SELECT 'observation_events.sequence', position FROM watermark WHERE position IS NOT NULL
         ON CONFLICT (name) DO UPDATE SET position=greatest(w.position,excluded.position), updated_at=now()
         WHERE w.position < excluded.position")
-        .bind(interactions).bind(rejected_max).execute(tx).await?;
+        .bind(interactions).bind(rejected_max).bind(day).execute(tx).await?;
     Ok(())
 }
 
@@ -173,44 +174,58 @@ impl ObservationStore {
                 })
             }
             Self::Postgres(p, _) => {
+                let cutoff = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff)
+                    .ok_or_else(|| anyhow::anyhow!("invalid retention cutoff"))?;
                 let mut tx = p.begin().await?;
+                sqlx::query(crate::pg18::CUSTOM_PLAN)
+                    .execute(&mut *tx)
+                    .await?;
                 let (rejected, rejected_max): (i64, Option<i64>) = sqlx::query_as("WITH deleted AS (
-                    DELETE FROM rejected_request_observations WHERE occurred_at<=$1 AND id IN (SELECT id FROM rejected_request_observations WHERE occurred_at<=$1 ORDER BY occurred_at,id LIMIT $2)
+                    DELETE FROM rejected_request_observations WHERE partition_day<=$3 AND (partition_day,id) IN (SELECT partition_day,id FROM rejected_request_observations WHERE partition_day<=$3 AND occurred_at<=$1 ORDER BY occurred_at,id LIMIT $2 FOR UPDATE SKIP LOCKED)
                     RETURNING last_event_sequence) SELECT count(*), max(last_event_sequence) FROM deleted")
-                    .bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff))
+                    .bind(cutoff)
                     .bind(REJECTION_BATCH_SIZE)
+                    .bind(cutoff.date_naive())
                     .fetch_one(&mut *tx).await?;
                 let rejected = u64::try_from(rejected)?;
                 // 锁住通过资格核验的父记录，直到子记录与父记录一起提交；
-                // 等待行锁后的 READ COMMITTED 重查保留已经续接的交互。
-                let interaction: Option<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE last_active_at<=$1 AND status<>'running' ORDER BY last_active_at,id LIMIT 1 FOR UPDATE")
-                    .bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff))
+                // 整日争锁或当日仍有活跃交互时仍覆盖所有较旧日期；行锁繁忙留给下轮。
+                let candidate: Option<(String,chrono::NaiveDate)> = sqlx::query_as("SELECT id,partition_day FROM interaction_observations WHERE partition_day<=$2 AND last_active_at<=$1 AND status<>'running' ORDER BY last_active_at,id LIMIT 1 FOR UPDATE SKIP LOCKED")
+                    .bind(cutoff)
+                    .bind(cutoff.date_naive())
                     .fetch_optional(&mut *tx)
                     .await?;
-                remember_deleted_sequences(&mut tx, interaction.as_slice(), rejected_max).await?;
-                if let Some(id) = &interaction {
+                let (interaction, day) = candidate.unzip();
+                remember_deleted_sequences(&mut tx, interaction.as_slice(), rejected_max, day)
+                    .await?;
+                if let (Some(id), Some(day)) = (&interaction, day) {
                     let content_ids: Vec<i64> = sqlx::query_scalar(
-                        "SELECT DISTINCT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=$1)",
+                        "SELECT DISTINCT content_id FROM observation_event_contents WHERE partition_day=$2 AND sequence IN (SELECT sequence FROM observation_events WHERE partition_day=$2 AND interaction_id=$1)",
                     )
-                    .bind(id)
+                    .bind(id).bind(day)
                     .fetch_all(&mut *tx)
                     .await?;
                     for sql in [
-                        "DELETE FROM history_search_interactions WHERE interaction_id=$1",
-                        "DELETE FROM history_search_segments WHERE interaction_id=$1",
-                        "DELETE FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=$1)",
-                        "DELETE FROM observation_events WHERE interaction_id=$1",
-                        "DELETE FROM credential_mapping_reuses WHERE interaction_id=$1",
-                        "DELETE FROM observation_ephemeral_refs WHERE interaction_id=$1",
-                        "DELETE FROM observation_tail_sources WHERE interaction_id=$1",
-                        "DELETE FROM target_attempt_observations WHERE interaction_id=$1",
-                        "DELETE FROM model_turn_observations WHERE interaction_id=$1",
-                        // 已锁定待删交互；仅行级删除解除父边，整分区卸载保留历史来源。
-                        "UPDATE inference_run_observations SET parent_run_id=NULL WHERE parent_run_id IN (SELECT id FROM inference_run_observations WHERE interaction_id=$1)",
-                        "DELETE FROM inference_run_observations WHERE interaction_id=$1",
-                        "DELETE FROM interaction_observations WHERE id=$1",
+                        "DELETE FROM history_search_interactions WHERE partition_day=$2 AND interaction_id=$1",
+                        "DELETE FROM history_search_segments WHERE partition_day=$2 AND interaction_id=$1",
+                        "DELETE FROM observation_event_contents WHERE partition_day=$2 AND sequence IN (SELECT sequence FROM observation_events WHERE partition_day=$2 AND interaction_id=$1)",
+                        "DELETE FROM observation_events WHERE partition_day=$2 AND interaction_id=$1",
+                        "DELETE FROM credential_mapping_reuses WHERE partition_day=$2 AND interaction_id=$1",
+                        "DELETE FROM observation_ephemeral_refs WHERE partition_day=$2 AND interaction_id=$1",
+                        "WITH removed AS (DELETE FROM observation_tail_sources WHERE partition_day=$2 AND interaction_id=$1 RETURNING partition_day,run_id)
+                         DELETE FROM observation_tail_source_index t USING removed r WHERE t.partition_day=$2 AND t.partition_day=r.partition_day AND t.run_id=r.run_id",
+                        "DELETE FROM target_attempt_observations WHERE partition_day=$2 AND interaction_id=$1",
+                        "DELETE FROM model_turn_observations WHERE partition_day=$2 AND interaction_id=$1",
+                        // 子 Run 可以跨日，只有父 Run 可裁剪到已锁定的交互日。
+                        "UPDATE inference_run_observations SET parent_run_id=NULL WHERE parent_run_id IN (SELECT id FROM inference_run_observations WHERE partition_day=$2 AND interaction_id=$1)",
+                        "DELETE FROM inference_run_observations WHERE partition_day=$2 AND interaction_id=$1",
+                        "DELETE FROM interaction_observations WHERE partition_day=$2 AND id=$1",
                     ] {
-                        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+                        sqlx::query(sql)
+                            .bind(id)
+                            .bind(day)
+                            .execute(&mut *tx)
+                            .await?;
                     }
                     crate::content_store::postgres::enqueue_unreferenced(&mut tx, &content_ids)
                         .await?;
@@ -365,7 +380,7 @@ impl ObservationStore {
                 let interaction_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client') ORDER BY id FOR UPDATE")
                     .fetch_all(&mut *tx)
                     .await?;
-                remember_deleted_sequences(&mut tx, &interaction_ids, rejected_max).await?;
+                remember_deleted_sequences(&mut tx, &interaction_ids, rejected_max, None).await?;
                 // 引用行随交互级联删除；先记下将失去引用的正文，删除后在同一事务入 GC 队列。
                 let content_ids: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id = ANY($1))")
                     .bind(&interaction_ids)
@@ -383,6 +398,11 @@ impl ObservationStore {
                     .execute(&mut *tx)
                     .await?;
                 sqlx::query("DELETE FROM credential_mapping_reuses WHERE interaction_id = ANY($1)")
+                    .bind(&interaction_ids)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("WITH removed AS (DELETE FROM observation_tail_sources WHERE interaction_id=ANY($1) RETURNING partition_day,run_id)
+                             DELETE FROM observation_tail_source_index t USING removed r WHERE t.partition_day=r.partition_day AND t.run_id=r.run_id")
                     .bind(&interaction_ids)
                     .execute(&mut *tx)
                     .await?;

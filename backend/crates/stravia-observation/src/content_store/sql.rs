@@ -67,9 +67,86 @@ pub async fn read_ahead_unreferenced(
     Ok(())
 }
 
+// SQLite 的参数上限要求拆分 VALUES；PG 绑定列数组，避免按行生成 SQL 与参数。
+mod sqlite_bind {
+    use super::*;
+    type Query = sqlx::QueryBuilder<sqlx::Sqlite>;
+
+    pub(super) fn insert_batch(unique: &[usize], _: &[Content]) -> usize {
+        unique.len().min(180)
+    }
+
+    pub(super) fn bind_contents(
+        query: &mut Query,
+        scope_id: i64,
+        chunk: &[usize],
+        contents: &[Content],
+    ) {
+        query.push_values(chunk.iter().map(|&i| &contents[i]), |mut row, content| {
+            row.push_bind(scope_id)
+                .push_bind(content.digest.as_slice())
+                .push_bind(i64::from(format_code(content.format)))
+                .push_bind(content.raw_len)
+                .push_bind(content.bytes.as_ref());
+        });
+    }
+}
+
+mod postgres_bind {
+    use super::*;
+    type Query = sqlx::QueryBuilder<sqlx::Postgres>;
+
+    pub(super) fn insert_batch(unique: &[usize], contents: &[Content]) -> usize {
+        // 另限每批正文 8 MiB，单个超大帧独占一批，不让它把其余短正文也拆成单行。
+        let mut bytes = 0usize;
+        unique
+            .iter()
+            .take(4096)
+            .take_while(|&&i| {
+                bytes = bytes.saturating_add(contents[i].bytes.len());
+                bytes <= 8 * 1024 * 1024
+            })
+            .count()
+            .max(1)
+    }
+
+    pub(super) fn bind_contents(
+        query: &mut Query,
+        scope_id: i64,
+        chunk: &[usize],
+        contents: &[Content],
+    ) {
+        // 顺序来自已按摘要排序的同一迭代器，保持锁序与 RETURNING 映射。
+        let (digests, formats, lengths, bodies): (Vec<_>, Vec<_>, Vec<_>, Vec<_>) = chunk
+            .iter()
+            .map(|&i| {
+                let c = &contents[i];
+                (
+                    c.digest.as_slice(),
+                    i16::from(format_code(c.format)),
+                    c.raw_len,
+                    c.bytes.as_ref(),
+                )
+            })
+            .collect();
+        query
+            .push("SELECT ")
+            .push_bind(scope_id)
+            .push(", * FROM unnest(")
+            .push_bind(digests)
+            .push("::bytea[],")
+            .push_bind(formats)
+            .push("::smallint[],")
+            .push_bind(lengths)
+            .push("::bigint[],")
+            .push_bind(bodies)
+            .push("::bytea[])");
+    }
+}
+
 macro_rules! backend {
     (
-        $module:ident,
+        $module:ident, $bindings:ident,
         $pool:ty,
         $db:ty,
         $conn:ty,
@@ -82,6 +159,7 @@ macro_rules! backend {
     ) => {
         pub mod $module {
             use super::*;
+            use super::$bindings::*;
             const PG: bool = !$key_share.is_empty();
 
             /// 取得 Principal 的 scope；不存在时插入。调用方持有写事务。
@@ -308,7 +386,10 @@ macro_rules! backend {
                     .filter(|&index| ids[index].is_none()).collect();
                 // 有界重试只覆盖「冲突后重读，行已被 GC 删除」；不是外键错误重试。
                 for _ in 0..4 {
-                    for chunk in unique.chunks(180) {
+                    let mut pending = unique.as_slice();
+                    while !pending.is_empty() {
+                        let (chunk, rest) = pending.split_at(insert_batch(pending, contents));
+                        pending = rest;
                         for index in chunk {
                             ensure!(
                                 contents[*index].encoded && !contents[*index].bytes.is_empty(),
@@ -318,13 +399,7 @@ macro_rules! backend {
                         let mut query = sqlx::QueryBuilder::<$db>::new(
                             "INSERT INTO contents (scope_id, digest, format, raw_len, body) ",
                         );
-                        query.push_values(chunk.iter(), |mut row, index| {
-                            row.push_bind(scope_id)
-                                .push_bind(contents[*index].digest.as_slice())
-                                .push_bind(i64::from(format_code(contents[*index].format)))
-                                .push_bind(contents[*index].raw_len)
-                                .push_bind(contents[*index].bytes.as_ref());
-                        });
+                        bind_contents(&mut query, scope_id, chunk, contents);
                         query.push(
                             " ON CONFLICT (scope_id, digest) DO NOTHING RETURNING id, digest",
                         );
@@ -656,6 +731,7 @@ macro_rules! backend {
 // SQLite：共享写租约 + BEGIN IMMEDIATE；没有行锁语句。
 backend!(
     sqlite,
+    sqlite_bind,
     sqlx::SqlitePool,
     sqlx::Sqlite,
     sqlx::SqliteConnection<'_>,
@@ -673,6 +749,7 @@ backend!(
 // PostgreSQL：行锁协议；GC 跳过在途写入锁住的行。`FOR UPDATE` 必须位于 LIMIT 之后。
 backend!(
     postgres,
+    postgres_bind,
     sqlx::PgPool,
     sqlx::Postgres,
     sqlx::PgConnection<'_>,

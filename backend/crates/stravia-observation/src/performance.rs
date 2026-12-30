@@ -790,7 +790,11 @@ pub fn set_recording(enabled: bool, duration_secs: Option<u64>) -> PerformanceRe
 
 /// 仅用于测试的调试源绑定；生产路径已完全改用独立的 [`set_recording`]。
 #[cfg(test)]
+static TEST_DEBUG_BOUND: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
 pub fn bind_debug(debug: &Arc<AtomicBool>) {
+    TEST_DEBUG_BOUND.store(true, Ordering::Release);
     let mut sources = sources().write();
     sources.retain(|source| source.strong_count() > 0);
     sources.push(Arc::downgrade(debug));
@@ -817,8 +821,18 @@ fn any_enabled(sources: &[Weak<AtomicBool>]) -> bool {
         })
 }
 
+#[inline]
+fn recording_possible() -> bool {
+    // 未使用旧调试源的测试也走生产录制开关。
+    #[cfg(test)]
+    if TEST_DEBUG_BOUND.load(Ordering::Acquire) {
+        return true;
+    }
+    RECORDING.load(Ordering::Acquire)
+}
+
 pub fn enabled() -> bool {
-    any_enabled(&sources().read())
+    recording_possible() && any_enabled(&sources().read())
 }
 
 pub fn is_performance_target(target: &str) -> bool {
@@ -960,6 +974,9 @@ where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        if !recording_possible() {
+            return;
+        }
         let Some(kind) = SpanKind::from_target(attrs.metadata().target(), attrs.metadata().name())
         else {
             return;
@@ -1060,6 +1077,9 @@ where
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        if !recording_possible() {
+            return;
+        }
         let Some(span) = ctx.span(id) else { return };
         let extensions = span.extensions();
         let Some(perf) = extensions.get::<PerfSpan>() else {
@@ -1092,6 +1112,9 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        if !recording_possible() {
+            return;
+        }
         if event.metadata().target() != "stravia::sql" {
             return;
         }
@@ -1111,6 +1134,9 @@ where
     }
 
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+        if !recording_possible() {
+            return;
+        }
         let Some(span) = ctx.span(id) else { return };
         let extensions = span.extensions();
         let Some(perf) = extensions.get::<PerfSpan>() else {
@@ -1130,6 +1156,9 @@ where
     }
 
     fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
+        if !recording_possible() {
+            return;
+        }
         let Some(span) = ctx.span(id) else { return };
         let extensions = span.extensions();
         let Some(perf) = extensions.get::<PerfSpan>() else {
@@ -1152,6 +1181,9 @@ where
     }
 
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+        if !recording_possible() {
+            return;
+        }
         let Some(span) = ctx.span(&id) else { return };
         let Some(perf) = span.extensions_mut().remove::<PerfSpan>() else {
             return;
@@ -1235,6 +1267,9 @@ pub fn record_wait(
     started: Instant,
     status: &'static str,
 ) {
+    if !recording_possible() {
+        return;
+    }
     let guard = sources().read();
     if !any_enabled(&guard) || context.epoch != EPOCH.load(Ordering::Acquire) {
         return;
@@ -1260,6 +1295,9 @@ pub fn record_wait(
 }
 
 pub fn record_observation_queue_depth(depth: usize) {
+    if !recording_possible() {
+        return;
+    }
     let guard = sources().read();
     if any_enabled(&guard) {
         gauge!("stravia_observation_writer_queue_depth").set(depth as f64);
@@ -1267,6 +1305,9 @@ pub fn record_observation_queue_depth(depth: usize) {
 }
 
 pub fn record_generation_cache_access(hit: bool) {
+    if !recording_possible() {
+        return;
+    }
     let guard = sources().read();
     if any_enabled(&guard) {
         counter!(
@@ -1382,6 +1423,50 @@ mod tests {
 
     struct OtherSpans;
     impl<S: Subscriber> Layer<S> for OtherSpans {}
+
+    #[test]
+    fn concurrent_recording_switches_isolate_epochs() {
+        if !isolated("concurrent_recording_switches_isolate_epochs") {
+            return;
+        }
+        let dispatch = tracing::Dispatch::new(subscriber());
+        let emit = |old: &tracing::Span| {
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        tracing::dispatcher::with_default(&dispatch, || {
+                            old.in_scope(emit_reused_callsite);
+                            emit_reused_callsite();
+                        })
+                    });
+                }
+            });
+        };
+        for _ in 0..32 {
+            set_recording(true, None);
+            let old = tracing::dispatcher::with_default(
+                &dispatch,
+                || tracing::info_span!(target: "stravia::perf", "test.old"),
+            );
+            set_recording(false, None);
+            assert!(!recording_possible());
+            emit(&old);
+            assert!(
+                timeline_snapshot()["traceEvents"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            set_recording(true, None);
+            emit(&old);
+            drop(old);
+            let snapshot = timeline_snapshot();
+            let events = snapshot["traceEvents"].as_array().unwrap();
+            assert_eq!(events.len(), 4);
+            assert!(events.iter().all(|event| event["name"] == "test.reused"));
+            set_recording(false, None);
+        }
+    }
 
     #[test]
     fn concurrent_recording_windows_are_atomic() {

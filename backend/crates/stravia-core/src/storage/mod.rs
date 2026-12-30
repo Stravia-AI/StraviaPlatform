@@ -293,7 +293,11 @@ pub use sqlite::SqliteStorage;
 
 const ROUTE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
+const ROUTE_SNAPSHOT_MAX_STALE: std::time::Duration = std::time::Duration::from_secs(15);
+
 struct CachedRouteSnapshot {
+    consecutive_failures: u32,
+    retry_after: Option<std::time::Instant>,
     fetched_at: Option<std::time::Instant>,
     targets: Vec<crate::router::TargetSchedulingSnapshot>,
 }
@@ -306,10 +310,47 @@ pub(crate) struct RouteSnapshotCache {
     refresh_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
+impl CachedRouteSnapshot {
+    fn usage(&self, now: std::time::Instant) -> RouteSchedulingUsage {
+        // stale 会触发 ObservationGap；正常单飞刷新期间仍是可信快照。
+        RouteSchedulingUsage {
+            targets: self.targets.clone(),
+            stale: self.retry_after.is_some()
+                || self
+                    .fetched_at
+                    .is_none_or(|at| now.saturating_duration_since(at) > ROUTE_SNAPSHOT_MAX_STALE),
+        }
+    }
+}
+
+// 构造 Future 之前就持有守卫，任务未被轮询即取消也先写入退避，再释放单飞锁。
+struct BackgroundRefresh {
+    cache: RouteSnapshotCache,
+    published: bool,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl BackgroundRefresh {
+    fn finish(mut self, result: Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>) {
+        self.cache.publish(result);
+        self.published = true;
+    }
+}
+
+impl Drop for BackgroundRefresh {
+    fn drop(&mut self) {
+        if !self.published {
+            self.cache.record_failure(None);
+        }
+    }
+}
+
 impl Default for RouteSnapshotCache {
     fn default() -> Self {
         Self {
             state: std::sync::Arc::new(parking_lot::RwLock::new(CachedRouteSnapshot {
+                consecutive_failures: 0,
+                retry_after: None,
                 fetched_at: None,
                 targets: Vec::new(),
             })),
@@ -322,7 +363,9 @@ impl RouteSnapshotCache {
     pub(crate) async fn get_or_refresh<F, Fut>(&self, fetch: F) -> RouteSchedulingUsage
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>>,
+        Fut: Future<Output = Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>>
+            + Send
+            + 'static,
     {
         self.get_or_refresh_with_ttl(ROUTE_SNAPSHOT_TTL, fetch)
             .await
@@ -335,38 +378,81 @@ impl RouteSnapshotCache {
     ) -> RouteSchedulingUsage
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>>,
+        Fut: Future<Output = Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>>
+            + Send
+            + 'static,
     {
         let now = std::time::Instant::now();
         {
             let guard = self.state.read();
-            if guard
+            let expired = guard
                 .fetched_at
-                .is_some_and(|at| now.saturating_duration_since(at) < ttl)
-            {
-                return RouteSchedulingUsage {
-                    targets: guard.targets.clone(),
-                    stale: false,
-                };
+                .is_none_or(|at| now.saturating_duration_since(at) >= ttl);
+            if guard.fetched_at.is_some() || guard.retry_after.is_some_and(|at| now < at) {
+                let usage = guard.usage(now);
+                // 读锁下抢单飞令牌，避免在另一刷新刚发布后再次启动。
+                if expired
+                    && guard.retry_after.is_none_or(|at| now >= at)
+                    && let Ok(refresh) = self.refresh_lock.clone().try_lock_owned()
+                {
+                    drop(guard);
+                    let background = BackgroundRefresh {
+                        cache: self.clone(),
+                        published: false,
+                        _lock: refresh,
+                    };
+                    let request = fetch();
+                    tokio::spawn(async move { background.finish(request.await) });
+                }
+                return usage;
             }
         }
+        // 只有冷启动等待首个结果。
         let _refresh = self.refresh_lock.lock().await;
         let now = std::time::Instant::now();
         {
             let guard = self.state.read();
-            if guard
-                .fetched_at
-                .is_some_and(|at| now.saturating_duration_since(at) < ttl)
-            {
-                return RouteSchedulingUsage {
-                    targets: guard.targets.clone(),
-                    stale: false,
-                };
+            if guard.fetched_at.is_some() || guard.retry_after.is_some_and(|at| now < at) {
+                return guard.usage(now);
             }
         }
-        match fetch().await {
+        self.publish(fetch().await)
+    }
+
+    fn record_failure(&self, error: Option<sqlx::Error>) {
+        let now = std::time::Instant::now();
+        let mut guard = self.state.write();
+        guard.retry_after = Some(now + ROUTE_SNAPSHOT_TTL);
+        guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+        let failures = guard.consecutive_failures;
+        let age_secs = guard
+            .fetched_at
+            .map(|at| now.saturating_duration_since(at).as_secs());
+        drop(guard);
+        match error {
+            None => tracing::error!(
+                failures,
+                age_secs,
+                "route snapshot refresh aborted before publication"
+            ),
+            Some(error) if failures >= 10 => {
+                tracing::error!(%error, failures, age_secs, "repeated route snapshot refresh failures")
+            }
+            Some(error) => {
+                tracing::warn!(%error, failures, age_secs, "failed to refresh confirmed route scheduling usage")
+            }
+        }
+    }
+
+    fn publish(
+        &self,
+        result: Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>,
+    ) -> RouteSchedulingUsage {
+        match result {
             Ok(targets) => {
                 let mut guard = self.state.write();
+                guard.consecutive_failures = 0;
+                guard.retry_after = None;
                 guard.fetched_at = Some(std::time::Instant::now());
                 guard.targets = targets.clone();
                 RouteSchedulingUsage {
@@ -375,12 +461,8 @@ impl RouteSnapshotCache {
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, "failed to refresh confirmed route scheduling usage");
-                let targets = self.state.read().targets.clone();
-                RouteSchedulingUsage {
-                    targets,
-                    stale: true,
-                }
+                self.record_failure(Some(error));
+                self.state.read().usage(std::time::Instant::now())
             }
         }
     }
@@ -441,6 +523,84 @@ mod route_snapshot_cache_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
+    async fn expired_snapshot_returns_before_single_background_refresh_finishes() {
+        use futures::FutureExt;
+
+        let cache = RouteSnapshotCache::default();
+        cache.get_or_refresh(|| async { Ok(vec![]) }).await;
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let expired = cache
+            .get_or_refresh_with_ttl(std::time::Duration::ZERO, || async move {
+                wait.await.unwrap();
+                Ok(vec![crate::router::TargetSchedulingSnapshot::default()])
+            })
+            .now_or_never()
+            .expect("expired snapshots do not block on I/O");
+        assert!(!expired.stale && expired.targets.is_empty());
+        let concurrent = cache
+            .get_or_refresh_with_ttl(std::time::Duration::ZERO, || {
+                std::future::ready(Err(sqlx::Error::PoolTimedOut))
+            })
+            .now_or_never()
+            .expect("readers do not queue behind a refresh");
+        assert!(!concurrent.stale && concurrent.targets.is_empty());
+        release.send(()).unwrap();
+        drop(cache.refresh_lock.lock().await);
+        let updated = cache.get_or_refresh(|| async { unreachable!() }).await;
+        assert!(!updated.stale);
+        assert_eq!(updated.targets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn panic_backs_off_and_success_resets_failures() {
+        let cache = RouteSnapshotCache::default();
+        cache.get_or_refresh(|| async { Ok(vec![]) }).await;
+        cache.state.write().fetched_at =
+            Some(std::time::Instant::now() - ROUTE_SNAPSHOT_MAX_STALE - ROUTE_SNAPSHOT_TTL);
+        let expired = cache
+            .get_or_refresh(|| async { panic!("refresh failed") })
+            .await;
+        assert!(expired.stale);
+        drop(cache.refresh_lock.lock().await);
+        assert_eq!(cache.state.read().consecutive_failures, 1);
+        assert!(
+            cache
+                .get_or_refresh(|| async { unreachable!() })
+                .await
+                .stale
+        );
+        for _ in 1..10 {
+            cache.publish(Err(sqlx::Error::PoolTimedOut));
+        }
+        assert_eq!(cache.state.read().consecutive_failures, 10);
+        cache.state.write().retry_after = Some(std::time::Instant::now());
+        assert!(cache.get_or_refresh(|| async { Ok(vec![]) }).await.stale);
+        drop(cache.refresh_lock.lock().await);
+        assert_eq!(cache.state.read().consecutive_failures, 0);
+        assert!(
+            !cache
+                .get_or_refresh(|| async { unreachable!() })
+                .await
+                .stale
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_failure_backs_off_without_a_snapshot() {
+        let cache = RouteSnapshotCache::default();
+        let first = cache
+            .get_or_refresh(|| async { Err(sqlx::Error::PoolTimedOut) })
+            .await;
+        assert!(first.stale && first.targets.is_empty());
+        assert!(
+            cache
+                .get_or_refresh(|| async { unreachable!() })
+                .await
+                .stale
+        );
+    }
+
+    #[tokio::test]
     async fn single_flight_reuses_fresh_snapshot_and_falls_back_stale_on_error() {
         let cache = RouteSnapshotCache::default();
         let fetches = std::sync::Arc::new(AtomicUsize::new(0));
@@ -484,7 +644,15 @@ mod route_snapshot_cache_tests {
                 Err(sqlx::Error::PoolTimedOut)
             })
             .await;
-        assert!(fallback.stale);
+        assert!(!fallback.stale);
         assert_eq!(fallback.targets.len(), 2);
+        let _done = cache.refresh_lock.lock().await;
+        assert!(cache.state.read().retry_after.is_some());
+        assert!(
+            cache
+                .get_or_refresh(|| async { unreachable!() })
+                .await
+                .stale
+        );
     }
 }

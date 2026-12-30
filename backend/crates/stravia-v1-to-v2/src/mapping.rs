@@ -2,6 +2,49 @@
 use super::{Pg, source::Schema};
 use anyhow::{Result, bail, ensure};
 
+// 0014 的全局候选投影没有独立 v1 来源，待两种导入路径写完后统一构建。
+// 0015 两张派生表由日叶触发器维护，不加入 SAME，也不另行插入。
+pub const CE_TARGET_VERSION: i64 = 15;
+
+pub const PROJECTION_BATCH: usize = 16;
+
+// 只读目录，不打开叶表。仅接受实际边界为一天的分区，异常拓扑不得静默漏行。
+pub async fn projection_days(db: &mut Pg, parent: &str) -> Result<Vec<chrono::NaiveDate>> {
+    let rows: Vec<Option<chrono::NaiveDate>> = sqlx::query_scalar(
+        "WITH leaves AS MATERIALIZED (
+            SELECT pg_get_expr(c.relpartbound,c.oid) AS bounds, p.inhdetachpending AS pending
+            FROM pg_inherits p JOIN pg_class c ON c.oid=p.inhrelid
+            WHERE p.inhparent=to_regclass($1)
+         ), dates AS (SELECT *,split_part(bounds,chr(39),2)::date AS day FROM leaves)
+         SELECT CASE WHEN NOT pending AND bounds=format('FOR VALUES FROM (%L) TO (%L)',day,day+1)
+                     THEN day END FROM dates ORDER BY day",
+    )
+    .bind(parent)
+    .fetch_all(db)
+    .await?;
+    rows.into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| anyhow::anyhow!("invalid {parent} partition bounds"))
+}
+
+pub async fn build_tail_index(db: &mut Pg) -> Result<()> {
+    // 调用方在导入完成后使用自动提交连接，每批独立释放叶表与索引锁。
+    for days in projection_days(db, "observation_tail_sources")
+        .await?
+        .chunks(PROJECTION_BATCH)
+    {
+        sqlx::query("INSERT INTO observation_tail_source_index
+            (partition_day,run_id,interaction_id,principal,project_id,last_unit_hash,generation_node_id,expires_at)
+            SELECT s.partition_day,s.run_id,s.interaction_id,s.principal,i.project_id,
+                   s.last_unit_hash,s.generation_node_id,s.expires_at
+            FROM observation_tail_sources s JOIN interaction_observations i
+              ON i.partition_day=s.partition_day AND i.id=s.interaction_id
+            WHERE s.partition_day=ANY($1::date[]) AND i.partition_day=ANY($1::date[])")
+            .persistent(false).bind(days).execute(&mut *db).await?;
+    }
+    Ok(())
+}
+
 // 与基线外键方向一致。自引用表一次 INSERT SELECT，避免跨批次依赖。
 pub const SAME:&str="settings instance_window_counts admin_identity admin_sessions projects api_keys cli_grants user_rpm_limits agent_definition_revisions
 providers provider_oauth_credentials provider_models provider_model_fingerprints provider_model_cost_rules provider_model_sync_state provider_cost_plans provider_account_holds provider_allowance_samples provider_allowance_suspensions models project_models agent_definition_configs workers model_backends model_changes web_providers worker_credentials worker_enrollment_tokens worker_models worker_model_download_jobs worker_model_license_acceptances worker_engine_spec_caches worker_telemetry_buckets worker_telemetry_gpu_buckets
@@ -171,6 +214,8 @@ fn join(table: &str) -> &'static str {
 }
 fn special(table: &str, col: &str) -> Option<&'static str> {
     Some(match (table, col) {
+        ("interaction_observations", "tool_lineage_tip") => "NULL::text",
+        ("inference_run_observations", "parent_partition_day") => "NULL::date",
         ("inference_run_observations", "stats_rolled_up") => "s.finished_at IS NOT NULL",
         // FirstNormalTransactionId 只标记已索引的前缀；尾部必须保留实际提交事务。
         ("observation_events", "commit_xid") => {
@@ -200,6 +245,7 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         ("provider_cost_plans", "effective_to") => {
             "pg_temp._stravia_v1_ms(lead(s.effective_from) OVER (PARTITION BY s.provider_id ORDER BY s.effective_from::bigint,s.id))"
         }
+        ("instance_window_counts", "shard_id") => "0::smallint",
         ("instance_window_state", "last_clock_at") => "pg_temp._stravia_v1_ms(s.last_at_ms)",
         ("usage_rollups_15m", "owner_user_id") => "o.owner_user_id",
         ("interaction_observations", "api_key_owner_user_id") => {

@@ -8,11 +8,12 @@ use stravia_runtime_contract::CancellationToken;
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::time::Instant;
 
-use super::{ObservationUpdate, eligible, store::ObservationStore};
+use super::{ObservationUpdate, eligible, eligible_on, store::ObservationStore};
 use crate::history_recall::index::{
-    index_postgres, index_postgres_batch, index_sqlite, index_sqlite_batch,
+    index_postgres, index_postgres_batch_on, index_postgres_on, index_sqlite, index_sqlite_batch,
 };
 
+const PG_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const RECONCILE_BATCH: i64 = 64;
 const RECONCILE_PRESSURE_BATCH: i64 = 16;
 const COALESCE_DELAY: Duration = Duration::from_millis(50);
@@ -192,13 +193,23 @@ pub fn index_progress_inconsistent(interaction: &str, progress: &str) -> String 
     )
 }
 
-pub(crate) const PG_BEHIND: &str = "p.interaction_id IS NULL OR (i.status NOT IN ('running','waiting_client'))<>p.indexed_terminal OR EXISTS (SELECT FROM observation_events e WHERE e.partition_day=i.partition_day AND e.interaction_id=i.id AND e.commit_xid>p.last_commit_xid)";
+pub(crate) fn pg_behind(day: &str) -> String {
+    format!(
+        "p.interaction_id IS NULL OR (i.status NOT IN ('running','waiting_client'))<>p.indexed_terminal OR EXISTS (SELECT FROM observation_events e WHERE e.partition_day={day} AND e.interaction_id=i.id AND e.commit_xid>p.last_commit_xid)"
+    )
+}
 fn reconcile_sql(pg: bool) -> String {
-    let member = eligible("i");
+    let member = if pg {
+        eligible_on("i", "$3")
+    } else {
+        eligible("i")
+    };
+    let day = if pg { " AND i.partition_day=$3" } else { "" };
+    let segment_day = if pg { " AND s.partition_day=$3" } else { "" };
     let (progress, inconsistent) = if pg {
         (
-            "history_search_interactions p ON p.partition_day=i.partition_day AND p.interaction_id=i.id",
-            PG_BEHIND.to_owned(),
+            "history_search_interactions p ON p.partition_day=$3 AND p.interaction_id=i.id",
+            pg_behind("$3"),
         )
     } else {
         (
@@ -207,7 +218,7 @@ fn reconcile_sql(pg: bool) -> String {
         )
     };
     format!(
-        "SELECT i.id FROM interaction_observations i LEFT JOIN {progress} WHERE i.id>$1 AND ((({member}) AND ({inconsistent})) OR (NOT ({member}) AND (p.interaction_id IS NOT NULL OR EXISTS (SELECT 1 FROM history_search_segments s WHERE s.interaction_id=i.id)))) ORDER BY i.id LIMIT $2"
+        "SELECT i.id FROM interaction_observations i LEFT JOIN {progress} WHERE i.id>$1{day} AND CASE WHEN {member} THEN ({inconsistent}) ELSE p.interaction_id IS NOT NULL OR EXISTS (SELECT 1 FROM history_search_segments s WHERE s.interaction_id=i.id{segment_day}) END ORDER BY i.id LIMIT $2"
     )
 }
 
@@ -238,25 +249,55 @@ pub(super) async fn run_with_pressure(
     let slots = Arc::new(index_slots(&db));
     let pressure: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(pressure);
     let mut reconcile_needed = true;
-    let mut reconciliation: Option<tokio::task::JoinHandle<anyhow::Result<()>>> = None;
+    // PG 每轮只对账一个 UTC 日。通知优先今天，旧日按降序轮转，覆盖跨日续接、
+    // 升级及丢通知；即使连续收到重置，也给历史补偿保留轮次。
+    let pg = matches!(db, ObservationStore::Postgres(..));
+    let mut before = None;
+    let mut next = Instant::now();
+    let mut cold_due = false;
+    let mut reconciliation: Option<
+        tokio::task::JoinHandle<anyhow::Result<Option<chrono::NaiveDate>>>,
+    > = None;
     let mut pending = PendingIndex::default();
     loop {
-        if reconcile_needed && reconciliation.is_none() {
+        if (reconcile_needed || before.is_some())
+            && reconciliation.is_none()
+            && Instant::now() >= next
+        {
+            let historical = pg && before.is_some() && (cold_due || !reconcile_needed);
+            if !historical {
+                reconcile_needed = false;
+            }
+            cold_due = !historical;
+            if pg {
+                next = Instant::now() + PG_RECONCILE_INTERVAL;
+            }
             let db = db.clone();
             let cancellation = cancellation.clone();
             let slots = Arc::clone(&slots);
             let pressure = Arc::clone(&pressure);
             reconciliation = Some(tokio::spawn(async move {
-                reconcile_with_slots(&db, &cancellation, &slots, pressure.as_ref()).await
+                let day = match &db {
+                    ObservationStore::Postgres(pool, _) if historical => {
+                        sqlx::query_scalar::<_, Option<chrono::NaiveDate>>("SELECT max(partition_day) FROM interaction_observations WHERE partition_day<$1")
+                            .bind(before).fetch_one(pool).await?
+                    }
+                    ObservationStore::Postgres(..) => Some(chrono::Utc::now().date_naive()),
+                    _ => None,
+                };
+                if !historical || day.is_some() {
+                    reconcile_with_slots(&db, &cancellation, &slots, pressure.as_ref(), day)
+                        .await?;
+                }
+                Ok(if historical { day } else { before.or(day) })
             }));
-            reconcile_needed = false;
         }
         let now = Instant::now();
         let pressured = pressure();
         if pending.due(now, pressured) {
             let batch = pending.take_batch();
             let remaining =
-                index_batch(&db, &batch, &cancellation, &slots, pressure.as_ref()).await;
+                index_batch(&db, &batch, &cancellation, &slots, pressure.as_ref(), None).await;
             // PG 的剩余项可能在等全库 xmin；交回事件循环合并通知，避免持续空转。
             pending.pg_continuation =
                 matches!(db, ObservationStore::Postgres(..)) && !remaining.is_empty();
@@ -280,6 +321,7 @@ pub(super) async fn run_with_pressure(
                     None => std::future::pending().await,
                 }
             } => {}
+            _ = tokio::time::sleep_until(next), if pg && (reconcile_needed || before.is_some()) && reconciliation.is_none() => {},
             result = async {
                 match reconciliation.as_mut() {
                     Some(task) => task.await,
@@ -287,7 +329,7 @@ pub(super) async fn run_with_pressure(
                 }
             } => {
                 match result {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(cursor)) => before = cursor,
                     Ok(Err(error)) => tracing::warn!(error = ?error, "history search reconciliation failed"),
                     Err(error) => tracing::warn!(error = ?error, "history search reconciliation task failed"),
                 }
@@ -308,7 +350,7 @@ pub(super) async fn run_with_pressure(
                 None => break,
             },
         }
-        // 合并已排队的通知；丢失通知或队列满时全量对账覆盖所有受影响的 Interaction。
+        // 合并已排队的通知；PG 通过日游标补齐丢失的更新。
         let drain_now = Instant::now();
         for _ in 0..MAX_PENDING {
             match updates.try_recv() {
@@ -345,6 +387,7 @@ async fn index_batch(
     cancellation: &CancellationToken,
     slots: &Semaphore,
     pressure: &(dyn Fn() -> bool + Send + Sync),
+    day: Option<chrono::NaiveDate>,
 ) -> Vec<String> {
     if batch.is_empty() {
         return Vec::new();
@@ -371,11 +414,10 @@ async fn index_batch(
             }
         }
         ObservationStore::Postgres(pool, _) => {
-            // 批内终态与清理在事务外预处理后合并为单次短写事务；超预算或活动态项在
-            // index_postgres_batch 内拆出独立短事务并按页返回剩余 ID，不阻塞同批其它项。
+            // 对账已知分区，通知只有 ID；失败回退也保留同一分区约束。
             let result = tokio::select! {
                 _ = cancellation.cancelled() => return Vec::new(),
-                result = with_slot(slots, index_postgres_batch(pool, batch)) => result,
+                result = with_slot(slots, index_postgres_batch_on(pool, batch, day)) => result,
             };
             match result {
                 Ok(more) => more,
@@ -393,7 +435,7 @@ async fn index_batch(
                         }
                         let result = tokio::select! {
                             _ = cancellation.cancelled() => return Vec::new(),
-                            result = with_slot(slots, index_one(db, id)) => result,
+                            result = with_slot(slots, index_postgres_on(pool, id, day)) => result,
                         };
                         match result {
                             Ok(true) => more.push(id.clone()),
@@ -444,14 +486,31 @@ pub async fn reconcile(
     db: &ObservationStore,
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
-    reconcile_with_slots(db, cancellation, &index_slots(db), &|| false).await
+    let slots = index_slots(db);
+    let ObservationStore::Postgres(pool, _) = db else {
+        return reconcile_with_slots(db, cancellation, &slots, &|| false, None).await;
+    };
+    // 显式对账覆盖所有现存分区，不受后台游标和节流影响。
+    let days: Vec<chrono::NaiveDate> = tokio::select! {
+        _ = cancellation.cancelled() => return Ok(()),
+        days = sqlx::query_scalar("SELECT DISTINCT partition_day FROM interaction_observations ORDER BY partition_day DESC").fetch_all(pool) => days?,
+    };
+    for day in days {
+        if cancellation.is_cancelled() {
+            break;
+        }
+        reconcile_with_slots(db, cancellation, &slots, &|| false, Some(day)).await?;
+    }
+    Ok(())
 }
 
+#[tracing::instrument(target = "stravia::perf", name = "history.search.reconcile", skip_all, fields(?day))]
 async fn reconcile_with_slots(
     db: &ObservationStore,
     cancellation: &CancellationToken,
     slots: &Semaphore,
     pressure: &(dyn Fn() -> bool + Send + Sync),
+    day: Option<chrono::NaiveDate>,
 ) -> anyhow::Result<()> {
     let sql = reconcile_sql(matches!(db, ObservationStore::Postgres(..)));
     let mut cursor = String::new();
@@ -466,14 +525,14 @@ async fn reconcile_with_slots(
         };
         let rows: Vec<String> = tokio::select! {
             _ = cancellation.cancelled() => return Ok(()),
-            result = with_slot(slots, behind_rows(db, &sql, &cursor, limit)) => result?,
+            result = with_slot(slots, behind_rows(db, &sql, &cursor, limit, day)) => result?,
         };
         let Some(last) = rows.last() else {
             return Ok(());
         };
         let done = (rows.len() as i64) < limit;
         cursor.clone_from(last);
-        let mut remaining = index_batch(db, &rows, cancellation, slots, pressure).await;
+        let mut remaining = index_batch(db, &rows, cancellation, slots, pressure, day).await;
         while !remaining.is_empty() && !cancellation.is_cancelled() {
             if !wait_reconcile_pressure(cancellation, pressure).await {
                 return Ok(());
@@ -487,7 +546,7 @@ async fn reconcile_with_slots(
             } else {
                 tokio::task::yield_now().await;
             }
-            remaining = index_batch(db, &remaining, cancellation, slots, pressure).await;
+            remaining = index_batch(db, &remaining, cancellation, slots, pressure, day).await;
         }
         if done || cancellation.is_cancelled() {
             return Ok(());
@@ -544,11 +603,17 @@ async fn wait_reconcile_pressure(
     !cancellation.is_cancelled()
 }
 
+#[tracing::instrument(
+    target = "stravia::perf",
+    name = "history.search.behind_rows",
+    skip_all
+)]
 async fn behind_rows(
     db: &ObservationStore,
     sql: &str,
     cursor: &str,
     limit: i64,
+    day: Option<chrono::NaiveDate>,
 ) -> anyhow::Result<Vec<String>> {
     match db {
         ObservationStore::Sqlite(pool, _) => Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -559,6 +624,7 @@ async fn behind_rows(
         ObservationStore::Postgres(pool, _) => Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(cursor)
             .bind(limit)
+            .bind(day)
             .fetch_all(pool)
             .await?),
     }

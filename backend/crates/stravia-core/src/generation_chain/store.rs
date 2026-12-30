@@ -198,6 +198,7 @@ impl DiscoveryWorkspace {
         store: &crate::turn_chain::SqlTurnChainStore,
         principal: &Principal,
         id: &TurnNodeId,
+        cached_parent: impl FnOnce(&TurnNodeId) -> Option<Arc<MaterializedGeneration>>,
     ) -> Result<Vec<Arc<DecodedClientNode>>, TurnUnavailable> {
         use tracing::Instrument as _;
         self.enable_client(principal);
@@ -232,14 +233,27 @@ impl DiscoveryWorkspace {
                 id,
                 context,
                 prefix_rebuild_slot_filter,
+                |id| cached_parent(id).filter(|value| value.client_ranges.is_some()),
             )
             .instrument(span.clone())
             .await;
         span.record("status", if chain.is_ok() { "completed" } else { "error" });
-        let mut chain = chain.inspect_err(|_| {
+        let (mut chain, parent) = chain.inspect_err(|_| {
             context.begin_read();
         })?;
         let mut nodes = Vec::with_capacity(chain.nodes.len());
+        if let Some(prefix) = &parent {
+            let mut start = 0;
+            for (id, input, end) in prefix.client_ranges.iter().flatten() {
+                nodes.push(Arc::new(DecodedClientNode {
+                    id: TurnNodeId::new(id),
+                    replace: false,
+                    input: prefix.client_items[start..*input].to_vec(),
+                    output: prefix.client_items[*input..*end].to_vec(),
+                }));
+                start = *end;
+            }
+        }
         for node in &mut chain.nodes {
             let decoded = if let Some(decoded) = node.decoded.as_ref() {
                 Arc::clone(decoded)
@@ -263,7 +277,7 @@ impl DiscoveryWorkspace {
             };
             nodes.push(decoded);
         }
-        if context.admission_open() {
+        if parent.is_none() && context.admission_open() {
             let decoded = nodes
                 .iter()
                 .map(|node| {
@@ -288,6 +302,7 @@ impl DiscoveryWorkspace {
         store: &crate::turn_chain::SqlTurnChainStore,
         principal: &Principal,
         id: &TurnNodeId,
+        cached_parent: impl FnOnce(&TurnNodeId) -> Option<Arc<MaterializedGeneration>>,
         visit: impl FnMut(&str, &[Cow<'_, AiItem>], usize),
     ) -> anyhow::Result<bool> {
         if let Some((nodes, _)) = self.chain(principal, id, std::time::Instant::now()) {
@@ -295,7 +310,10 @@ impl DiscoveryWorkspace {
             visit_client_items_from_nodes(&nodes, visit);
             return Ok(true);
         }
-        let nodes = match self.read_client_nodes(store, principal, id).await {
+        let nodes = match self
+            .read_client_nodes(store, principal, id, cached_parent)
+            .await
+        {
             Ok(nodes) => nodes,
             Err(TurnUnavailable::Unavailable) => return Ok(false),
             Err(error) => return Err(anyhow::Error::new(error)),
@@ -444,10 +462,18 @@ pub(super) struct GenerationChainStore {
 pub(super) struct MaterializedGeneration {
     pub(super) root_id: String,
     pub(super) compaction_record_ids: Vec<String>,
-    pub(super) effective_items: Vec<FrozenItem>,
+    pub(super) effective_items: Arc<Vec<FrozenItem>>,
     pub(super) processed_input_items: usize,
-    pub(super) client_items: Vec<FrozenItem>,
-    pub(super) effective_request: Option<EffectiveRequestConfig>,
+    pub(super) client_items: Arc<Vec<FrozenItem>>,
+    /// 两个不可变窗口的完整逻辑权重，父键退休后子键仍承担整个前缀。
+    #[serde(skip)]
+    pub(super) window_bytes: std::sync::OnceLock<usize>,
+    pub(super) effective_request: Option<Arc<EffectiveRequestConfig>>,
+    #[serde(skip)]
+    pub(super) memo: Arc<crate::turn_chain::content::ScalarMemo>,
+    /// 仅在全部祖先都是当前 client_items 的前缀时可用；Replace 必须回放旧窗口。
+    #[serde(skip)]
+    pub(super) client_ranges: Option<Vec<(String, usize, usize)>>,
     pub(super) effective_system: Option<String>,
     pub(super) upstream_response_id: Option<String>,
     pub(super) effective_state: GenerationChainState,
@@ -472,6 +498,13 @@ pub(super) struct MaterializedGeneration {
 }
 
 impl MaterializedGeneration {
+    pub(super) fn client_context(&self) -> Option<([u8; 32], usize)> {
+        let history = self.client_history.as_ref()?;
+        Some((
+            context_hash_from_hex(&history.context_fingerprint)?,
+            self.client_item_units,
+        ))
+    }
     /// Logical retained size for cache admission: shared item windows are
     /// charged once per distinct allocation plus their handle storage. Metadata
     /// strings and request controls (including JSON schemas and native tools)
@@ -481,6 +514,9 @@ impl MaterializedGeneration {
             root_id,
             compaction_record_ids,
             effective_items,
+            window_bytes,
+            memo,
+            client_ranges,
             processed_input_items: _,
             client_items,
             effective_request,
@@ -497,22 +533,29 @@ impl MaterializedGeneration {
             retention_days: _,
         } = self;
         let mut bytes = std::mem::size_of::<Self>()
-            .saturating_add(shared_window_bytes(&[
-                effective_items.as_slice(),
-                client_items.as_slice(),
-            ]))
+            .saturating_add(*window_bytes.get_or_init(|| {
+                shared_window_bytes(&[effective_items.as_slice(), client_items.as_slice()])
+            }))
+            .saturating_add(4 * std::mem::size_of::<usize>())
             .saturating_add(root_id.capacity())
             .saturating_add(upstream_response_id.as_ref().map_or(0, String::capacity))
             .saturating_add(effective_system.as_ref().map_or(0, String::capacity))
             .saturating_add(
                 effective_request
-                    .as_ref()
+                    .as_deref()
                     .map_or(0, EffectiveRequestConfig::retained_bytes),
             )
             .saturating_add(effective_state.heap_bytes())
             .saturating_add(string_vec_bytes(compaction_record_ids))
             .saturating_add(string_vec_bytes(shorter_ancestor_ids))
             .saturating_add(std::mem::size_of_val(media_turn_messages.as_slice()));
+        bytes = bytes.saturating_add(memo.retained_bytes());
+        if let Some(ranges) = client_ranges {
+            bytes = bytes.saturating_add(std::mem::size_of_val(ranges.as_slice()));
+            for (id, _, _) in ranges {
+                bytes = bytes.saturating_add(id.capacity());
+            }
+        }
         for (_, turn_ids) in media_turn_messages {
             bytes = bytes.saturating_add(string_vec_bytes(turn_ids));
         }
@@ -928,7 +971,7 @@ impl GenerationChainStore {
         principal: &Principal,
         request: &mut Arc<AiRequest>,
         workspace: &mut DiscoveryWorkspace,
-    ) -> Result<Option<DiscoveredGenerationPrefix>, String> {
+    ) -> Result<Option<DiscoveredGenerationPrefix>, TurnUnavailable> {
         self.discover_prefix(principal, request, false, workspace)
             .await
     }
@@ -945,8 +988,9 @@ impl GenerationChainStore {
         request: &mut Arc<AiRequest>,
         allow_complete_window: bool,
         workspace: &mut DiscoveryWorkspace,
-    ) -> Result<Option<DiscoveredGenerationPrefix>, String> {
-        self.discover_prefix_from(principal, request, 1, allow_complete_window, workspace)
+    ) -> Result<Option<DiscoveredGenerationPrefix>, TurnUnavailable> {
+        // 将分批查询和候选重放的状态隔离在堆上，避免深层准入调用栈逐层内嵌该 Future。
+        Box::pin(self.discover_prefix_from(principal, request, 1, allow_complete_window, workspace))
             .await
     }
 
@@ -957,7 +1001,7 @@ impl GenerationChainStore {
         min_item_len: usize,
         allow_complete_window: bool,
         workspace: &mut DiscoveryWorkspace,
-    ) -> Result<Option<DiscoveredGenerationPrefix>, String> {
+    ) -> Result<Option<DiscoveredGenerationPrefix>, TurnUnavailable> {
         let snapshot = Arc::clone(request);
         let client_request = canonical_client_history_request(&snapshot);
         let leading_control_items = request.items.len() - client_request.items.len();
@@ -1013,9 +1057,9 @@ impl GenerationChainStore {
             && cached.hashed_items > 0
             && min_len > cached.hashed_items
         {
-            for (units, hex) in &cached.prefixes {
+            for (units, hash) in &cached.prefixes {
                 prefix_units.push(u32::try_from(*units).unwrap_or(u32::MAX));
-                admission_prefixes.push((*units, hex.clone()));
+                admission_prefixes.push((*units, *hash));
             }
             context = cached.tail_hash;
             semantic_units = cached.tail_units;
@@ -1031,17 +1075,16 @@ impl GenerationChainStore {
                 );
             context = next;
             semantic_units += units;
-            let hex = stravia_runtime_contract::protocol::ir::canonical::hash_hex(&context);
             if admission_units_ok {
                 match i64::try_from(semantic_units) {
-                    Ok(count) => admission_prefixes.push((count, hex.clone())),
+                    Ok(count) => admission_prefixes.push((count, context)),
                     Err(_) => admission_units_ok = false,
                 }
             }
             let units = u32::try_from(semantic_units).unwrap_or(u32::MAX);
             prefix_units.push(units);
             if item_len >= min_len {
-                context_fingerprints.push((hex, units));
+                context_fingerprints.push((context, units));
             }
         }
         if admission_units_ok && let Some(prefix_view) = prefix_view {
@@ -1061,87 +1104,128 @@ impl GenerationChainStore {
             client_request: &client_request,
             leading_control_items,
         };
-        let projection = stravia_runtime_contract::turn_chain::ReusablePrefixProjectionQuery {
-            version: stravia_runtime_contract::turn_chain::REUSABLE_PREFIX_PROJECTION_VERSION,
-            controls_fingerprint: controls_fingerprint.clone(),
-            context_fingerprints: context_fingerprints.clone(),
-        };
         let session_namespace = format!("{GENERATION_PREFIX_NAMESPACE}session");
         let mut verified_session_ids = std::collections::HashSet::new();
-        // Session 命中时 controls / 跨会话投影读取是浪费：先核验同 session 层，
-        // 全部候选不匹配才回退 controls 与跨 session 投影层（例如会话 fork）。
-        if let Some(session_fingerprint) = session_fingerprint.as_ref() {
-            let fingerprints = context_fingerprints
-                .iter()
-                .map(|(_, item_count)| (session_fingerprint.clone(), *item_count))
-                .collect();
-            let candidates = self
-                .turn_chain
-                .find_reusable_prefixes(
-                    principal,
-                    TurnNodeKind::Response,
-                    &ReusablePrefixQuery {
-                        namespace: session_namespace.clone(),
-                        fingerprints,
-                        projection: Some(projection.clone()),
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            candidate_count += candidates.len() as u64;
-            tracing::Span::current().record("candidate_count", candidate_count);
-            verified_session_ids.extend(candidates.iter().map(|c| c.node_id.clone()));
-            if let Some(prefix) = self
-                .verify_prefix_candidates(principal, &context, candidates, request, workspace)
-                .await?
-            {
-                return Ok(Some(prefix));
-            }
-        }
+        // 同会话层必须先查完；不能让较长的跨会话投影抢在它之前。
+        for session in session_fingerprint
+            .as_ref()
+            .into_iter()
+            .map(Some)
+            .chain([None])
+        {
+            let mut remaining = context_fingerprints.as_slice();
+            // 连续对话先探测最长窗口；回退按倍增批量读取，避免无匹配时逐项往返。
+            let mut batch = 1usize;
+            while !remaining.is_empty() {
+                let mut start = remaining.len().saturating_sub(batch);
+                while start > 0 && remaining[start - 1].1 == remaining[start].1 {
+                    start -= 1;
+                }
+                // 热续接通常只需要最长一项；仅将本批摘要转成持久索引的十六进制。
+                let fingerprints = remaining[start..]
+                    .iter()
+                    .map(|(hash, units)| {
+                        (
+                            stravia_runtime_contract::protocol::ir::canonical::hash_hex(hash),
+                            *units,
+                        )
+                    })
+                    .collect();
+                remaining = &remaining[..start];
+                batch = batch.saturating_mul(4).max(16);
+                let projection =
+                    stravia_runtime_contract::turn_chain::ReusablePrefixProjectionQuery {
+                        version:
+                            stravia_runtime_contract::turn_chain::REUSABLE_PREFIX_PROJECTION_VERSION,
+                        controls_fingerprint: controls_fingerprint.clone(),
+                        context_fingerprints: fingerprints,
+                    };
+                if let Some(session_fingerprint) = session {
+                    let fingerprints = projection
+                        .context_fingerprints
+                        .iter()
+                        .map(|(_, item_count)| (session_fingerprint.clone(), *item_count))
+                        .collect();
+                    let candidates = self
+                        .turn_chain
+                        .find_reusable_prefixes(
+                            principal,
+                            TurnNodeKind::Response,
+                            &ReusablePrefixQuery {
+                                namespace: session_namespace.clone(),
+                                fingerprints,
+                                projection: Some(projection.clone()),
+                            },
+                        )
+                        .await?;
+                    candidate_count += candidates.len() as u64;
+                    tracing::Span::current().record("candidate_count", candidate_count);
+                    verified_session_ids.extend(candidates.iter().map(|c| c.node_id.clone()));
+                    if let Some(prefix) = self
+                        .verify_prefix_candidates(
+                            principal, &context, candidates, request, workspace,
+                        )
+                        .await?
+                    {
+                        return Ok(Some(prefix));
+                    }
+                    continue;
+                }
 
-        let mut candidates = self
-            .turn_chain
-            .find_reusable_prefixes(
-                principal,
-                TurnNodeKind::Response,
-                &ReusablePrefixQuery {
+                let exact = ReusablePrefixQuery {
                     namespace: format!("{}{}", GENERATION_PREFIX_NAMESPACE, controls_fingerprint),
                     projection: Some(projection.clone()),
-                    fingerprints: context_fingerprints,
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let cross_session = self
-            .turn_chain
-            .find_reusable_prefixes_by_projection(
-                principal,
-                TurnNodeKind::Response,
-                &session_namespace,
-                &projection,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        if !cross_session.is_empty() {
-            let mut seen: std::collections::HashSet<TurnNodeId> = verified_session_ids;
-            seen.extend(candidates.iter().map(|c| c.node_id.clone()));
-            for candidate in cross_session {
-                if seen.insert(candidate.node_id.clone()) {
-                    candidates.push(candidate);
+                    fingerprints: projection.context_fingerprints.clone(),
+                };
+                let (mut candidates, cross_session) = if let Some(store) = &self.sql_turn_chain
+                    && let Some(batch) = store
+                        .generation_prefix_batch(principal, &exact, &session_namespace)
+                        .await?
+                {
+                    batch
+                } else {
+                    let direct = self
+                        .turn_chain
+                        .find_reusable_prefixes(principal, TurnNodeKind::Response, &exact)
+                        .await?;
+                    let cross = self
+                        .turn_chain
+                        .find_reusable_prefixes_by_projection(
+                            principal,
+                            TurnNodeKind::Response,
+                            &session_namespace,
+                            &projection,
+                        )
+                        .await?;
+                    (direct, cross)
+                };
+                if !cross_session.is_empty() {
+                    let seen = &mut verified_session_ids;
+                    seen.extend(candidates.iter().map(|c| c.node_id.clone()));
+                    for candidate in cross_session {
+                        if seen.insert(candidate.node_id.clone()) {
+                            candidates.push(candidate);
+                        }
+                    }
+                    candidates.sort_by(|left, right| {
+                        right
+                            .item_count
+                            .cmp(&left.item_count)
+                            .then_with(|| right.completed_at.cmp(&left.completed_at))
+                            .then_with(|| right.node_id.as_str().cmp(left.node_id.as_str()))
+                    });
+                }
+                candidate_count += candidates.len() as u64;
+                tracing::Span::current().record("candidate_count", candidate_count);
+                if let Some(prefix) = self
+                    .verify_prefix_candidates(principal, &context, candidates, request, workspace)
+                    .await?
+                {
+                    return Ok(Some(prefix));
                 }
             }
-            candidates.sort_by(|left, right| {
-                right
-                    .item_count
-                    .cmp(&left.item_count)
-                    .then_with(|| right.completed_at.cmp(&left.completed_at))
-                    .then_with(|| right.node_id.as_str().cmp(left.node_id.as_str()))
-            });
         }
-        candidate_count += candidates.len() as u64;
-        tracing::Span::current().record("candidate_count", candidate_count);
-        self.verify_prefix_candidates(principal, &context, candidates, request, workspace)
-            .await
+        Ok(None)
     }
 
     pub(super) async fn list_recent_response_ids(
@@ -1165,7 +1249,7 @@ impl GenerationChainStore {
         candidates: Vec<stravia_runtime_contract::turn_chain::ReusablePrefixCandidate>,
         request: &mut Arc<AiRequest>,
         workspace: &mut DiscoveryWorkspace,
-    ) -> Result<Option<DiscoveredGenerationPrefix>, String> {
+    ) -> Result<Option<DiscoveredGenerationPrefix>, TurnUnavailable> {
         for candidate in candidates {
             let matched_units = usize::try_from(candidate.item_count).unwrap_or(usize::MAX);
             // prefix_units 已带累计 units，直接定位前缀边界，不再对
@@ -1198,9 +1282,8 @@ impl GenerationChainStore {
                 workspace.enable(principal);
                 continue;
             }
-            let mut delta = request.as_ref().clone();
             let matched_request_items = context.leading_control_items + matched_items;
-            delta.items = request.items[matched_request_items..].to_vec();
+            let mut delta = clone_request_delta(request, matched_request_items);
             remap_client_tool_result_ids(
                 &mut delta.items,
                 &materialized.client_items,
@@ -1218,7 +1301,7 @@ impl GenerationChainStore {
                 || materialized.expires_at <= std::time::Instant::now()
             {
                 self.materialize_parent_id(principal, candidate.node_id.as_str(), &mut delta)
-                    .await?
+                    .await
             } else {
                 Self::adopt_materialized_parent(
                     candidate.node_id.as_str(),
@@ -1226,8 +1309,9 @@ impl GenerationChainStore {
                     None,
                     None,
                     &mut delta,
-                )?
-            };
+                )
+            }
+            .map_err(TurnUnavailable::Decode)?;
             *request = Arc::new(delta);
             return Ok(Some(DiscoveredGenerationPrefix {
                 active,
@@ -1245,8 +1329,15 @@ impl GenerationChainStore {
         visit: impl FnMut(&str, &[Cow<'_, AiItem>], usize),
     ) -> anyhow::Result<bool> {
         if let Some(sql) = self.sql_turn_chain.as_deref() {
+            // 缓存不能证明祖先仍存活。先由 SQL 核验整链，再复用已核验的父窗口。
             workspace
-                .visit_client_items_filtered(sql, principal, id, visit)
+                .visit_client_items_filtered(
+                    sql,
+                    principal,
+                    id,
+                    |parent| self.peek_generation(&principal.continuation_key(), parent),
+                    visit,
+                )
                 .await
         } else {
             workspace
@@ -1445,19 +1536,17 @@ impl GenerationChainStore {
                     }
                 }
             } else if let Some(sql) = self.sql_turn_chain.as_deref() {
-                match workspace.read_client_nodes(sql, principal, &node_id).await {
+                match workspace
+                    .read_client_nodes(sql, principal, &node_id, |_| None)
+                    .await
+                {
                     Ok(nodes) => {
                         evaluate_client_chain(&nodes, &mut evaluated, &mut source)?;
                     }
                     Err(TurnUnavailable::Unavailable) => {
                         evaluated.insert(id);
                     }
-                    Err(TurnUnavailable::Storage(_)) => {
-                        return Err(BeginError::CompactionStorageFailed);
-                    }
-                    Err(TurnUnavailable::Decode(_)) => {
-                        return Err(BeginError::CompactionUnavailable);
-                    }
+                    Err(error) => return Err(BeginError::compaction_read(error)),
                 }
             } else if workspace.is_enabled_for(principal) {
                 let (nodes, chain) = match workspace
@@ -1469,12 +1558,7 @@ impl GenerationChainStore {
                         evaluated.insert(id);
                         continue;
                     }
-                    Err(TurnUnavailable::Storage(_)) => {
-                        return Err(BeginError::CompactionStorageFailed);
-                    }
-                    Err(TurnUnavailable::Decode(_)) => {
-                        return Err(BeginError::CompactionUnavailable);
-                    }
+                    Err(error) => return Err(BeginError::compaction_read(error)),
                 };
                 evaluate_discovery_chain(&nodes, &mut evaluated, &mut source)?;
                 workspace.retain(principal, &nodes, &chain);
@@ -1489,12 +1573,7 @@ impl GenerationChainStore {
                         evaluated.insert(id);
                         continue;
                     }
-                    Err(TurnUnavailable::Storage(_)) => {
-                        return Err(BeginError::CompactionStorageFailed);
-                    }
-                    Err(TurnUnavailable::Decode(_)) => {
-                        return Err(BeginError::CompactionUnavailable);
-                    }
+                    Err(error) => return Err(BeginError::compaction_read(error)),
                 };
                 let nodes = chain
                     .nodes
@@ -1521,15 +1600,14 @@ impl GenerationChainStore {
         principal: &Principal,
         parent_id: &str,
         workspace: &mut DiscoveryWorkspace,
-    ) -> Result<ActiveGenerationChain, String> {
+    ) -> Result<ActiveGenerationChain, TurnUnavailable> {
         let id = TurnNodeId::new(parent_id);
         let (nodes, expires_at) = match workspace.chain(principal, &id, std::time::Instant::now()) {
             Some(chain) => chain,
             None if workspace.is_enabled_for(principal) => {
                 let (nodes, chain) = workspace
                     .read(self.turn_chain.as_ref(), principal, &id)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    .await?;
                 // Source metadata needs no execution replay. Fold only while a
                 // successful result can still admit reusable decoded nodes.
                 if workspace
@@ -1537,7 +1615,9 @@ impl GenerationChainStore {
                     .as_ref()
                     .is_some_and(|context| context.admission_open())
                 {
-                    workspace.fold(principal, &nodes, &chain, self.retention.days())?;
+                    workspace
+                        .fold(principal, &nodes, &chain, self.retention.days())
+                        .map_err(TurnUnavailable::Decode)?;
                 }
                 (nodes, chain.expires_at)
             }
@@ -1547,13 +1627,13 @@ impl GenerationChainStore {
                 let chain = self
                     .turn_chain
                     .materialize_with_expiry(principal, TurnNodeKind::Response, &id)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    .await?;
                 let nodes = chain
                     .nodes
                     .into_iter()
                     .map(DiscoveryWorkspace::decode_node)
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(TurnUnavailable::Decode)?;
                 (nodes, chain.expires_at)
             }
         };
@@ -1646,7 +1726,7 @@ impl GenerationChainStore {
         if let Some(catalog) = catalog {
             resolve_catalog_references(&mut new_messages, &catalog, ingress)?;
         }
-        if let Some(config) = materialized.effective_request.clone() {
+        if let Some(config) = &materialized.effective_request {
             config.apply_missing_to(request);
         }
         // Execution needs the public owned IR; this is the only deep copy of
@@ -1678,7 +1758,8 @@ impl GenerationChainStore {
             media_turn_messages: materialized.media_turn_messages.clone(),
             parent_effective_items: materialized.effective_items.clone(),
             processed_input_items: materialized.processed_input_items,
-            parent_client_items: materialized.client_items.clone(),
+            parent_client_items: Arc::clone(&materialized.client_items),
+            parent_client_context: materialized.client_context(),
             replace_effective_history: false,
             replacement_client_items: None,
             compaction_input_range: None,
@@ -1702,7 +1783,7 @@ impl GenerationChainStore {
         &self,
         principal: &Principal,
         id: &TurnNodeId,
-    ) -> Result<stravia_runtime_contract::turn_chain::MaterializedTurnChain, String> {
+    ) -> Result<stravia_runtime_contract::turn_chain::MaterializedTurnChain, TurnUnavailable> {
         use tracing::Instrument as _;
         let span = tracing::info_span!(target: "stravia::perf", "generation_chain.history.load", status = tracing::field::Empty);
         let chain = self
@@ -1711,7 +1792,7 @@ impl GenerationChainStore {
             .instrument(span.clone())
             .await;
         span.record("status", if chain.is_ok() { "completed" } else { "error" });
-        chain.map_err(|error| error.to_string())
+        chain
     }
 
     async fn materialize_generation_with_catalog(
@@ -1798,14 +1879,15 @@ impl GenerationChainStore {
         principal: &Principal,
         id: &TurnNodeId,
         workspace: &mut DiscoveryWorkspace,
-    ) -> Result<Arc<MaterializedGeneration>, String> {
+    ) -> Result<Arc<MaterializedGeneration>, TurnUnavailable> {
         if !workspace.is_enabled_for(principal) {
             return self.materialize_generation(principal, id).await;
         }
         if let Some((nodes, expires_at)) = workspace.chain(principal, id, std::time::Instant::now())
         {
             return materialize_discovery_nodes(&nodes, expires_at, self.retention.days())
-                .map(Arc::new);
+                .map(Arc::new)
+                .map_err(TurnUnavailable::Decode);
         }
         let principal_key = principal.continuation_key();
         if let Some(materialized) = self.materialization_cache_get(&principal_key, id).await {
@@ -1824,10 +1906,12 @@ impl GenerationChainStore {
         crate::performance::record_generation_cache_access(false);
         let (nodes, chain) = workspace
             .read(self.turn_chain.as_ref(), principal, id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let materialized =
-            Arc::new(workspace.fold(principal, &nodes, &chain, self.retention.days())?);
+            .await?;
+        let materialized = Arc::new(
+            workspace
+                .fold(principal, &nodes, &chain, self.retention.days())
+                .map_err(TurnUnavailable::Decode)?,
+        );
         self.materialization_cache_insert(principal_key, id.clone(), Arc::clone(&materialized))
             .await;
         Ok(materialized)
@@ -1837,7 +1921,7 @@ impl GenerationChainStore {
         &self,
         principal: &Principal,
         id: &TurnNodeId,
-    ) -> Result<Arc<MaterializedGeneration>, String> {
+    ) -> Result<Arc<MaterializedGeneration>, TurnUnavailable> {
         let principal_key = principal.continuation_key();
         if let Some(materialized) = self.materialization_cache_get(&principal_key, id).await {
             crate::performance::record_generation_cache_access(true);
@@ -1849,11 +1933,10 @@ impl GenerationChainStore {
                 .await?
         } else {
             let chain = self.load_generation_chain(principal, id).await?;
-            Arc::new(materialize_generation_nodes(
-                chain.nodes,
-                chain.expires_at,
-                self.retention.days(),
-            )?)
+            Arc::new(
+                materialize_generation_nodes(chain.nodes, chain.expires_at, self.retention.days())
+                    .map_err(TurnUnavailable::Decode)?,
+            )
         };
         self.materialization_cache_insert(principal_key, id.clone(), Arc::clone(&materialized))
             .await;
@@ -1866,7 +1949,7 @@ impl GenerationChainStore {
         principal: &Principal,
         principal_key: &str,
         id: &TurnNodeId,
-    ) -> Result<Arc<MaterializedGeneration>, String> {
+    ) -> Result<Arc<MaterializedGeneration>, TurnUnavailable> {
         use tracing::Instrument as _;
         let span = tracing::info_span!(
             target: "stravia::perf",
@@ -1879,17 +1962,12 @@ impl GenerationChainStore {
                 TurnNodeKind::Response,
                 id,
                 generation_replay_slot_plan,
-                |parent_id| {
-                    let key = generation_cache_key(principal_key, parent_id, None);
-                    self.runtime_cache
-                        .get_local::<MaterializedGeneration>("generation.materialized", &key)
-                        .filter(|parent| self.materialization_is_current(parent))
-                },
+                |parent_id| self.peek_generation(principal_key, parent_id),
             )
             .instrument(span.clone())
             .await;
         span.record("status", if chain.is_ok() { "completed" } else { "error" });
-        let (chain, parent) = chain.map_err(|error| error.to_string())?;
+        let (chain, parent) = chain?;
         materialize_replay_nodes(
             chain.nodes,
             parent.as_deref(),
@@ -1897,6 +1975,7 @@ impl GenerationChainStore {
             self.retention.days(),
         )
         .map(Arc::new)
+        .map_err(TurnUnavailable::Decode)
     }
 
     /// 物化时按当时 N 记下有效期；命中时按当前 N 平移。N 调小会缩短缓存寿命，
@@ -1918,6 +1997,17 @@ impl GenerationChainStore {
     fn materialization_is_current(&self, value: &MaterializedGeneration) -> bool {
         value.payload_version == RESPONSE_PAYLOAD_VERSION
             && self.generation_deadline(value) > std::time::Instant::now()
+    }
+
+    fn peek_generation(
+        &self,
+        principal: &str,
+        id: &TurnNodeId,
+    ) -> Option<Arc<MaterializedGeneration>> {
+        let key = generation_cache_key(principal, id, None);
+        self.runtime_cache
+            .peek_local::<MaterializedGeneration>("generation.materialized", &key)
+            .filter(|parent| self.materialization_is_current(parent))
     }
 
     async fn materialization_cache_get(
@@ -1947,7 +2037,8 @@ impl GenerationChainStore {
     ) {
         let ttl = self
             .generation_deadline(&materialized)
-            .saturating_duration_since(std::time::Instant::now());
+            .saturating_duration_since(std::time::Instant::now())
+            .min(std::time::Duration::from_secs(30 * 60));
         if ttl.is_zero() || materialized.payload_version != RESPONSE_PAYLOAD_VERSION {
             return;
         }
@@ -2189,14 +2280,69 @@ impl GenerationChainStore {
             atomic_checkpoint_id,
             reusable_prefix,
         };
-        if let (Some(sql_turn_chain), Some(inline)) =
-            (self.sql_turn_chain.as_ref(), inline_atomic_checkpoint)
+        // 仅 SQL 实现保证头节点从本次提交起计时。以提交前时间为下界，
+        // 用与冷读相同的投影重放单节点，不让尚未提交的结果对外可见。
+        let principal_key = principal.continuation_key();
+        let head = turn_commit.id.clone();
+        let parent_id = turn_commit.parent_id.clone();
+        let cached = parent_id
+            .as_ref()
+            .and_then(|id| self.peek_generation(&principal_key, id));
+        let warm = if self.sql_turn_chain.is_some()
+            && self.runtime_cache.is_local()
+            && (parent_id.is_none() || cached.is_some())
         {
+            let days = self.retention.days();
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(u64::from(days) * 86400);
+            let node = stravia_runtime_contract::turn_chain::TurnNode {
+                id: head.clone(),
+                kind: TurnNodeKind::Response,
+                parent_id: parent_id.clone(),
+                payload_version: RESPONSE_PAYLOAD_VERSION,
+                payload: turn_commit.payload.clone(),
+            };
+            Some(materialize_replay_nodes(
+                vec![node],
+                cached.as_deref(),
+                deadline,
+                days,
+            ))
+        } else {
+            None
+        };
+        let generation = warm
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|value| crate::turn_chain::content::GenerationWrite {
+                parent: cached.as_ref().map(|p| Arc::clone(&p.memo)),
+                head: Arc::clone(&value.memo),
+            });
+        drop(cached);
+        if let Some(sql_turn_chain) = self.sql_turn_chain.as_ref() {
             sql_turn_chain
-                .commit_with_atomic_checkpoint(turn_commit, Some(inline))
+                .commit_with_atomic_checkpoint(turn_commit, inline_atomic_checkpoint, generation)
                 .await?;
         } else {
             self.turn_chain.commit(turn_commit).await?;
+        }
+        match warm {
+            Some(Ok(value)) => {
+                // 线性续接只驻留最新完整窗口。父键在分叉时仍可从不可变增量恢复，
+                // 不能把已逐出的父项假定为仍在支付共享前缀的预算。
+                if let Some(parent_id) = parent_id {
+                    let key = generation_cache_key(&principal_key, &parent_id, None);
+                    self.runtime_cache
+                        .remove("generation.materialized", &key)
+                        .await;
+                }
+                self.materialization_cache_insert(principal_key, head, Arc::new(value))
+                    .await;
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%error, "generation cache replay failed after commit")
+            }
+            None => {}
         }
         Ok(())
     }

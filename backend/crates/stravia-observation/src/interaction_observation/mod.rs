@@ -1,4 +1,7 @@
 mod attempt_usage;
+mod settlement;
+use crate::pg18::billing::BillingSettler;
+pub(crate) use writer::redacted_persist_cause as billing_error;
 mod attribution;
 mod blocks;
 mod bundle;
@@ -8,6 +11,7 @@ mod event_writes;
 mod grouping;
 mod hydrate;
 mod live;
+pub(crate) mod partition;
 mod query;
 #[cfg(test)]
 mod read_tests;
@@ -143,10 +147,29 @@ const MAX_EVENT_DISCOVERIES: usize = 50;
 /// 单个映射最多记录的位置数。
 const MAX_DISCOVERY_LOCATORS: usize = 50;
 
+// 最后一份引用可能在调用方退出后才由 writer 释放，覆盖取消时仍在提交的批次。
+struct PurgeReset {
+    pending: AtomicBool,
+    updates: broadcast::Sender<ObservationUpdate>,
+    trace_sequence: Arc<AtomicI64>,
+}
+
+impl Drop for PurgeReset {
+    fn drop(&mut self) {
+        if self.pending.load(Ordering::Acquire) {
+            let _ = self.updates.send(ObservationUpdate::ResetRequired {
+                snapshot_sequence: self.trace_sequence.load(Ordering::Acquire),
+            });
+        }
+    }
+}
+
 struct Inner {
+    billing: Option<BillingSettler>,
     store: ObservationStore,
     attempt_usage_sink: attempt_usage::SinkSlot,
     writer: writer::WriterSender,
+    days: partition::DayHints,
     text_slots: Arc<tokio::sync::Semaphore>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     // 同一实例的调试清理与历史清理共享文件标记。
@@ -182,6 +205,7 @@ impl InteractionObservation {
     ) -> Self {
         let generation_chains: Arc<dyn crate::seam::AncestorHistorySource> =
             Arc::new(generation_chains);
+        let billing = postgres.as_ref().map(BillingSettler::start);
         let performance_sqlite_pool = sqlite.clone();
         let performance_postgres_pool = postgres.clone();
         let ephemeral_root = (!persistent).then(|| {
@@ -224,18 +248,22 @@ impl InteractionObservation {
         let active_traces = Arc::new(Mutex::new(HashMap::new()));
         let model_rollup = Arc::new(tokio::sync::Notify::new());
         let attempt_usage_sink = attempt_usage::SinkSlot::default();
-        let (writer, task) = writer::spawn(writer::WriterDeps {
-            attempt_usage_sink: attempt_usage_sink.clone(),
-            model_rollup: Arc::clone(&model_rollup),
-            store: store.clone(),
-            flight_recorder: flight_recorder.clone(),
-            retention: retention.clone(),
-            updates: updates.clone(),
-            trace_sequence: Arc::clone(&trace_sequence),
-            active_traces: Arc::clone(&active_traces),
-            live: Arc::clone(&live_content),
-            generation_chains,
-        });
+        let days = partition::DayHints::default();
+        let (writer, task) = writer::spawn(
+            days.clone(),
+            writer::WriterDeps {
+                attempt_usage_sink: attempt_usage_sink.clone(),
+                model_rollup: Arc::clone(&model_rollup),
+                store: store.clone(),
+                flight_recorder: flight_recorder.clone(),
+                retention: retention.clone(),
+                updates: updates.clone(),
+                trace_sequence: Arc::clone(&trace_sequence),
+                active_traces: Arc::clone(&active_traces),
+                live: Arc::clone(&live_content),
+                generation_chains,
+            },
+        );
         let bundles = BundleExport::new(
             store.clone(),
             writer.clone(),
@@ -308,9 +336,11 @@ impl InteractionObservation {
         });
         Self {
             inner: Arc::new(Inner {
+                billing,
                 store,
                 attempt_usage_sink,
                 writer,
+                days,
                 text_slots: Arc::new(tokio::sync::Semaphore::new(writer::TEXT_SLOTS)),
                 writer_task: Mutex::new(Some(task)),
                 clearing: tokio::sync::Mutex::new(()),
@@ -537,12 +567,15 @@ impl InteractionObservation {
         sweeps: mpsc::Receiver<()>,
         cancellation: stravia_runtime_contract::CancellationToken,
     ) -> impl Future<Output = ()> + Send + 'static {
-        search_index_task::run_with_pressure(
-            self.inner.store.clone(),
-            self.inner.updates.subscribe(),
-            sweeps,
-            cancellation,
-            self.inner.writer.pressure_probe(),
+        partition::HINTS.scope(
+            self.inner.days.clone(),
+            search_index_task::run_with_pressure(
+                self.inner.store.clone(),
+                self.inner.updates.subscribe(),
+                sweeps,
+                cancellation,
+                self.inner.writer.pressure_probe(),
+            ),
         )
     }
 
@@ -752,6 +785,62 @@ impl InteractionObservation {
             .consume(ticket)
             .map_err(anyhow::Error::new)
     }
+    fn purge_reset(&self) -> Arc<PurgeReset> {
+        Arc::new(PurgeReset {
+            pending: AtomicBool::new(false),
+            updates: self.inner.updates.clone(),
+            trace_sequence: Arc::clone(&self.inner.trace_sequence),
+        })
+    }
+
+    /// 领导副本预建后，每个完整日单独通过 Writer 的用量屏障。
+    /// 争锁失败、非完整日或仍有活跃交互均由随后的常规 sweep 行删兜底。
+    pub async fn maintain_partitions(
+        &self,
+        pool: &stravia_db::DbPool,
+        lease: &dyn stravia_runtime_contract::replica_lease::ReplicaLease,
+        now: chrono::DateTime<chrono::Utc>,
+        days: std::num::NonZeroU32,
+    ) -> anyhow::Result<()> {
+        self.flush().await?;
+        let (stravia_db::LeaderRunOutcome::Executed(_), cutoff) =
+            crate::pg18::retention::prepare(pool, lease, now, days).await?
+        else {
+            return Ok(());
+        };
+        let maintainer = pool.partition_maintainer();
+        let reset = self.purge_reset();
+        let mut first_error = None;
+        for day in maintainer.expired_history_days(cutoff.date_naive()).await? {
+            let (done, receiver) = oneshot::channel();
+            self.inner
+                .writer
+                .send(WriterCommand::Purge {
+                    expired_before: Some(cutoff.timestamp_millis()),
+                    day: Some((maintainer.clone(), day)),
+                    reset: Arc::clone(&reset),
+                    done,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("observation writer unavailable"))?;
+            if let Err(error) = receiver
+                .await
+                .map_err(|_| anyhow::anyhow!("observation writer unavailable"))?
+            {
+                // 仅隔离单日数据库故障；用量屏障失败必须立即停止整轮。
+                if !error.is::<stravia_runtime_contract::db::DbError>() {
+                    return Err(error);
+                }
+                tracing::warn!(%day, %error, "observation partition removal failed; continuing with next day");
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn purge_history(
         &self,
         expired_before: Option<i64>,
@@ -761,6 +850,7 @@ impl InteractionObservation {
             deleted_rejections: 0,
             skipped_active: 0,
         };
+        let reset = self.purge_reset();
         loop {
             // 预读在写者任务之外进行：写者与全库写租约都只等删除本身。
             if let Some(cutoff) = expired_before {
@@ -774,6 +864,8 @@ impl InteractionObservation {
                 .writer
                 .send(WriterCommand::Purge {
                     expired_before,
+                    reset: Arc::clone(&reset),
+                    day: None,
                     done,
                 })
                 .await
@@ -843,6 +935,12 @@ impl InteractionObservation {
             if let Err(error) = task.await {
                 tracing::debug!(%error, "observation writer task failed during shutdown");
             }
+        }
+        // 展示收口期间仍允许在途尝试结算，最后再关闭计费入口并等待线程退出。
+        if let Some(billing) = &self.inner.billing
+            && let Err(error) = billing.shutdown().await
+        {
+            tracing::error!(cause=%billing_error(&error), "billing drain failed; recovery required");
         }
         self.inner.flight_recorder.shutdown().await;
         if let Some(root) = &self.inner.ephemeral_root
@@ -978,6 +1076,7 @@ async fn send_change(
 
 #[derive(Default)]
 pub struct RequestMetadata {
+    api_key_owner_user_id: Option<String>,
     cli_user_id: Option<String>,
     model: Option<String>,
     api_key_id: Option<String>,
@@ -1043,6 +1142,10 @@ impl IngressObserver {
         self.metadata.api_key_name = Some(key_name.to_owned());
     }
 
+    pub fn set_authenticated_key_owner(&mut self, user_id: Option<&str>) {
+        self.metadata.api_key_owner_user_id = user_id.map(str::to_owned);
+    }
+
     pub fn set_authenticated_cli(&mut self, user_id: &str) {
         self.metadata.cli_user_id = Some(user_id.to_owned());
     }
@@ -1104,6 +1207,12 @@ impl IngressObserver {
         );
         let (interaction_sender, interaction_id) = tokio::sync::watch::channel(None);
         let mut inner = RunObserverInner {
+            billing: self
+                .observation
+                .inner
+                .billing
+                .as_ref()
+                .map(|_| Mutex::new(settlement::Attribution::new(&start, &self.metadata))),
             interaction_id,
             observation: self.observation.clone(),
             run_id: start.id.clone(),
@@ -1329,6 +1438,7 @@ pub struct RunPublicationGuard {
 }
 
 struct RunObserverInner {
+    billing: Option<Mutex<settlement::Attribution>>,
     interaction_id: tokio::sync::watch::Receiver<Option<String>>,
     observation: InteractionObservation,
     run_id: String,
@@ -1777,7 +1887,93 @@ impl RunObserver {
     pub fn run_id(&self) -> &str {
         &self.inner.run_id
     }
-    pub fn record(&self, mut event: RunEvent) {
+    pub fn record(&self, event: RunEvent) {
+        self.record_at(event, writer::now());
+    }
+
+    pub fn record_at(&self, event: RunEvent, occurred_at: i64) {
+        if let Some((billing, entry)) = self.capture(&event, occurred_at)
+            && let Err(error) = billing.submit_sync(entry)
+        {
+            tracing::error!(cause=%billing_error(&error), "synchronous settlement failed");
+        }
+        self.record_display_only(event, occurred_at);
+    }
+
+    pub async fn record_settled(&self, mut event: RunEvent) -> anyhow::Result<()> {
+        let at = writer::now();
+        let result = self.settle_event(&event, at).await;
+        // complete 已消耗唯一终态。失败时保留原始用量和耗时，但不展示未确认的金额，
+        // 也不能经 record 再次结算。所有引擎共用这一条展示出口。
+        if result.is_err()
+            && let RunEvent::TargetAttemptFinished {
+                status,
+                status_code,
+                error_code,
+                error,
+                amounts,
+                ..
+            } = &mut event
+        {
+            *status = "interrupted".into();
+            *status_code = None;
+            *error_code = Some("billing_failed".into());
+            *error = Some(FailureDiagnostic::platform(
+                "billing_failed",
+                "Billing commit not confirmed",
+                500,
+            ));
+            *amounts = None;
+        }
+        self.record_display_only(event, at);
+        result
+    }
+
+    async fn settle_event(&self, event: &RunEvent, at: i64) -> anyhow::Result<()> {
+        if let Some((billing, entry)) = self.capture(event, at) {
+            billing
+                .submit_async(entry)
+                .await?
+                .await?
+                .map_err(|_| anyhow::anyhow!("billing commit not confirmed"))?;
+        } else if self.inner.billing.is_some()
+            && matches!(
+                event,
+                RunEvent::TargetAttemptFinished {
+                    amounts: Some(_),
+                    ..
+                }
+            )
+        {
+            anyhow::bail!("missing settlement snapshot");
+        }
+        Ok(())
+    }
+
+    fn capture(
+        &self,
+        event: &RunEvent,
+        occurred_at: i64,
+    ) -> Option<(&BillingSettler, crate::pg18::billing::Settlement)> {
+        if matches!(
+            event,
+            RunEvent::ModelTurnStarted { .. }
+                | RunEvent::ModelTurnFinished { .. }
+                | RunEvent::TargetAttemptStarted { .. }
+                | RunEvent::TargetAttemptFinished { .. }
+        ) && let (Some(state), Some(billing)) =
+            (&self.inner.billing, &self.inner.observation.inner.billing)
+        {
+            let entry =
+                state
+                    .lock()
+                    .capture(event, occurred_at, &self.inner.interaction_id.borrow());
+            return entry.map(|entry| (billing, entry));
+        }
+        None
+    }
+
+    fn record_display_only(&self, mut event: RunEvent, occurred_at: i64) {
         if !self.inner.admission_queued {
             return;
         }
@@ -1837,7 +2033,7 @@ impl RunObserver {
         {
             self.close_thinking(model_turn_id, attempt_id);
         }
-        self.send_event(event);
+        self.send_event_at(event, occurred_at);
     }
 
     pub fn record_visible_delta(
@@ -1900,11 +2096,13 @@ impl RunObserver {
             self.inner.gap.store(true, Ordering::Release);
         }
     }
-    fn send_event(&self, mut event: RunEvent) {
+    fn send_event(&self, event: RunEvent) {
+        self.send_event_at(event, writer::now());
+    }
+    fn send_event_at(&self, mut event: RunEvent, occurred_at: i64) {
         if !self.inner.admission_queued || store::is_empty_credential_mapping(&event) {
             return;
         }
-        let occurred_at = writer::now();
         // Keep concurrently produced activity ordered with Finish without rejecting
         // meaningful background events that arrive after client delivery.
         let _boundary = self.inner.event_boundary.lock();
@@ -2782,11 +2980,17 @@ mod snapshot_tests {
         .await?;
         connection.commit().await?;
 
+        let mut resets = observation.inner.updates.subscribe();
         let error = observation
             .sweep_history(sweep_at, retention_window(&observation))
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("retention fixture delete fault"));
+        assert!(matches!(
+            resets.try_recv(),
+            Ok(ObservationUpdate::ResetRequired { .. })
+        ));
+        assert!(resets.is_empty());
         // 后续批次失败不能回滚已提交的清理，也不能删除未完成的当前批次。
         let retained: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM interaction_observations
@@ -3412,20 +3616,29 @@ mod snapshot_tests {
             .execute(&mut *connection).await?;
         connection.commit().await?;
         let mut resets = observation.inner.updates.subscribe();
-        let purge = observation.purge_history(Some(1));
-        tokio::pin!(purge);
-        // 推进到第一批提交（以它的 reset 通知为准）后才准入：此刻清理只在等写者回执。
-        // 先检查再推进，避免清理已开始下一批的写租约外预读、占住测试池唯一的连接。
-        while !matches!(
-            resets.try_recv(),
-            Ok(ObservationUpdate::ResetRequired { .. })
-        ) {
-            assert!(futures::poll!(&mut purge).is_pending());
-            tokio::task::yield_now().await;
+        // 通知合并到整轮结束，改用已提交的删除作为首批屏障。准入与后续清理并行，
+        // 存储触发器仍要求准入先于最后一批提交。
+        let admit = async {
+            while sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM interaction_observations WHERE id='expired-0000')",
+            )
+            .fetch_one(&pool)
+            .await?
+            {
+                tokio::task::yield_now().await;
+            }
+            let run = test_run(&observation, "during-retention", facts(Vec::new()));
+            observation.flush().await?;
+            Ok::<_, anyhow::Error>(run)
+        };
+        let (_, run) = tokio::try_join!(observation.purge_history(Some(1)), admit)?;
+        let mut reset_count = 0;
+        while !resets.is_empty() {
+            if matches!(resets.try_recv()?, ObservationUpdate::ResetRequired { .. }) {
+                reset_count += 1;
+            }
         }
-        let run = test_run(&observation, "during-retention", facts(Vec::new()));
-        observation.flush().await?;
-        purge.await?;
+        assert_eq!(reset_count, 1);
         let retained: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM interaction_observations WHERE last_active_at<=1",
         )
@@ -4527,6 +4740,146 @@ mod snapshot_tests {
         assert_eq!(usage["usage"]["input_tokens"], 7);
         observation.shutdown().await;
         pool.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn billing_ignores_blank_identifiers_and_preserves_zero_charge() {
+        use crate::billing::{Amount, AttemptAmounts, BillingOutcome, CostBasis};
+        let mut state = settlement::Attribution::new(
+            &RunStart {
+                id: "run".into(),
+                principal: "owner".into(),
+                api_key_id: Some(" ".into()),
+                api_key_name: None,
+                route_id: "route".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            &RequestMetadata {
+                project_id: Some(String::new()),
+                cli_user_id: Some("\t".into()),
+                api_key_owner_user_id: Some("owner".into()),
+                ..Default::default()
+            },
+        );
+        let at = 1_799_999_999_999;
+        state.capture(&flow_attempt_started("turn", "attempt"), at, &None);
+        let mut finish = flow_attempt_finished("turn", "attempt", "completed");
+        if let RunEvent::TargetAttemptFinished { amounts, .. } = &mut finish {
+            *amounts = Some(AttemptAmounts {
+                cost_basis: CostBasis::Usage,
+                cost: None,
+                billing: Some(BillingOutcome::Charged(Amount {
+                    usd_nanos: 0,
+                    custom_nanos: Some(0),
+                })),
+            });
+        }
+        let usage = state.capture(&finish, at + 1, &None).unwrap().usage;
+        assert_eq!(usage.charged_at.timestamp_millis(), at);
+        assert_eq!(usage.api_key_id, None);
+        assert_eq!(usage.project_id, None);
+        assert_eq!(usage.owner_user_id.as_deref(), Some("owner"));
+        assert!(matches!(
+            usage.amounts.billing,
+            Some(BillingOutcome::Charged(Amount {
+                custom_nanos: Some(0),
+                ..
+            }))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg18_billing_survives_full_observation_queue() -> anyhow::Result<()> {
+        use crate::billing::{Amount, AttemptAmounts, BillingOutcome, CostBasis};
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let dir = tempfile::tempdir()?;
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            dir.path().into(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        // 暂停自动折叠，分别验收原始 outbox 与手动折叠后的汇总。
+        let sweeper = observation.inner.rolling_sweeper.lock().take().unwrap();
+        sweeper.abort();
+        assert!(sweeper.await.unwrap_err().is_cancelled());
+        let mut ingress = observation.observe_ingress(IngressStart {
+            id: "full".into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        });
+        ingress.set_authenticated_project("project", "project");
+        ingress.set_authenticated_cli("operator");
+        let run = ingress.admit(
+            RunStart {
+                id: "full".into(),
+                principal: "owner".into(),
+                api_key_id: Some("key".into()),
+                api_key_name: None,
+                route_id: "route".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            facts(Vec::new()),
+        );
+        run.record(flow_turn_started("turn"));
+        observation.flush().await?;
+        let permits: Vec<_> =
+            std::iter::from_fn(|| observation.inner.writer.clone().try_reserve_owned().ok())
+                .collect();
+        assert_eq!(observation.inner.writer.capacity(), 0);
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..500 {
+            let run = run.clone();
+            tasks.spawn(async move {
+                let id = format!("attempt-{i}");
+                run.record(flow_attempt_started("turn", &id));
+                let mut finish = flow_attempt_finished("turn", &id, "completed");
+                if let RunEvent::TargetAttemptFinished {
+                    amounts,
+                    duration_ms,
+                    ..
+                } = &mut finish
+                {
+                    *duration_ms = i + 3;
+                    *amounts = Some(AttemptAmounts {
+                        cost_basis: CostBasis::Usage,
+                        cost: None,
+                        billing: Some(BillingOutcome::Charged(Amount {
+                            usd_nanos: 5,
+                            custom_nanos: Some(7),
+                        })),
+                    });
+                }
+                run.record_settled(finish).await.unwrap();
+            });
+        }
+        tasks.join_all().await;
+        assert!(run.inner.gap.load(Ordering::Acquire));
+        drop(permits);
+        observation.flush().await?;
+        let totals:(i64,i64,i64,i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(billing_custom_nanos),0)::bigint,(SELECT count(*) FROM spend_ledgers WHERE spent_custom_nanos=3500),(SELECT count(*) FROM stats_rollup_outbox WHERE source_kind=3),(SELECT coalesce(sum((payload->>'billing_custom_nanos')::bigint),0)::bigint FROM stats_rollup_outbox WHERE source_kind=3) FROM billing_entries").fetch_one(&pool).await?;
+        eprintln!("gap=true entries/nanos/ledgers/outbox/nanos={totals:?}");
+        assert_eq!(totals, (500, 3500, 3, 500, 3500));
+        let matched:i64 = sqlx::query_scalar("SELECT count(*) FROM stats_rollup_outbox WHERE source_kind=3 AND (payload->>'duration_ms')::bigint = 3 + split_part(source_id,'-',2)::bigint").fetch_one(&pool).await?;
+        assert_eq!(matched, 500);
+        let worker = crate::pg18::rollup_worker::StatsRollupWorker::from_pool(pool.clone());
+        while worker.fold_once().await? != 0 {}
+        let total: i64 = sqlx::query_scalar(
+            "SELECT SUM(billing_custom_nanos)::bigint FROM usage_rollups_15m WHERE scope='global'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(total, 3500);
+        drop(run);
+        observation.shutdown().await;
         Ok(())
     }
 

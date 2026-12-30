@@ -1095,18 +1095,14 @@ async fn history_search_foreign_segments_cannot_starve_owner() -> anyhow::Result
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires private PostgreSQL 18 cluster"]
 async fn history_search_matches_postgres_shared_corpus() -> anyhow::Result<()> {
     let sqlite = Fixture::new().await?;
     let expected =
         shared_search_corpus(&sqlite.observation, SearchDatabase::Sqlite(&sqlite.pool)).await?;
     sqlite.close().await;
-    let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
-        .or_else(|_| std::env::var("DB_URL"))
-        .or_else(|_| std::env::var("DATABASE_URL"))?;
-    let isolated =
-        crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "history_search", 4).await?;
-    let scenario_pool = isolated.pool.clone();
+    let (_cluster, db) = crate::test_db::pg18().await?;
+    let scenario_pool = sqlx::PgPool::from_native(db.pool().primary().clone());
     let result = tokio::spawn(async move {
         let directory = tempfile::tempdir()?;
         let observation = InteractionObservation::new(
@@ -1126,7 +1122,7 @@ async fn history_search_matches_postgres_shared_corpus() -> anyhow::Result<()> {
         anyhow::Ok(())
     })
     .await;
-    isolated.close().await?;
+    db.cleanup().await?;
     result??;
     Ok(())
 }

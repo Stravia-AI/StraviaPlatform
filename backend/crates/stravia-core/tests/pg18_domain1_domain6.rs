@@ -115,7 +115,7 @@ impl WindowPolicyHook for Policy {
     ) -> Result<FreeWindowMode, WindowHookError> {
         if tx
             .fetch_optional(
-                "SELECT instance_id FROM instance_window_state WHERE instance_id=$1",
+                "SELECT instance_id FROM instance_window_shard_state WHERE instance_id=$1 AND shard_id=0",
                 &[DbValue::text(instance)],
             )
             .await?
@@ -134,7 +134,7 @@ async fn window_rechecks_policy_and_advances_clock_once() -> anyhow::Result<()> 
     let db=Pg18V2TestDb::open_from_env_or_local(&[
         "CREATE TABLE test_updates(id bigint PRIMARY KEY)",
         "CREATE FUNCTION count_updates() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO test_updates VALUES (txid_current()); RETURN NEW; END $$",
-        "CREATE TRIGGER watch_updates AFTER UPDATE ON instance_window_state FOR EACH ROW EXECUTE FUNCTION count_updates()",
+        "CREATE TRIGGER watch_updates AFTER UPDATE ON instance_window_shard_state FOR EACH ROW EXECUTE FUNCTION count_updates()",
     ]).await?;
     let store = Pg18DomainStore::new(db.pool().clone());
     use FreeWindowMode::{CountOnly, Enforce};
@@ -292,6 +292,90 @@ async fn oauth_normalizes_legacy_metadata_and_scopes() -> anyhow::Result<()> {
     db.cleanup().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PG 18"]
+async fn window_crosses_strict_threshold_without_overshoot() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = db.pool();
+    for (mode, attempts, expected) in [
+        (FreeWindowMode::CountOnly, 9408, 9408),
+        (FreeWindowMode::Enforce, 640, 592),
+    ] {
+        let window = Pg18Window::new(pool.clone(), "threshold", mode);
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..64 {
+            let w = window.clone();
+            tasks.spawn(async move {
+                let mut accepted = 0;
+                for _ in 0..attempts / 64 {
+                    match w.admit().await {
+                        Ok(()) => accepted += 1,
+                        Err(WindowError::Exhausted { .. }) => (),
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(accepted)
+            });
+        }
+        let mut accepted = 0;
+        while let Some(result) = tasks.join_next().await {
+            accepted += result??;
+        }
+        assert_eq!(accepted, expected);
+    }
+    let window = Pg18Window::new(pool.clone(), "threshold", FreeWindowMode::Enforce);
+    assert_eq!(window.status().await?.total, 10_000);
+    let buckets: i64 = sqlx::query_scalar(
+        "SELECT sum(request_count)::bigint FROM instance_window_minute_buckets WHERE instance_id='threshold'",
+    )
+    .fetch_one(pool.primary())
+    .await?;
+    assert_eq!(buckets, 10_000);
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn window_weighted_release_and_cleanup_drain() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = db.pool();
+    sqlx::query(
+        "INSERT INTO instance_window_counts(instance_id,shard_id,started_at,cumulative)
+        SELECT 'weighted', i, now()-n*interval '1 day', 4-n
+        FROM generate_series(0,31) i CROSS JOIN generate_series(2,3) n",
+    )
+    .execute(pool.primary())
+    .await?;
+    let middle: i64 = sqlx::query_scalar(
+        "WITH stamp AS (SELECT date_trunc('milliseconds',now())-interval '1 hour' AS t),
+        ins AS (INSERT INTO instance_window_counts(instance_id,shard_id,started_at,cumulative)
+            SELECT 'weighted', i, t+ms*interval '1 millisecond', n FROM stamp CROSS JOIN
+            (VALUES (0,-1,4),(0,0,6),(1,0,5),(1,1,10004)) v(i,ms,n))
+        SELECT (extract(epoch FROM t)*1000)::bigint FROM stamp",
+    )
+    .fetch_one(pool.primary())
+    .await?;
+    let enforce = Pg18Window::new(pool.clone(), "weighted", FreeWindowMode::Enforce);
+    let status = enforce.status().await?;
+    // 2 + (2+3) + 9999。退出首组仍满额，第二毫秒两个分片整组退出后才有名额。
+    assert_eq!(status.total, 10_006);
+    assert_eq!(status.earliest_release_at_ms, Some(middle + 86_400_000));
+    let count = Pg18Window::new(pool.clone(), "weighted", FreeWindowMode::CountOnly);
+    for _ in 0..32 {
+        count.admit().await?;
+    }
+    count.drain_cleanup().await;
+    let bases: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),sum(cumulative)::bigint FROM instance_window_counts
+        WHERE instance_id='weighted' AND started_at<now()-interval '1 day'",
+    )
+    .fetch_one(pool.primary())
+    .await?;
+    assert_eq!(bases, (32, 64));
+    assert_eq!(enforce.status().await?.total, 10_038);
+    db.cleanup().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires PG 18"]
 async fn window_shards_rollover_and_concurrent_last_slot() -> anyhow::Result<()> {
@@ -327,7 +411,9 @@ async fn window_shards_rollover_and_concurrent_last_slot() -> anyhow::Result<()>
     .bind("instance")
     .fetch_all(pool.primary())
     .await?;
-    assert_eq!(totals, vec![1250; 8]);
+    assert_eq!(totals.len(), 32);
+    assert_eq!(totals.iter().sum::<i64>(), 10_000);
+    assert!(totals.iter().all(|n| (312..=313).contains(n)));
     // 导入既有前缀：满 24h 的整组退出，一小时后的组仍在窗口内。
     sqlx::query(
         "INSERT INTO instance_window_counts(instance_id,started_at,cumulative) VALUES
@@ -364,7 +450,7 @@ async fn window_shards_rollover_and_concurrent_last_slot() -> anyhow::Result<()>
     assert!(
         matches!(edge.check().await,Err(WindowError::Exhausted{at_ms,..}) if Some(at_ms)==full.earliest_release_at_ms)
     );
-    sqlx::query("UPDATE instance_window_state SET last_clock_at=now()+interval '1 hour' WHERE instance_id=$1").bind("edge").execute(pool.primary()).await?;
+    sqlx::query("UPDATE instance_window_shard_state SET last_clock_at=now()+interval '1 hour' WHERE instance_id=$1 AND shard_id=0").bind("edge").execute(pool.primary()).await?;
     assert_eq!(edge.admit().await, Err(WindowError::Clock));
     db.cleanup().await
 }

@@ -169,7 +169,46 @@ pub(crate) struct InstalledPlugin {
 
 impl InstalledPlugin {
     pub(crate) fn is_fallback(&self) -> bool {
-        self.descriptor.contains("\"kind\":\"fallback\"")
+        #[derive(Deserialize)]
+        struct Role {
+            kind: stravia_vendor_sdk::VendorKind,
+        }
+        serde_json::from_str::<Role>(&self.descriptor)
+            .is_ok_and(|role| role.kind == stravia_vendor_sdk::VendorKind::Fallback)
+    }
+}
+
+/// 目录覆盖只影响展示，不改变安装身份。同步已加载包时从运行时取得角色，避免重解析描述符。
+#[derive(PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct InstallIdentity {
+    pub vendor_id: String,
+    pub is_fallback: bool,
+    revision: i64,
+    digest: String,
+    source: String,
+    origin: Option<String>,
+    data_epoch: i64,
+    version: String,
+}
+
+impl InstallIdentity {
+    pub(crate) fn new(record: &InstalledPlugin, is_fallback: bool) -> Self {
+        Self {
+            vendor_id: record.vendor_id.clone(),
+            is_fallback,
+            revision: record.revision,
+            digest: record.digest.clone(),
+            source: record.source.clone(),
+            origin: record.origin.clone(),
+            data_epoch: record.data_epoch,
+            version: record.version.clone(),
+        }
+    }
+}
+
+impl From<&InstalledPlugin> for InstallIdentity {
+    fn from(record: &InstalledPlugin) -> Self {
+        Self::new(record, record.is_fallback())
     }
 }
 

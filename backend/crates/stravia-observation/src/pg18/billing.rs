@@ -8,6 +8,9 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::{Executor, Postgres, Row, types::Json};
 use std::collections::BTreeMap;
+mod group;
+pub(crate) use group::{BillingSettler, Settlement};
+
 use stravia_db::DbPool;
 
 #[derive(Clone, Serialize)]
@@ -130,7 +133,7 @@ const ENQUEUE: &str = "WITH batch AS MATERIALIZED (
 ), queued AS (
     INSERT INTO stats_rollup_outbox (source_kind,source_id,bucket_start,payload)
     SELECT 3,attempt_id,date_bin('15 minutes',charged_at,timestamptz '1970-01-01 00:00:00+00'),
-        (p - ARRAY['interaction_id','run_id','attempt_id']) || coalesce($2::jsonb,'{}'::jsonb)
+        (p - ARRAY['interaction_id','run_id','attempt_id']) || coalesce(($2::jsonb[])[n],'{}'::jsonb)
     FROM batch JOIN inserted USING(charged_at,attempt_id)
 ) SELECT n FROM batch JOIN inserted USING(charged_at,attempt_id)";
 
@@ -146,8 +149,21 @@ pub async fn settle(pool: &DbPool, entries: &[AttemptUsage]) -> Result<usize> {
     if entries.is_empty() {
         return Ok(0);
     }
-    let mut tx = pool.primary().begin().await?;
-    let n = settle_in_tx(&mut *tx, entries, None).await?;
+    settle_observed(
+        &sqlx::PgPool::from_native(pool.primary().clone()),
+        entries,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn settle_observed(
+    pool: &sqlx::PgPool,
+    entries: &[AttemptUsage],
+    observations: Option<Vec<Json<serde_json::Value>>>,
+) -> Result<usize> {
+    let mut tx = pool.begin().await?;
+    let n = settle_in_tx(&mut *tx, entries, observations).await?;
     tx.commit().await?;
     Ok(n)
 }
@@ -155,15 +171,16 @@ pub async fn settle(pool: &DbPool, entries: &[AttemptUsage]) -> Result<usize> {
 pub(crate) async fn settle_in_tx<C>(
     tx: &mut C,
     entries: &[AttemptUsage],
-    observation: Option<Json<serde_json::Value>>,
+    observations: Option<Vec<Json<serde_json::Value>>>,
 ) -> Result<usize>
 where
     for<'a> &'a mut C: Executor<'a, Database = Postgres>,
 {
-    // 观测写入器一次结算一个已落库的尝试；独立批量结算不得借用其执行快照。
     ensure!(
-        observation.is_none() || entries.len() == 1,
-        "expected a single observed attempt"
+        observations
+            .as_ref()
+            .is_none_or(|values| values.len() == entries.len()),
+        "settlement observation count mismatch"
     );
     let payloads = entries
         .iter()
@@ -175,7 +192,7 @@ where
         .await?;
     let accepted: Vec<i64> = sqlx::query_scalar(ENQUEUE)
         .bind(payloads)
-        .bind(observation)
+        .bind(observations)
         .fetch_all(&mut *tx)
         .await?;
     let mut deltas = BTreeMap::new();
@@ -242,10 +259,12 @@ where
     let changes:Vec<bool>=sqlx::query_scalar("MERGE INTO spend_ledgers s USING
         unnest($1::smallint[],$2::text[],$3::bigint[],$4::bigint[],$5::timestamptz[],$6::timestamptz[]) d(kind,id,custom,usd,reset,deadline)
         ON s.owner_kind=d.kind AND s.owner_id=d.id
+        WHEN MATCHED AND d.reset IS NULL THEN UPDATE SET
+        spent_custom_nanos=s.spent_custom_nanos+d.custom,
+        spent_usd_unconverted_nanos=s.spent_usd_unconverted_nanos+d.usd,updated_at=now()
         WHEN MATCHED THEN UPDATE SET
-        spent_custom_nanos=(CASE WHEN d.reset IS NULL THEN s.spent_custom_nanos ELSE 0 END)+d.custom,
-        spent_usd_unconverted_nanos=(CASE WHEN d.reset IS NULL THEN s.spent_usd_unconverted_nanos ELSE 0 END)+d.usd,
-        reset_at=coalesce(d.reset,s.reset_at),next_reset_at=coalesce(d.deadline,s.next_reset_at),updated_at=now()
+        spent_custom_nanos=d.custom,spent_usd_unconverted_nanos=d.usd,
+        reset_at=d.reset,next_reset_at=d.deadline,updated_at=now()
         RETURNING merge_action()='UPDATE' AND (OLD.owner_kind,OLD.owner_id)=(NEW.owner_kind,NEW.owner_id)
           AND NEW.spent_custom_nanos-d.custom=CASE WHEN d.reset IS NULL THEN OLD.spent_custom_nanos ELSE 0 END
           AND NEW.spent_usd_unconverted_nanos-d.usd=CASE WHEN d.reset IS NULL THEN OLD.spent_usd_unconverted_nanos ELSE 0 END")

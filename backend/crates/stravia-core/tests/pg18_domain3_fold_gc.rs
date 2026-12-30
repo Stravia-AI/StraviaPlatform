@@ -51,6 +51,71 @@ fn turn<'a>(id: &'a str, parent: Option<&'a str>) -> NewTurn<'a> {
 
 #[tokio::test]
 #[ignore = "requires PG 18"]
+async fn expired_history_day_rolls_back_then_releases_only_exclusive_content() -> anyhow::Result<()>
+{
+    let (db, store) = setup().await?;
+    let pool = db.pool().primary();
+    let maintainer = db.pool().partition_maintainer();
+    let today = Utc::now().date_naive();
+    let day = today.pred_opt().unwrap();
+    let cutoff = today.and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let ids: Vec<i64> = sqlx::query_scalar("WITH s AS (INSERT INTO content_scopes(principal) VALUES('reader') RETURNING id)
+        INSERT INTO contents(scope_id,digest,format,raw_len,body) SELECT id,sha256(body),0,1,body FROM s CROSS JOIN unnest(ARRAY['a'::bytea,'b'::bytea]) AS body RETURNING id")
+        .fetch_all(pool).await?;
+    for (date, id, refs) in [(day, "old", &ids[..]), (today, "shared", &ids[1..])] {
+        sqlx::query("INSERT INTO interaction_observations(partition_day,id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+            VALUES ($1,$2,'reader',$2,$2,'route','completed',$1::date,$1::date)")
+            .bind(date).bind(id).execute(pool).await?;
+        sqlx::query("WITH e AS (INSERT INTO observation_events(partition_day,interaction_id,occurred_at,kind) VALUES($1,$2,$1::date,'meta') RETURNING sequence)
+            INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id) SELECT $1,sequence,n-1,content FROM e CROSS JOIN unnest($3::bigint[]) WITH ORDINALITY AS t(content,n)")
+            .bind(date).bind(id).bind(refs).execute(pool).await?;
+    }
+    let drop_day = || maintainer.drop_history_day(day, cutoff, Duration::from_secs(1));
+    let mut busy = pool.begin().await?;
+    sqlx::query("SELECT id FROM inference_run_observations LIMIT 1")
+        .execute(&mut *busy)
+        .await?;
+    assert!(drop_day().await.is_err());
+    busy.rollback().await?;
+    // 第二张表故障：首张表及正文入队必须一起回滚。
+    let events = format!("observation_events_p{}", day.format("%Y%m%d"));
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE VIEW pin_events AS SELECT sequence FROM {events}"
+    )))
+    .execute(pool)
+    .await?;
+    assert!(drop_day().await.is_err());
+    sqlx::query("DROP VIEW pin_events").execute(pool).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM observation_event_contents")
+            .fetch_one(pool)
+            .await?,
+        3
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM contents WHERE gc_candidate_at IS NOT NULL"
+        )
+        .fetch_one(pool)
+        .await?,
+        0
+    );
+    assert_eq!(drop_day().await?, Some((vec!["old".into()], 0)));
+    assert!(drop_day().await?.is_none());
+    let stats = store.collect_domain3(10, Duration::ZERO).await?;
+    assert_eq!((stats.deleted, stats.referenced), (1, 1));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT id FROM contents")
+            .fetch_all(pool)
+            .await?,
+        &ids[1..]
+    );
+    db.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
 async fn immutable_turn_branches_prefix_checkpoint_and_retention() -> anyhow::Result<()> {
     let (db, store) = setup().await?;
     let pool = db.pool().primary();
@@ -493,6 +558,15 @@ async fn gc_pending_and_renewed_rows_keep_their_retention_floor() -> anyhow::Res
             .await?
             .deleted,
         2
+    );
+    sqlx::query("INSERT INTO reversible_redaction_mappings(reference,principal,secret,published_at,created_at,last_detected_at,gc_candidate_at)
+        VALUES('published','owner','',now(),now(),now()-interval '121 minutes',NULL)").execute(pool).await?;
+    assert_eq!(
+        store
+            .collect_domain3(10, Duration::from_secs(3600))
+            .await?
+            .deleted,
+        1
     );
     db.cleanup().await
 }

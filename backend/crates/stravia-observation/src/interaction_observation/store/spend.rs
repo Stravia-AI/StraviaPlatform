@@ -66,6 +66,7 @@ pub(super) async fn sqlite(
 pub(super) async fn postgres(
     tx: &mut sqlx::PgConnection<'_>,
     attempt_id: &str,
+    day: chrono::NaiveDate,
     amounts: &crate::billing::AttemptAmounts,
 ) -> anyhow::Result<()> {
     use crate::pg18::billing::{AttemptUsage, Backend, settle_in_tx};
@@ -78,7 +79,7 @@ pub(super) async fn postgres(
         'reasoning_tokens',a.reasoning_tokens,'duration_ms',a.duration_ms,'first_token_ms',a.first_token_ms,
         'route_purpose',coalesce(a.route_purpose,t.route_purpose),'image_count',a.image_count,
         'input_characters',a.input_characters,'audio_duration_ms',a.audio_duration_ms) AS observation
- FROM target_attempt_observations a JOIN model_turn_observations t ON t.partition_day=a.partition_day AND t.id=a.model_turn_id JOIN interaction_observations i ON i.partition_day=a.partition_day AND i.id=a.interaction_id LEFT JOIN api_keys k ON k.id=t.api_key_id WHERE a.id=$1").bind(attempt_id).fetch_one(&mut *tx).await?;
+ FROM target_attempt_observations a JOIN model_turn_observations t ON t.partition_day=a.partition_day AND t.id=a.model_turn_id JOIN interaction_observations i ON i.partition_day=a.partition_day AND i.id=a.interaction_id LEFT JOIN api_keys k ON k.id=t.api_key_id WHERE a.partition_day=$2 AND a.id=$1").bind(attempt_id).bind(day).fetch_one(&mut *tx).await?;
     let backend = match r.try_get("provider_id")? {
         Some(provider_id) => Backend::Provider { provider_id },
         None => Backend::Worker {
@@ -104,7 +105,7 @@ pub(super) async fn postgres(
             cache_read_tokens: r.try_get("cache_read_tokens")?,
             cache_write_tokens: r.try_get("cache_write_tokens")?,
         }],
-        Some(r.try_get("observation")?),
+        Some(vec![r.try_get("observation")?]),
     )
     .await?;
     Ok(())

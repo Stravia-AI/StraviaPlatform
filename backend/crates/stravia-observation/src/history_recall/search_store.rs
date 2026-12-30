@@ -11,7 +11,7 @@ use sqlx::{Database, Encode, FromRow, PgPool, QueryBuilder, SqlitePool, Type};
 use super::search_text::parse_query;
 use super::search_text::{ParsedQuery, QueryTerm, Token};
 use crate::interaction_observation::{
-    InteractionObservation, SearchPool, eligible, index_progress_inconsistent,
+    InteractionObservation, SearchPool, eligible_for, index_progress_inconsistent,
 };
 
 pub(super) const TERM_INTERACTION_LIMIT: i64 = 2_000;
@@ -142,7 +142,13 @@ fn common_predicates<DB: Database>(
             .push(" AND i.last_active_at>")
             .push_bind(active_since);
     }
-    builder.push(" AND (").push(eligible("i")).push(")");
+    builder
+        .push(" AND (")
+        .push(eligible_for(
+            "i",
+            (DB::NAME == "PostgreSQL").then_some("i.partition_day"),
+        ))
+        .push(")");
     match scope {
         SearchScope::Root => {}
         SearchScope::Chain(root_id) => {
@@ -220,6 +226,16 @@ async fn postgres_term_hits(
     scope: SearchScope<'_>,
     term: &QueryTerm,
 ) -> anyhow::Result<Vec<TermHitRow>> {
+    if scope == SearchScope::Root {
+        return recent_term_hits(
+            pool,
+            project_id,
+            active_since,
+            term,
+            TERM_INTERACTION_LIMIT * 200,
+        )
+        .await;
+    }
     let mut builder = QueryBuilder::<sqlx::Postgres>::new("");
     term_query(
         &mut builder,
@@ -231,6 +247,138 @@ async fn postgres_term_hits(
     );
     let query = builder.build_query_as::<TermHitRow>();
     Ok(query.fetch_all(pool).await?)
+}
+
+/// 全项目检索按段时间滚动；分区日和交互索引时间都不代表最近的命中。
+/// 每批先按完整成员键合并段，再做授权。批内落在 K 之后的组
+/// 不可能挤入全局前 K，除非它已经在更近的一批命中。
+async fn recent_term_hits(
+    pool: &PgPool,
+    project_id: &str,
+    active_since: i64,
+    term: &QueryTerm,
+    batch: i64,
+) -> anyhow::Result<Vec<TermHitRow>> {
+    use chrono::{DateTime, NaiveDate, Utc};
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    // 通用计划看不到词频，可能对热词执行全量 GIN + Sort；只在本次只读事务内按参数规划。
+    sqlx::query("SET LOCAL plan_cache_mode = force_custom_plan")
+        .execute(&mut *tx)
+        .await?;
+    let mut before: Option<DateTime<Utc>> = None;
+    let mut keys = BTreeMap::<(String, String), (NaiveDate, String)>::new();
+    let limit = TERM_INTERACTION_LIMIT + 1;
+    let query = postgres_tsquery(term);
+    loop {
+        let mut b = QueryBuilder::<sqlx::Postgres>::new(
+            "WITH grouped AS MATERIALIZED (
+                SELECT partition_day,interaction_id,root_id,principal,MAX(role_weight)::bigint weight,
+                       MAX(occurred_at) latest,MIN(occurred_at) oldest,COUNT(*) n
+                FROM (SELECT partition_day,interaction_id,root_id,principal,role_weight,occurred_at
+                      FROM history_search_segments WHERE tokens @@ ",
+        );
+        b.push_bind(query.clone()).push("::tsquery");
+        if let Some(at) = before {
+            b.push(" AND occurred_at<").push_bind(at);
+        }
+        // 收全边界时间戳。先排成员再做授权，放行 K 个后即可停止探测。
+        b.push(" ORDER BY occurred_at DESC FETCH FIRST ").push(batch)
+            .push(" ROWS WITH TIES) hits
+                GROUP BY partition_day,interaction_id,root_id,principal ORDER BY latest DESC,interaction_id), matched AS (
+                SELECT s.partition_day,s.principal,s.interaction_id,s.root_id,s.weight,s.latest
+                FROM grouped s CROSS JOIN LATERAL (
+                    SELECT 1 FROM interaction_observations i
+                    WHERE i.partition_day=s.partition_day AND i.id=s.interaction_id AND i.principal=s.principal
+                    AND EXISTS (SELECT 1 FROM history_search_interactions h WHERE h.partition_day=s.partition_day
+                                AND h.interaction_id=s.interaction_id AND h.principal=s.principal)");
+        common_predicates(&mut b, project_id, active_since, SearchScope::Root);
+        b.push(" OFFSET 0) member ORDER BY s.latest DESC,s.interaction_id LIMIT ").push(limit)
+            .push(") SELECT m.partition_day,m.principal,m.interaction_id,m.root_id,m.weight,(extract(epoch FROM m.latest)*1000)::bigint,
+                   edge.oldest,edge.n FROM (SELECT MIN(oldest) oldest,COALESCE(SUM(n),0)::bigint n FROM grouped) edge
+                   LEFT JOIN matched m ON TRUE ORDER BY m.latest DESC,m.interaction_id");
+        // 即使本批没有可见成员，也要从原始命中继续向前翻。
+        type WindowRow = (
+            Option<NaiveDate>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<DateTime<Utc>>,
+            i64,
+        );
+        let rows = b.build_query_as::<WindowRow>().fetch_all(&mut *tx).await?;
+        let oldest = rows[0].6;
+        let exhausted = rows[0].7 < batch;
+        let mut hits = Vec::with_capacity(rows.len());
+        for (day, principal, id, root, weight, at, _, _) in rows {
+            if let (Some(day), Some(principal), Some(id), Some(root), Some(weight), Some(at)) =
+                (day, principal, id, root, weight, at)
+            {
+                keys.insert((id.clone(), root.clone()), (day, principal));
+                hits.push(TermHitRow {
+                    interaction_id: id,
+                    root_id: root,
+                    weight,
+                    latest_hit_at: at,
+                });
+            }
+        }
+        if exhausted && before.is_none() && hits.len() < limit as usize && keys.len() == hits.len()
+        {
+            tx.commit().await?;
+            return Ok(hits);
+        }
+        if exhausted || keys.len() >= limit as usize {
+            break;
+        }
+        before = oldest;
+    }
+
+    // FK 只保证同日存在交互，不能保证 ID 跨日唯一。批量检查已授权 ID；
+    // 有重名时退回原查询，防止漏掉另一日的权重或被重复组挤出前 K 的成员。
+    let mut ids: Vec<_> = keys.keys().map(|(id, _)| id.as_str()).collect();
+    ids.dedup();
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM interaction_observations WHERE id=ANY($1::text[])",
+    )
+    .bind(&ids)
+    .fetch_one(&mut *tx)
+    .await?;
+    let result = if count != ids.len() as i64 {
+        let mut b = QueryBuilder::<sqlx::Postgres>::new("");
+        term_query(
+            &mut b,
+            SearchBackend::Postgres,
+            project_id,
+            active_since,
+            SearchScope::Root,
+            term,
+        );
+        b.build_query_as::<TermHitRow>().fetch_all(&mut *tx).await?
+    } else {
+        // 同一只读快照内复用完整授权键，直接在所属分区回查最老段的最高权重。
+        let (mut days, mut principals, mut ids, mut roots) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for ((id, root), (day, principal)) in keys {
+            days.push(day);
+            principals.push(principal);
+            ids.push(id);
+            roots.push(root);
+        }
+        sqlx::query_as::<_,TermHitRow>("SELECT k.id interaction_id,k.root_id,m.weight,(extract(epoch FROM m.latest)*1000)::bigint latest_hit_at
+             FROM unnest($1::date[],$2::text[],$3::text[],$4::text[]) k(day,principal,id,root_id)
+             CROSS JOIN LATERAL (SELECT MAX(role_weight)::bigint weight,MAX(occurred_at) latest
+                FROM history_search_segments s WHERE s.partition_day=k.day AND s.interaction_id=k.id
+                AND s.principal=k.principal AND s.root_id=k.root_id AND s.tokens @@ $5::tsquery) m
+             ORDER BY m.latest DESC,k.id LIMIT $6")
+            .bind(days).bind(principals).bind(ids).bind(roots).bind(query).bind(limit)
+            .fetch_all(&mut *tx).await?
+    };
+    tx.commit().await?;
+    Ok(result)
 }
 
 fn count_unindexed_query<DB: Database>(
@@ -247,7 +395,7 @@ fn count_unindexed_query<DB: Database>(
     let (progress, behind) = if DB::NAME == "PostgreSQL" {
         (
             "history_search_interactions p ON p.partition_day=i.partition_day AND p.interaction_id=i.id",
-            crate::interaction_observation::search_index_task::PG_BEHIND.to_owned(),
+            crate::interaction_observation::search_index_task::pg_behind("i.partition_day"),
         )
     } else {
         (
@@ -255,7 +403,15 @@ fn count_unindexed_query<DB: Database>(
             index_progress_inconsistent("i", "p"),
         )
     };
-    builder.push("WITH candidates AS MATERIALIZED (SELECT i.id,i.principal,i.root_run_id,i.status FROM interaction_observations i LEFT JOIN ").push(progress).push(" WHERE i.project_id=").push_bind(project_id.to_owned());
+    builder.push("WITH candidates AS MATERIALIZED (SELECT i.id,i.principal,i.root_run_id,i.status");
+    if DB::NAME == "PostgreSQL" {
+        builder.push(",i.partition_day");
+    }
+    builder
+        .push(" FROM interaction_observations i LEFT JOIN ")
+        .push(progress)
+        .push(" WHERE i.project_id=")
+        .push_bind(project_id.to_owned());
     if DB::NAME == "PostgreSQL" {
         builder
             .push(" AND i.last_active_at>to_timestamp(")
@@ -287,7 +443,10 @@ fn count_unindexed_query<DB: Database>(
     }
     builder
         .push(") SELECT COUNT(*) FROM candidates i WHERE (")
-        .push(eligible("i"))
+        .push(eligible_for(
+            "i",
+            (DB::NAME == "PostgreSQL").then_some("i.partition_day"),
+        ))
         .push(")");
 }
 
@@ -644,7 +803,7 @@ mod tests {
 
     enum Backend {
         Sqlite(SqlitePool),
-        Postgres(crate::test_db::IsolatedPostgresSchema),
+        Postgres(stravia_db::test_harness::IsolatedTestDb),
     }
 
     impl SearchFixture {
@@ -668,18 +827,11 @@ mod tests {
         }
 
         async fn postgres() -> anyhow::Result<Self> {
-            let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
-                .expect("set STRAVIA_TEST_POSTGRES_URL to an isolated test database");
             let directory = tempfile::tempdir()?;
-            let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
-                &url,
-                "stravia_search_test",
-                4,
-            )
-            .await?;
+            let (_template, isolated) = crate::test_db::pg18().await?;
             let observation = crate::interaction_observation::InteractionObservation::new(
                 None,
-                Some(isolated.pool.clone()),
+                Some(sqlx::PgPool::from_native(isolated.pool().primary().clone())),
                 directory.path().to_path_buf(),
                 crate::history_retention::HistoryRetention::new(1),
                 true,
@@ -693,36 +845,43 @@ mod tests {
             })
         }
 
-        async fn execute(&self, sql: &'static str) -> anyhow::Result<()> {
-            match &self.backend {
-                Backend::Sqlite(pool) => {
-                    let mut tx = pool.begin_write().await?;
-                    sqlx::raw_sql(sql).execute(&mut *tx).await?;
-                    tx.commit().await?;
-                }
-                Backend::Postgres(isolated) => {
-                    sqlx::raw_sql(sql).execute(&isolated.pool).await?;
-                }
-            }
-            Ok(())
-        }
-
         async fn close(self) -> anyhow::Result<()> {
             self.observation.shutdown().await;
             match self.backend {
                 Backend::Sqlite(pool) => pool.close().await,
-                Backend::Postgres(isolated) => isolated.close().await?,
+                Backend::Postgres(isolated) => isolated.cleanup().await?,
             }
             Ok(())
         }
     }
 
+    // 同一份种子生成 PG18 的交互、运行、分词段与进度；NULL tokens 表示索引滞后。
+    async fn seed_postgres(
+        db: &stravia_db::test_harness::IsolatedTestDb,
+        rows: &'static str,
+    ) -> anyhow::Result<()> {
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let mut tx = pool.begin_write().await?;
+        sqlx::raw_sql("CREATE TEMP TABLE seeds(id text, seq bigint, weight int, ms bigint, tokens tsvector) ON COMMIT DROP").execute(&mut *tx).await?;
+        sqlx::raw_sql(rows).execute(&mut *tx).await?;
+        sqlx::raw_sql("INSERT INTO interaction_observations(partition_day,id,principal,project_id,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+            SELECT current_date,id,'owner','shared-project',id,id||'-run','route','completed',to_timestamp(ms/1000.0),to_timestamp(ms/1000.0) FROM seeds;
+            INSERT INTO inference_run_observations(partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed)
+            SELECT partition_day,root_run_id,id,CASE WHEN id='mcp' THEN 'mcp' ELSE 'responses' END,'route',status,false,started_at,last_active_at,true FROM interaction_observations;
+            INSERT INTO history_search_segments(partition_day,interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens)
+            SELECT current_date,id,'owner',id,seq,0,weight,to_timestamp(ms/1000.0),0,10,tokens FROM seeds WHERE tokens IS NOT NULL;
+            INSERT INTO history_search_interactions(partition_day,interaction_id,principal,root_id,occurred_at,indexed_terminal,merged_tokens,segment_count)
+            SELECT partition_day,interaction_id,principal,root_id,occurred_at,true,tokens,1 FROM history_search_segments").execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// 两个 Interaction 有相同命中词；第三个只缺进度，用来验证搜索如实报告索引滞后。
     async fn limitations_contract(fixture: &SearchFixture) -> anyhow::Result<()> {
-        fixture.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('current','owner','current','current-run','route','completed',1000,1000,1),('past','owner','past','past-run','route','completed',1000,1000,1),('lag','owner','lag','lag-run','route','completed',1000,1000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('current-run','current','responses','route','completed',false,1000,1000,true),('past-run','past','responses','route','completed',false,1000,1000,true),('lag-run','lag','responses','route','completed',false,1000,1000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").await?;
         match &fixture.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin_write().await?;
+                sqlx::raw_sql("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('current','owner','current','current-run','route','completed',1000,1000,1),('past','owner','past','past-run','route','completed',1000,1000,1),('lag','owner','lag','lag-run','route','completed',1000,1000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('current-run','current','responses','route','completed',false,1000,1000,true),('past-run','past','responses','route','completed',false,1000,1000,true),('lag-run','lag','responses','route','completed',false,1000,1000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").execute(&mut *tx).await?;
                 for (id, event) in [("current", 1_i64), ("past", 2_i64)] {
                     let segment: i64 = sqlx::query_scalar("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end) VALUES ($1,'owner',$1,$2,0,3,1000,0,6) RETURNING id")
                         .bind(id).bind(event).fetch_one(&mut *tx).await?;
@@ -732,8 +891,7 @@ mod tests {
                 tx.commit().await?;
             }
             Backend::Postgres(isolated) => {
-                sqlx::query("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) VALUES ('current','owner','current',1,0,3,1000,0,6,'needle:1'),('past','owner','past',2,0,3,1000,0,6,'needle:1')").execute(&isolated.pool).await?;
-                sqlx::query("INSERT INTO history_search_progress(interaction_id,last_event_sequence,indexed_terminal) VALUES ('current',1,true),('past',1,true)").execute(&isolated.pool).await?;
+                seed_postgres(isolated, "INSERT INTO seeds VALUES ('current',1,3,1000,'needle:1'),('past',2,3,1000,'needle:1'),('lag',3,3,1000,NULL)").await?;
             }
         }
         let query = parse_query("needle").unwrap();
@@ -771,7 +929,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test database"]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
     async fn postgres_search_reports_index_lag_and_excludes_issuing_interaction()
     -> anyhow::Result<()> {
         let fixture = SearchFixture::postgres().await?;
@@ -783,15 +941,15 @@ mod tests {
     /// Interaction 命中且得分最高，也不能占用上限或出现在结果中。`broad` 命中 2,001 个可列出的
     /// Interaction，超过上限；`edge` 恰好命中 2,000 个，不算过宽。
     async fn candidate_cap_contract(fixture: &SearchFixture) -> anyhow::Result<()> {
-        fixture.execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) SELECT 'i'||x,'owner','i'||x,'r'||x,'route','completed',1000,1000+x,1 FROM n; WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) SELECT 'r'||x,'i'||x,'responses','route','completed',false,1000,1000+x,true FROM n; INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('expired','owner','expired','expired-run','route','completed',800,800,1),('mcp','owner','mcp','mcp-run','route','completed',5000,5000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('expired-run','expired','responses','route','completed',false,800,800,true),('mcp-run','mcp','mcp','route','completed',false,5000,5000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").await?;
         match &fixture.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin_write().await?;
+                sqlx::raw_sql("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) SELECT 'i'||x,'owner','i'||x,'r'||x,'route','completed',1000,1000+x,1 FROM n; WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) SELECT 'r'||x,'i'||x,'responses','route','completed',false,1000,1000+x,true FROM n; INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('expired','owner','expired','expired-run','route','completed',800,800,1),('mcp','owner','mcp','mcp-run','route','completed',5000,5000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('expired-run','expired','responses','route','completed',false,800,800,true),('mcp-run','mcp','mcp','route','completed',false,5000,5000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").execute(&mut *tx).await?;
                 sqlx::raw_sql("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end) SELECT 'i'||x,'owner','i'||x,x,0,1,1000+x,0,10 FROM n; INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end) VALUES ('expired','owner','expired',3001,0,3,800,0,10),('mcp','owner','mcp',3002,0,3,5000,0,10); INSERT INTO history_search_segments_fts(rowid,tokens) SELECT id,CASE WHEN event_sequence=2001 THEN 'broad' ELSE 'broad edge' END FROM history_search_segments").execute(&mut *tx).await?;
                 tx.commit().await?;
             }
             Backend::Postgres(isolated) => {
-                sqlx::raw_sql("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) SELECT 'i'||x,'owner','i'||x,x,0,1,1000+x,0,10,CASE WHEN x=2001 THEN 'broad:1'::tsvector ELSE 'broad:1 edge:2'::tsvector END FROM generate_series(1,2001) x; INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) VALUES ('expired','owner','expired',3001,0,3,800,0,10,'broad:1 edge:2'),('mcp','owner','mcp',3002,0,3,5000,0,10,'broad:1 edge:2')").execute(&isolated.pool).await?;
+                seed_postgres(isolated, "INSERT INTO seeds SELECT 'i'||x,x,1,1000+x,CASE WHEN x=2001 THEN 'broad:1'::tsvector ELSE 'broad:1 edge:2'::tsvector END FROM generate_series(1,2001) x; INSERT INTO seeds VALUES ('expired',3001,3,800,'broad:1 edge:2'),('mcp',3002,3,5000,'broad:1 edge:2')").await?;
             }
         }
         // 词项按用户原文回显（大小写、全角不归一化）。
@@ -829,7 +987,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test database"]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
     async fn postgres_term_cap_counts_only_listable_interactions() -> anyhow::Result<()> {
         let fixture = SearchFixture::postgres().await?;
         candidate_cap_contract(&fixture).await?;
@@ -921,6 +1079,40 @@ async fn pg18_search_filters_project_and_reads_segments() -> anyhow::Result<()> 
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0].0.event_sequence, seq);
     assert_eq!(segments[0].1, [0, 1]);
+
+    // 一批只读一段：首批只有不可见的 principal，次批同时间戳，最早一段权重最高。
+    sqlx::query("INSERT INTO history_search_segments
+        (partition_day,interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens)
+        SELECT partition_day,interaction_id,CASE WHEN n=1 THEN 'other' ELSE principal END,root_id,event_sequence,
+               100+n,n,occurred_at + (CASE WHEN n=1 THEN 1 WHEN n=4 THEN -1 ELSE 0 END)*interval '1 microsecond',
+               byte_start,byte_end,tokens FROM history_search_segments CROSS JOIN generate_series(1,4) n WHERE interaction_id='i'")
+        .execute(&pool).await?;
+    let rolled = recent_term_hits(&pool, "project", since, &query.terms[0], 1).await?;
+    assert_eq!(rolled.len(), 1);
+    assert_eq!(rolled[0].interaction_id, "i");
+    assert_eq!(rolled[0].weight, 4);
+    assert_eq!(rolled[0].latest_hit_at, hits[0].latest_hit_at);
+    assert!(
+        recent_term_hits(&pool, "other", since, &query.terms[0], 1)
+            .await?
+            .is_empty()
+    );
+    // 主键只在分区内唯一。跨日重名时必须合并可见成员权重，不能只按最新命中的分区回查。
+    sqlx::raw_sql("INSERT INTO interaction_observations
+        (partition_day,id,principal,root_id,root_run_id,first_route_id,project_id,status,started_at,last_active_at)
+        SELECT partition_day-1,id,principal,root_id,root_run_id,first_route_id,project_id,status,started_at,last_active_at
+        FROM interaction_observations WHERE id='i';
+        INSERT INTO history_search_interactions(partition_day,interaction_id,principal,root_id,occurred_at)
+        SELECT partition_day-1,interaction_id,principal,root_id,occurred_at FROM history_search_interactions WHERE interaction_id='i';
+        INSERT INTO history_search_segments
+        (partition_day,interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens)
+        SELECT partition_day-1,interaction_id,principal,root_id,event_sequence,segment_ordinal,7,occurred_at-interval '1 day',byte_start,byte_end,tokens
+        FROM history_search_segments WHERE interaction_id='i' AND segment_ordinal=104")
+        .execute(&pool).await?;
+    let collision = recent_term_hits(&pool, "project", since, &query.terms[0], 1).await?;
+    assert_eq!(collision.len(), 1);
+    assert_eq!(collision[0].weight, 7);
+    assert_eq!(collision[0].latest_hit_at, hits[0].latest_hit_at);
     db.cleanup().await?;
     Ok(())
 }

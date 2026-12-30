@@ -153,7 +153,8 @@ macro_rules! upgrade {
 async fn pg_waiter(lock: &mut sqlx::WriteTransaction<sqlx::Postgres>) -> anyhow::Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))")
+            // 新建的后台连接可能晚于本事务首次读取 pg_stat_activity，直接观察实时锁等待。
+            let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))")
                 .fetch_one(&mut **lock).await?;
             if blocked { return Ok::<_, sqlx::Error>(()); }
         }
@@ -497,6 +498,7 @@ async fn check_window_contention(concurrency: i64) -> anyhow::Result<()> {
     struct Gate {
         first: std::sync::OnceLock<()>,
         locked: Notify,
+        concurrent: Notify,
         release: Notify,
     }
     #[async_trait::async_trait]
@@ -509,6 +511,8 @@ async fn check_window_contention(concurrency: i64) -> anyhow::Result<()> {
             if self.first.set(()).is_ok() {
                 self.locked.notify_one();
                 self.release.notified().await;
+            } else {
+                self.concurrent.notify_one();
             }
             Ok(Box::new(|_| true))
         }
@@ -528,6 +532,8 @@ async fn check_window_contention(concurrency: i64) -> anyhow::Result<()> {
     let burst = futures::future::join_all((0..concurrency).map(|_| window.admit()));
     let peer = async {
         gate.locked.notified().await;
+        // 首片仍在锁内；另一片必须能够独立取得连接并固定策略。
+        gate.concurrent.notified().await;
         sqlx::query("SELECT 1").execute(&pool).await?;
         gate.release.notify_one();
         Ok::<_, sqlx::Error>(())
@@ -551,7 +557,7 @@ async fn check_window_contention(concurrency: i64) -> anyhow::Result<()> {
         FreeWindowMode::Enforce,
     );
     // 恢复强制模式时只剩 32 个名额。
-    sqlx::query("UPDATE instance_window_counts SET cumulative=cumulative+$1")
+    sqlx::query("UPDATE instance_window_counts SET cumulative=cumulative+$1 WHERE shard_id=(SELECT min(shard_id) FROM instance_window_counts)")
         .bind(LIMIT as i64 - 32 - concurrency)
         .execute(&pool)
         .await?;
@@ -625,6 +631,48 @@ async fn pg18_instance_window_waits_for_commit_confirmation() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn pg18_instance_window_full_cleanup_queue_does_not_block_admission() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[
+        "CREATE TABLE cleanup_calls (id bigint)",
+        "CREATE FUNCTION hold_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(42); INSERT INTO cleanup_calls VALUES (1); RETURN NULL; END $$",
+        "CREATE TRIGGER hold_cleanup BEFORE DELETE ON instance_window_counts
+         FOR EACH STATEMENT EXECUTE FUNCTION hold_cleanup()",
+    ]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let window = store_pg18::Pg18Window::new(db.pool().clone(), "gc", FreeWindowMode::CountOnly);
+    // 第一次写各片开新分钟桶，第二次触发第 128 笔清理。
+    sqlx::query(
+        "INSERT INTO instance_window_counts(instance_id,shard_id,started_at,cumulative)
+        SELECT 'gc', i, now()-interval '1 hour', 126 FROM generate_series(0,31) i",
+    )
+    .execute(&pool)
+    .await?;
+    let mut lock = pool.begin_write().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(42)")
+        .execute(&mut *lock)
+        .await?;
+    window.admit().await?;
+    pg_waiter(&mut lock).await?;
+    for _ in 0..32 {
+        window.admit().await?;
+    }
+    // 首个 DELETE 仍在等待，32 个待清理槽已满。在线准入必须能返回。
+    tokio::time::timeout(std::time::Duration::from_secs(5), window.admit()).await??;
+    let shutdown = window.shutdown();
+    tokio::pin!(shutdown);
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    lock.commit().await?;
+    shutdown.await;
+    let calls: i64 = sqlx::query_scalar("SELECT count(*) FROM cleanup_calls")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(calls, 1);
+    assert_eq!(window.status().await?.total, 32 * 126 + 34);
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn pg18_instance_window_admission() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
@@ -642,7 +690,7 @@ async fn pg18_instance_window_admission() -> anyhow::Result<()> {
     assert_eq!(a.status().await?.total, 0);
     let mut lock = pool.begin_write().await?;
     sqlx::query(
-        "SELECT instance_id FROM instance_window_state WHERE instance_id='local' FOR UPDATE",
+        "SELECT instance_id FROM instance_window_shard_state WHERE instance_id='local' ORDER BY shard_id FOR UPDATE",
     )
     .execute(&mut *lock)
     .await?;

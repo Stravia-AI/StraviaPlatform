@@ -3,6 +3,7 @@ pub(super) mod client_errors;
 pub(super) mod upstream;
 
 use anyhow::Context;
+use chrono::NaiveDate;
 use futures::TryStreamExt;
 use sqlx::{FromRow, QueryBuilder, Row};
 
@@ -238,6 +239,7 @@ struct RootChangesRead {
     first: Option<i64>,
     total: i64,
     rows: Vec<InteractionRow>,
+    member_days: Vec<NaiveDate>,
     matched: HashSet<String>,
     debug: std::collections::HashMap<String, RunDebugStatus>,
     events: Vec<ObservationEvent>,
@@ -309,7 +311,19 @@ impl SnapshotReader {
     async fn commit(self) -> anyhow::Result<()> {
         match self {
             Self::Sqlite(tx) => tx.commit().await?,
-            Self::Postgres(tx) => tx.commit().await?,
+            Self::Postgres(tx) => {
+                #[cfg(test)]
+                let mut tx = tx;
+                #[cfg(test)]
+                if tests::ASSERT_AUTO_PLAN.try_with(|_| ()).is_ok() {
+                    let mode: String =
+                        sqlx::query_scalar("SELECT current_setting('plan_cache_mode')")
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    assert_eq!(mode, "auto");
+                }
+                tx.commit().await?;
+            }
         }
         Ok(())
     }
@@ -329,6 +343,9 @@ macro_rules! root_changes_reader {
                 let mut tx = pool.begin().await?;
                 if let Some(sql) = $isolation {
                     sqlx::query(sql).execute(&mut *tx).await?;
+                    // 在第一次取快照之前阻止卸载抢先删叶；与维护器 NOWAIT 顺序一致，不递归锁叶。
+                    sqlx::query("LOCK TABLE ONLY observation_events, ONLY interaction_observations IN ACCESS SHARE MODE")
+                        .execute(&mut *tx).await?;
                 }
                 let (sequence, first): (i64, Option<i64>) =
                     sqlx::query_as($bounds).fetch_one(&mut *tx).await?;
@@ -337,7 +354,7 @@ macro_rules! root_changes_reader {
                 // 等这批发号者结束后重新建立快照，避免越过尚未提交的小序号。
                 if sequence > settled {
                     let count: i64 = sqlx::query_scalar(
-                        "SELECT count(DISTINCT sequence) FROM observation_events WHERE sequence > $1 AND sequence <= $2",
+                        "SELECT count(DISTINCT sequence) FROM observation_event_keys WHERE sequence > $1 AND sequence <= $2",
                     )
                     .bind(settled)
                     .bind(sequence)
@@ -403,6 +420,7 @@ macro_rules! root_changes_reader {
                 first,
                 total,
                 rows: Vec::new(),
+                member_days: Vec::new(),
                 matched: HashSet::new(),
                 debug: std::collections::HashMap::new(),
                 events: Vec::new(),
@@ -411,22 +429,26 @@ macro_rules! root_changes_reader {
             // forest 的分页根已通过轮次阈值；显式 root changes/detail 仍需
             // 用同一份局部聚合判定 matched，但成员本身必须全部返回。
             for chunk in root_ids.chunks(ROOT_ID_BATCH) {
-                read.rows
-                    .extend($members(&mut *tx, chunk, filters.project_id.as_deref()).await?);
+                let (rows, days) = $members(&mut *tx, chunk, filters.project_id.as_deref()).await?;
+                read.rows.extend(rows);
+                read.member_days.extend(days);
             }
+            read.member_days.sort_unstable();
+            read.member_days.dedup();
+            let days = &read.member_days;
             if let Some(min_runs) = filters.min_runs.filter(|value| !forest && *value > 1) {
                 let counts =
-                    $run_counts(&mut *tx, &root_ids, filters.project_id.as_deref()).await?;
+                    $run_counts(&mut *tx, &root_ids, filters.project_id.as_deref(), days).await?;
                 root_ids.retain(|root_id| counts.get(root_id).copied().unwrap_or(0) >= min_runs);
             }
             for chunk in root_ids.chunks(ROOT_ID_BATCH) {
                 read.matched
-                    .extend($matching(&mut *tx, &filters, chunk).await?);
+                    .extend($matching(&mut *tx, &filters, chunk, days).await?);
             }
             let ids: Vec<_> = read.rows.iter().map(|row| row.id.as_str()).collect();
             let mut runs = Vec::new();
             for chunk in ids.chunks(ROOT_ID_BATCH) {
-                runs.extend($flags(&mut *tx, chunk).await?);
+                runs.extend($flags(&mut *tx, chunk, days).await?);
             }
             read.debug = ObservationStore::debug_statuses_from_runs(index, runs);
             let context_ids: Vec<_> = if forest
@@ -465,7 +487,7 @@ macro_rules! root_changes_reader {
             };
             for chunk in context_ids.chunks(ROOT_ID_BATCH) {
                 read.events
-                    .extend($context(&mut *tx, chunk, sequence).await?);
+                    .extend($context(&mut *tx, chunk, sequence, days).await?);
             }
             Ok(read)
         }
@@ -529,26 +551,45 @@ root_changes_reader!(
     ObservationStore::PG_SEQUENCE_BOUNDS
 );
 
+fn interaction_batch_sqlite(query: &mut QueryBuilder<sqlx::Sqlite>, ids: &[&str], _: &[NaiveDate]) {
+    query.push("interaction_id IN (");
+    let mut separated = query.separated(",");
+    for id in ids {
+        separated.push_bind(*id);
+    }
+    query.push(")");
+}
+
+fn interaction_batch_postgres(
+    query: &mut QueryBuilder<sqlx::Postgres>,
+    ids: &[&str],
+    days: &[NaiveDate],
+) {
+    query
+        .push("partition_day=ANY(")
+        .push_bind(days)
+        .push(") AND interaction_id=ANY(")
+        .push_bind(ids)
+        .push(")");
+}
+
 macro_rules! interaction_batch_queries {
-    ($db:ty, $connection:ty, $flags:ident, $context:ident, $map:ident) => {
-        async fn $flags(executor: &mut $connection, ids: &[&str])
+    ($db:ty, $connection:ty, $flags:ident, $context:ident, $map:ident, $batch:ident, $persistent:literal) => {
+        async fn $flags(executor: &mut $connection, ids: &[&str], days: &[NaiveDate])
             -> anyhow::Result<Vec<(String, String, bool)>> {
             let mut query = QueryBuilder::<$db>::new(
-                "SELECT interaction_id,id,debug_enabled FROM inference_run_observations WHERE interaction_id IN (");
-            let mut separated = query.separated(",");
-            for id in ids { separated.push_bind(*id); }
-            query.push(")");
-            Ok(query.build_query_as().fetch_all(executor).await?)
+                "SELECT interaction_id,id,debug_enabled FROM inference_run_observations WHERE ");
+            $batch(&mut query, ids, days);
+            Ok(query.build_query_as().persistent($persistent).fetch_all(executor).await?)
         }
-        async fn $context(executor: &mut $connection, ids: &[&str], through: i64)
+        async fn $context(executor: &mut $connection, ids: &[&str], through: i64, days: &[NaiveDate])
             -> anyhow::Result<Vec<ObservationEvent>> {
             let mut query = QueryBuilder::<$db>::new(
-                "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE interaction_id IN (");
-            let mut separated = query.separated(",");
-            for id in ids { separated.push_bind(*id); }
-            query.push(") AND sequence<=").push_bind(through);
+                "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE ");
+            $batch(&mut query, ids, days);
+            query.push(" AND sequence<=").push_bind(through);
             query.push(" AND kind IN ('compaction_operation','native_compaction_associated','retained_tail_associated') ORDER BY interaction_id,sequence");
-            $map(query.build().fetch_all(executor).await?)
+            $map(query.build().persistent($persistent).fetch_all(executor).await?)
         }
     };
 }
@@ -557,14 +598,18 @@ interaction_batch_queries!(
     sqlx::SqliteConnection<'_>,
     debug_flags_sqlite,
     context_events_sqlite,
-    map_sqlite_events
+    map_sqlite_events,
+    interaction_batch_sqlite,
+    true
 );
 interaction_batch_queries!(
     sqlx::Postgres,
     sqlx::PgConnection<'_>,
     debug_flags_postgres,
     context_events_postgres,
-    map_postgres_events
+    map_postgres_events,
+    interaction_batch_postgres,
+    false
 );
 
 #[derive(FromRow)]
@@ -1455,7 +1500,7 @@ impl ObservationStore {
         &self,
         record: &CredentialDiscoveryRecord,
     ) -> anyhow::Result<Option<String>> {
-        let sequence: Option<i64> = match self {
+        let event: Option<(i64, Option<NaiveDate>)> = match self {
             Self::Sqlite(pool, _) => {
                 if let Some(run_id) = &record.run_id {
                     let sequence: Option<i64> = sqlx::query_scalar(
@@ -1466,51 +1511,57 @@ impl ObservationStore {
                     .fetch_one(pool)
                     .await?;
                     if sequence.is_some() {
-                        return self.user_input_text_at(&record.principal, sequence).await;
+                        return self
+                            .user_input_text_at(&record.principal, sequence.map(|s| (s, None)))
+                            .await;
                     }
                 }
-                sqlx::query_scalar(
+                sqlx::query_scalar::<_, Option<i64>>(
                     "SELECT MAX(sequence) FROM observation_events WHERE interaction_id=? AND kind='user_input_recorded' AND sequence<?",
                 )
                 .bind(&record.interaction_id)
                 .bind(record.sequence)
                 .fetch_one(pool)
-                .await?
+                .await?.map(|s| (s, None))
             }
             Self::Postgres(pool, _) => {
                 if let Some(run_id) = &record.run_id {
-                    let sequence: Option<i64> = sqlx::query_scalar(
-                        "SELECT MAX(sequence) FROM observation_events WHERE interaction_id=$1 AND run_id=$2 AND kind='user_input_recorded'",
+                    let event = sqlx::query_as(
+                        "SELECT sequence,partition_day FROM observation_events WHERE interaction_id=$1 AND run_id=$2 AND kind='user_input_recorded' ORDER BY sequence DESC LIMIT 1",
                     )
                     .bind(&record.interaction_id)
                     .bind(run_id)
-                    .fetch_one(pool)
+                    .fetch_optional(pool)
                     .await?;
-                    if sequence.is_some() {
-                        return self.user_input_text_at(&record.principal, sequence).await;
+                    if event.is_some() {
+                        return self.user_input_text_at(&record.principal, event).await;
                     }
                 }
-                sqlx::query_scalar(
-                    "SELECT MAX(sequence) FROM observation_events WHERE interaction_id=$1 AND kind='user_input_recorded' AND sequence<$2",
+                sqlx::query_as(
+                    "SELECT sequence,partition_day FROM observation_events WHERE interaction_id=$1 AND kind='user_input_recorded' AND sequence<$2 ORDER BY sequence DESC LIMIT 1",
                 )
                 .bind(&record.interaction_id)
                 .bind(record.sequence)
-                .fetch_one(pool)
+                .fetch_optional(pool)
                 .await?
             }
         };
-        self.user_input_text_at(&record.principal, sequence).await
+        self.user_input_text_at(&record.principal, event).await
     }
 
     async fn user_input_text_at(
         &self,
         principal: &str,
-        sequence: Option<i64>,
+        event: Option<(i64, Option<NaiveDate>)>,
     ) -> anyhow::Result<Option<String>> {
-        let Some(sequence) = sequence else {
+        let Some((sequence, day)) = event else {
             return Ok(None);
         };
-        let refs = self.reader().await?.event_refs(&[sequence]).await?;
+        let refs = self
+            .reader()
+            .await?
+            .event_refs(&[sequence], day.as_slice())
+            .await?;
         let Some(refs) = refs.get(&sequence) else {
             return Ok(Some(String::new()));
         };
@@ -1683,7 +1734,7 @@ impl ObservationStore {
         let summaries = self
             .reader()
             .await?
-            .content_summaries(&interaction_ids)
+            .content_summaries(&interaction_ids, &read.member_days)
             .await?;
         let mut rows_by_root: std::collections::HashMap<String, Vec<InteractionRow>> =
             std::collections::HashMap::new();
@@ -1790,7 +1841,7 @@ impl ObservationStore {
         let summaries = self
             .reader()
             .await?
-            .content_summaries(&interaction_ids)
+            .content_summaries(&interaction_ids, &read.member_days)
             .await?;
         let matched = read.matched;
         let mut roots: Vec<ForestRoot> = root_rows
@@ -1894,7 +1945,9 @@ impl ObservationStore {
         };
         let matched = read.matched;
         let interaction_ids: Vec<String> = root_rows.iter().map(|row| row.id.clone()).collect();
-        let summaries = reader.content_summaries(&interaction_ids).await?;
+        let summaries = reader
+            .content_summaries(&interaction_ids, &read.member_days)
+            .await?;
         let selected_input = summaries.input(id);
         let selected_output = summaries.output(id);
         let mut selected = summary(
@@ -2144,7 +2197,7 @@ impl ObservationStore {
                 }
                 Self::Postgres(pool, _) => {
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT id,principal FROM interaction_observations WHERE id IN (",
+                        "SELECT id,principal FROM observation_member_index WHERE id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
@@ -2156,7 +2209,14 @@ impl ObservationStore {
                     })
                 }
             };
-            principals.extend(rows);
+            // id 只在日内唯一；跨日同名不能由结果顺序决定脱敏使用哪个主体。
+            for (id, principal) in rows {
+                if let Some(previous) = principals.get(&id) {
+                    anyhow::ensure!(previous == &principal, "ambiguous interaction principal");
+                } else {
+                    principals.insert(id, principal);
+                }
+            }
         }
         Ok(principals)
     }
@@ -2522,14 +2582,15 @@ fn add_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) {
     if let Some(v) = &q.project_id {
         b.push(" AND i.project_id=").push_bind(v);
     }
+    // matching_in_roots_postgres 的首个参数是本页全部成员日，子查询也须在规划期裁剪。
     if let Some(v) = &q.model {
-        b.push(" AND EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.interaction_id=i.id AND (mt.route_id=").push_bind(v).push(" OR mt.model_display_name=").push_bind(v).push("))");
+        b.push(" AND EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.partition_day=ANY($1) AND mt.interaction_id=i.id AND (mt.route_id=").push_bind(v).push(" OR mt.model_display_name=").push_bind(v).push("))");
     }
     if let Some(v) = &q.provider {
-        b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=i.id AND (ta.provider_id=").push_bind(v).push(" OR ta.provider_name=").push_bind(v).push("))");
+        b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.partition_day=ANY($1) AND ta.interaction_id=i.id AND (ta.provider_id=").push_bind(v).push(" OR ta.provider_name=").push_bind(v).push("))");
     }
     if let Some(v) = &q.worker {
-        b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=i.id AND ta.backend_kind='worker' AND ta.worker_id=").push_bind(v).push(")");
+        b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.partition_day=ANY($1) AND ta.interaction_id=i.id AND ta.backend_kind='worker' AND ta.worker_id=").push_bind(v).push(")");
     }
 }
 fn add_root_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) {
@@ -2561,9 +2622,14 @@ fn add_root_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) 
     }
     b.push(")");
 }
-fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) {
+fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) -> bool {
     if let Some(project) = &q.project_id {
         b.push(" AND i.project_id=").push_bind(project);
+    }
+    // 单独的状态条件可先检查窗口内成员，再补查窗口外的同根成员。
+    // 多个条件必须由同一成员满足，不能拆分为独立聚合。
+    if q.api_key.is_none() && q.model.is_none() && q.provider.is_none() && q.worker.is_none() {
+        return q.status.is_some();
     }
     b.push(" AND i.root_id IN (SELECT f.root_id FROM interaction_observations f WHERE TRUE");
     if let Some(v) = &q.status {
@@ -2589,6 +2655,7 @@ fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQue
         b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=f.id AND ta.backend_kind='worker' AND ta.worker_id=").push_bind(v).push(")");
     }
     b.push(")");
+    false
 }
 
 // 游标只作用于聚合后的根页，不裁剪成员，也不影响总数。
@@ -2699,31 +2766,55 @@ async fn forest_roots_postgres(
     bounded_end: bool,
     limit: i64,
 ) -> anyhow::Result<(i64, Vec<(String, i64)>)> {
-    let Some(min_runs) = q.min_runs.filter(|value| *value > 1) else {
-        return forest_roots_unfiltered_postgres(connection, q, start, end, bounded_end, limit)
-            .await;
-    };
+    // MAX >= start 可下推，但 MAX < end 必须在整根聚合后判断。
     let mut b = QueryBuilder::<sqlx::Postgres>::new(
-        "WITH scope_roots AS (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM interaction_observations i WHERE TRUE",
+        "WITH scope_roots AS (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM ",
     );
-    add_root_filters_postgres(&mut b, q);
-    b.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
-        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-            start,
-        ));
+    // 只有状态快路径需要直接读取 i.status，其余过滤仍按完整事实做子查询。
+    b.push(if q.status.is_some() {
+        "interaction_observations"
+    } else {
+        "observation_member_index"
+    });
+    b.push(" i WHERE i.last_active_at>=");
+    b.push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        start,
+    ));
+    let status_only = add_root_filters_postgres(&mut b, q);
+    b.push(" GROUP BY i.root_id");
     if bounded_end {
-        b.push(" AND MAX(i.last_active_at)<")
+        b.push(" HAVING MAX(i.last_active_at)<")
             .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
     }
-    b.push("), run_counts AS (").push(ROOT_RUN_COUNT_SQL);
-    if let Some(project) = &q.project_id {
-        b.push(" AND m.project_id=").push_bind(project);
+    if status_only && let Some(status) = &q.status {
+        b.push(if bounded_end { " AND " } else { " HAVING " })
+            .push("(BOOL_OR(i.status=").push_bind(status)
+            .push(") OR EXISTS (SELECT FROM interaction_observations f WHERE f.root_id=i.root_id AND f.status=")
+            .push_bind(status);
+        if let Some(project) = &q.project_id {
+            b.push(" AND f.project_id=").push_bind(project);
+        }
+        b.push("))");
     }
-    b.push(" GROUP BY m.root_id), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
-        .push_bind(min_runs)
-        .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots");
-    forest_page!(b, q, limit);
-    b.push(") p ON TRUE ORDER BY p.latest DESC, p.root_id DESC");
+    if let Some(min_runs) = q.min_runs.filter(|value| *value > 1) {
+        b.push("), run_counts AS (").push(ROOT_RUN_COUNT_SQL);
+        if let Some(project) = &q.project_id {
+            b.push(" AND m.project_id=").push_bind(project);
+        }
+        b.push(" GROUP BY m.root_id), counted AS (SELECT c.root_id,c.latest,COUNT(*) OVER() AS total FROM scope_roots c JOIN run_counts rc ON rc.root_id=c.root_id WHERE rc.run_count>=")
+            .push_bind(min_runs);
+    } else {
+        b.push("), counted AS (SELECT root_id,latest,COUNT(*) OVER() AS total FROM scope_roots");
+    }
+    if q.cursor.is_some() {
+        // 越过末页仍要返回游标裁剪之前的总数。
+        b.push(") SELECT p.root_id,p.latest,c.total FROM (SELECT total FROM counted LIMIT 1) c LEFT JOIN (SELECT root_id,latest FROM counted");
+        forest_page!(b, q, limit);
+        b.push(") p ON TRUE ORDER BY p.latest DESC, p.root_id DESC");
+    } else {
+        b.push(") SELECT root_id,latest,total FROM counted");
+        forest_page!(b, q, limit);
+    }
     let query = b.build_query_as::<(Option<String>, Option<i64>, i64)>();
     let mut stream = query.fetch(&mut *connection);
     let mut total = 0;
@@ -2736,55 +2827,12 @@ async fn forest_roots_postgres(
     }
     Ok((total, roots))
 }
-async fn forest_roots_unfiltered_postgres(
-    connection: &mut sqlx::PgConnection<'_>,
-    q: &ForestQuery,
-    start: i64,
-    end: i64,
-    bounded_end: bool,
-    limit: i64,
-) -> anyhow::Result<(i64, Vec<(String, i64)>)> {
-    let mut base = QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT COUNT(*) FROM (SELECT i.root_id FROM interaction_observations i WHERE TRUE",
-    );
-    add_root_filters_postgres(&mut base, q);
-    base.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
-        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-            start,
-        ));
-    if bounded_end {
-        base.push(" AND MAX(i.last_active_at)<")
-            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
-    }
-    base.push(") matched_roots");
-    let total = base
-        .build_query_scalar::<i64>()
-        .fetch_one(&mut *connection)
-        .await?;
-    let mut page = QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT root_id,latest FROM (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM interaction_observations i WHERE TRUE",
-    );
-    add_root_filters_postgres(&mut page, q);
-    page.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
-        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-            start,
-        ));
-    if bounded_end {
-        page.push(" AND MAX(i.last_active_at)<")
-            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
-    }
-    page.push(") matched_roots");
-    forest_page!(page, q, limit);
-    Ok((
-        total,
-        page.build_query_as().fetch_all(&mut *connection).await?,
-    ))
-}
 
 async fn root_run_counts_sqlite(
     connection: &mut sqlx::SqliteConnection<'_>,
     ids: &[String],
     project_id: Option<&str>,
+    _days: &[NaiveDate],
 ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
     let mut counts = std::collections::HashMap::new();
     for chunk in ids.chunks(ROOT_QUERY_CHUNK) {
@@ -2812,25 +2860,27 @@ async fn root_run_counts_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     ids: &[String],
     project_id: Option<&str>,
+    days: &[NaiveDate],
 ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
     let mut counts = std::collections::HashMap::new();
     for chunk in ids.chunks(ROOT_QUERY_CHUNK) {
-        let mut b = QueryBuilder::<sqlx::Postgres>::new(
-            "WITH scope_roots(root_id) AS (SELECT DISTINCT root_id FROM (",
-        );
-        let mut separated = b.separated(" UNION ALL ");
-        for id in chunk {
-            separated
-                .push("SELECT CAST(")
-                .push_bind_unseparated(id)
-                .push_unseparated(" AS TEXT) AS root_id");
-        }
-        b.push(") requested) ").push(ROOT_RUN_COUNT_SQL);
+        let mut b =
+            QueryBuilder::<sqlx::Postgres>::new("WITH scope_roots(root_id) AS (SELECT unnest(");
+        b.push_bind(chunk)
+            .push("::text[])) ")
+            .push(ROOT_RUN_COUNT_SQL)
+            .push(" AND m.partition_day=ANY(")
+            .push_bind(days)
+            .push(") AND r.partition_day=ANY($2)");
         if let Some(project) = project_id {
             b.push(" AND m.project_id=").push_bind(project);
         }
         b.push(" GROUP BY m.root_id");
-        let rows: Vec<(String, i64)> = b.build_query_as().fetch_all(&mut *connection).await?;
+        let rows: Vec<(String, i64)> = b
+            .build_query_as()
+            .persistent(false)
+            .fetch_all(&mut *connection)
+            .await?;
         counts.extend(rows);
     }
     Ok(counts)
@@ -2840,10 +2890,7 @@ async fn interactions_for_roots_sqlite(
     p: &mut sqlx::SqliteConnection<'_>,
     ids: &[String],
     project_id: Option<&str>,
-) -> anyhow::Result<Vec<InteractionRow>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
+) -> anyhow::Result<(Vec<InteractionRow>, Vec<NaiveDate>)> {
     let mut b = QueryBuilder::<sqlx::Sqlite>::new(INTERACTION_SELECT);
     b.push("WHERE i.root_id IN (");
     let mut s = b.separated(",");
@@ -2855,28 +2902,43 @@ async fn interactions_for_roots_sqlite(
         b.push(" AND i.project_id=").push_bind(project);
     }
     b.push(" GROUP BY i.id");
-    Ok(b.build_query_as().fetch_all(p).await?)
+    Ok((b.build_query_as().fetch_all(p).await?, Vec::new()))
 }
 async fn interactions_for_roots_postgres(
     p: &mut sqlx::PgConnection<'_>,
     ids: &[String],
     project_id: Option<&str>,
-) -> anyhow::Result<Vec<InteractionRow>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
+) -> anyhow::Result<(Vec<InteractionRow>, Vec<NaiveDate>)> {
+    // 同一 REPEATABLE READ 快照中先定位整根的成员日。活动窗口只决定根入选，
+    // 不能代替分区日：历史成员可能在窗口外，旧交互也可能今天仍在运行。
+    let days: Vec<chrono::NaiveDate> = sqlx::query_scalar(
+        "SELECT DISTINCT partition_day FROM observation_member_index \
+         WHERE root_id=ANY($1) AND ($2::text IS NULL OR project_id=$2)",
+    )
+    .bind(ids)
+    .bind(project_id)
+    .fetch_all(&mut *p)
+    .await?;
+    if days.is_empty() {
+        return Ok((Vec::new(), days));
     }
+    // Run、Attempt 与所属交互同日。三个父表都显式绑定日期，让规划期剪枝；
+    // Attempt 约束必须留在 LEFT JOIN 的 ON 中，以保留尚无尝试的 Run。
     let mut b = QueryBuilder::<sqlx::Postgres>::new(PG_INTERACTION_SELECT);
-    b.push("WHERE i.root_id IN (");
-    let mut s = b.separated(",");
-    for id in ids {
-        s.push_bind(id);
-    }
-    s.push_unseparated(")");
+    b.push("AND a.partition_day=ANY(")
+        .push_bind(&days)
+        .push(") WHERE r.partition_day=ANY($1) AND i.partition_day=ANY($1) AND i.root_id=ANY(")
+        .push_bind(ids)
+        .push(")");
     if let Some(project) = project_id {
         b.push(" AND i.project_id=").push_bind(project);
     }
     b.push(" GROUP BY i.partition_day,i.id");
-    Ok(b.build_query_as().fetch_all(p).await?)
+    // 日期裁剪查询使用未命名语句，按本批日期规划，不改变共享快照的计划策略。
+    Ok((
+        b.build_query_as().persistent(false).fetch_all(p).await?,
+        days,
+    ))
 }
 async fn interaction_sqlite(
     p: &sqlx::SqlitePool,
@@ -2900,6 +2962,7 @@ async fn matching_in_roots_sqlite(
     p: &mut sqlx::SqliteConnection<'_>,
     q: &ForestQuery,
     ids: &[String],
+    _days: &[NaiveDate],
 ) -> anyhow::Result<HashSet<String>> {
     if ids.is_empty() {
         return Ok(HashSet::new());
@@ -2923,20 +2986,21 @@ async fn matching_in_roots_postgres(
     p: &mut sqlx::PgConnection<'_>,
     q: &ForestQuery,
     ids: &[String],
+    days: &[NaiveDate],
 ) -> anyhow::Result<HashSet<String>> {
-    if ids.is_empty() {
+    if days.is_empty() {
         return Ok(HashSet::new());
     }
     let mut b = QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT i.id FROM interaction_observations i WHERE i.root_id IN (",
+        "SELECT i.id FROM interaction_observations i WHERE i.partition_day=ANY(",
     );
-    let mut s = b.separated(",");
-    for id in ids {
-        s.push_bind(id);
-    }
-    s.push_unseparated(")");
+    b.push_bind(days)
+        .push(") AND i.root_id=ANY(")
+        .push_bind(ids)
+        .push(")");
     add_filters_postgres(&mut b, q);
     Ok(b.build_query_scalar::<String>()
+        .persistent(false)
         .fetch_all(p)
         .await?
         .into_iter()
@@ -3095,6 +3159,7 @@ impl<
     async fn content_summaries(
         &mut self,
         interactions: &[String],
+        member_days: &[NaiveDate],
     ) -> anyhow::Result<ContentSummaries> {
         let mut summaries = ContentSummaries::default();
         if interactions.is_empty() {
@@ -3111,6 +3176,7 @@ impl<
             attempt_id: Option<String>,
             item_ordinal: Option<i64>,
         }
+        let mut days = HashSet::new();
         let mut inputs: Vec<(String, i64)> = Vec::new();
         let mut outputs: std::collections::HashMap<String, Vec<i64>> =
             std::collections::HashMap::new();
@@ -3199,46 +3265,30 @@ impl<
                     }
                 }
                 Self::Postgres(conn) => {
-                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT id,input_sequence FROM interaction_observations WHERE input_sequence IS NOT NULL AND id IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for id in chunk {
-                        separated.push_bind(id);
-                    }
-                    separated.push_unseparated(")");
-                    for row in query.build().fetch_all(&mut **conn).await? {
+                    // 列表与变更可能已释放读快照，但交互及所属事件的分区日不可变。
+                    let query = sqlx::query(
+                        "SELECT id,input_sequence,partition_day FROM interaction_observations WHERE input_sequence IS NOT NULL AND partition_day=ANY($1) AND id=ANY($2)",
+                    ).bind(member_days).bind(chunk).persistent(false);
+                    for row in query.fetch_all(&mut **conn).await? {
+                        days.insert(row.try_get::<NaiveDate, _>("partition_day")?);
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
                     // 独立查询可见文本事件，精准命中部分索引 `observation_events_visible_idx`。
-                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT interaction_id,sequence FROM observation_events WHERE interaction_id IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for id in chunk {
-                        separated.push_bind(id);
-                    }
-                    separated.push_unseparated(
-                        ") AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
-                    );
-                    for row in query.build().fetch_all(&mut **conn).await? {
+                    let query = sqlx::query(
+                        "SELECT interaction_id,sequence,partition_day FROM observation_events WHERE partition_day=ANY($1) AND interaction_id=ANY($2) AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
+                    ).bind(member_days).bind(chunk).persistent(false);
+                    for row in query.fetch_all(&mut **conn).await? {
+                        days.insert(row.try_get::<NaiveDate, _>("partition_day")?);
                         outputs
                             .entry(row.try_get("interaction_id")?)
                             .or_default()
                             .push(row.try_get("sequence")?);
                     }
                     // 独立查询工具调用与规范思考块事件，精准命中部分索引 `observation_events_activity_counts_idx`。
-                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal FROM observation_events WHERE interaction_id IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for id in chunk {
-                        separated.push_bind(id);
-                    }
-                    separated.push_unseparated(
-                        ") AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
-                    );
-                    for row in query.build().fetch_all(&mut **conn).await? {
+                    let query = sqlx::query(
+                        "SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal,partition_day FROM observation_events WHERE partition_day=ANY($1) AND interaction_id=ANY($2) AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
+                    ).bind(member_days).bind(chunk).persistent(false);
+                    for row in query.fetch_all(&mut **conn).await? {
                         let id: String = row.try_get("interaction_id")?;
                         let sequence: i64 = row.try_get("sequence")?;
                         let run_id: String = row
@@ -3257,6 +3307,7 @@ impl<
                                     .insert((run_id, kind, tool_key));
                             }
                             "model_thinking" => {
+                                days.insert(row.try_get::<NaiveDate, _>("partition_day")?);
                                 let attempt_id: Option<String> = row.try_get("attempt_id")?;
                                 let item_ordinal: Option<i64> = row.try_get("item_ordinal")?;
                                 thinking_events
@@ -3287,7 +3338,9 @@ impl<
             .chain(outputs.values().flatten().copied())
             .chain(thinking_events.values().flatten().map(|row| row.sequence))
             .collect();
-        let refs = self.event_refs(&sequences).await?;
+        let refs = self
+            .event_refs(&sequences, &days.into_iter().collect::<Vec<_>>())
+            .await?;
         let content_ids: Vec<i64> = refs.values().flatten().copied().collect();
         let lengths = self.content_lengths(&content_ids).await?;
         for (id, sequence) in inputs {
@@ -3362,10 +3415,13 @@ impl<
                 }
             }
             Self::Postgres(conn) => {
-                let principal: Option<String> = sqlx::query_scalar(sql)
-                    .bind(interaction_id)
-                    .fetch_optional(&mut **conn)
-                    .await?;
+                // 与批量脱敏一致：无主体时不读正文，跨日有不同主体时由标量子查询拒绝歧义。
+                let principal: Option<String> = sqlx::query_scalar(
+                    "SELECT (SELECT DISTINCT principal FROM observation_member_index WHERE id=$1)",
+                )
+                .bind(interaction_id)
+                .fetch_one(&mut **conn)
+                .await?;
                 match principal {
                     Some(principal) => {
                         super::content_refs::read_scoped_postgres(conn, &principal, content_ids)
@@ -3381,6 +3437,7 @@ impl<
     async fn event_refs(
         &mut self,
         sequences: &[i64],
+        days: &[NaiveDate],
     ) -> anyhow::Result<std::collections::HashMap<i64, Vec<i64>>> {
         let mut refs: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
         if sequences.is_empty() {
@@ -3400,15 +3457,14 @@ impl<
                     query.build_query_as().fetch_all(&mut **conn).await?
                 }
                 Self::Postgres(conn) => {
-                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT sequence,content_id FROM observation_event_contents WHERE tool_id IS NULL AND sequence IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for sequence in chunk {
-                        separated.push_bind(*sequence);
-                    }
-                    separated.push_unseparated(") ORDER BY sequence,ordinal");
-                    query.build_query_as().fetch_all(&mut **conn).await?
+                    // 仅裁剪查询禁用计划复用，不改变外层快照事务的计划策略。
+                    let query = if days.is_empty() {
+                        sqlx::query_as("SELECT sequence,content_id FROM observation_event_contents WHERE tool_id IS NULL AND sequence=ANY($1::bigint[]) ORDER BY sequence,ordinal").bind(chunk)
+                    } else {
+                        sqlx::query_as("SELECT sequence,content_id FROM observation_event_contents WHERE tool_id IS NULL AND partition_day=ANY($1::date[]) AND sequence=ANY($2::bigint[]) ORDER BY sequence,ordinal")
+                            .persistent(false).bind(days).bind(chunk)
+                    };
+                    query.fetch_all(&mut **conn).await?
                 }
             };
             for (sequence, content_id) in rows {
@@ -3421,26 +3477,26 @@ impl<
     /// 完整登录文本：Interaction 根 Run（`root_run_id`）的最新 `user_input_recorded` 引用按 `\n` 连接。
     /// 子 Interaction 的根 Run 仍带指向父 Interaction 的 `parent_run_id`，不能以其为空判定根。
     async fn input_text(&mut self, interaction_id: &str, through: i64) -> anyhow::Result<String> {
-        let sequence: Option<i64> = match self {
-            Self::Sqlite(conn) => sqlx::query_scalar(
+        let event: Option<(i64, Option<NaiveDate>)> = match self {
+            Self::Sqlite(conn) => sqlx::query_scalar::<_, Option<i64>>(
                 "SELECT MAX(e.sequence) FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id AND i.root_run_id=e.run_id WHERE e.interaction_id=? AND e.kind='user_input_recorded' AND e.sequence<=?",
             )
             .bind(interaction_id)
             .bind(through)
             .fetch_one(&mut **conn)
-            .await?,
-            Self::Postgres(conn) => sqlx::query_scalar(
-                "SELECT MAX(e.sequence) FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id AND i.root_run_id=e.run_id WHERE e.interaction_id=$1 AND e.kind='user_input_recorded' AND e.sequence<=$2",
+            .await?.map(|s| (s, None)),
+            Self::Postgres(conn) => sqlx::query_as(
+                "SELECT e.sequence,e.partition_day FROM observation_events e JOIN interaction_observations i ON i.partition_day=e.partition_day AND i.id=e.interaction_id AND i.root_run_id=e.run_id WHERE e.interaction_id=$1 AND e.kind='user_input_recorded' AND e.sequence<=$2 ORDER BY e.sequence DESC LIMIT 1",
             )
             .bind(interaction_id)
             .bind(through)
-            .fetch_one(&mut **conn)
+            .fetch_optional(&mut **conn)
             .await?,
         };
-        let Some(sequence) = sequence else {
+        let Some((sequence, day)) = event else {
             return Ok(String::new());
         };
-        let refs = self.event_refs(&[sequence]).await?;
+        let refs = self.event_refs(&[sequence], day.as_slice()).await?;
         let Some(refs) = refs.get(&sequence) else {
             return Ok(String::new());
         };
@@ -3464,7 +3520,10 @@ impl<
             return Ok(String::new());
         }
         let sequences: Vec<i64> = blocks.iter().map(|block| block.sequence).collect();
-        let refs = self.event_refs(&sequences).await?;
+        let days: HashSet<_> = blocks.iter().filter_map(|block| block.day).collect();
+        let refs = self
+            .event_refs(&sequences, &days.into_iter().collect::<Vec<_>>())
+            .await?;
         let content_ids: Vec<i64> = refs.values().flatten().copied().collect();
         let contents = self
             .read_interaction_bodies(interaction_id, &content_ids)
@@ -3514,12 +3573,16 @@ impl<
         through: i64,
         latest_only: bool,
     ) -> anyhow::Result<Vec<VisibleBlockRow>> {
-        let sql = if latest_only {
-            "SELECT sequence,run_id,envelope FROM observation_events WHERE interaction_id=$1 AND kind='client_visible_content' AND item_ordinal IS NOT NULL AND sequence<=$2 ORDER BY sequence DESC LIMIT 1"
-        } else {
-            "SELECT sequence,run_id,envelope FROM observation_events WHERE interaction_id=$1 AND kind='client_visible_content' AND item_ordinal IS NOT NULL AND sequence<=$2 ORDER BY sequence"
+        let day = match self {
+            Self::Sqlite(_) => "NULL",
+            Self::Postgres(_) => "partition_day",
         };
-        let rows: Vec<(i64, String, Option<Vec<u8>>)> = match self {
+        let order = if latest_only { "DESC LIMIT 1" } else { "ASC" };
+        let sql = sqlx::AssertSqlSafe(format!(
+            "SELECT sequence,run_id,envelope,{day} FROM observation_events WHERE interaction_id=$1 AND kind='client_visible_content' AND item_ordinal IS NOT NULL AND sequence<=$2 ORDER BY sequence {order}"
+        ));
+        type Block = (i64, String, Option<Vec<u8>>, Option<NaiveDate>);
+        let rows: Vec<Block> = match self {
             Self::Sqlite(conn) => {
                 sqlx::query_as(sql)
                     .bind(interaction_id)
@@ -3536,8 +3599,9 @@ impl<
             }
         };
         rows.into_iter()
-            .map(|(sequence, run_id, envelope)| {
+            .map(|(sequence, run_id, envelope, day)| {
                 Ok(VisibleBlockRow {
+                    day,
                     sequence,
                     run_id,
                     envelope: envelope
@@ -3631,7 +3695,9 @@ impl ObservationStore {
         let Some(block) = blocks.last() else {
             return Ok(String::new());
         };
-        let refs = reader.event_refs(&[block.sequence]).await?;
+        let refs = reader
+            .event_refs(&[block.sequence], block.day.as_slice())
+            .await?;
         let content_ids = refs
             .get(&block.sequence)
             .map(Vec::as_slice)
@@ -3701,6 +3767,7 @@ impl ObservationStore {
 }
 
 struct VisibleBlockRow {
+    day: Option<NaiveDate>,
     sequence: i64,
     run_id: String,
     envelope: Option<Value>,
@@ -3864,6 +3931,95 @@ mod tests {
         }
         assert!(before.snapshot_sequence < after.snapshot_sequence);
         Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test database"]
+    async fn postgres_event_refs_and_tail_follow_owner_days() -> anyhow::Result<()> {
+        use crate::interaction_observation::store::TailSource;
+        let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
+        let (db, pool) = crate::test_db::pg18_fixture(&url, 0, 1).await?;
+        let store = ObservationStore::Postgres(
+            pool.clone(),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        let result: anyhow::Result<()> = async {
+            for (id, admitted, expiry) in [("old", 0, now + 2), ("recent", now, now + 1)] {
+                admit_chain_node(&store, id, id, None, admitted).await?;
+                // 两次输入发生在同一天，但引用和尾部候选跟随各自的归属日。
+                let seq = store
+                    .persist_user_input(id, id, &[id.into(), "second".into()], now)
+                    .await?
+                    .expect("admitted run")
+                    .sequence;
+                let mut reader = store.reader().await?;
+                assert_eq!(reader.input_text(id, seq).await?, format!("{id}\nsecond"));
+                assert_eq!(reader.event_refs(&[seq], &[]).await?[&seq].len(), 2);
+                drop(reader);
+                store
+                    .persist_client_completion(
+                        id,
+                        id,
+                        now,
+                        false,
+                        Some(TailSource {
+                            principal: "owner",
+                            last_unit_hash: "same",
+                            pending_tool_ids: &[],
+                            delivered_markers: &[],
+                            expires_at: expiry,
+                        }),
+                    )
+                    .await?;
+            }
+            let (mut snapshot, _) = store.begin_snapshot().await?;
+            let member_days = [chrono::DateTime::UNIX_EPOCH.date_naive(), chrono::DateTime::from_timestamp_millis(now).unwrap().date_naive()];
+            let summaries = snapshot.content_summaries(&["old".into(), "recent".into()], &member_days).await?;
+            let InteractionReader::Postgres(tx) = &mut snapshot else { unreachable!() };
+            let mode: String = sqlx::query_scalar("SELECT current_setting('plan_cache_mode')")
+                .fetch_one(&mut **tx).await?;
+            assert_eq!(mode, "auto");
+            snapshot.commit().await?;
+            assert_eq!(summaries.input("old").raw_len, 9);
+            assert_eq!(summaries.input("recent").raw_len, 12);
+            let rows = store
+                .tail_sources_by_hashes("owner", None, "other", &["same".into()], now)
+                .await?;
+            assert_eq!(
+                rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+                ["old", "recent"]
+            );
+            // 复合主键允许另一日有同名 Interaction，不得借用它的项目归属。
+            sqlx::query("INSERT INTO interaction_observations
+                (partition_day,id,principal,project_id,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+                SELECT partition_day,'old',principal,'other',root_id,root_run_id,first_route_id,status,started_at,last_active_at
+                FROM interaction_observations WHERE id='recent'")
+                .execute(&pool).await?;
+            assert!(store.tail_sources_by_hashes("owner",Some("other"),"excluded",&["same".into()],now).await?.is_empty());
+            assert_eq!(store.interaction_principals(&["old".into()]).await?["old"], "owner");
+            sqlx::query("UPDATE interaction_observations SET principal='other-owner' WHERE id='old' AND project_id='other'")
+                .execute(&pool).await?;
+            assert!(store.interaction_principals(&["old".into()]).await.unwrap_err().to_string().contains("ambiguous"));
+            let (mut snapshot, _) = store.begin_snapshot().await?;
+            assert!(snapshot.read_interaction_bodies("old", &[]).await.is_err());
+            drop(snapshot);
+            sqlx::query("UPDATE interaction_observations SET status='completed', last_active_at='epoch' WHERE id='old' AND project_id IS NULL")
+                .execute(&pool).await?;
+            store.purge_expired_batch(1).await?;
+            let remaining = store.tail_sources_by_hashes("owner",None,"other",&["same".into()],now).await?;
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].0, "recent");
+            sqlx::query("UPDATE interaction_observations SET status='completed' WHERE id='recent'")
+                .execute(&pool).await?;
+            store.purge_clear_rows().await?;
+            assert!(store.tail_sources_by_hashes("owner",None,"other",&["same".into()],now).await?.is_empty());
+            Ok(())
+        }
+        .await;
+        pool.close().await;
+        db.cleanup().await?;
+        result
     }
 
     #[tokio::test]
@@ -4810,6 +4966,121 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_forest_status_from_before_window_respects_project() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let mut tx = pool.begin().await?;
+        let start = chrono::Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        // 两根窗口内都只有 completed。第二根的 failed 属于另一个项目。
+        sqlx::query("INSERT INTO interaction_observations
+            (partition_day,id,principal,root_id,root_run_id,first_route_id,project_id,status,started_at,last_active_at)
+            SELECT (at_time AT TIME ZONE 'UTC')::date,id,'owner',root_id,id,'route',project_id,status,at_time,at_time
+            FROM (VALUES ('old-a','a','one','failed',$1::timestamptz-interval '1 second'),
+                         ('old-b','b','two','failed',$1-interval '1 second'),
+                         ('new-a','a','one','completed',$1+interval '2 seconds'),
+                         ('new-b','b','one','completed',$1+interval '1 second')) v(id,root_id,project_id,status,at_time)")
+            .bind(start).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO inference_run_observations
+            (partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
+            SELECT partition_day,root_run_id,id,'test',first_route_id,status,id='old-a',started_at,last_active_at
+            FROM interaction_observations")
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO observation_events(partition_day,interaction_id,occurred_at,kind)
+            SELECT partition_day,id,started_at,'compaction_operation' FROM interaction_observations")
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        let mut tx = pool.begin().await?;
+        for (project_id, expected) in [(None, 2), (Some("one".to_owned()), 1)] {
+            let (mut members, member_days) = interactions_for_roots_postgres(
+                &mut tx,
+                &["a".into(), "b".into()],
+                project_id.as_deref(),
+            )
+            .await?;
+            members.sort_by(|a, b| a.id.cmp(&b.id));
+            let mut expected_ids = vec!["new-a", "new-b", "old-a"];
+            if project_id.is_none() {
+                expected_ids.push("old-b");
+            }
+            assert_eq!(
+                members
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected_ids
+            );
+            let filters = ForestQuery {
+                project_id,
+                status: Some("failed".into()),
+                ..Default::default()
+            };
+            assert_eq!(member_days.len(), 2);
+            let ids = ["a".to_owned(), "b".to_owned()];
+            let counts = root_run_counts_postgres(
+                &mut tx,
+                &ids,
+                filters.project_id.as_deref(),
+                &member_days,
+            )
+            .await?;
+            assert_eq!((counts["a"], counts["b"]), (2, expected));
+            let matched = matching_in_roots_postgres(&mut tx, &filters, &ids, &member_days).await?;
+            assert!(matched.contains("old-a"));
+            assert_eq!(matched.contains("old-b"), filters.project_id.is_none());
+            let member_ids: Vec<_> = members.iter().map(|row| row.id.as_str()).collect();
+            let debug = debug_flags_postgres(&mut tx, &member_ids, &member_days).await?;
+            assert_eq!(debug.len(), member_ids.len());
+            assert!(
+                debug
+                    .iter()
+                    .any(|(id, _, enabled)| id == "old-a" && *enabled)
+            );
+            let events =
+                context_events_postgres(&mut tx, &member_ids, i64::MAX, &member_days).await?;
+            assert_eq!(
+                events
+                    .iter()
+                    .filter_map(|e| e.interaction_id.as_deref())
+                    .collect::<Vec<_>>(),
+                member_ids
+            );
+            // 定位和选根会锁交互表全叶，但不能把无关日的 Run、事件也卷进快照。
+            let extra: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+                WHERE l.pid=pg_backend_pid() AND c.relname IN ('inference_run_observations_p'||$1,'observation_events_p'||$1)")
+                .bind((start.date_naive() + chrono::Days::new(1)).format("%Y%m%d").to_string())
+                .fetch_one(&mut *tx).await?;
+            assert_eq!(extra, 0);
+            let (total, rows) = forest_roots_postgres(
+                &mut tx,
+                &filters,
+                start.timestamp_millis(),
+                start.timestamp_millis() + 3000,
+                true,
+                1,
+            )
+            .await?;
+            assert_eq!(total, expected);
+            // forest_page 多取一根供上层判定是否还有下一页。
+            let mut expected_rows = vec![("a".to_owned(), start.timestamp_millis() + 2000)];
+            if filters.project_id.is_none() {
+                expected_rows.push(("b".to_owned(), start.timestamp_millis() + 1000));
+            }
+            assert_eq!(rows, expected_rows);
+        }
+        tx.rollback().await?;
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    // 必须在同一读快照提交前检查，提交后 SET LOCAL 已自动恢复。
+    tokio::task_local! { pub(super) static ASSERT_AUTO_PLAN: (); }
+
+    #[tokio::test]
     async fn forest_run_filter_postgres_when_configured() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("DB_URL") else {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 DB_URL");
@@ -4826,8 +5097,12 @@ mod tests {
                 )?,
             );
             cleared_snapshot_scenario(&store).await?;
-            root_changes_scenario(&store).await?;
-            batched_debug_scenario(&store).await?;
+            ASSERT_AUTO_PLAN
+                .scope((), root_changes_scenario(&store))
+                .await?;
+            ASSERT_AUTO_PLAN
+                .scope((), batched_debug_scenario(&store))
+                .await?;
             management_known_input_scenario(&store).await?;
             outside_window_run_scenario(&store).await?;
             combined_filter_scenario(&store).await?;
@@ -5399,6 +5674,10 @@ mod tests {
                 query.cursor = page.next_cursor;
             }
             assert!(query.cursor.is_none());
+            query.cursor = Some(serde_json::to_string(&("page-z", 90100))?);
+            let empty = store.query_forest(query).await?;
+            assert!(empty.roots.is_empty());
+            assert_eq!(empty.root_total, 3);
         }
         Ok(())
     }

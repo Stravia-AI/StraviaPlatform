@@ -755,27 +755,76 @@ fn change_types(record: &ModelChangeRecord) -> Vec<&'static str> {
     types
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn get_record_preserves_missing_empty_and_ordered_nullable_rules() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let mut conn = db.pool().primary().acquire().await?;
+    sqlx::query("INSERT INTO providers(id,name,vendor,protocol,base_url,api_key) VALUES ('p','P','sample','openai','https://example.invalid','')").execute(&mut *conn).await?;
+    assert!(get_record(&mut conn, "p", "m").await?.is_none());
+    sqlx::query("INSERT INTO provider_models(provider_id,model_id,source_kind,presence,metadata_json) VALUES ('p','m','manual','present','{}')").execute(&mut *conn).await?;
+    assert!(
+        get_record(&mut conn, "p", "m")
+            .await?
+            .unwrap()
+            .cost_rules
+            .is_empty()
+    );
+    sqlx::query("INSERT INTO provider_model_cost_rules(provider_id,model_id,rule_index,rule_kind,threshold_tokens,cost_input,cost_output) VALUES ('p','m',1,'tier',200,2,NULL),('p','m',0,'tier',100,NULL,1)").execute(&mut *conn).await?;
+    let rules = get_record(&mut conn, "p", "m").await?.unwrap().cost_rules;
+    assert_eq!(
+        rules
+            .iter()
+            .map(|r| (
+                r.rule_index,
+                r.threshold_tokens,
+                r.prices.input,
+                r.prices.output
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (0, 100, None, Some(Decimal::ONE)),
+            (1, 200, Some(Decimal::from(2)), None)
+        ]
+    );
+    drop(conn);
+    db.cleanup().await
+}
+
 async fn get_record(
     conn: &mut Connection,
     provider_id: &str,
     model_id: &str,
 ) -> anyhow::Result<Option<ProviderModelRecord>> {
-    let row = sqlx::query_as::<_, ProviderModelRow>(
-        r#"SELECT provider_id, model_id, source_kind, snapshot_state::text AS snapshot_state, source_metadata_json::text AS source_metadata_json, metadata_source_provider_id,
-                  presence, selection_policy, metadata_json::text AS metadata_json,
-                  (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
-                  revision, created_at, updated_at
-           FROM provider_models
-           WHERE provider_id = $1 AND model_id = $2"#,
+    // 模型与费率必须来自同一条主库语句的 MVCC 快照，不能在两次读取之间混入改价。
+    use sqlx::{FromRow, Row};
+    let rows = sqlx::query(
+        r#"SELECT m.provider_id, m.model_id, m.source_kind, m.snapshot_state::text AS snapshot_state,
+                  m.source_metadata_json::text AS source_metadata_json, m.metadata_source_provider_id,
+                  m.presence, m.selection_policy, m.metadata_json::text AS metadata_json,
+                  p.vendor, m.revision, m.created_at, m.updated_at,
+                  r.rule_index, r.rule_kind, r.threshold_tokens, r.cost_input, r.cost_output,
+                  r.cost_cache_read, r.cost_cache_write
+           FROM provider_models m
+           LEFT JOIN providers p ON p.id = m.provider_id
+           LEFT JOIN provider_model_cost_rules r USING (provider_id, model_id)
+           WHERE m.provider_id = $1 AND m.model_id = $2
+           ORDER BY r.rule_index"#,
     )
     .bind(provider_id)
     .bind(model_id)
-    .fetch_optional(&mut *conn)
+    .fetch_all(&mut *conn)
     .await.map_err(map_sqlx_error)?;
-    let Some(row) = row else {
+    let Some(first) = rows.first() else {
         return Ok(None);
     };
-    let rules = load_rules_for_model(conn, provider_id, model_id).await?;
+    let row = ProviderModelRow::from_row(first)?;
+    let mut rules = Vec::new();
+    for rule in &rows {
+        if rule.try_get::<Option<i32>, _>("rule_index")?.is_some() {
+            rules.push(decode_rule(CostRuleRow::from_row(rule)?)?);
+        }
+    }
     decode_record(row, rules).map(Some)
 }
 
@@ -801,29 +850,6 @@ async fn load_rules_for_provider(
         rules.entry(model_id).or_default().push(decode_rule(row)?);
     }
     Ok(rules)
-}
-
-async fn load_rules_for_model(
-    conn: &mut Connection,
-    provider_id: &str,
-    model_id: &str,
-) -> anyhow::Result<Vec<ProviderModelCostRule>> {
-    sqlx::query_as::<_, CostRuleRow>(
-        r#"SELECT provider_id, model_id, rule_index, rule_kind, threshold_tokens,
-                  cost_input, cost_output, cost_cache_read,
-                  cost_cache_write
-           FROM provider_model_cost_rules
-           WHERE provider_id = $1 AND model_id = $2
-           ORDER BY rule_index"#,
-    )
-    .bind(provider_id)
-    .bind(model_id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(map_sqlx_error)?
-    .into_iter()
-    .map(decode_rule)
-    .collect()
 }
 
 fn decode_record(
