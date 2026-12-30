@@ -17,7 +17,6 @@ pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 
 
 def test_global_project_management_requires_login_not_directory(cli, tmp_path):
-    (tmp_path / "repo/.stravia.toml").write_text("[invalid")
     for args in (("list",), ("create", "--input", "-", "--yes")):
         result = cli("project", *args)
         assert result.returncode == 3 and not result.stdout and "login" in result.stderr
@@ -26,8 +25,6 @@ def test_global_project_management_requires_login_not_directory(cli, tmp_path):
 def test_global_project_change_needs_confirmation_and_matches_console(cli, admin_env, tmp_path):
     base = admin_env["admin"]
     authorize(cli, admin_env)
-    config = tmp_path / "repo/.stravia.toml"
-    config.write_text("[invalid")
     source = tmp_path / "project.json"
     source.write_text(json.dumps({"name": "confirmed-project", "rpm_limit": 11}))
     args = ("project", "create", "--input", source)
@@ -42,8 +39,8 @@ def test_global_project_change_needs_confirmation_and_matches_console(cli, admin
     assert project["rpm_limit"] == 11
     status, body = http_request("GET", base + "/api/v1/projects/" + project["id"], headers=admin_env["auth"])
     assert status == 200 and body["data"] == project
-    assert cli("project", "get").returncode == 1
-    config.write_text(f'project_id = "{project["id"]}"')
+    assert cli("project", "get", "--project", "missing").returncode == 4
+    assert cli("init", "--project", project["id"], "--no-key").returncode == 0
     assert json.loads(cli("project", "get").stdout) == {
         "instance": base, "project_id": project["id"], "data": project,
     }
@@ -89,7 +86,6 @@ def test_confirm_project_recovery_even_if_login_default_is_deleted(cli, admin_en
         os.close(slave)
         os.close(master)
     assert not _data(cli, "project", "get")["is_enabled"]
-    (tmp_path / "repo/.stravia.toml").write_text("[invalid")
     assert _data(cli, "project", "update", project, "--input", _input(tmp_path, {"is_enabled": True}), "--yes")["is_enabled"]
     assert _data(cli, "project", "reset-spend", project, "--yes")["reset_at"]
     assert cli("project", "delete", "--yes").returncode == 2
@@ -111,7 +107,7 @@ def test_personal_and_shared_keys_require_explicit_scope_and_disclosure(cli, adm
     base, auth = admin_env["admin"], admin_env["auth"]
     project = create_scoped_project(base, auth, [])
     login, _ = authorize(cli, admin_env)
-    (tmp_path / "repo/.stravia.toml").write_text(f'project_id = "{project}"')
+    assert cli("init", "--project", project, "--no-key").returncode == 0
     personal = {"name": "private", "history_recall_enabled": True}
     source = _input(tmp_path, personal)
     args = ("api-key", "create", "--input", source)
@@ -192,8 +188,6 @@ def test_key_update_rotate_rebind_and_delete_preserve_owner(cli, admin_env, tmp_
     assert rotated.returncode == 0 and key in rotated.stderr and first in rotated.stderr
     assert all(s not in rotated.stdout + rotated.stderr for s in (secret, replacement))
     assert reveal() == replacement
-    config = tmp_path / "repo/.stravia.toml"
-    config.write_text("[invalid")
     rebind = ("api-key", "rebind", key, "--input")
     for dest, args in (("missing", ("--yes",)), (second, ()), (second, ("--project", first, "--yes"))):
         assert cli(*rebind, _input(tmp_path, {"project_id": dest}), *args).returncode != 0
@@ -204,7 +198,7 @@ def test_key_update_rotate_rebind_and_delete_preserve_owner(cli, admin_env, tmp_
     for item in (current(), json.loads(moved.stdout)["data"]):
         assert item["project_id"] == second and not item["history_recall_enabled"]
         assert item["owner_user_id"] == initial["owner_user_id"] and item["ownership"] == "personal"
-    config.write_text(f'project_id = "{second}"')
+    assert cli("init", "--project", second, "--no-key").returncode == 0
     assert cli("api-key", "delete", "--yes").returncode == 2
     for args in ((), ("--project", first, "--yes"), ("--project", "unknown", "--yes")):
         assert cli("api-key", "delete", key, *args).returncode != 0
@@ -355,11 +349,6 @@ def test_v2_approval_is_bound_to_private_output(cli, admin_env, tmp_path, monkey
 def test_describe_never_falls_back_on_invalid_project(cli, admin_env, tmp_path):
     authorize(cli, admin_env)
     command = ("describe", "api-key", "list", "--json")
-    binding = tmp_path / "repo/.stravia.toml"
-    for config, code in (("[invalid", 1), ('project_id="missing"', 4)):
-        binding.write_text(config)
-        result = cli(*command)
-        assert result.returncode == code and not result.stdout and result.stderr
-    binding.unlink()
+    assert cli("init", "--project", "missing", "--no-key").returncode == 4
     assert cli(*command, "--project", "missing").returncode == 4
     assert json.loads(cli(*command).stdout)["operation_id"] == "api_key_list"

@@ -186,7 +186,7 @@ def compare_speech(cli, speech, tmp_path):
 def test_sqlite_generation_preferences_narrow_both_discovery_and_execution(cli, gateway, tools, speech, upstream, tmp_path):
     authorize(cli, gateway)
     prefs = tmp_path / "home/.stravia-cli/config.toml"
-    local = tmp_path / "repo/.stravia.toml"
+    local = prefs
     prefs.write_text("[tools]\nimage_generation = false\n")
     image = ("generate", "image", "prompt", "--model", "Studio")
     say = ("generate", "speech", "message", "--model", "Voice.1")
@@ -246,7 +246,7 @@ def test_sqlite_generation_rechecks_model_and_limits_without_fallback(cli, gatew
     rejected(cli("generate", "speech", "x" * 4097, "--model", "Voice.1"), 1)
     rejected(cli("generate", "speech", "audio", "--model", "Voice.1", "--format", "pcm"), 1)
     rejected(cli(*generate("speech", "Voice.1", text="audio", speed=4.1)), 1)
-    (tmp_path / "repo/.stravia.toml").write_text("[tools]\nStraviaRead = false\n")
+    (tmp_path / "home/.stravia-cli/config.toml").write_text("[tools]\nStraviaRead = false\n")
     for kind in ("speech", "image"):
         help_text = cli("generate", kind, "--help").stdout
         assert "--model" in help_text and "--output" not in help_text and "--wait" not in help_text

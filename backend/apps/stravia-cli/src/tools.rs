@@ -24,6 +24,7 @@ pub(super) struct Preferences {
     enabled: BTreeMap<String, bool>,
     capabilities: Vec<String>,
     pub(super) scope: Option<String>,
+    pub(super) timeout_hint_secs: Option<u64>,
 }
 
 impl Preferences {
@@ -37,6 +38,7 @@ impl Preferences {
             enabled,
             capabilities,
             scope,
+            timeout_hint_secs: None,
         }
     }
 
@@ -164,6 +166,10 @@ struct Tool {
     description: Option<String>,
     input_schema: Value,
     output_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_hint_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_mode: Option<String>,
 }
 
 impl Tool {
@@ -635,10 +641,17 @@ fn output<T: Serialize>(
     response: T,
     text: impl FnOnce(&mut dyn Write, &T) -> io::Result<()>,
 ) -> Result<()> {
+    if crate::output::quiet() {
+        return Ok(());
+    }
     if json {
         return print_json(&Output { instance, response });
     }
     let mut out = io::stdout().lock();
+    if crate::output::no_headers() {
+        return text(&mut out, &response)
+            .map_err(|_| Error::Failed("Cannot write command output."));
+    }
     writeln!(
         out,
         "Instance: {}\nProject: {}",

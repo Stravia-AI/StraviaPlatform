@@ -13,7 +13,6 @@ import psycopg
 import subprocess
 import sys
 import time
-import tomllib
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -586,27 +585,21 @@ def test_browser_login_status_and_logout(cli, admin_env, tmp_path):
     assert rejected.returncode == 3 and not rejected.stdout and token not in rejected.stderr
 
 
-def test_nearest_project_config_stops_at_repository_or_home(cli, admin_env, tmp_path):
+def test_nearest_workspace_binding_is_private(cli, admin_env, tmp_path):
     other = create_scoped_project(admin_env["admin"], admin_env["auth"], [])
     authorize(cli, admin_env)
     repo, home = tmp_path / "repo", tmp_path / "home"
     child = repo / "src"
     child.mkdir()
-    binding = f'project_id = "{other}"\n'
-    (tmp_path / ".stravia.toml").write_text(binding)
-    for directory in (child, home):
-        assert json.loads(cli("status", cwd=directory).stdout)["project"]["id"] == "default"
-    (home / ".stravia.toml").write_text(binding)
-    assert json.loads(cli("status", cwd=home).stdout)["project"]["id"] == other
-    (repo / ".stravia.toml").write_text(binding)
+    before = set(repo.iterdir())
+    assert cli("init", "--project", other, "--no-key").returncode == 0
+    assert set(repo.iterdir()) == before
+    assert json.loads(cli("status", cwd=home).stdout)["project"]["id"] == "default"
     status = json.loads(cli("status", cwd=child).stdout)
     assert status["instance"] == admin_env["admin"] and status["user"]["username"] == "admin"
-    assert status["project"]["id"] == other and status["project_source"] == "directory"
+    assert status["project"]["id"] == other and status["project_source"] == "workspace"
     assert status["default_project_id"] == "default"
-    nested = child / "worktree"
-    nested.mkdir()
-    (nested / ".git").write_text("gitdir: ../.git/worktrees/nested\n")
-    assert json.loads(cli("status", cwd=nested).stdout)["project_source"] == "login"
+    assert (home / ".stravia-cli/profiles.json").is_file()
 
 
 def test_parallel_project_choices_and_temporary_override(cli, admin_env, tmp_path):
@@ -615,26 +608,24 @@ def test_parallel_project_choices_and_temporary_override(cli, admin_env, tmp_pat
     parent = tmp_path / "repo"
     child = parent / "app"
     child.mkdir()
-    binding = f'project_id = "{other}"\n'
-    (parent / ".stravia.toml").write_text(binding)
-    (child / ".stravia.toml").write_text("[tools]\nsearch = false\n")
+    assert cli("init", "--project", other, "--no-key").returncode == 0
+    assert cli("init", "--project", "default", "--local", "--no-key", cwd=child).returncode == 0
     with ThreadPoolExecutor(2) as pool:
         a, b = pool.map(lambda d: json.loads(cli("status", cwd=d).stdout), (parent, child))
-    assert (a["project"]["id"], a["project_source"]) == (other, "directory")
-    assert (b["project"]["id"], b["project_source"]) == ("default", "login")
+    assert (a["project"]["id"], a["project_source"]) == (other, "workspace")
+    assert (b["project"]["id"], b["project_source"]) == ("default", "local")
     override = cli("status", "--project", "default")
     assert override.returncode == 0, override.stderr
     selected = json.loads(override.stdout)
     assert (selected["project"]["id"], selected["project_source"]) == ("default", "explicit")
     text = cli("--project", other, "status", "--text", cwd=child).stdout
     assert all(value in text for value in (admin_env["admin"], "admin", other, "explicit"))
-    assert (parent / ".stravia.toml").read_text() == binding
     assert json.loads(cli("status").stdout) == a
     assert json.loads(cli("status", cwd=child).stdout) == b
 
 
 def test_untrusted_directory_cannot_change_login_or_fall_back(cli, admin_env, tmp_path):
-    path = tmp_path / "repo/.stravia.toml"
+    path = tmp_path / "repo/profiles.json"
     path.write_text('instance = "http://127.0.0.1:1"\n')
     stdout, _ = authorize(cli, admin_env)
     assert json.loads(stdout)["instance"] == admin_env["admin"]
@@ -644,47 +635,25 @@ def test_untrusted_directory_cannot_change_login_or_fall_back(cli, admin_env, tm
         'project_id = 42', '[tools]\nsearch = "sensitive-value"', "#" * 65537,
     ):
         path.write_text(content)
-        blocked = cli("status")
-        assert blocked.returncode == 1 and not blocked.stdout
-        assert ".stravia.toml" in blocked.stderr and "sensitive-value" not in blocked.stderr
-    if os.name == "posix":
-        path.unlink()
-        outside = tmp_path / "settings"
-        path.symlink_to(outside)
-        assert cli("status").returncode == 1
-        outside.write_text('project_id = "default"')
-        assert cli("status").returncode == 1
-        path.unlink()
-        os.mkfifo(path)
-        assert cli("status").returncode == 1
-        path.unlink()
-    path.write_text('project_id = "missing"')
-    blocked = cli("status")
-    assert blocked.returncode == 4 and not blocked.stdout and "project" in blocked.stderr.lower()
+        assert json.loads(cli("status").stdout)["project_source"] == "login"
     assert json.loads(cli("status", "--project", "default").stdout)["project_source"] == "explicit"
-    path.write_text('project_id = "default"')
     denied = cli("status", "--project", "not-readable")
     assert denied.returncode == 4 and not denied.stdout and denied.stderr
     path.write_text("[invalid")
-    assert cli("status", "--project", "default").returncode == 1
+    assert cli("status", "--project", "default").returncode == 0
     assert cli("logout").returncode == 0
 
 
 def test_bind_checks_target_and_preserves_local_preferences(cli, admin_env, tmp_path):
     other = create_scoped_project(admin_env["admin"], admin_env["auth"], [])
     authorize(cli, admin_env)
-    repo = tmp_path / "repo"
-    parent = tmp_path / ".stravia.toml"
-    parent.write_text('project_id = "default"')
-    path = repo / ".stravia.toml"
-    bind = ("project", "bind", other)
+    path = tmp_path / "home/.stravia-cli/config.toml"
+    bind = ("project", "bind", other, "--no-key")
     assert "--yes" in cli("project", "bind", "--help").stdout
-    assert cli("project", "bind", "missing", "--yes").returncode == 4 and not path.exists()
+    assert cli("project", "bind", "missing", "--no-key", "--yes").returncode == 4 and not path.exists()
     created = cli(*bind)
     assert created.returncode == 0, created.stderr
-    assert json.loads(created.stdout) == json.loads(cli("status").stdout)
-    assert tomllib.loads(path.read_text()) == {"project_id": other}
-    assert parent.read_text() == 'project_id = "default"'
+    assert json.loads(created.stdout)["project"] == json.loads(cli("status").stdout)["project"]
     preferences = '[tools]\nsearch = false\n"extension.example" = true\n'
     path.write_text(preferences)
     cancelled = cli(*bind)
@@ -692,20 +661,8 @@ def test_bind_checks_target_and_preserves_local_preferences(cli, admin_env, tmp_
     assert path.read_text() == preferences
     updated = cli(*bind, "--yes")
     assert updated.returncode == 0 and json.loads(updated.stdout)["project"]["id"] == other
-    assert tomllib.loads(path.read_text()) == {"project_id": other, **tomllib.loads(preferences)}
-    assert json.loads(cli("status").stdout)["project_source"] == "directory"
-    replacement = 'project_id = "stale" # team project\n' + preferences
-    path.write_text(replacement)
-    assert cli(*bind, "--yes").returncode == 0
-    assert path.read_text() == replacement.replace("stale", other)
-    if os.name == "posix":
-        path.unlink()
-        path.symlink_to(parent)
-        assert cli(*bind, "--yes").returncode == 1
-        assert path.is_symlink() and parent.read_text() == 'project_id = "default"'
-        path.unlink()
-    path.write_text("[bad")
-    assert cli(*bind, "--yes").returncode == 1 and path.read_text() == "[bad"
+    assert path.read_text() == preferences
+    assert json.loads(cli("status").stdout)["project_source"] == "workspace"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
@@ -714,16 +671,15 @@ def test_interactive_bind_confirms_replacing_a_binding(cli, admin_env, tmp_path)
 
     other = create_scoped_project(admin_env["admin"], admin_env["auth"], [])
     authorize(cli, admin_env)
-    path = tmp_path / "repo/.stravia.toml"
-    path.write_text('project_id = "default"')
+    assert cli("init", "--project", "default", "--no-key").returncode == 0
     master, slave = pty.openpty()
     try:
         for answer, expected in ((b"n\n", "default"), (b"y\n", other)):
             os.write(master, answer)
-            result = cli("project", "bind", other, stdin=slave)
-            assert all(s in result.stderr for s in (admin_env["admin"], other, ".stravia.toml"))
+            result = cli("project", "bind", other, "--no-key", stdin=slave)
+            assert "Replace" in result.stderr
             assert (result.returncode == 0) == (expected == other)
-            assert tomllib.loads(path.read_text())["project_id"] == expected
+            assert json.loads(cli("status").stdout)["project"]["id"] == expected
     finally:
         os.close(slave)
         os.close(master)

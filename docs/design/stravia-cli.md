@@ -110,22 +110,11 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 每次执行项目命令重新解析工作目录，不改写其他终端的当前项目。`status` 和项目操作结果明确目标实例、当前项目或其标识；`status` 另显示用户和选择来源。
 
-1. `stravia status --project <ID>` 只在本次显式选择项目。否则使用从当前目录向上找到的最近一份 `.stravia.toml` 中的 `project_id`；检查到 Git 仓库根（包括 worktree）、用户主目录或文件系统根即止，包含边界目录。只读这一份目录配置，不合并父目录。`project_source` 分别为 `explicit`（命令行）、`directory`（目录）或 `login`（登录默认）。
-2. 最近的文件没指定项目或没有文件时，使用登录时选择的项目。例如仓库根指定 A，子目录仅设工具偏好，登录默认项目为 B，则在该子目录执行时选 **B** 而非 A。目录无需首次信任确认。配置损坏、目标不存在或未授权时明确失败，不切换到别的项目。全局操作不受目录项目是否有效影响。
-3. 未设置本地偏好的能力以服务端授权为准。最近一份目录配置中的偏好按能力覆盖用户全局偏好，可重新开启全局关闭的能力。关闭搜索后，快捷命令和 `tools call` 的搜索路径都不能执行，普通网页读取仍可用。目录与参数说明应体现实际可用的能力；动态工具按工具名控制。配置不改变服务器授权或模型透明注入。
+1. `stravia status --project <ID>` 只在本次显式选择项目。否则依次查找 `--local` 绑定、Git 主工作区绑定或最近父目录绑定、登录默认项目。绑定保存在本机 `~/.stravia-cli/profiles.json`，不在项目中写入配置。
+2. 运行 `stravia init` 或 `stravia project bind` 选择已有项目。Git 仓库默认按公共 Git 目录共享绑定，`--local` 仅绑定当前工作树。非 Git 目录的子目录继承绑定。脚本示例：`stravia init --project default --no-key`，替换已有绑定另加 `--yes`。
+3. `--no-key` 使用登录身份，`--with-key` 从隐藏输入或标准输入录入已有项目 Key，`--create-key` 创建常规项目 API Key（不只限工具权限）。凭据优先使用 `STRAVIA_API_KEY`，再按 `--profile`、`STRAVIA_PROFILE`、工作区绑定和默认档案选择。`stravia status` 显示凭据存放位置。
 
-可手工编辑 `.stravia.toml`，或执行 `stravia project bind <ID>`。绑定前会在线检查项目是否可访问，只在**当前目录**写入项目 ID，不修改上层文件、工具偏好或登录默认值。已有文件即使只含偏好也须交互确认；脚本须传 `--yes` 才能覆盖。成功后输出与 `status` 相同的目标信息。
-
-```toml
-project_id = "default"
-
-[tools]
-search = false
-```
-
-目录配置只接受可选的非空字符串 `project_id` 和按名称设置布尔值的 `[tools]`，不接受实例、用户、凭据或其他字段。请使用不超过 64 KiB 的 UTF-8 普通文件，不使用符号链接。配置损坏须手动修复，`--project` 只覆盖项目选择，不跳过配置校验。`login` 和 `logout` 不读取目录配置。
-
-用户全局偏好写入 `~/.stravia-cli/config.toml`，文件限制与目录配置相同，但只允许 `[tools]`。例如全局关闭网页读取和一个动态工具：
+用户全局偏好写入 `~/.stravia-cli/config.toml`，只允许 `[tools]`。请使用不超过 64 KiB 的 UTF-8 普通文件，不使用符号链接。例如全局关闭网页读取和一个动态工具：
 
 ```toml
 [tools]
@@ -133,7 +122,7 @@ web_fetch = false
 "extension.example" = false
 ```
 
-最近的 `.stravia.toml` 可用 `[tools]` 下的 `web_fetch = true` 恢复网页读取和网页快照续读，未指定的 `"extension.example"` 仍关闭。按工具原名设置 `StraviaRead = false` 会关闭整个读取工具。偏好对列表、说明、通用调用和快捷命令同时生效。全局文件无效时工具命令失败，不影响 `status` 或退出登录。
+将 `[tools]` 下的 `web_fetch` 改为 `true` 可恢复网页读取和网页快照续读，`"extension.example"` 仍关闭。按工具原名设置 `StraviaRead = false` 会关闭整个读取工具。偏好对列表、说明、通用调用和快捷命令同时生效。全局文件无效时工具命令失败，不影响 `status` 或退出登录。
 
 `web_fetch = false` 不影响本地文件、管道文本、非网页文件引用和任务查询。此时 CLI 在目录、说明和调用请求中携带 `X-Stravia-Disabled-Capabilities: web_fetch`，使实例隐藏网页说明并按快照来源拒绝网页续读和下载。此请求头只能收窄本次请求的能力，不保存偏好或授予项目权限。
 

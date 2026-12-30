@@ -1,4 +1,5 @@
 //! 只解释版本化的纯数据目录。引导、全局参数、确认和本机 I/O 不接受远端重定义。
+mod schema;
 use crate::{
     Error, Identity, Options, Result, admin, api::Api, credentials::Credentials, print_json,
     project::DirectoryConfig, tools,
@@ -12,7 +13,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     path::PathBuf,
 };
 
@@ -24,7 +25,10 @@ fn options(args: &[OsString]) -> impl Iterator<Item = &OsString> {
 }
 
 fn bootstrap_flag(word: &str) -> bool {
-    matches!(word, "--text" | "--json" | "--read-only" | "--global")
+    matches!(
+        word,
+        "--text" | "--json" | "--read-only" | "--global" | "--quiet" | "--no-headers"
+    )
 }
 
 fn global_arg() -> Arg {
@@ -41,10 +45,10 @@ pub(super) fn business_root(args: &[OsString]) -> Option<&str> {
     let mut next = || loop {
         match words.next()? {
             arg if bootstrap_flag(arg) => (),
-            "--project" | "--scope" => {
+            "--project" | "--scope" | "--profile" | "--fields" | "--timeout" => {
                 words.next()?;
             }
-            arg if arg.starts_with("--project=") || arg.starts_with("--scope=") => (),
+            arg if arg.starts_with("--") && arg.contains('=') => (),
             arg => return Some(arg),
         }
     };
@@ -53,7 +57,7 @@ pub(super) fn business_root(args: &[OsString]) -> Option<&str> {
         root = next()?;
     }
     match root {
-        "login" | "logout" | "status" | "describe" | "commands" | "help" => None,
+        "auth" | "init" | "login" | "logout" | "status" | "describe" | "commands" | "help" => None,
         "project" if next() == Some("bind") => None,
         arg if arg.starts_with('-') => None,
         _ => Some(root),
@@ -73,6 +77,7 @@ pub(super) struct Entry {
     path: String,
     about: String,
     action: Action,
+    timeout_hint_secs: Option<u64>,
     #[serde(default)]
     pub args: Vec<Parameter>,
 }
@@ -186,6 +191,12 @@ impl Parameter {
                     | "scope"
                     | "global"
                     | "help"
+                    | "profile"
+                    | "fields"
+                    | "quiet"
+                    | "no-headers"
+                    | "timeout"
+                    | "body"
                     | "version"
             )
             || self
@@ -243,7 +254,6 @@ impl Parameter {
                 .value_parser(clap::value_parser!(tools::files::Input)),
             Wait => arg
                 .num_args(0..=1)
-                .require_equals(true)
                 .default_missing_value("120")
                 .value_name("SECONDS")
                 .value_parser(clap::value_parser!(u32).range(1..=900)),
@@ -252,6 +262,10 @@ impl Parameter {
                 .value_parser(clap::value_parser!(PathBuf)),
             Strings => arg.action(ArgAction::Append),
             Range => arg.allow_hyphen_values(true),
+            Option if self.choices == ["true", "false"] => arg
+                .num_args(0..=1)
+                .default_missing_value("true")
+                .value_parser(self.choices.clone()),
             _ if !self.choices.is_empty() => arg.value_parser(self.choices.clone()),
             _ => arg.value_parser(clap::builder::NonEmptyStringValueParser::new()),
         }
@@ -330,6 +344,7 @@ struct Management {
     commands: Vec<Value>,
     #[serde(default)]
     capabilities: Vec<String>,
+    #[serde(default)]
     components: Value,
 }
 
@@ -347,9 +362,13 @@ impl Management {
         credentials: &Credentials,
         project: Option<&str>,
         global: bool,
+        operation: Option<&str>,
     ) -> Result<Self> {
+        if credentials.is_key() {
+            return Err(Error::Usage("Management requires an OAuth profile."));
+        }
         let doc: Self = api
-            .management(&credentials.access_token, project, global)
+            .management(&credentials.access_token, project, global, operation)
             .await?;
         if doc.version != 2 || doc.capabilities.iter().any(|name| !segment(name)) {
             return Err(INVALID);
@@ -358,14 +377,19 @@ impl Management {
     }
 
     fn description(self, path: &[String]) -> Result<Value> {
+        let mut names = Vec::new();
         for mut op in self.commands {
             let meta = command_meta(&op)?;
-            if meta.command_path == path && meta.guard != "channel_only" {
-                op["components"] = self.components;
+            if meta.guard == "channel_only" {
+                continue;
+            }
+            if meta.command_path == path || (path.len() == 1 && meta.operation_id == path[0]) {
+                schema::attach(&mut op, self.components);
                 return Ok(op);
             }
+            names.push(meta.command_path.join(" "));
         }
-        Err(Error::Denied)
+        Err(unknown_command(&path.join(" "), names))
     }
 
     fn entries(self) -> Result<(Vec<Entry>, Vec<String>)> {
@@ -386,6 +410,7 @@ impl Management {
                 about,
                 args,
                 action: Action::Admin(op),
+                timeout_hint_secs: None,
             });
         }
         validate(&entries, false)?;
@@ -399,10 +424,56 @@ pub(super) async fn describe(
     me: &Identity,
     explicit: Option<&str>,
     path: &[String],
+    global: bool,
+    skeleton: bool,
 ) -> Result<()> {
-    let (project, _) = DirectoryConfig::nearest()?.select(me, explicit)?;
-    let doc = Management::load(api, credentials, Some(&project.id), false).await?;
-    print_json(&doc.description(path)?)
+    let project = if global {
+        None
+    } else {
+        DirectoryConfig::nearest()?
+            .select(me, explicit)
+            .ok()
+            .map(|(p, _)| p.id.as_str())
+    };
+    let global = global || project.is_none() && explicit.is_none();
+    let project = explicit.or(project);
+    let id = if path.len() == 1 {
+        path[0].clone()
+    } else {
+        let light = Management::load(api, credentials, project, global, None).await?;
+        let mut found = None;
+        for op in &light.commands {
+            let meta = command_meta(op)?;
+            if meta.command_path == path {
+                found = Some(meta.operation_id.to_owned());
+                break;
+            }
+        }
+        match found {
+            Some(id) => id,
+            None => return light.description(path).map(|_| ()),
+        }
+    };
+    let doc = Management::load(api, credentials, project, global, Some(&id)).await?;
+    let op = doc.description(path)?;
+    if skeleton {
+        print_json(&schema::skeleton(&op))
+    } else {
+        print_json(&op)
+    }
+}
+fn unknown_command(input: &str, names: Vec<String>) -> Error {
+    let mut cmd = Command::new("stravia")
+        .no_binary_name(true)
+        .disable_help_subcommand(true);
+    let unique = names.into_iter().collect::<BTreeSet<_>>();
+    for name in &unique {
+        cmd = cmd.subcommand(Command::new(name.clone()));
+    }
+    if let Err(e) = cmd.try_get_matches_from([input]) {
+        return crate::output::clap_error(&e);
+    }
+    Error::Usage("Unknown command. Run stravia commands.")
 }
 
 fn validate(entries: &[Entry], project: bool) -> Result<()> {
@@ -437,11 +508,11 @@ fn tree(mut parent: Command, entries: &[Entry], prefix: &str) -> Command {
         }
         let mut cmd = Command::new(name.to_owned());
         if group {
-            cmd = tree(
-                cmd.subcommand_required(true),
-                entries,
-                &format!("{prefix}{name} "),
-            );
+            let mut child = cmd.subcommand_required(true);
+            if name == "project" && prefix.is_empty() {
+                child = child.after_help("Bind an existing project: stravia project bind --help");
+            }
+            cmd = tree(child, entries, &format!("{prefix}{name} "));
         } else {
             cmd = cmd
                 .about(entry.about.clone())
@@ -468,8 +539,14 @@ fn preferences(
     {
         return Err(Error::Usage("Invalid tool scope."));
     }
+    let tools = config.tool_preferences()?;
+    let capabilities = if capabilities.is_empty() {
+        tools.keys().filter(|k| segment(k)).cloned().collect()
+    } else {
+        capabilities
+    };
     Ok(tools::Preferences::new(
-        config.tool_preferences()?,
+        tools,
         capabilities,
         scope.map(str::to_owned),
     ))
@@ -500,6 +577,39 @@ async fn append_tools(
     Ok(())
 }
 
+#[derive(clap::Args, Default)]
+pub struct Filter {
+    #[arg(long)]
+    group: Option<String>,
+    #[arg(long)]
+    search: Option<String>,
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Start at the next_cursor from an earlier commands listing.
+    #[arg(long, default_value_t = 0)]
+    cursor: usize,
+    #[arg(long)]
+    summary: bool,
+    #[arg(long,conflicts_with_all=["project","scope"])]
+    global: bool,
+}
+impl Filter {
+    fn apply(&self, entries: &mut Vec<Entry>) -> Option<usize> {
+        entries.retain(|e| {
+            self.group.as_ref().is_none_or(|s| s == e.root())
+                && self.search.as_ref().is_none_or(|s| {
+                    format!("{} {}", e.path, e.about)
+                        .to_lowercase()
+                        .contains(&s.to_lowercase())
+                })
+        });
+        entries.drain(..self.cursor.min(entries.len()));
+        let limit = self.limit.unwrap_or(usize::MAX);
+        let next = (limit > 0 && entries.len() > limit).then(|| self.cursor + limit);
+        entries.truncate(limit);
+        next
+    }
+}
 /// 在线列出可发现的命令，不加载业务正文，也不执行命令。
 pub(super) async fn list(
     api: &Api,
@@ -508,23 +618,51 @@ pub(super) async fn list(
     explicit: Option<&str>,
     scope: Option<&str>,
     json: bool,
+    filter: &Filter,
 ) -> Result<()> {
     let config = DirectoryConfig::nearest()?;
-    let (project, _) = config.select(me, explicit)?;
-    let (mut entries, capabilities) = Management::load(api, credentials, Some(&project.id), false)
-        .await?
-        .entries()?;
-    let project = project.id.as_str();
-    let preferences = preferences(config, capabilities, scope)?;
-    match append_tools(&mut entries, api, credentials, project, &preferences).await {
-        Ok(()) => {}
-        Err(Error::Denied) if scope.is_none() => {}
-        Err(e) => return Err(e),
+    let global = filter.global || (me.projects.is_empty() && explicit.is_none());
+    let project = if global {
+        None
+    } else {
+        Some(config.select(me, explicit)?.0.id.as_str())
+    };
+    let (mut entries, capabilities) = if credentials.is_key() {
+        (vec![], vec![])
+    } else {
+        Management::load(api, credentials, project, global, None)
+            .await?
+            .entries()?
+    };
+    if let Some(project) = project {
+        let preferences = preferences(config, capabilities, scope)?;
+        match append_tools(&mut entries, api, credentials, project, &preferences).await {
+            Ok(()) => {}
+            Err(Error::Denied | Error::Remote(4, _))
+                if scope.is_none() && !credentials.is_key() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let next = filter.apply(&mut entries);
+    if crate::output::quiet() {
+        return Ok(());
     }
     if json {
-        return print_json(
-            &serde_json::json!({"instance":credentials.instance,"project_id":project,"commands":entries.iter().map(|e| &e.path).collect::<Vec<_>>() }),
-        );
+        let commands = entries
+            .iter()
+            .map(|e| {
+                if filter.summary {
+                    serde_json::json!({"path":e.path,"about":e.about})
+                } else {
+                    Value::String(e.path.clone())
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut list = serde_json::json!({"instance":credentials.instance,"project_id":project,"commands":commands});
+        if let Some(cursor) = next {
+            list["next_cursor"] = cursor.into();
+        }
+        return print_json(&list);
     }
     let mut out = io::stdout().lock();
     for entry in entries {
@@ -584,7 +722,36 @@ fn selection(args: &[OsString]) -> Result<(Option<&str>, Option<&str>, bool)> {
 /// 每次只解析一份目录配置。全局操作不依赖目录项目或工具偏好。
 pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
     let (project_arg, scope, explicit_global) = selection(args)?;
-    let (api, credentials, me) = Credentials::resume().await?;
+    let mut profile = None;
+    let mut words = options(args);
+    while let Some(arg) = words.next() {
+        if let Some(s) = arg.to_str()
+            && (s == "--profile" || s.starts_with("--profile="))
+        {
+            if profile.is_some() {
+                return Err(Error::Usage("Specify --profile once."));
+            }
+            profile = Some(
+                s.strip_prefix("--profile=")
+                    .or_else(|| words.next()?.to_str())
+                    .ok_or(Error::Usage("Expected --profile NAME."))?,
+            );
+        }
+    }
+    crate::profiles::select(profile, true)?;
+    let (api, credentials, me) = match Credentials::resume(project_arg).await {
+        Err(Error::LoginRequired)
+            if root == "project" && options(args).any(|a| a == "--help" || a == "-h") =>
+        {
+            if let Err(e) = <crate::Cli as clap::Parser>::try_parse_from(args)
+                && !e.use_stderr()
+            {
+                return e.print().map_err(|_| Error::Failed("Cannot write help."));
+            }
+            return Err(Error::LoginRequired);
+        }
+        result => result?,
+    };
     let config = DirectoryConfig::nearest();
     let project_result = config
         .as_ref()
@@ -592,14 +759,23 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         .and_then(|c| c.select(&me, project_arg))
         .map(|(p, _)| p.id.as_str());
     let selected_id = project_result.as_ref().ok().copied();
-    let (mut entries, capabilities) = Management::load(
-        &api,
-        &credentials,
-        project_arg.or(selected_id),
-        explicit_global,
-    )
-    .await?
-    .entries()?;
+    let tool = matches!(
+        root,
+        "tools" | "read" | "search" | "history" | "download" | "tasks" | "generate" | "agent"
+    ) || credentials.is_key();
+    let (mut entries, capabilities) = if tool {
+        (vec![], vec![])
+    } else {
+        Management::load(
+            &api,
+            &credentials,
+            project_arg.or(selected_id),
+            explicit_global,
+            None,
+        )
+        .await?
+        .entries()?
+    };
     let selected = if entries.iter().any(|cmd| cmd.root() == root) {
         if scope.is_some() {
             return Err(Error::Usage(
@@ -608,12 +784,25 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         }
         None
     } else {
+        if !tool && selected_id.is_none() {
+            return Err(unknown_command(
+                root,
+                entries.iter().map(|e| e.root().to_owned()).collect(),
+            ));
+        }
         let config = config?;
         let project = project_result.clone()?;
         let preferences = preferences(config, capabilities, scope)?;
-        append_tools(&mut entries, &api, &credentials, project, &preferences).await?;
+        if let Err(e) = append_tools(&mut entries, &api, &credentials, project, &preferences).await
+            && (tool || !matches!(e, Error::Denied | Error::Remote(4, _)))
+        {
+            return Err(e);
+        }
         if !entries.iter().any(|cmd| cmd.root() == root) {
-            return Err(Error::Denied);
+            return Err(unknown_command(
+                root,
+                entries.iter().map(|e| e.root().to_owned()).collect(),
+            ));
         }
         Some((project, preferences))
     };
@@ -662,13 +851,11 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
             {
                 return Err(denial);
             }
-            return Err(Error::Usage(
-                "Invalid command arguments. See the command's --help.",
-            ));
+            return Err(crate::output::clap_error(&error));
         }
     };
     let options = Options::from_arg_matches(&matches).map_err(|_| INVALID)?;
-    let json = options.json || (!options.text && !io::stdout().is_terminal());
+    let json = crate::output::configure(&options)?;
     let global = matches
         .try_get_one::<bool>("global")
         .ok()
@@ -721,7 +908,8 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
             )
             .await;
     }
-    let (project, preferences) = selected.ok_or(INVALID)?;
+    let (project, mut preferences) = selected.ok_or(INVALID)?;
+    preferences.timeout_hint_secs = entry.timeout_hint_secs;
     if global {
         return Err(Error::Usage("Invalid project scope."));
     }
@@ -822,6 +1010,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn typed_queries_and_wait_syntax() -> Result<()> {
+        let raw = serde_json::json!({"operation_id":"example_list","command_path":["example","list"],"method":"GET","path_template":"/example","guard":"direct","cli_auth_supported":true,"secret_output":false,"permissions":[{"action":"read"}],"params":[{"name":"force","in":"query","schema":{"type":"boolean"}},{"name":"mode","in":"query","schema":{"enum":["one","two"]}}]});
+        let doc = Management {
+            commands: vec![raw],
+            version: 2,
+            capabilities: vec![],
+            components: Value::Null,
+        };
+        let (entries, _) = doc.entries()?;
+        for flag in [vec!["--wait", "30"], vec!["--wait=30"]] {
+            let matches = tree(Command::new("stravia"), &entries, "")
+                .try_get_matches_from(
+                    [
+                        "stravia", "example", "list", "--force", "false", "--mode", "two",
+                    ]
+                    .into_iter()
+                    .chain(flag),
+                )
+                .unwrap();
+            let leaf = matches
+                .subcommand_matches("example")
+                .unwrap()
+                .subcommand_matches("list")
+                .unwrap();
+            assert_eq!(leaf.get_one::<u32>("wait"), Some(&30));
+            assert_eq!(leaf.get_one::<String>("force").unwrap(), "false");
+        }
+        assert!(
+            tree(Command::new("stravia"), &entries, "")
+                .try_get_matches_from(["stravia", "example", "list", "--force", "no"])
+                .is_err()
+        );
+        Ok(())
+    }
     #[test]
     fn management_rejects_array_commands_before_attaching_components() {
         let doc = || Management {

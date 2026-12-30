@@ -65,7 +65,7 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
         requests.clear()
         assert success(cli("stats", "overview", "--global"))["project_id"] is None
         assert ("GET", "/api/v1/cli/v2/catalog?global=true") in requests
-        (tmp_path / "repo/.stravia.toml").write_text("[broken")
+        (tmp_path / "home/.stravia-cli/config.toml").write_text("[broken")
         assert success(cli("system", "status"))["project_id"] is None
         rejected(cli("commands"), 1)
 
@@ -112,7 +112,7 @@ def test_runtime_management_settings_use_selected_project_or_current_user(cli, a
         assert not writes
         assert _data(cli, *command, "--yes")["web_fetch"]["effective"]["enabled"]
         assert admin(admin_env, "GET", f"projects/{project}/capabilities")["web_fetch"]["effective"]["enabled"]
-        (tmp_path / "repo/.stravia.toml").write_text("[broken")
+        (tmp_path / "home/.stravia-cli/config.toml").write_text("[broken")
         _input(tmp_path, {"rpm_limit": 7})
         _data(cli, "configure", "requests", "--input", source, "--yes")
         assert admin(admin_env, "GET", "user-quota/rpm")["rpm_limit"] == 7
@@ -132,7 +132,7 @@ def test_local_read_preference_disables_wait_before_calling_other_tools(cli, adm
 
     with loopback(Capture) as instance:
         authorize(cli, admin_env, instance=instance)
-        config = tmp_path / "repo/.stravia.toml"
+        config = tmp_path / "home/.stravia-cli/config.toml"
         config.write_text("[tools]\nStraviaRead = false\n")
         help_text = cli("help", "tools", "call")
         assert help_text.returncode == 0 and "--args" in help_text.stdout and "--wait" not in help_text.stdout

@@ -17,7 +17,7 @@ pub(crate) struct LoginUi {
 impl LoginUi {
     pub(crate) fn new(explicit_json: bool) -> Self {
         let styled = !explicit_json
-            && io::stderr().is_terminal()
+            && (io::stderr().is_terminal() || env::var_os("FORCE_COLOR").is_some_and(|s| s != "0"))
             && env::var_os("NO_COLOR").is_none()
             && env::var_os("TERM").is_none_or(|term| term != "dumb");
         #[cfg(windows)]

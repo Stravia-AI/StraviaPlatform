@@ -255,7 +255,11 @@ def test_wait_revalidates_only_the_original_login_and_project(cli, usage_env, st
                 elif change == "revoke":
                     assert http_request("DELETE", self.base + "/api/v1/cli/devices/" + device, headers=env["auth"])[0] == 204
                 delivered.append(response.json()["structured_content"]["path"])
-                (tmp_path / "repo/.stravia.toml").write_text('project_id = "not-the-original"')
+                index = tmp_path / "home/.stravia-cli/profiles.json"
+                profiles = json.loads(index.read_text())
+                profiles["bindings"] = [{"anchor": str((tmp_path / "repo").resolve()), "local": True,
+                                         "profile": "default", "project_id": "not-the-original", "instance": instance}]
+                index.write_text(json.dumps(profiles))
                 release["ok"].set()
             self.reply(response)
 
@@ -283,7 +287,7 @@ def test_task_scope_survives_new_login_but_not_revocation_or_expiry(cli, usage_e
     stop_stravia_server(usage_env["process"], [])
     with restarted(usage_env, stravia_binary) as env:
         authorize(cli, env, project)
-        config = tmp_path / "repo/.stravia.toml"
+        config = tmp_path / "home/.stravia-cli/config.toml"
         config.write_text("[tools]\ntasks = false\n")
         for command in (("read",), ("tools", "call")):
             help_text = cli(*command, "--help")
@@ -347,7 +351,7 @@ def test_media_wait_keeps_files_and_never_charges_again_when_limited_or_disabled
     stop_stravia_server(usage_env["process"], [])
     with restarted(usage_env, stravia_binary) as env:
         authorize(cli, env, project)
-        config = tmp_path / "repo/.stravia.toml"
+        config = tmp_path / "home/.stravia-cli/config.toml"
         config.write_text("[tools]\nweb_fetch = false\ntasks = false\n")
         info = success(cli("tools", "describe", "StraviaRead"))["tool"]
         fields = info["input_schema"]["properties"]["body"]["properties"]

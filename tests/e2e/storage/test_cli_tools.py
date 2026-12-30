@@ -231,8 +231,7 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         assert native_cli("stats", "projects").returncode == 2
         assert native_cli("stats", "sources", "--global", "--project", first).returncode == 2
         assert native_cli("stats", "sources", "--project", "unknown").returncode == 4
-        (tmp_path / "repo/.stravia.toml").write_text("[invalid")
-        assert native_cli("stats", "sources").returncode == 1
+        assert native_cli("init", "--project", "unknown", "--no-key").returncode == 4
         for view in ("overview", "sources", "api-keys", "projects", "providers", "workers"):
             assert _data(native_cli, "stats", view, "--global") == stats(env, view)
         money(_data(native_cli, "stats", "overview", "--global")["billing"], "0.10", 5)
@@ -246,7 +245,6 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         assert sum(env["attempts"].values()) == 5
 
         # 仅推进用户周期。首笔 CLI 入账后，个人 Key 和 CLI 必须同时被用户上限拦下。
-        (tmp_path / "repo/.stravia.toml").unlink()
         authorize(native_cli, env, first)
         policy = {"type": "monthly", "day": 1, "timezone": "UTC",
                   "time": f"{(time.gmtime().tm_hour + 12) % 24:02}:00"}
