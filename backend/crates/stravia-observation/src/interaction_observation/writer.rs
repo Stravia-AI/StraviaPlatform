@@ -480,6 +480,7 @@ pub(super) enum WriterCommand {
         interaction_id: String,
         done: oneshot::Sender<()>,
     },
+    DrainTraces(oneshot::Sender<anyhow::Result<()>>),
     Barrier(oneshot::Sender<anyhow::Result<()>>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -758,7 +759,11 @@ fn outcome_bytes(outcome: &RunOutcome) -> usize {
 impl WriterCommand {
     fn logical_bytes(&self) -> usize {
         let payload = match self {
-            Self::ClearTail | Self::Purge { .. } | Self::Barrier(_) | Self::Shutdown(_) => 0,
+            Self::ClearTail
+            | Self::Purge { .. }
+            | Self::DrainTraces(_)
+            | Self::Barrier(_)
+            | Self::Shutdown(_) => 0,
             Self::ClientDisconnected { runs, .. } => runs.iter().map(String::len).sum(),
             Self::ClientToolResults { run_id, events, .. } => {
                 run_id.len() + events.iter().map(event_bytes).sum::<usize>()
@@ -849,6 +854,7 @@ fn command_kind(command: Option<&WriterCommand>) -> &'static str {
         Some(WriterCommand::Reject { .. }) => "reject",
         Some(WriterCommand::Finalize { .. }) => "finalize",
         Some(WriterCommand::FlushInteraction { .. }) => "flush_interaction",
+        Some(WriterCommand::DrainTraces(_)) => "drain_traces",
         Some(WriterCommand::Barrier(_)) => "barrier",
         Some(WriterCommand::Shutdown(_)) => "shutdown",
         None => "closed",
@@ -1067,6 +1073,7 @@ fn is_batchable_command(command: &WriterCommand) -> bool {
         command,
         WriterCommand::Purge { .. }
             | WriterCommand::FlushInteraction { .. }
+            | WriterCommand::DrainTraces(_)
             | WriterCommand::Barrier(_)
             | WriterCommand::Shutdown(_)
     )
@@ -2817,6 +2824,10 @@ pub(super) fn spawn(
                     queue_active_traces(&traces, &attribution, &active_traces, Some(&interaction_id)).await;
                     traces.drain().await;
                     let _ = done.send(());
+                }
+                Some(WriterCommand::DrainTraces(done)) => {
+                    traces.drain().await;
+                    let _ = done.send(Ok(()));
                 }
                 Some(WriterCommand::Barrier(done)) => {
                     commit_buffered_phases(

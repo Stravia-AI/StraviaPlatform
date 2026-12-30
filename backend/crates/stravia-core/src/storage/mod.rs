@@ -327,6 +327,12 @@ pub(crate) struct RouteSnapshotCache {
 }
 
 impl CachedRouteSnapshot {
+    fn fresh_or_backing_off(&self, now: std::time::Instant, ttl: std::time::Duration) -> bool {
+        self.fetched_at
+            .is_some_and(|at| now.saturating_duration_since(at) < ttl)
+            || self.retry_after.is_some_and(|at| now < at)
+    }
+
     fn usage(&self, now: std::time::Instant) -> RouteSchedulingUsage {
         // 正常单飞刷新期间，未超过最大年龄的快照仍可信。
         RouteSchedulingUsage {
@@ -400,17 +406,22 @@ impl RouteSnapshotCache {
             + Send
             + 'static,
     {
-        // 先注册再检查状态，避免错过并发刷新完成的广播。
-        let refreshed = self.refreshed.notified();
-        let now = std::time::Instant::now();
         {
             let guard = self.state.read();
+            let now = std::time::Instant::now();
+            if guard.fresh_or_backing_off(now, ttl) {
+                return guard.usage(now);
+            }
+        }
+        // 仅慢路径注册等待者，再重检两次读锁之间可能发布的快照。
+        let refreshed = self.refreshed.notified();
+        tokio::pin!(refreshed);
+        refreshed.as_mut().enable();
+        {
+            let guard = self.state.read();
+            let now = std::time::Instant::now();
             let usage = guard.usage(now);
-            if guard
-                .fetched_at
-                .is_some_and(|at| now.saturating_duration_since(at) < ttl)
-                || guard.retry_after.is_some_and(|at| now < at)
-            {
+            if guard.fresh_or_backing_off(now, ttl) {
                 return usage;
             }
             let wait = guard.fetched_at.is_none() || (usage.stale && guard.retry_after.is_none());
@@ -561,6 +572,26 @@ mod route_snapshot_cache_tests {
         let updated = cache.get_or_refresh(|| async { unreachable!() }).await;
         assert!(!updated.stale);
         assert_eq!(updated.targets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_broadcast_before_first_wait_poll_returns_immediately() {
+        use futures::FutureExt;
+
+        let cache = RouteSnapshotCache::default();
+        let usage = cache
+            .get_or_refresh(|| {
+                // 在读锁释放之后、首次轮询等待 Future 之前同步模拟发布和广播。
+                let targets = vec![crate::router::TargetSchedulingSnapshot::default()];
+                cache.publish(Ok(targets.clone()));
+                cache.refreshed.notify_waiters();
+                std::future::ready(Ok(targets))
+            })
+            .now_or_never()
+            .expect("an already published refresh must not wait for the timeout");
+        drop(cache.refresh_lock.lock().await);
+        assert!(!usage.stale);
+        assert_eq!(usage.targets.len(), 1);
     }
 
     #[tokio::test]

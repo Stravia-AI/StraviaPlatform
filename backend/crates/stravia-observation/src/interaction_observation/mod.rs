@@ -483,8 +483,8 @@ impl InteractionObservation {
     }
     pub async fn clear_debug(&self) -> anyhow::Result<DebugState> {
         let _guard = self.inner.clearing.lock().await;
-        // 先排空已提交的固化动作，避免清理后又写回旧 Trace。
-        self.flush().await?;
+        // 本地调试清理只等待已提交的固化动作，不依赖历史统计是否完整。
+        self.writer_barrier(WriterCommand::DrainTraces).await?;
         for trace in self.inner.active_traces.lock().values() {
             trace.mark_partial("debug_data_cleared", true);
         }
@@ -889,10 +889,17 @@ impl InteractionObservation {
     }
 
     pub async fn flush(&self) -> anyhow::Result<()> {
+        self.writer_barrier(WriterCommand::Barrier).await
+    }
+
+    async fn writer_barrier(
+        &self,
+        command: fn(oneshot::Sender<anyhow::Result<()>>) -> WriterCommand,
+    ) -> anyhow::Result<()> {
         let (sender, receiver) = oneshot::channel();
         self.inner
             .writer
-            .send(WriterCommand::Barrier(sender))
+            .send(command(sender))
             .await
             .map_err(|_| anyhow::anyhow!("observation writer unavailable"))?;
         receiver
@@ -3290,6 +3297,34 @@ mod snapshot_tests {
             },
             facts,
         )
+    }
+
+    #[tokio::test]
+    async fn clear_debug_still_clears_pins_when_usage_is_incomplete() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), true).await;
+        let run = test_run(&observation, "failed-finish", facts(Vec::new()));
+        observation.flush().await?;
+        write_fixture(&pool, "CREATE TRIGGER finish_fault BEFORE UPDATE OF finished_at ON inference_run_observations BEGIN SELECT RAISE(ABORT,'finish unavailable'); END;").await?;
+        run.finish(RunOutcome {
+            client_output_committed: true,
+            delivery: None,
+            delivery_completed_at: Some(writer::now()),
+            status: "failed".into(),
+            terminal_reason: None,
+            generation_node_id: None,
+            generation_root_id: None,
+        });
+        drop(run);
+        assert!(observation.flush().await.is_err());
+        assert!(observation.flight_recorder().pinned_bytes() > 0);
+        observation.clear_debug().await?;
+        assert_eq!(observation.flight_recorder().pinned_bytes(), 0);
+        assert!(observation.clear_history().await.is_err());
+        observation.shutdown().await;
+        assert!(observation.clear_debug().await.is_err());
+        Ok(())
     }
 
     #[tokio::test]
