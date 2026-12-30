@@ -103,7 +103,7 @@ def before_restart(cli, env, home, tmp, upstream, repo_root):
     scoped_extension(cli, env["data_dir"] / "extensions.json", project)
     print("PASS scoped live catalog / changed parameters / revoked access / outbound MCP call")
     search_and_generation(cli, env, tmp, upstream, repo_root, project, route)
-    assert "agent accounting" not in success(cli("commands"))["commands"]
+    assert "agent accounting" not in success(cli("commands", "--all"))["commands"]
     return {"model": route["id"], "project": project, "file": file}
 
 
@@ -160,8 +160,8 @@ def scoped_extension(cli, catalog, project):
         scope = ("--scope", scoped["scope"])
         call = ("tools", "call", name, "--args")
         publish(catalog, base, scoped)
-        assert "read" in success(cli("commands"))["commands"]
-        assert "read" not in success(cli("commands", *scope))["commands"]
+        assert "read" in success(cli("commands", "--all"))["commands"]
+        assert "read" not in success(cli("commands", "--all", *scope))["commands"]
         assert "--scope" in cli("tools", "call", "--help").stdout
         tool, = success(cli("tools", "list", *scope))["tools"]
         assert tool == success(cli("tools", "describe", name, *scope))["tool"]
@@ -256,7 +256,7 @@ def after_restart(cli, instance, home, tmp, catalog, state):
     with usage_upstream() as (model, entered, release, attempts):
         target = inference_target(cli, f"http://127.0.0.1:{model.server_port}", "after-restart")
         write(cli, "route", "update", "parity", payload={"targets": [target]})
-        assert "agent accounting" in success(cli("commands"))["commands"]
+        assert "agent accounting" in success(cli("commands", "--all"))["commands"]
         assert "--previous-path" in cli("agent", "accounting", "--help").stdout
         _data(cli, "project", "reset-spend", project, "--yes")
         _data(cli, "quota", "reset-spend", "--yes")
@@ -290,7 +290,7 @@ def after_restart(cli, instance, home, tmp, catalog, state):
             assert success(cli("tasks", task))["structured_content"] == original
             write(cli, *edit, payload=undo)
         write(cli, *edit, payload={"allow_all_models": False, "model_ids": []})
-        assert "agent accounting" not in success(cli("commands"))["commands"]
+        assert "agent accounting" not in success(cli("commands", "--all"))["commands"]
         rejected(cli(*agent, "--help"), 4)
         rejected(cli("tasks", task), 4)
         assert sum(attempts.values()) == 2

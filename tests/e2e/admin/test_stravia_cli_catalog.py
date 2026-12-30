@@ -43,11 +43,11 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
         ref = success(piped(cli, "saved page", "read", "-"))["files"][0]["path"]
-        assert "notebook extract" not in success(cli("commands"))["commands"]
+        assert "notebook extract" not in success(cli("commands", "--all"))["commands"]
         assert "--scope" in cli("tools", "list", "--help").stdout
         for option in ("entry", "page"):
             requests.clear()
-            assert "notebook extract" in success(cli("commands"))["commands"]
+            assert "notebook extract" in success(cli("commands", "--all"))["commands"]
             help_text = cli("notebook", "extract", "--help").stdout
             assert "--" + option in help_text and "Reference to the selected page" in help_text
             assert "extract" in cli("help", "notebook").stdout
@@ -288,7 +288,7 @@ def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_pat
 
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
-        assert "fixture patch" in success(cli("commands"))["commands"]
+        assert "fixture patch" in success(cli("commands", "--all"))["commands"]
         source = tmp_path / "body.json"
         source.write_text('[1,2]')
         for method, expected in (("patch", 42), ("delete", None), ("post", None)):
@@ -297,6 +297,34 @@ def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_pat
             result = cli(*args, "--yes", "--wait")
             assert result.returncode == 0 and json.loads(result.stdout)["data"] == expected, result.stderr
         assert requests == ["tools", ("PATCH", [1, 2]), ("DELETE", [1, 2]), ("POST", [1, 2])]
+
+
+def test_private_error_routes_drop_untrusted_details(cli, admin_env):
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            if self.path.startswith("/api/v1/cli/v2/catalog"):
+                catalog = self.forward().json()
+                next(c for c in catalog["commands"] if c["operation_id"] == "oauth_status")["secret_output"] = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(catalog).encode())
+                return
+            if self.path.split("?")[0] not in ("/api/v1/workers/hub-credentials", "/api/v1/workers/events", "/api/v1/oauth/sessions/example/status"):
+                return super().do_GET()
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(json.dumps({"code": "invalid_input", "message": "private-detail", "params": {"key": "private-detail"},
+                                         "hint": "private-detail", "blockers": ["private-detail"], "field": "private-detail"}).encode())
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        for args in [("worker", "hub-credentials", "get"), ("worker", "events", "--wait"), ("oauth", "status", "example")]:
+            response = cli(*args)
+            assert response.returncode != 0 and not response.stdout
+            assert json.loads(response.stderr)["code"] == "invalid_input"
+            assert "private-detail" not in response.stderr
 
 
 def test_read_only_secret_delivery_race_is_not_a_commit(cli, admin_env, tmp_path):

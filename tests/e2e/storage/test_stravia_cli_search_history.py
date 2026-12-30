@@ -29,9 +29,9 @@ def test_search_and_source_pages_follow_live_capabilities_without_reinstall(cli,
     env, upstream, route, key = search_gateway
     project = key["project_id"]
     authorize(cli, env, project)
-    assert "search" not in success(cli("commands"))["commands"]
+    assert "search" not in success(cli("commands", "--all"))["commands"]
     feature = bind_search(env, upstream, route, project)
-    assert "search" in success(cli("commands"))["commands"]
+    assert "search" in success(cli("commands", "--all"))["commands"]
     help_text = cli("search", "--help").stdout
     assert "--domain" in help_text and "--wait" in help_text
     global_config = tmp_path / "home/.stravia-cli/config.toml"
@@ -41,12 +41,12 @@ def test_search_and_source_pages_follow_live_capabilities_without_reinstall(cli,
     assert "--question" in cli("read", "--help").stdout
     rejected(cli("read", "stravia://search", "--question", "denied"), 4)
     local.write_text("[tools]\nsearch = true\nStraviaRead = false\n")
-    assert {"search", "read", "history"}.isdisjoint(success(cli("commands"))["commands"])
+    assert {"search", "read", "history"}.isdisjoint(success(cli("commands", "--all"))["commands"])
     rejected(cli("search", "denied"), 4)
     rejected(cli(*generic("stravia://search", question="denied")), 4)
     local.write_text("[tools]\nsearch = true\ntasks = false\nhistory = false\n")
     assert "--wait" not in cli("search", "--help").stdout
-    assert "history" not in success(cli("commands"))["commands"]
+    assert "history" not in success(cli("commands", "--all"))["commands"]
     question = "CLI evidence + 100%"
     shortcut = ("search", question, "--domain", "example.org", "--domain", "docs.rs")
     direct = generic("stravia://search", question=question, allowed_domains=["example.org", "docs.rs"])
@@ -68,17 +68,17 @@ def test_search_and_source_pages_follow_live_capabilities_without_reinstall(cli,
     assert [req["query"] for req in upstream.requests] == [question, question]
     assert [req["allowed_domains"] for req in upstream.requests] == [["example.org", "docs.rs"]] * 2
     local.write_text("[tools]\nsearch = true\nweb_fetch = false\n")
-    assert "search" in success(cli("commands"))["commands"]
+    assert "search" in success(cli("commands", "--all"))["commands"]
     assert "sources/" not in cli("read", "--help").stdout
     assert success(cli("read", cursor))["structured_content"]["content"].strip() == "Second line."
     rejected(cli("read", source["path"]), 4)
     rejected(cli(*generic(page["next_path"])), 4)
-    local.write_text("[tools]\nhistory = false\n")
+    local.write_text("[tools]\nsearch = false\nhistory = false\n")
     for server_disabled in [False, True]:
         if server_disabled:
             admin(env, "PUT", feature, {"mode": "inherit"})
             local.write_text("[tools]\nsearch = true\nhistory = false\n")
-        assert "search" not in success(cli("commands"))["commands"]
+        assert "search" not in success(cli("commands", "--all"))["commands"]
         rejected(cli("search", "--help"), 4)
         info = success(cli("tools", "describe", "StraviaRead"))["tool"]
         assert info in success(cli("tools", "list"))["tools"]
@@ -110,7 +110,10 @@ def test_history_transcript_page_link_is_bound_to_original_project(cli, usage_en
         for mode in ("--text", "--json"):
             bad = cli(*command, "--project", "default", mode)
             rejected(bad, 1)
-            assert bad.stderr.strip() == f"error: history_unavailable: {INVALID_PAGE}"
+            # 管道错误使用结构化信封，--text 仅改变成功输出。
+            error = json.loads(bad.stderr)
+            assert error["code"] == "command_failed" and error["retryable"] is False
+            assert error["message"] == f"history_unavailable: {INVALID_PAGE}"
     # 原来由目录返回的 v1 位置，不再是 CLI 的可用翻页链接。
     old = base64.urlsafe_b64encode(json.dumps({"v": 1, "path": ROOT, "at": 1, "id": "old"}).encode()).decode().rstrip("=")
     for command in [("read", ROOT + ":cursor=" + old), generic(ROOT + ":cursor=" + old)]:
@@ -131,7 +134,7 @@ def test_history_discovers_only_current_project_conversations_not_private_files(
     authorize(cli, env, project)
     local = tmp_path / "home/.stravia-cli/config.toml"
     local.write_text("[tools]\nsearch = false\nweb_fetch = false\n")
-    assert "history" in success(cli("commands"))["commands"]
+    assert "history" in success(cli("commands", "--all"))["commands"]
     help_text = cli("history", "--help").stdout
     assert "query" in help_text and "--wait" not in help_text
 
@@ -156,12 +159,12 @@ def test_history_discovers_only_current_project_conversations_not_private_files(
     assert not interaction_paths(read("history", "zebranote", "--project", "default"))
     rejected(cli("read", transcript, "--project", "default"), 1)
     admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
-    assert "history" not in success(cli("commands"))["commands"]
+    assert "history" not in success(cli("commands", "--all"))["commands"]
     rejected(cli(*generic(transcript)), 4)
     admin(env, "PATCH", f"projects/{project}", {"is_enabled": True})
     assert message in read("read", transcript)["content"]
     local.write_text("[tools]\nhistory = false\n")
-    assert "history" not in success(cli("commands"))["commands"]
+    assert "history" not in success(cli("commands", "--all"))["commands"]
     assert "--question" not in cli("read", "--help").stdout
     assert ROOT not in cli("tools", "describe", "StraviaRead").stdout
     for command in [("history",), ("read", transcript), generic(ROOT, question="zebranote"), generic(chain)]:

@@ -307,7 +307,7 @@ def test_v2_approval_is_bound_to_private_output(cli, admin_env, tmp_path, monkey
     assert json.loads(preview.stdout)["method"] == "POST"
     assert _data(cli, "api-key", "list")["items"] == []
     key = _issued(cli, tmp_path, source)
-    meta = json.loads(cli("describe", "api-key", "reveal", "--json").stdout)
+    meta = json.loads(cli("describe", "api-key", "reveal", "--full", "--json").stdout)
     assert meta["guard"] == "step_up_approval" and meta["secret_output"] and meta["cli_auth_supported"]
     assert meta["response_schema"]["$ref"] and meta["error_codes"]
     assert "default" in {p["id"] for p in json.loads(cli("status").stdout)["projects"]}

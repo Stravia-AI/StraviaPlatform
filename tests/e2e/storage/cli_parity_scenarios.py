@@ -197,7 +197,7 @@ def search_and_generation(cli, env, tmp, upstream, repo_root, project, route):
         thread.start()
         try:
             model, _ = _search_route(env, search.url)
-            assert "search" not in success(cli("commands"))["commands"]
+            assert "search" not in success(cli("commands", "--all"))["commands"]
             bind_search(env, search, model, project)
             assert "--domain" in cli("search", "--help").stdout
             config = tmp / "home/.stravia-cli/config.toml"
