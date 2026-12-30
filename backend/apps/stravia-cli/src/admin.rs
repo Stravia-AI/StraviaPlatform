@@ -552,7 +552,7 @@ impl Operation {
             }
             request = request.json(&value);
             if self.secret {
-                value = json!("[redacted]");
+                value = secret_preview(&self.method, &self.route, &value);
             } else if self.profile.account() {
                 account::preview(&self.route, &mut value);
             } else if plugin {
@@ -3124,6 +3124,17 @@ fn worker_credential_metadata(value: &mut Value) {
         *value = Value::String("[redacted]".into());
     }
 }
+fn secret_preview(method: &Method, route: &str, body: &Value) -> Value {
+    // 只展示创建密钥时明确指定的归属，不复制未经校验的字段名或内容。
+    if method == Method::POST
+        && route == "api-keys"
+        && let Some(ownership @ ("personal" | "shared")) = body["ownership"].as_str()
+    {
+        return json!({"ownership": ownership, "other_fields": "[redacted]"});
+    }
+    json!("[redacted]")
+}
+
 fn redact(value: &mut Value) {
     redact_fields(value, false, true);
 }
@@ -3953,6 +3964,34 @@ mod tests {
         assert_eq!(data[0]["model_id"], "org/repo@main");
         assert_eq!(data[0]["card"], card);
         assert!(!data.to_string().contains("private"));
+    }
+
+    #[test]
+    fn secret_preview_only_discloses_explicit_key_ownership() {
+        for ownership in ["shared", "personal"] {
+            let body = json!({"ownership": ownership, "key": "private", "token": "private",
+                "secret": "private", "secrets": {"nested": "private"}, "unknown": "private"});
+            assert_eq!(
+                secret_preview(&Method::POST, "api-keys", &body),
+                json!({"ownership": ownership, "other_fields": "[redacted]"})
+            );
+            assert_eq!(
+                secret_preview(&Method::PATCH, "api-keys", &body),
+                "[redacted]"
+            );
+            assert_eq!(secret_preview(&Method::POST, "grant", &body), "[redacted]");
+        }
+        for body in [
+            json!("shared"),
+            json!({}),
+            json!({"ownership":"shared extra"}),
+            json!({"ownership": ["shared"]}),
+        ] {
+            assert_eq!(
+                secret_preview(&Method::POST, "api-keys", &body),
+                "[redacted]"
+            );
+        }
     }
 
     #[test]

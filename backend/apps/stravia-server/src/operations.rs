@@ -677,7 +677,7 @@ fn error_codes<'a>(id: &str, non_get: bool, write: bool, domain: &'a [String]) -
             ]);
         }
     }
-    if id == "route_create" {
+    if matches!(id, "route_create" | "route_update") {
         codes.push("ROUTE_ID_CONFLICT");
     }
     if id.starts_with("route_") {
@@ -1211,7 +1211,9 @@ mod tests {
 
     #[test]
     fn route_conflict_only_exposes_the_public_id() {
-        assert!(error_codes("route_create", true, true, &[]).contains(&"ROUTE_ID_CONFLICT"));
+        for id in ["route_create", "route_update"] {
+            assert!(error_codes(id, true, true, &[]).contains(&"ROUTE_ID_CONFLICT"));
+        }
         let mut envelope = ErrorEnvelope::new("ROUTE_ID_CONFLICT", "Conflict");
         envelope.params = Some(serde_json::json!({"route_id":"public-model", "internal":"hidden"}));
         assert_eq!(
