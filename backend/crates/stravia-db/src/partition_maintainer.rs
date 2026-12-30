@@ -530,10 +530,20 @@ impl PartitionMaintainer {
         validate_sql_identifier("parent_table", parent_table)?;
         validate_sql_identifier("child_table", child_table)?;
         self.guard_detach(parent_table, child_table).await?;
-        let mut sql =
-            format!("ALTER TABLE {parent_table} DETACH PARTITION {child_table} FINALIZE;");
-        if parent_table == "observation_tail_sources" {
-            sql.push_str(&drop_day::tail_cleanup_sql(child_table));
+        let mut sql = format!(
+            "LOCK TABLE ONLY {parent_table}, {child_table} IN ACCESS EXCLUSIVE MODE NOWAIT;"
+        );
+        drop_day::append_cleanup(&mut sql, parent_table, child_table, None);
+        sql.push_str(&format!(
+            "ALTER TABLE {parent_table} DETACH PARTITION {child_table} FINALIZE;"
+        ));
+        if matches!(
+            parent_table,
+            "interaction_observations" | "observation_events"
+        ) {
+            sql.push_str(&format!(
+                "DROP TRIGGER IF EXISTS observation_projection ON {child_table};"
+            ));
         }
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&self.pool)
@@ -1406,6 +1416,12 @@ fn partition_ddl(spec: &PartitionSpec, day: NaiveDate) -> Result<(String, String
     );
     if !spec.storage_params.trim().is_empty() {
         ddl.push_str(&format!(" WITH ({})", spec.storage_params.trim()));
+    }
+    // 维护与批量导入都通过 raw_sql 一次提交建叶及触发器校验。
+    if matches!(parent, "observation_events" | "interaction_observations") {
+        ddl.push_str(&format!(
+            "; SELECT ensure_observation_projection('{parent}', '{child}')"
+        ));
     }
     Ok((child, ddl))
 }

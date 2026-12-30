@@ -3,31 +3,36 @@ use super::{Pg, source::Schema};
 use anyhow::{Result, bail, ensure};
 
 // 0014 的全局候选投影没有独立 v1 来源，待两种导入路径写完后统一构建。
-pub const CE_TARGET_VERSION: i64 = 14;
+// 0015 两张派生表由日叶触发器维护，不加入 SAME，也不另行插入。
+pub const CE_TARGET_VERSION: i64 = 15;
 
-pub const TAIL_BATCH: usize = 16;
+pub const PROJECTION_BATCH: usize = 16;
 
 // 只读目录，不打开叶表。仅接受实际边界为一天的分区，异常拓扑不得静默漏行。
-pub async fn tail_days(db: &mut Pg) -> Result<Vec<chrono::NaiveDate>> {
+pub async fn projection_days(db: &mut Pg, parent: &str) -> Result<Vec<chrono::NaiveDate>> {
     let rows: Vec<Option<chrono::NaiveDate>> = sqlx::query_scalar(
         "WITH leaves AS MATERIALIZED (
             SELECT pg_get_expr(c.relpartbound,c.oid) AS bounds, p.inhdetachpending AS pending
             FROM pg_inherits p JOIN pg_class c ON c.oid=p.inhrelid
-            WHERE p.inhparent='observation_tail_sources'::regclass
+            WHERE p.inhparent=to_regclass($1)
          ), dates AS (SELECT *,split_part(bounds,chr(39),2)::date AS day FROM leaves)
          SELECT CASE WHEN NOT pending AND bounds=format('FOR VALUES FROM (%L) TO (%L)',day,day+1)
                      THEN day END FROM dates ORDER BY day",
     )
+    .bind(parent)
     .fetch_all(db)
     .await?;
     rows.into_iter()
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| anyhow::anyhow!("invalid observation_tail_sources partition bounds"))
+        .ok_or_else(|| anyhow::anyhow!("invalid {parent} partition bounds"))
 }
 
 pub async fn build_tail_index(db: &mut Pg) -> Result<()> {
     // 调用方在导入完成后使用自动提交连接，每批独立释放叶表与索引锁。
-    for days in tail_days(db).await?.chunks(TAIL_BATCH) {
+    for days in projection_days(db, "observation_tail_sources")
+        .await?
+        .chunks(PROJECTION_BATCH)
+    {
         sqlx::query("INSERT INTO observation_tail_source_index
             (partition_day,run_id,interaction_id,principal,project_id,last_unit_hash,generation_node_id,expires_at)
             SELECT s.partition_day,s.run_id,s.interaction_id,s.principal,i.project_id,

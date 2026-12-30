@@ -131,15 +131,53 @@ pub async fn summary(
 }
 
 // 调用方持有 REPEATABLE READ 快照。每批回滚到保存点以释放本批关系锁。
+async fn observation_indexes(db: &mut Pg) -> Result<()> {
+    for (source, index, keys, difference) in [
+        (
+            "observation_events",
+            "observation_event_keys",
+            "partition_day,sequence",
+            "false",
+        ),
+        (
+            "interaction_observations",
+            "observation_member_index",
+            "partition_day,id",
+            "(s.root_id,s.project_id,s.principal,s.last_active_at) IS DISTINCT FROM
+          (t.root_id,t.project_id,t.principal,t.last_active_at)",
+        ),
+    ] {
+        let days = crate::mapping::projection_days(db, source).await?;
+        let orphan: bool = sqlx::query_scalar(Safe(format!(
+            "SELECT EXISTS (SELECT FROM {index} WHERE NOT (partition_day=ANY($1::date[])))"
+        )))
+        .bind(&days)
+        .fetch_one(&mut *db)
+        .await?;
+        ensure!(!orphan, "{index}: orphan partition day");
+        for batch in days.chunks(crate::mapping::PROJECTION_BATCH) {
+            let mut check = sqlx::Connection::begin(&mut *db).await?;
+            let mismatch: bool = sqlx::query_scalar(Safe(format!("SELECT EXISTS (
+                SELECT FROM (SELECT * FROM {source} WHERE partition_day=ANY($1::date[])) s
+                FULL JOIN (SELECT * FROM {index} WHERE partition_day=ANY($1::date[])) t USING ({keys})
+                WHERE s.partition_day IS NULL OR t.partition_day IS NULL OR {difference})")))
+                .persistent(false).bind(batch).fetch_one(&mut *check).await?;
+            check.rollback().await?;
+            ensure!(!mismatch, "{index}: inconsistent observation projection");
+        }
+    }
+    Ok(())
+}
+
 async fn tail_index(db: &mut Pg) -> Result<()> {
-    let days = crate::mapping::tail_days(db).await?;
+    let days = crate::mapping::projection_days(db, "observation_tail_sources").await?;
     let orphan: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM observation_tail_source_index WHERE NOT (partition_day=ANY($1::date[])))")
         .bind(&days).fetch_one(&mut *db).await?;
     ensure!(
         !orphan,
         "observation_tail_source_index: orphan partition day"
     );
-    for batch in days.chunks(crate::mapping::TAIL_BATCH) {
+    for batch in days.chunks(crate::mapping::PROJECTION_BATCH) {
         let mut tails = sqlx::Connection::begin(&mut *db).await?;
         let mismatch: bool = sqlx::query_scalar("SELECT EXISTS (
             SELECT FROM (SELECT * FROM observation_tail_sources WHERE partition_day=ANY($1::date[])) s
@@ -175,10 +213,39 @@ async fn tail_projection_rejects_missing_rows_and_orphan_days() -> Result<()> {
         VALUES (current_date,'i','owner','project','i','r','route','running',now(),now());
         INSERT INTO inference_run_observations(partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
         VALUES (current_date,'r','i','http','route','running',false,now(),now());
+        INSERT INTO observation_events(partition_day,interaction_id,kind,occurred_at)
+        VALUES (current_date,'i','run_admitted',now());
         INSERT INTO observation_tail_sources(partition_day,run_id,interaction_id,principal,last_unit_hash,expires_at)
         VALUES (current_date,'r','i','owner','hash','epoch')").execute(&mut *conn).await?;
     crate::mapping::build_tail_index(&mut conn).await?;
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    observation_indexes(&mut tx).await?;
+    for (damage, reason) in [
+        (
+            "UPDATE observation_member_index SET project_id=NULL",
+            "inconsistent",
+        ),
+        ("DELETE FROM observation_event_keys", "inconsistent"),
+        (
+            "UPDATE observation_member_index SET partition_day=current_date-1000",
+            "orphan",
+        ),
+        (
+            "UPDATE observation_event_keys SET partition_day=current_date-1000",
+            "orphan",
+        ),
+    ] {
+        let mut damaged = sqlx::Connection::begin(&mut *tx).await?;
+        sqlx::query(Safe(damage)).execute(&mut *damaged).await?;
+        assert!(
+            observation_indexes(&mut damaged)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(reason)
+        );
+        damaged.rollback().await?;
+    }
     tail_index(&mut tx).await?;
     sqlx::query("UPDATE observation_tail_source_index SET partition_day=current_date-1000")
         .execute(&mut *tx)
@@ -210,12 +277,14 @@ pub async fn integrity(
     db: &mut Pg,
     mut sqlite: Option<&mut sqlx::SqliteConnection<'_>>,
 ) -> Result<()> {
+    // 先按日核对，随后才能用事件键检查序列，避免 MAX 打开所有事件叶。
+    observation_indexes(db).await?;
     // 在同一只读快照内按保存点释放分区及其索引锁，避免跨校验累计。
     let mut sequences = sqlx::Connection::begin(&mut *db).await?;
     crate::exec(&mut sequences,"DO $$ DECLARE col record; maximum bigint; BEGIN
     FOR col IN SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
       WHERE c.relnamespace=quote_ident(current_schema())::regnamespace AND NOT c.relispartition AND a.attidentity<>'' AND NOT a.attisdropped LOOP
-      EXECUTE format('SELECT max(%I) FROM %I',col.attname,col.relname) INTO maximum;
+      EXECUTE format('SELECT max(%I) FROM %I',col.attname,CASE WHEN col.relname='observation_events' THEN 'observation_event_keys' ELSE col.relname END) INTO maximum;
       IF maximum > coalesce(pg_sequence_last_value(pg_get_serial_sequence(quote_ident(col.relname),col.attname)::regclass),0) THEN RAISE EXCEPTION 'identity sequence behind'; END IF;
     END LOOP; END $$".into()).await.context("checking identity sequences")?;
     sequences.rollback().await?;
@@ -338,14 +407,23 @@ pub async fn integrity(
             }
         );
     }
-    let aligned:bool=sqlx::query_scalar("SELECT (SELECT count(*)=0
-        FROM observation_events e LEFT JOIN _stravia_v1_history_search_progress p ON p.interaction_id=e.interaction_id
-        WHERE CASE WHEN e.sequence<=p.last_event_sequence::bigint THEN e.commit_xid<>'3'::xid8 ELSE e.commit_xid<='3'::xid8 END
-    ) AND NOT EXISTS(SELECT FROM history_search_interactions WHERE last_commit_xid<>'3'::xid8)").fetch_one(&mut *db).await?;
-    ensure!(
-        aligned,
-        "observation_events: history_search_interactions watermark mismatch"
-    );
+    // 水位按交互归属日复核；两个父表不保证有相同日集，不能复用一侧的日期裁剪另一侧。
+    for (parent, mismatch_sql) in [
+        ("observation_events", "SELECT EXISTS(SELECT FROM observation_events e
+            LEFT JOIN _stravia_v1_history_search_progress p ON p.interaction_id=e.interaction_id
+            WHERE e.partition_day=ANY($1::date[]) AND CASE WHEN e.sequence<=p.last_event_sequence::bigint
+                THEN e.commit_xid<>'3'::xid8 ELSE e.commit_xid<='3'::xid8 END)"),
+        ("history_search_interactions", "SELECT EXISTS(SELECT FROM history_search_interactions
+            WHERE partition_day=ANY($1::date[]) AND last_commit_xid<>'3'::xid8)"),
+    ] {
+        for batch in crate::mapping::projection_days(db, parent).await?.chunks(crate::mapping::PROJECTION_BATCH) {
+            let mut check = sqlx::Connection::begin(&mut *db).await?;
+            let mismatch: bool = sqlx::query_scalar(Safe(mismatch_sql)).persistent(false)
+                .bind(batch).fetch_one(&mut *check).await?;
+            check.rollback().await?;
+            ensure!(!mismatch, "observation_events: history_search_interactions watermark mismatch");
+        }
+    }
     let ok: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT FROM pg_constraint
         WHERE connamespace=pg_catalog.quote_ident(current_schema())::regnamespace AND NOT convalidated)

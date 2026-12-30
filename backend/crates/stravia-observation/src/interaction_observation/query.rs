@@ -343,6 +343,9 @@ macro_rules! root_changes_reader {
                 let mut tx = pool.begin().await?;
                 if let Some(sql) = $isolation {
                     sqlx::query(sql).execute(&mut *tx).await?;
+                    // 在第一次取快照之前阻止卸载抢先删叶；与维护器 NOWAIT 顺序一致，不递归锁叶。
+                    sqlx::query("LOCK TABLE ONLY observation_events, ONLY interaction_observations IN ACCESS SHARE MODE")
+                        .execute(&mut *tx).await?;
                 }
                 let (sequence, first): (i64, Option<i64>) =
                     sqlx::query_as($bounds).fetch_one(&mut *tx).await?;
@@ -351,7 +354,7 @@ macro_rules! root_changes_reader {
                 // 等这批发号者结束后重新建立快照，避免越过尚未提交的小序号。
                 if sequence > settled {
                     let count: i64 = sqlx::query_scalar(
-                        "SELECT count(DISTINCT sequence) FROM observation_events WHERE sequence > $1 AND sequence <= $2",
+                        "SELECT count(DISTINCT sequence) FROM observation_event_keys WHERE sequence > $1 AND sequence <= $2",
                     )
                     .bind(settled)
                     .bind(sequence)
@@ -2194,7 +2197,7 @@ impl ObservationStore {
                 }
                 Self::Postgres(pool, _) => {
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT id,principal FROM interaction_observations WHERE id IN (",
+                        "SELECT id,principal FROM observation_member_index WHERE id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
@@ -2206,7 +2209,14 @@ impl ObservationStore {
                     })
                 }
             };
-            principals.extend(rows);
+            // id 只在日内唯一；跨日同名不能由结果顺序决定脱敏使用哪个主体。
+            for (id, principal) in rows {
+                if let Some(previous) = principals.get(&id) {
+                    anyhow::ensure!(previous == &principal, "ambiguous interaction principal");
+                } else {
+                    principals.insert(id, principal);
+                }
+            }
         }
         Ok(principals)
     }
@@ -2758,8 +2768,15 @@ async fn forest_roots_postgres(
 ) -> anyhow::Result<(i64, Vec<(String, i64)>)> {
     // MAX >= start 可下推，但 MAX < end 必须在整根聚合后判断。
     let mut b = QueryBuilder::<sqlx::Postgres>::new(
-        "WITH scope_roots AS (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM interaction_observations i WHERE i.last_active_at>=",
+        "WITH scope_roots AS (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM ",
     );
+    // 只有状态快路径需要直接读取 i.status，其余过滤仍按完整事实做子查询。
+    b.push(if q.status.is_some() {
+        "interaction_observations"
+    } else {
+        "observation_member_index"
+    });
+    b.push(" i WHERE i.last_active_at>=");
     b.push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
         start,
     ));
@@ -2895,7 +2912,7 @@ async fn interactions_for_roots_postgres(
     // 同一 REPEATABLE READ 快照中先定位整根的成员日。活动窗口只决定根入选，
     // 不能代替分区日：历史成员可能在窗口外，旧交互也可能今天仍在运行。
     let days: Vec<chrono::NaiveDate> = sqlx::query_scalar(
-        "SELECT DISTINCT partition_day FROM interaction_observations \
+        "SELECT DISTINCT partition_day FROM observation_member_index \
          WHERE root_id=ANY($1) AND ($2::text IS NULL OR project_id=$2)",
     )
     .bind(ids)
@@ -3398,10 +3415,13 @@ impl<
                 }
             }
             Self::Postgres(conn) => {
-                let principal: Option<String> = sqlx::query_scalar(sql)
-                    .bind(interaction_id)
-                    .fetch_optional(&mut **conn)
-                    .await?;
+                // 与批量脱敏一致：无主体时不读正文，跨日有不同主体时由标量子查询拒绝歧义。
+                let principal: Option<String> = sqlx::query_scalar(
+                    "SELECT (SELECT DISTINCT principal FROM observation_member_index WHERE id=$1)",
+                )
+                .bind(interaction_id)
+                .fetch_one(&mut **conn)
+                .await?;
                 match principal {
                     Some(principal) => {
                         super::content_refs::read_scoped_postgres(conn, &principal, content_ids)
@@ -3977,6 +3997,13 @@ mod tests {
                 FROM interaction_observations WHERE id='recent'")
                 .execute(&pool).await?;
             assert!(store.tail_sources_by_hashes("owner",Some("other"),"excluded",&["same".into()],now).await?.is_empty());
+            assert_eq!(store.interaction_principals(&["old".into()]).await?["old"], "owner");
+            sqlx::query("UPDATE interaction_observations SET principal='other-owner' WHERE id='old' AND project_id='other'")
+                .execute(&pool).await?;
+            assert!(store.interaction_principals(&["old".into()]).await.unwrap_err().to_string().contains("ambiguous"));
+            let (mut snapshot, _) = store.begin_snapshot().await?;
+            assert!(snapshot.read_interaction_bodies("old", &[]).await.is_err());
+            drop(snapshot);
             sqlx::query("UPDATE interaction_observations SET status='completed', last_active_at='epoch' WHERE id='old' AND project_id IS NULL")
                 .execute(&pool).await?;
             store.purge_expired_batch(1).await?;

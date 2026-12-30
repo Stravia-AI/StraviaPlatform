@@ -3530,9 +3530,9 @@ impl ObservationStore {
 
     // 同一 MVCC 快照下读取存活事件和清理水位，不能使用非事务性的 IDENTITY 序列。
     pub(super) const PG_SEQUENCE_BOUNDS: &'static str = "SELECT greatest(
-        coalesce((SELECT max(sequence) FROM observation_events),0),
+        coalesce((SELECT max(sequence) FROM observation_event_keys),0),
         (SELECT position FROM history_retention_watermarks WHERE name='observation_events.sequence')),
-        (SELECT min(sequence) FROM observation_events)";
+        (SELECT min(sequence) FROM observation_event_keys)";
 
     pub async fn max_sequence(&self) -> anyhow::Result<i64> {
         match self {
@@ -3567,7 +3567,7 @@ impl ObservationStore {
             .fetch_one(p)
             .await?),
             Self::Postgres(p, _) => Ok(sqlx::query_scalar(
-                "SELECT MIN(sequence) FROM observation_events",
+                "SELECT MIN(sequence) FROM observation_event_keys",
             )
             .fetch_one(p)
             .await?),
