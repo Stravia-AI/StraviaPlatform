@@ -2,7 +2,165 @@ mod sqlite_batch;
 
 use super::*;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::collections::HashMap;
+
+const CHECKPOINT_INTERVAL: i64 = 64;
+
+// 物理检查点不能把逻辑节点合并成一次 Replace：客户端与有效历史可独立
+// 替换，且 materialize 和前缀重建需要逐节点看到原始 descriptor。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    ancestors: Vec<CheckpointEntry>,
+    head: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckpointEntry {
+    node_pk: i64,
+    id: String,
+    created_at: i64,
+    payload_version: i64,
+    descriptor: String,
+    count: usize,
+}
+
+impl Checkpoint {
+    fn decode(payload: &[u8]) -> anyhow::Result<Self> {
+        Ok(serde_json::from_slice(&crate::storage_codec::decode(
+            payload,
+        )?)?)
+    }
+
+    fn pack(
+        rows: Vec<StoredAncestorRow>,
+        head: Vec<u8>,
+        ids: Vec<i64>,
+    ) -> anyhow::Result<(Vec<u8>, Vec<i64>)> {
+        let mut ancestors = Vec::with_capacity(rows.len());
+        let mut flat = Vec::new();
+        for row in rows {
+            let count = row.content_references.0.len();
+            flat.extend(row.content_references.0.into_iter().map(|r| r[2]));
+            ancestors.push(CheckpointEntry {
+                node_pk: row.node_pk,
+                id: row.id,
+                created_at: row.created_at,
+                payload_version: row.payload_version,
+                descriptor: STANDARD.encode(
+                    row.payload
+                        .ok_or_else(|| anyhow::anyhow!("missing ancestor payload"))?,
+                ),
+                count,
+            });
+        }
+        flat.extend(ids);
+        let packed = Self {
+            ancestors,
+            head: STANDARD.encode(head),
+        };
+        Ok((
+            crate::storage_codec::encode(serde_json::to_vec(&packed)?.into())?,
+            flat,
+        ))
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PgAncestor {
+    node_pk: i64,
+    scope_id: i64,
+    parent_pk: Option<i64>,
+    parent_id: Option<String>,
+    id: String,
+    created_at: i64,
+    payload_version: i64,
+    payload: Vec<u8>,
+    content_ids: Vec<i64>,
+    is_checkpoint: bool,
+}
+
+fn references(scope: i64, ids: &[i64]) -> Vec<[i64; 3]> {
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| [scope, i as i64, *id])
+        .collect()
+}
+
+impl PgAncestor {
+    fn expand(self, rows: &mut Vec<StoredAncestorRow>) -> anyhow::Result<()> {
+        let mut ids = self.content_ids.as_slice();
+        let mut payload = self.payload;
+        if self.is_checkpoint && self.parent_pk.is_some() {
+            let packed = Checkpoint::decode(&payload)?;
+            let mut parent_pk = None;
+            let mut parent_id = None;
+            for entry in packed.ancestors {
+                let (local, rest) = ids
+                    .split_at_checked(entry.count)
+                    .ok_or_else(|| anyhow::anyhow!("truncated checkpoint references"))?;
+                ids = rest;
+                rows.push(StoredAncestorRow {
+                    node_pk: entry.node_pk,
+                    scope_id: self.scope_id,
+                    content_references: sqlx::types::Json(references(self.scope_id, local)),
+                    parent_pk,
+                    parent_id,
+                    id: entry.id.clone(),
+                    created_at: entry.created_at,
+                    payload_version: entry.payload_version,
+                    payload: Some(STANDARD.decode(entry.descriptor)?),
+                });
+                parent_pk = Some(entry.node_pk);
+                parent_id = Some(entry.id);
+            }
+            anyhow::ensure!(
+                parent_pk == self.parent_pk && parent_id == self.parent_id,
+                "checkpoint parent mismatch"
+            );
+            payload = STANDARD.decode(packed.head)?;
+        }
+        rows.push(StoredAncestorRow {
+            node_pk: self.node_pk,
+            scope_id: self.scope_id,
+            content_references: sqlx::types::Json(references(self.scope_id, ids)),
+            parent_pk: self.parent_pk,
+            parent_id: self.parent_id,
+            id: self.id,
+            created_at: self.created_at,
+            payload_version: self.payload_version,
+            payload: Some(payload),
+        });
+        Ok(())
+    }
+}
+
+async fn pg_ancestors(
+    connection: &mut sqlx::PgConnection<'_>,
+    principal: &str,
+    kind: TurnNodeKind,
+    id: &TurnNodeId,
+    known: Option<&str>,
+) -> Result<Vec<StoredAncestorRow>, TurnUnavailable> {
+    let rows = sqlx::query_as::<_,PgAncestor>(concat!(
+        "WITH RECURSIVE ancestors AS (\
+         SELECT n.node_pk,n.parent_pk,n.scope_id,n.kind,n.is_checkpoint FROM turn_nodes n \
+         JOIN content_scopes s ON s.id=n.scope_id WHERE n.id=$1 AND s.principal=$2 AND n.kind=$3 AND NOT n.deleting \
+         UNION SELECT n.node_pk,n.parent_pk,n.scope_id,n.kind,n.is_checkpoint FROM ancestors a \
+         JOIN turn_nodes n ON n.node_pk=a.parent_pk AND n.scope_id=a.scope_id AND n.kind=a.kind \
+         WHERE NOT a.is_checkpoint AND NOT n.deleting AND n.id NOT IN (SELECT jsonb_array_elements_text($4::jsonb))) \
+         SELECT n.node_pk,n.scope_id,n.parent_pk,n.id,p.id AS parent_id,n.payload_version,n.payload,\
+         (extract(epoch FROM n.created_at)*1000)::bigint AS created_at,n.is_checkpoint,",content::reference_projection!(pg18),
+        " FROM ancestors a JOIN turn_nodes n USING(node_pk) LEFT JOIN turn_nodes p ON p.node_pk=n.parent_pk"
+    )).bind(id.as_str()).bind(principal).bind(kind.as_str()).bind(known.unwrap_or("[]"))
+        .fetch_all(connection).await.map_err(read_sql("turn_chain.select_ancestors"))?;
+    tracing::Span::current().record("node_count", rows.len() as u64);
+    let mut expanded = Vec::with_capacity(rows.len());
+    for row in rows {
+        row.expand(&mut expanded).map_err(restore_error)?;
+    }
+    order_ancestors(expanded, id)
+}
 
 /// 统一保留期由存储持有；读写不按节点到期时间过滤，缓存有效期按头节点
 /// `created_at + N` 现算，因此修改 N 后下一次读取立即按新值判断。
@@ -248,8 +406,8 @@ macro_rules! insert_node {
 // 冲突时 RETURNING 为空，不会给旧节点写入载荷或重置其回收状态。
 const INSERT_NODE_POSTGRES: &str = "INSERT INTO turn_nodes(id,scope_id,kind,parent_pk,payload_version,created_at,\
     prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,\
-    prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,payload,gc_candidate_at) \
-    VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,to_timestamp($15::bigint/1000.0)) \
+    prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,payload,gc_candidate_at,content_ids,is_checkpoint) \
+    VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,to_timestamp($15::bigint/1000.0),$16,$17) \
     ON CONFLICT(id) DO NOTHING RETURNING node_pk";
 
 macro_rules! live_node {
@@ -477,15 +635,16 @@ impl SqlTurnChainStore {
                 " AND n.id NOT IN (SELECT value FROM json_each(",
                 "))"
             ),
-            Backend::Postgres(pool) => select!(
-                pool,
-                sqlx::Postgres,
-                postgres,
-                "n.payload,(extract(epoch FROM a.created_at)*1000)::bigint AS created_at,",
-                "",
-                " AND n.id NOT IN (SELECT jsonb_array_elements_text(",
-                "::jsonb))"
-            ),
+            Backend::Postgres(pool) => {
+                return pg_ancestors(
+                    &mut *pool.acquire().await.map_err(storage)?,
+                    &principal,
+                    kind,
+                    id,
+                    known,
+                )
+                .await;
+            }
         }
         .map_err(read_sql("turn_chain.select_ancestors"))?;
         tracing::Span::current().record("node_count", rows.len() as u64);
@@ -891,7 +1050,7 @@ struct PrefixUpdateRow {
 }
 
 macro_rules! prefix_rebuild_io {
-    ($payload:literal, $fetch:ident, $clear:ident, $update:ident, $db:ty, $conn:ty) => {
+    ($payload:literal, $refs:literal, $fetch:ident, $clear:ident, $update:ident, $db:ty, $conn:ty) => {
         async fn $fetch(
             connection: &mut $conn,
             nodes: &[PrefixRebuildNode],
@@ -908,21 +1067,18 @@ macro_rules! prefix_rebuild_io {
                 list.push_bind(nodes[index].node_pk);
             }
             list.push_unseparated(")");
-            let payload_rows: Vec<(i64, i64, Option<Vec<u8>>)> = payload_query
+            let payload_rows: Vec<(i64, i64, Option<Vec<u8>>,bool)> = payload_query
                 .build_query_as()
                 .fetch_all(&mut *connection)
                 .await
                 .map_err(storage)?;
-            let mut payloads: HashMap<i64, (i64, Option<Vec<u8>>)> =
+            let mut payloads =
                 HashMap::with_capacity(payload_rows.len());
-            for (node_pk, version, payload) in payload_rows {
-                payloads.insert(node_pk, (version, payload));
+            for (node_pk, version, payload,checkpoint) in payload_rows {
+                payloads.insert(node_pk, (version, payload,checkpoint));
             }
 
-            let mut ref_query = sqlx::QueryBuilder::<$db>::new(
-                "SELECT node_pk, scope_id, ordinal, content_id \
-                 FROM turn_node_contents WHERE node_pk IN (",
-            );
+            let mut ref_query = sqlx::QueryBuilder::<$db>::new($refs);
             let mut list = ref_query.separated(",");
             for &index in indices {
                 list.push_bind(nodes[index].node_pk);
@@ -944,18 +1100,26 @@ macro_rules! prefix_rebuild_io {
             let mut stored = Vec::with_capacity(indices.len());
             for &index in indices {
                 let metadata = &nodes[index];
-                let (version, payload) = payloads
+                let (version, payload,checkpoint) = payloads
                     .remove(&metadata.node_pk)
                     .ok_or_else(|| storage("missing history node"))?;
+                let mut payload = payload.ok_or_else(|| storage("missing history payload"))?;
+                let mut references = refs_by_pk.remove(&metadata.node_pk).unwrap_or_default();
+                if checkpoint && metadata.parent_pk.is_some() {
+                    let packed = Checkpoint::decode(&payload).map_err(restore_error)?;
+                    let offset = packed.ancestors.iter().try_fold(0i64,|n,e| n.checked_add(i64::try_from(e.count).ok()?)).ok_or_else(|| storage("checkpoint ordinal overflow"))?;
+                    references.retain_mut(|r| { r[1] -= offset; r[1] >= 0 });
+                    payload = STANDARD.decode(packed.head).map_err(storage)?;
+                }
                 stored.push(content::StoredNode {
                     node_pk: metadata.node_pk,
                     scope_id: metadata.scope_id,
-                    references: refs_by_pk.remove(&metadata.node_pk).unwrap_or_default(),
+                    references,
                     id: TurnNodeId::new(metadata.id.clone()),
                     kind: TurnNodeKind::Response,
                     parent_id: metadata.parent_id.as_ref().map(TurnNodeId::new),
                     payload_version: u32::try_from(version).map_err(storage)?,
-                    payload: payload.ok_or_else(|| storage("missing history payload"))?,
+                    payload,
                 });
             }
             Ok(stored)
@@ -1032,7 +1196,8 @@ macro_rules! prefix_rebuild_io {
 }
 
 prefix_rebuild_io!(
-    "SELECT n.node_pk,n.payload_version,p.payload FROM turn_nodes n LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk WHERE n.node_pk IN (",
+    "SELECT n.node_pk,n.payload_version,p.payload,FALSE FROM turn_nodes n LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk WHERE n.node_pk IN (",
+    "SELECT node_pk,scope_id,ordinal,content_id FROM turn_node_contents WHERE node_pk IN (",
     fetch_rebuild_batch_sqlite,
     clear_prefixes_batch_sqlite,
     update_prefixes_batch_sqlite,
@@ -1040,7 +1205,8 @@ prefix_rebuild_io!(
     sqlx::SqliteConnection<'_>
 );
 prefix_rebuild_io!(
-    "SELECT n.node_pk,n.payload_version,n.payload FROM turn_nodes n WHERE n.node_pk IN (",
+    "SELECT n.node_pk,n.payload_version,n.payload,n.is_checkpoint FROM turn_nodes n WHERE n.node_pk IN (",
+    "SELECT node_pk,scope_id,pos-1,content_id FROM turn_nodes CROSS JOIN LATERAL unnest(content_ids) WITH ORDINALITY r(content_id,pos) WHERE node_pk IN (",
     fetch_rebuild_batch_postgres,
     clear_prefixes_batch_postgres,
     update_prefixes_batch_postgres,
@@ -1210,6 +1376,13 @@ impl SqlTurnChainStore {
         let principal = commit.principal.continuation_key();
         let now = chrono::Utc::now().timestamp_millis();
         let raw = commit.payload.take();
+        let replace = ["effective_history_mutation", "client_history_mutation"]
+            .iter()
+            .any(|key| {
+                raw.get(key)
+                    .and_then(|m| m.get("type"))
+                    .is_some_and(|t| t == "replace")
+            });
         let validated_parent = generation.as_ref().is_some_and(|g| g.parent.is_some());
         let mut encoded =
             tokio::task::spawn_blocking(move || content::encode_for_commit(raw, generation))
@@ -1273,7 +1446,7 @@ impl SqlTurnChainStore {
             Backend::Postgres(pool) => {
                 let mut tx = pool.begin_write().await.map_err(commit_storage)?;
                 prepared
-                    .write(CommitConnection::Postgres(&mut tx, validated_parent), false)
+                    .write(CommitConnection::Postgres(&mut tx, replace), false)
                     .await?;
                 tx.commit().await.map_err(commit_storage)?;
                 Ok(prepared.commit.id)
@@ -1310,46 +1483,52 @@ impl PreparedTurn {
             i64::from(crate::history_retention::MIN_RETENTION_DAYS)
                 * crate::history_retention::DAY_MILLIS,
         );
-        macro_rules! persist {
-            ($conn:expr, $backend:ident, $validated:expr, $checkpoint_lock:literal, $inline_lock:literal, $postgres:expr, $lineage_lock:literal, $checkpoint_share:literal, $resolve_scope:path, $deps:ident, $put:ident, $apply_turns:path, $inline_ckpt:path) => {{
-                let transaction = $conn;
-                // 已验证的不可变父链只需复查直接父边。GC 只回收无子节点的叶子；
-                // 在同一语句锁定 scope 和父行，INSERT 自动取得 ROW EXCLUSIVE 表锁。
-                let (scope, node_pk) = if $validated && let Some(parent) = &commit.parent_id {
-                    let inserted = sqlx::query_as::<_,(i64,i64)>(
-                        "WITH scope AS (SELECT id FROM content_scopes WHERE principal=$2 FOR KEY SHARE), \
-                         parent AS (SELECT n.scope_id,n.node_pk FROM turn_nodes n JOIN scope s ON n.scope_id=s.id \
-                            WHERE n.id=$4 AND n.kind=$3 AND NOT n.deleting FOR SHARE OF n) \
-                         INSERT INTO turn_nodes(id,scope_id,kind,parent_pk,payload_version,created_at,\
-                         prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,\
-                         prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,payload,gc_candidate_at) \
-                         SELECT $1,scope_id,$3,node_pk,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,\
-                         to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,to_timestamp($15::bigint/1000.0) FROM parent \
-                         ON CONFLICT(id) DO NOTHING RETURNING scope_id,node_pk"
-                    ).bind(commit.id.as_str()).bind(principal).bind(commit.kind.as_str()).bind(parent.as_str())
-                    .bind(i64::from(commit.payload_version)).bind(self.now)
-                    .bind(prefix.map(|p| p.namespace.as_str()))
-                    .bind(prefix.map(|p| p.fingerprint.as_str()))
-                    .bind(prefix.map(|p| i64::from(p.item_count)))
-                    .bind(prefix.map(|p| p.completed_at))
-                    .bind(projection.map(|p| i64::from(p.version)))
-                    .bind(projection.map(|p| p.controls_fingerprint.as_str()))
-                    .bind(projection.map(|p| p.context_fingerprint.as_str()))
-                    .bind(std::mem::take(&mut self.encoded.payload))
-                    .bind(gc_candidate_at)
-                    .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
-                    let Some(ids) = inserted else {
+        macro_rules! insert {
+            (postgres, $transaction:expr, $replace:expr) => {{
+                let transaction = $transaction;
+                sqlx::query("LOCK TABLE turn_nodes IN ROW EXCLUSIVE MODE").execute(&mut *transaction).await.map_err(commit_storage)?;
+                let scope = crate::content_store::postgres::resolve_scope(transaction,principal).await.map_err(commit_storage)?;
+                let mut checkpoint = commit.parent_id.is_none() || $replace;
+                let parent_pk = if let Some(parent) = &commit.parent_id {
+                    // 同父首次并发续接需要在新快照中区分首个孩子与 Fork。仅锁直接父行，
+                    // 不修改其载荷；递归 UNION 同时防止损坏的环导致无限回溯。
+                    let state: Option<(i64,i64)> = sqlx::query_as(
+                        "WITH RECURSIVE seed AS (SELECT node_pk,parent_pk,is_checkpoint FROM turn_nodes \
+                         WHERE id=$1 AND scope_id=$2 AND kind=$3 AND NOT deleting FOR NO KEY UPDATE), \
+                         chain AS (SELECT * FROM seed UNION SELECT n.node_pk,n.parent_pk,n.is_checkpoint \
+                         FROM chain a JOIN turn_nodes n ON n.node_pk=a.parent_pk \
+                         WHERE NOT a.is_checkpoint AND n.scope_id=$2 AND n.kind=$3 AND NOT n.deleting) \
+                         SELECT node_pk,(SELECT count(*) FROM chain) FROM seed WHERE EXISTS \
+                         (SELECT FROM chain WHERE parent_pk IS NULL OR is_checkpoint)")
+                        .bind(parent.as_str()).bind(scope).bind(commit.kind.as_str()).fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
+                    let Some((pk,depth)) = state else {
                         let duplicate: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM turn_nodes WHERE id=$1)")
                             .bind(commit.id.as_str()).fetch_one(&mut *transaction).await.map_err(commit_storage)?;
                         return Err(if duplicate { TurnCommitError::AlreadyExists } else { TurnCommitError::ParentUnavailable });
                     };
-                    ids
-                } else {
-                if $postgres && !$validated {
-                    sqlx::query("LOCK TABLE turn_nodes IN ROW EXCLUSIVE MODE").execute(&mut *transaction).await.map_err(commit_storage)?;
+                    checkpoint = checkpoint || depth >= CHECKPOINT_INTERVAL || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM turn_nodes WHERE parent_pk=$1)").bind(pk).fetch_one(&mut *transaction).await.map_err(commit_storage)?;
+                    Some(pk)
+                } else { None };
+                let mut ids = content::put_postgres(transaction,scope,&mut self.encoded.contents).await.map_err(commit_storage)?;
+                let mut payload = std::mem::take(&mut self.encoded.payload);
+                if checkpoint && let Some(parent) = &commit.parent_id {
+                    let rows = pg_ancestors(transaction,principal,commit.kind,parent,None).await.map_err(commit_storage)?;
+                    if rows.first().is_none_or(|row| row.parent_pk.is_some()) { return Err(TurnCommitError::ParentUnavailable); }
+                    (payload,ids) = tokio::task::spawn_blocking(move || Checkpoint::pack(rows,payload,ids)).await.map_err(commit_storage)?.map_err(commit_storage)?;
                 }
-                // 共享正文存储的 scope 协议：已有 scope 加 `FOR KEY SHARE`，防止清理方在提交前删除它。
-                let scope = $resolve_scope(transaction, principal)
+                let node_pk = sqlx::query_scalar::<_,i64>(INSERT_NODE_POSTGRES)
+                    .bind(commit.id.as_str()).bind(scope).bind(commit.kind.as_str()).bind(parent_pk)
+                    .bind(i64::from(commit.payload_version)).bind(self.now)
+                    .bind(prefix.map(|p| p.namespace.as_str())).bind(prefix.map(|p| p.fingerprint.as_str()))
+                    .bind(prefix.map(|p| i64::from(p.item_count))).bind(prefix.map(|p| p.completed_at))
+                    .bind(projection.map(|p| i64::from(p.version))).bind(projection.map(|p| p.controls_fingerprint.as_str()))
+                    .bind(projection.map(|p| p.context_fingerprint.as_str())).bind(payload).bind(gc_candidate_at).bind(ids).bind(checkpoint)
+                    .fetch_optional(&mut *transaction).await.map_err(commit_storage)?.ok_or(TurnCommitError::AlreadyExists)?;
+                (scope,node_pk)
+            }};
+            (sqlite, $transaction:expr, $replace:expr) => {{
+                let transaction = $transaction;
+                let scope = crate::content_store::sqlite::resolve_scope(transaction, principal)
                     .await.map_err(commit_storage)?;
                 // 祖先链只检查存在与 `deleting`；到期但未扫描的链仍可续接。
                 let parent_pk = match commit.parent_id.as_ref() {
@@ -1360,13 +1539,13 @@ impl PreparedTurn {
                             concat!("WITH RECURSIVE seed AS (\
                              SELECT n.node_pk,n.parent_pk FROM turn_nodes n \
                              WHERE n.id=$1 AND n.scope_id=$2 AND n.kind=$3 \
-                             AND ",live_node!($backend),"\
+                             AND ",live_node!(sqlite),"\
                              ), ancestors(node_pk,parent_pk) AS (\
                              SELECT node_pk,parent_pk FROM seed UNION \
                              SELECT n.node_pk,n.parent_pk FROM ancestors a \
                              CROSS JOIN turn_nodes n \
                              WHERE n.node_pk=a.parent_pk AND n.scope_id=$2 AND n.kind=$3 \
-                             AND ",live_node!($backend),") \
+                             AND ",live_node!(sqlite),") \
                              SELECT node_pk FROM seed WHERE EXISTS(SELECT 1 FROM ancestors WHERE parent_pk IS NULL)"),
                         ).bind(parent.as_str()).bind(scope).bind(commit.kind.as_str())
                             .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
@@ -1381,7 +1560,7 @@ impl PreparedTurn {
                     None => None,
                 };
                 let insert = sqlx::query_scalar::<_, i64>(
-                    if $postgres { INSERT_NODE_POSTGRES } else { insert_node!() },
+                    insert_node!(),
                 ).bind(commit.id.as_str()).bind(scope).bind(commit.kind.as_str()).bind(parent_pk)
                     .bind(i64::from(commit.payload_version)).bind(self.now)
                     .bind(prefix.map(|prefix| prefix.namespace.as_str()))
@@ -1391,17 +1570,29 @@ impl PreparedTurn {
                     .bind(projection.map(|proof| i64::from(proof.version)))
                     .bind(projection.map(|proof| proof.controls_fingerprint.as_str()))
                     .bind(projection.map(|proof| proof.context_fingerprint.as_str()));
-                let node_pk = if $postgres { insert.bind(std::mem::take(&mut self.encoded.payload)).bind(gc_candidate_at) } else { insert }
+                let node_pk = insert
                     .fetch_optional(&mut *transaction).await.map_err(commit_storage)?
                     .ok_or(TurnCommitError::AlreadyExists)?;
-                if !$postgres {
+                {
                     sqlx::query("INSERT INTO turn_node_payloads(node_pk,payload) VALUES($1,$2)")
                         .bind(node_pk).bind(self.encoded.payload.as_slice()).execute(&mut *transaction).await.map_err(commit_storage)?;
                     sqlx::query("INSERT INTO turn_node_retention(node_pk,deleting) VALUES($1,FALSE)")
                         .bind(node_pk).execute(&mut *transaction).await.map_err(commit_storage)?;
                 }
+                // 同组请求仍可能取消时，保留共享句柄供 SQLite 撤销后重写。
+                let mut shared;
+                let contents = if preserve {
+                    shared = self.encoded.contents.clone();
+                    &mut shared
+                } else { &mut self.encoded.contents };
+                content::put_sqlite(transaction,node_pk,scope,contents).await.map_err(commit_storage)?;
                 (scope,node_pk)
-                };
+            }};
+        }
+        macro_rules! persist {
+            ($conn:expr, $backend:ident, $replace:expr, $checkpoint_lock:literal, $inline_lock:literal, $postgres:expr, $lineage_lock:literal, $checkpoint_share:literal, $deps:ident, $apply_turns:path, $inline_ckpt:path) => {{
+                let transaction = $conn;
+                let (_,node_pk) = insert!($backend, &mut *transaction, $replace);
                 $deps(transaction, node_pk, principal, &commit.marker_references,
                       &commit.redaction_references, &commit.compaction_record_ids).await?;
                 if let Some(inline) = self.inline_checkpoint.as_ref() {
@@ -1470,15 +1661,6 @@ impl PreparedTurn {
                         return Err(TurnCommitError::AtomicStateUnavailable);
                     }
                 }
-                // intern 会释放已入库正文。只有同组其他请求仍可能取消时，保留 Bytes 共享句柄供撤销后重写。
-                let mut shared;
-                let contents = if preserve {
-                    shared = self.encoded.contents.clone();
-                    &mut shared
-                } else {
-                    &mut self.encoded.contents
-                };
-                content::$put(transaction, node_pk, scope, contents).await.map_err(commit_storage)?;
             }};
         }
         match connection {
@@ -1492,25 +1674,21 @@ impl PreparedTurn {
                     false,
                     "",
                     "",
-                    crate::content_store::sqlite::resolve_scope,
                     link_dependencies_sqlite,
-                    put_sqlite,
                     crate::plugin::store::apply_pending_model_turns_in_tx_sqlite,
                     crate::plugin::store::checkpoint_atomic_state_in_tx_sqlite
                 )
             }
-            CommitConnection::Postgres(conn, validated_parent) => persist!(
+            CommitConnection::Postgres(conn, replace) => persist!(
                 conn,
                 postgres,
-                validated_parent,
+                replace,
                 "",
                 "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
                 true,
                 " FOR UPDATE OF l",
                 " FOR KEY SHARE",
-                crate::content_store::postgres::resolve_scope,
                 link_dependencies_postgres,
-                put_postgres,
                 crate::plugin::store::apply_pending_model_turns_in_tx_postgres,
                 crate::plugin::store::checkpoint_atomic_state_in_tx_postgres
             ),

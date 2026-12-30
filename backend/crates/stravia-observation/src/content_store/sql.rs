@@ -11,12 +11,26 @@ const CONTENT_BYTES: i64 = 8 * 1024 * 1024;
 
 /// Existing reverse references; the journal table is checked separately because older
 /// migration stages run content GC before that table exists.
-macro_rules! referenced {
-    ($c:literal) => {
+macro_rules! turn_reference {
+    (sqlite, $c:literal) => {
         concat!(
             "EXISTS(SELECT 1 FROM turn_node_contents r WHERE r.content_id=",
             $c,
-            ")",
+            ")"
+        )
+    };
+    (postgres, $c:literal) => {
+        concat!(
+            "EXISTS(SELECT 1 FROM turn_nodes r WHERE ",
+            $c,
+            "=ANY(r.content_ids))"
+        )
+    };
+}
+macro_rules! referenced {
+    ($backend:ident, $c:literal) => {
+        concat!(
+            turn_reference!($backend, $c),
             " OR EXISTS(SELECT 1 FROM history_marker_contents r WHERE r.content_id=",
             $c,
             ")",
@@ -28,17 +42,17 @@ macro_rules! referenced {
 }
 
 macro_rules! unreferenced {
-    ($c:literal) => {
-        concat!("NOT (", referenced!($c), ")")
+    ($backend:ident, $c:literal) => {
+        concat!("NOT (", referenced!($backend, $c), ")")
     };
 }
 
 /// 领取候选的列：被引用的候选字节数记 0，不占批次的字节预算。
 macro_rules! claim_columns {
-    ($size:literal) => {
+    ($backend:ident, $size:literal) => {
         concat!(
             "SELECT c.id, c.scope_id, CASE WHEN ",
-            referenced!("c.id"),
+            referenced!($backend, "c.id"),
             " THEN 0 ELSE ",
             $size,
             " END"
@@ -61,7 +75,7 @@ pub async fn read_ahead_unreferenced(
             list.push_bind(*id);
         }
         list.push_unseparated(") AND ");
-        query.push(unreferenced!("c.id"));
+        query.push(unreferenced!(sqlite, "c.id"));
         query.build().fetch_one(&mut *conn).await?;
     }
     Ok(())
@@ -595,7 +609,7 @@ macro_rules! backend {
                     }
                     list.push_unseparated(")");
                     query.push(" AND ");
-                    query.push(unreferenced!("c.id"));
+                    query.push(unreferenced!($module, "c.id"));
                     if journal_exists {
                         query.push(" AND NOT EXISTS(SELECT 1 FROM vendor_atomic_journal_nodes r WHERE r.content_id=c.id)");
                     }
@@ -697,7 +711,7 @@ macro_rules! backend {
                     }
                     list.push_unseparated(")");
                     delete.push(" AND ");
-                    delete.push(unreferenced!("contents.id"));
+                    delete.push(unreferenced!($module, "contents.id"));
                     if journal_exists {
                         delete.push(" AND NOT EXISTS(SELECT 1 FROM vendor_atomic_journal_nodes r WHERE r.content_id=contents.id)");
                     }
@@ -742,7 +756,7 @@ backend!(
     "WITH candidates AS MATERIALIZED (SELECT content_id FROM content_gc ORDER BY content_id LIMIT ",
     concat!(
         ") ",
-        claim_columns!("length(c.body)"),
+        claim_columns!(sqlite, "length(c.body)"),
         " FROM candidates g JOIN contents c ON c.id=g.content_id ORDER BY c.id"
     )
 );
@@ -758,7 +772,7 @@ backend!(
     " FOR UPDATE SKIP LOCKED",
     "SELECT to_regclass('vendor_atomic_journal_nodes') IS NOT NULL",
     concat!(
-        claim_columns!("CAST(octet_length(c.body) AS BIGINT)"),
+        claim_columns!(postgres, "CAST(octet_length(c.body) AS BIGINT)"),
         " FROM contents c WHERE gc_candidate_at IS NOT NULL ORDER BY gc_candidate_at,c.id LIMIT "
     ),
     " FOR UPDATE OF c SKIP LOCKED"

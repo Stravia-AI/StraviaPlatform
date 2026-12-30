@@ -8,7 +8,7 @@
 //! 1. 从 `pool.direct()` 获取连接后立即 `detach()` 脱离连接池，在独立物理连接上获取会话级
 //!    咨询锁；无论成功、出错、解锁失败还是调用方在 `await` 期间取消 Future，连接均显式关闭
 //!    或随 drop 断连，PostgreSQL 立即自动释放会话级咨询锁，绝不将持锁连接归还连接池。
-//! 2. 常规迁移与账本 `INSERT` 同事务。0013..0015 先在维护锁下分批提交可续跑的准备段，
+//! 2. 常规迁移与账本 `INSERT` 同事务。0013..0016 先在维护锁下分批提交可续跑的准备段，
 //!    最后核验或发布与账本写入同事务；账本仍校验完整文件。
 
 use std::time::Instant;
@@ -31,6 +31,8 @@ const TAIL_INDEX_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0014_tail_source_index.sql");
 const OBS_INDEX_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0015_observation_keys_and_members.sql");
+const TURN_ARRAYS_SQL: &str =
+    include_str!("../../../migrations/postgres-v2/0016_turn_content_arrays_and_xid_gc.sql");
 const ATOMIC_LEDGER: &str = "-- CE_ATOMIC_LEDGER";
 
 pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
@@ -122,6 +124,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         version: 15,
         description: "0015_observation_keys_and_members",
         sql: OBS_INDEX_SQL,
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 16,
+        description: "0016_turn_content_arrays_and_xid_gc",
+        sql: TURN_ARRAYS_SQL,
         sha256: "",
     },
 ];
@@ -347,7 +355,7 @@ async fn run_migrations_on_locked_conn(
         let atomic_sql = if ledger_table == CE_MIGRATION_LEDGER_TABLE
             && matches!(
                 migration.sql,
-                OBS_DETACH_SQL | TAIL_INDEX_SQL | OBS_INDEX_SQL
+                OBS_DETACH_SQL | TAIL_INDEX_SQL | OBS_INDEX_SQL | TURN_ARRAYS_SQL
             ) {
             let (prepare, verify) = migration
                 .sql
@@ -672,7 +680,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(counts().await.unwrap(), (15, 0, leaves));
+        assert_eq!(counts().await.unwrap(), (16, 0, leaves));
     }
 
     #[cfg(feature = "test-harness")]
@@ -717,7 +725,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(state().await.unwrap(), (15, 0, leaves));
+        assert_eq!(state().await.unwrap(), (16, 0, leaves));
         assert!(pool.check_ce_migrations_applied().await.unwrap());
     }
 
@@ -774,7 +782,12 @@ mod tests {
 
     #[test]
     fn batched_migrations_have_one_atomic_ledger_boundary() {
-        for sql in [OBS_DETACH_SQL, TAIL_INDEX_SQL, OBS_INDEX_SQL] {
+        for sql in [
+            OBS_DETACH_SQL,
+            TAIL_INDEX_SQL,
+            OBS_INDEX_SQL,
+            TURN_ARRAYS_SQL,
+        ] {
             assert_eq!(sql.matches(ATOMIC_LEDGER).count(), 1);
         }
     }
@@ -786,7 +799,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=15)
+                .eq(1..=16)
         );
     }
 

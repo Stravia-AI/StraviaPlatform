@@ -1,5 +1,5 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0015
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0016
 -- (backend/migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
@@ -401,6 +401,16 @@ CREATE TABLE public.cli_grants (
 
 
 --
+-- Name: content_gc_dirty_scopes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.content_gc_dirty_scopes (
+    scope_id bigint NOT NULL,
+    marked_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL
+);
+
+
+--
 -- Name: content_scopes; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -438,6 +448,8 @@ CREATE TABLE public.contents (
     body bytea,
     external_key text,
     gc_candidate_at timestamp with time zone,
+    created_xid xid8 DEFAULT pg_current_xact_id() NOT NULL,
+    gc_mark_xid xid8,
     CONSTRAINT contents_check CHECK ((((storage_kind = 0) AND (body IS NOT NULL) AND (external_key IS NULL)) OR ((storage_kind = 1) AND (body IS NULL) AND (external_key IS NOT NULL) AND (length(btrim(external_key)) > 0)))),
     CONSTRAINT contents_digest_check CHECK ((octet_length(digest) = 32)),
     CONSTRAINT contents_format_check CHECK ((format = ANY (ARRAY[0, 1]))),
@@ -1831,6 +1843,9 @@ CREATE TABLE public.turn_nodes (
     prefix_context_fingerprint text,
     atomic_checkpoint_principal text,
     atomic_checkpoint_id text,
+    content_ids bigint[] DEFAULT '{}'::bigint[] NOT NULL,
+    created_xid xid8 DEFAULT pg_current_xact_id() NOT NULL,
+    is_checkpoint boolean DEFAULT false NOT NULL,
     CONSTRAINT turn_nodes_check CHECK (((atomic_checkpoint_principal IS NULL) = (atomic_checkpoint_id IS NULL))),
     CONSTRAINT turn_nodes_kind_check CHECK ((kind = ANY (ARRAY['response'::text, 'agent'::text, 'web_search'::text]))),
     CONSTRAINT turn_nodes_payload_version_check CHECK ((payload_version > 0))
@@ -2643,6 +2658,14 @@ ALTER TABLE ONLY public.cli_grants
 
 ALTER TABLE ONLY public.cli_grants
     ADD CONSTRAINT cli_grants_token_hash_key UNIQUE (token_hash);
+
+
+--
+-- Name: content_gc_dirty_scopes content_gc_dirty_scopes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.content_gc_dirty_scopes
+    ADD CONSTRAINT content_gc_dirty_scopes_pkey PRIMARY KEY (scope_id);
 
 
 --
@@ -4457,6 +4480,13 @@ CREATE INDEX idx_turn_nodes_atomic_checkpoint ON public.turn_nodes USING btree (
 --
 
 CREATE INDEX idx_turn_nodes_created_at ON public.turn_nodes USING btree (created_at, node_pk);
+
+
+--
+-- Name: idx_turn_nodes_created_xid; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_turn_nodes_created_xid ON public.turn_nodes USING brin ((((created_xid)::text)::numeric)) WITH (pages_per_range='32', autosummarize='on');
 
 
 --

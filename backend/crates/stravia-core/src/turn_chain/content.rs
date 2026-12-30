@@ -1,6 +1,6 @@
 //! 节点载荷的正文外置。一条 stored node payload 是一个 descriptor：
-//! `{"data": <正文位置为 null 的载荷>, "slots": [...]}`；`turn_node_contents`
-//! 持有权威的 `ordinal -> content_id` 映射，descriptor 不携带内容 ID。
+//! `{"data": <正文位置为 null 的载荷>, "slots": [...]}`；PG18 的 `turn_nodes.content_ids`
+//! （旧库为 `turn_node_contents`）持有权威的 `ordinal -> content_id` 映射。
 //!
 //! 正文单元由 IR 的 [`item_content_units`] 唯一确定：历史条目先整体作为 JSON
 //! 信封单元，再把它内部的文本/JSON 正文取成嵌套槽。数组元素按原字节保存，
@@ -66,6 +66,9 @@ macro_rules! reference_projection {
     (sqlite) => {
         "(SELECT json_group_array(json_array(c.scope_id,c.ordinal,c.content_id)) \
          FROM turn_node_contents c WHERE c.node_pk=n.node_pk) AS content_references"
+    };
+    (pg18) => {
+        "n.content_ids"
     };
     (postgres) => {
         "COALESCE((SELECT json_agg(json_build_array(c.scope_id,c.ordinal,c.content_id)) \
@@ -430,7 +433,8 @@ pub(super) async fn link_sqlite(
     Ok(())
 }
 
-/// 同 SQLite 的引用约束；用数组位置恢复零基 ordinal，避免每行重复绑定节点与 scope。
+/// 仅供 v1 旧领域 fixture 重写引用。
+#[cfg(test)]
 pub(super) async fn link_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     node_pk: i64,
@@ -518,12 +522,22 @@ pub(super) async fn put_sqlite(
 
 pub(super) const INLINE_CONTENT_LIMIT: usize = 16;
 
-pub(super) async fn put_postgres(
+#[cfg(test)]
+pub(super) async fn put_legacy_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     node_pk: i64,
     scope_id: i64,
     contents: &mut [Content],
 ) -> anyhow::Result<()> {
+    let ids = intern_postgres(connection, scope_id, contents).await?;
+    link_postgres(connection, node_pk, scope_id, &ids).await
+}
+
+pub(super) async fn put_postgres(
+    connection: &mut sqlx::PgConnection<'_>,
+    scope_id: i64,
+    contents: &mut [Content],
+) -> anyhow::Result<Vec<i64>> {
     // Extraction 已按摘要去重。小批在事务外备好全部正文，按摘要顺序锁定已有行、
     // 插入缺失行，再按原 ordinal 建引用。并发冲突可能在本语句快照内不可见；
     // 此时不写任何引用，交回通用 intern 用新快照重读、加锁并处理 GC 竞争。
@@ -545,7 +559,7 @@ pub(super) async fn put_postgres(
             .collect::<Option<(Vec<_>, Vec<_>, Vec<_>, Vec<_>, Vec<_>)>>()
     {
         // 同一行迭代器拆成等长列，批量大小不再改变预编译语句文本。
-        let linked = sqlx::query(
+        let ids: Vec<i64> = sqlx::query_scalar(
             "WITH input(ord,digest,format,raw_len,body) AS (\
                 SELECT * FROM unnest($1::bigint[], $2::bytea[], $3::smallint[], $4::bigint[], $5::bytea[])\
              ), locked AS MATERIALIZED (\
@@ -557,9 +571,7 @@ pub(super) async fn put_postgres(
                 WHERE NOT EXISTS (SELECT 1 FROM locked l WHERE l.digest=i.digest) ORDER BY i.digest \
                 ON CONFLICT(scope_id,digest) DO NOTHING RETURNING digest,id\
              ), resolved AS (SELECT * FROM locked UNION ALL SELECT * FROM added) \
-             INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) \
-             SELECT $7,$6,i.ord,r.id FROM input i JOIN resolved r USING(digest) \
-             WHERE (SELECT count(*) FROM resolved)=(SELECT count(*) FROM input)",
+             SELECT r.id FROM input i JOIN resolved r USING(digest) ORDER BY i.ord",
         )
             .bind(ordinals)
             .bind(digests)
@@ -567,20 +579,13 @@ pub(super) async fn put_postgres(
             .bind(lengths)
             .bind(bodies)
             .bind(scope_id)
-            .bind(node_pk)
-            .execute(&mut *connection)
-            .await?
-            .rows_affected();
-        if linked != 0 {
-            anyhow::ensure!(
-                linked == contents.len() as u64,
-                "incomplete turn content links"
-            );
-            return Ok(());
+            .fetch_all(&mut *connection)
+            .await?;
+        if ids.len() == contents.len() {
+            return Ok(ids);
         }
     }
-    let ids = intern_postgres(connection, scope_id, contents).await?;
-    link_postgres(connection, node_pk, scope_id, &ids).await
+    intern_postgres(connection, scope_id, contents).await
 }
 
 /// 恢复前的结构校验：归属、ordinal 连续、descriptor 槽位可解析。

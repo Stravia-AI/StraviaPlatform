@@ -88,7 +88,7 @@ const TURN_NODE: Entity = Entity {
         (
             "contents",
             "id",
-            "SELECT content_id FROM turn_node_contents WHERE node_pk=ANY($1::text[]::bigint[])",
+            "SELECT unnest(content_ids) FROM turn_nodes WHERE node_pk=ANY($1::text[]::bigint[])",
         ),
     ],
 };
@@ -130,7 +130,7 @@ const ENTITIES: &[Entity] = &[TURN_NODE, COMPACTION,
     },
     Entity {
         table:"contents",key:"id",id_type:"bigint",
-        referenced:"EXISTS(SELECT FROM turn_node_contents WHERE content_id=e.id)
+        referenced:"EXISTS(SELECT FROM turn_nodes WHERE e.id=ANY(content_ids))
                  OR EXISTS(SELECT FROM history_marker_contents WHERE content_id=e.id)
                  OR EXISTS(SELECT FROM vendor_atomic_journal_nodes WHERE content_id=e.id)
                  OR EXISTS(SELECT FROM observation_event_contents WHERE content_id=e.id)",
