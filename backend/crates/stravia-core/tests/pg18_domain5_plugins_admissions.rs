@@ -603,7 +603,7 @@ async fn journal_fork_retention_and_fences() -> anyhow::Result<()> {
     assert_eq!(s.collect_plugin_state(10, Duration::ZERO).await?.deleted, 1);
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM contents WHERE gc_candidate_at IS NOT NULL"
+            "SELECT count(*) FROM contents WHERE gc_candidate_at IS NULL AND gc_mark_xid IS NULL AND scope_id IN (SELECT scope_id FROM content_gc_dirty_scopes)"
         )
         .fetch_one(db.pool().primary())
         .await?,

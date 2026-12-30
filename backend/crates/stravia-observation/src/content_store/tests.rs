@@ -49,6 +49,7 @@ async fn pg18_scoped_intern_protects_gc_candidate_until_rollback() -> anyhow::Re
         postgres::enqueue_unreferenced(&mut tx, &ids).await?;
         tx.commit().await?;
 
+        postgres::wait_for_fixture_watermark(pool).await?;
         // 写方已取得正文但尚未登记引用；GC 必须跳过该行，回滚后才能领到它。
         let mut writer = pool.begin_write().await?;
         let mut mixed = [Content::text("other"), Content::text("candidate")];
@@ -62,6 +63,244 @@ async fn pg18_scoped_intern_protects_gc_candidate_until_rollback() -> anyhow::Re
     .await;
     isolated.cleanup().await?;
     result
+}
+
+const INSERT_NODE: &str =
+    "INSERT INTO turn_nodes(id,scope_id,kind,payload_version,payload,content_ids,created_at)
+    VALUES($1,$2,'response',1,'',$3,clock_timestamp())";
+const MISSING: &str =
+    "SELECT count(*) FROM turn_nodes n CROSS JOIN LATERAL unnest(n.content_ids) r(id)
+    LEFT JOIN contents c ON c.id=r.id AND c.scope_id=n.scope_id WHERE c.id IS NULL";
+
+#[tokio::test]
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn pg18_gc_covers_all_reuse_windows() -> anyhow::Result<()> {
+    use super::sql::postgres_gc as gc;
+    let (_cluster, db) = crate::test_db::pg18().await?;
+    let pool = &sqlx::PgPool::from_native(db.pool().primary().clone());
+    let mut seed = pool.begin_write().await?;
+    let scope = postgres::resolve_scope(&mut seed, "owner").await?;
+    let mut bodies: Vec<_> = (0..6).map(|k| Content::text(k.to_string())).collect();
+    let ids = postgres::intern(&mut seed, scope, &mut bodies).await?;
+    sqlx::query(INSERT_NODE)
+        .bind("before")
+        .bind(scope)
+        .bind(&ids[0..1])
+        .execute(&mut *seed)
+        .await?;
+    postgres::enqueue_unreferenced(&mut seed, &ids).await?;
+    seed.commit().await?;
+
+    // 两个慢事务先锁旧正文，在 S_mark 后分别于标记之前、之后结束。
+    postgres::wait_for_fixture_watermark(pool).await?;
+    let mut slow = pool.begin_write().await?;
+    let late = postgres::intern(&mut slow, scope, &mut [Content::text("1")]).await?;
+    let mut held = pool.begin_write().await?;
+    let locked = postgres::intern(&mut held, scope, &mut [Content::text("2")]).await?;
+    let s = gc::snapshot(pool, scope).await?.unwrap();
+    let suspects: Vec<_> = s.suspects.iter().map(|r| r.0).collect();
+    assert_eq!(suspects.len(), 5);
+    assert!(!suspects.contains(&ids[0]));
+    sqlx::query(INSERT_NODE)
+        .bind("late")
+        .bind(scope)
+        .bind(&late)
+        .execute(&mut *slow)
+        .await?;
+    slow.commit().await?;
+    let m = gc::mark(pool, &suspects).await?;
+    assert!(m.ids.contains(&ids[1]));
+    assert!(!m.ids.contains(&ids[2]));
+    sqlx::query(INSERT_NODE)
+        .bind("held")
+        .bind(scope)
+        .bind(&locked)
+        .execute(&mut *held)
+        .await?;
+    held.commit().await?;
+
+    // 标记后先拿锁的复用方必须清标；另一条先被删除，再复用时必须得到新 ID。
+    let mut rescue = pool.begin_write().await?;
+    let saved = postgres::intern(&mut rescue, scope, &mut [Content::text("3")]).await?;
+    assert_eq!(saved, [ids[3]]);
+    sqlx::query(INSERT_NODE)
+        .bind("rescued")
+        .bind(scope)
+        .bind(&saved)
+        .execute(&mut *rescue)
+        .await?;
+    rescue.commit().await?;
+    let mut stats = gc::SweepStats::default();
+    gc::verify(pool, &s, vec![m], &mut stats).await?;
+    assert_eq!((stats.referenced, stats.deleted), (1, 2));
+    let mut after = pool.begin_write().await?;
+    let fresh = postgres::intern(&mut after, scope, &mut [Content::text("4")]).await?;
+    assert_ne!(fresh, [ids[4]]);
+    sqlx::query(INSERT_NODE)
+        .bind("fresh")
+        .bind(scope)
+        .bind(&fresh)
+        .execute(&mut *after)
+        .await?;
+    after.commit().await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(MISSING)
+            .fetch_one(pool)
+            .await?,
+        0
+    );
+    let marked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM contents WHERE gc_candidate_at IS NOT NULL OR gc_mark_xid IS NOT NULL",
+    ).fetch_one(pool).await?;
+    assert_eq!(marked, 0);
+    db.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn pg18_gc_revisits_young_rows_and_recovers_interrupted_marks() -> anyhow::Result<()> {
+    use super::sql::postgres_gc as gc;
+    let (_cluster, db) = crate::test_db::pg18().await?;
+    let pool = &sqlx::PgPool::from_native(db.pool().primary().clone());
+    let mut oldest = pool.begin_write().await?;
+    sqlx::query("SELECT pg_current_xact_id()")
+        .execute(&mut *oldest)
+        .await?;
+    let mut tx = pool.begin_write().await?;
+    let scope = postgres::resolve_scope(&mut tx, "owner").await?;
+    let ids = postgres::intern(&mut tx, scope, &mut [Content::text("new")]).await?;
+    postgres::enqueue_unreferenced(&mut tx, &ids).await?;
+    tx.commit().await?;
+    assert_eq!(sweep_postgres(pool).await?, 0);
+    oldest.rollback().await?;
+    postgres::wait_for_fixture_watermark(pool).await?;
+    let s = gc::snapshot(pool, scope).await?.unwrap();
+    assert_eq!(s.suspects[0].0, ids[0]);
+    assert_eq!(gc::mark(pool, &ids).await?.ids, ids);
+    // 模拟标记提交后进程退出。下一轮必须重新判活；不能因 scope 被锁而泄漏空行。
+    let mut holder = pool.begin_write().await?;
+    assert_eq!(postgres::resolve_scope(&mut holder, "owner").await?, scope);
+    assert_eq!(sweep_postgres(pool).await?, 1);
+    holder.rollback().await?;
+    assert_eq!(sweep_postgres(pool).await?, 0);
+    let rows:i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM content_scopes)+(SELECT count(*) FROM content_gc_dirty_scopes)").fetch_one(pool).await?;
+    assert_eq!(rows, 0);
+    db.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn pg18_gc_concurrent_reuse_and_drain() -> anyhow::Result<()> {
+    use tokio::task::JoinSet;
+    const WRITERS: usize = 32;
+    const ROUNDS: usize = 100;
+    let (_cluster, db) = crate::test_db::pg18().await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(40)
+        .connect(db.database_url())
+        .await?;
+    let mut tx = pool.begin_write().await?;
+    let scope = postgres::resolve_scope(&mut tx, "owner").await?;
+    let mut bodies: Vec<_> = (0..1200).map(|k| Content::text(k.to_string())).collect();
+    let ids = postgres::intern(&mut tx, scope, &mut bodies).await?;
+    // 固定少数公共旧 ID，另一些旧 ID 随并发删除反复进入嫌疑集。
+    sqlx::query(INSERT_NODE)
+        .bind("anchor")
+        .bind(scope)
+        .bind(&ids[..8])
+        .execute(&mut *tx)
+        .await?;
+    postgres::enqueue_unreferenced(&mut tx, &ids).await?;
+    tx.commit().await?;
+    postgres::wait_for_fixture_watermark(&pool).await?;
+    let start = std::time::Instant::now();
+    let mut tasks = JoinSet::new();
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(WRITERS + 2));
+    for i in 0..WRITERS + 2 {
+        let pool = pool.clone();
+        let gate = gate.clone();
+        let hot = ids[i % 8];
+        tasks.spawn(async move {
+            gate.wait().await;
+            for j in 0..ROUNDS {
+                if i >= WRITERS {
+                    sweep_postgres(&pool).await?;
+                    anyhow::ensure!(
+                        sqlx::query_scalar::<_, i64>(MISSING)
+                            .fetch_one(&pool)
+                            .await?
+                            == 0
+                    );
+                    continue;
+                }
+                let key = format!("{i}-{j}");
+                let mut tx = pool.begin_write().await?;
+                let mut contents = [i % 8, 8 + (i + j) % 64, 72 + (i * 19 + j * 7) % 256]
+                    .map(|k| Content::text(k.to_string()));
+                let ids = postgres::intern_principal(&mut tx, "owner", &mut contents).await?;
+                anyhow::ensure!(ids[0] == hot);
+                sqlx::query(INSERT_NODE)
+                    .bind(&key)
+                    .bind(scope)
+                    .bind(&ids)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                let mut tx = pool.begin_write().await?;
+                let rows = postgres::read(&mut tx, scope, &ids).await?;
+                anyhow::ensure!(rows.len() == ids.len());
+                sqlx::query("DELETE FROM turn_nodes WHERE id=$1")
+                    .bind(&key)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(postgres::DIRTY_SCOPES)
+                    .bind(vec![scope])
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        res??;
+    }
+    let elapsed = start.elapsed();
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("DELETE FROM turn_nodes WHERE id='anchor'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(postgres::DIRTY_SCOPES)
+        .bind(vec![scope])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    postgres::wait_for_fixture_watermark(&pool).await?;
+    let drained = sweep_postgres(&pool).await?;
+    assert!(drained >= 8);
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM contents)+(SELECT count(*) FROM content_gc_dirty_scopes)
+            +(SELECT count(*) FROM content_scopes)+(SELECT count(*) FROM turn_nodes)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(remaining, 0);
+    let deadlocks: i64 = sqlx::query_scalar(
+        "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(deadlocks, 0);
+    eprintln!(
+        "writers={WRITERS} rounds={ROUNDS} gc={} elapsed={elapsed:?} pairs/s={:.1} drained={drained} deadlocks={deadlocks}",
+        ROUNDS * 2,
+        (WRITERS * ROUNDS) as f64 / elapsed.as_secs_f64()
+    );
+    pool.close().await;
+    db.cleanup().await?;
+    Ok(())
 }
 
 // 用独立字面量固定身份算法；同字节不同 format 必须是不同身份。

@@ -72,6 +72,15 @@ mod sqlite_bind {
     use super::*;
     type Query = sqlx::QueryBuilder<sqlx::Sqlite>;
 
+    pub(super) fn bind_digests(query: &mut Query, digests: &[ContentDigest]) {
+        query.push(" AND digest IN (");
+        let mut list = query.separated(",");
+        for digest in digests {
+            list.push_bind(digest.as_slice());
+        }
+        list.push_unseparated(")");
+    }
+
     pub(super) fn insert_batch(unique: &[usize], _: &[Content]) -> usize {
         unique.len().min(180)
     }
@@ -95,6 +104,13 @@ mod sqlite_bind {
 mod postgres_bind {
     use super::*;
     type Query = sqlx::QueryBuilder<sqlx::Postgres>;
+
+    pub(super) fn bind_digests(query: &mut Query, digests: &[ContentDigest]) {
+        query
+            .push(" AND gc_candidate_at IS NULL AND digest=ANY(")
+            .push_bind(digests.iter().map(|d| d.as_slice()).collect::<Vec<_>>())
+            .push("::bytea[])");
+    }
 
     pub(super) fn insert_batch(unique: &[usize], contents: &[Content]) -> usize {
         // 另限每批正文 8 MiB，单个超大帧独占一批，不让它把其余短正文也拆成单行。
@@ -147,15 +163,11 @@ mod postgres_bind {
 macro_rules! backend {
     (
         $module:ident, $bindings:ident,
-        $pool:ty,
         $db:ty,
         $conn:ty,
         $key_share:literal,
-        $no_key_update:literal,
         $skip_locked:literal,
-        $journal_exists:literal,
-        $claim_before:expr,
-        $claim_after:expr
+        $gc:ident
     ) => {
         pub mod $module {
             use super::*;
@@ -236,14 +248,7 @@ macro_rules! backend {
                 Ok(ids)
             }
 
-            fn bind_digests(query: &mut sqlx::QueryBuilder<$db>, digests: &[ContentDigest]) {
-                query.push(" AND digest IN (");
-                let mut list = query.separated(",");
-                for digest in digests {
-                    list.push_bind(digest.as_slice());
-                }
-                list.push_unseparated(")");
-            }
+            pub use super::$gc::*;
 
             async fn lookup_sorted(
                 connection: &mut $conn,
@@ -400,9 +405,12 @@ macro_rules! backend {
                             "INSERT INTO contents (scope_id, digest, format, raw_len, body) ",
                         );
                         bind_contents(&mut query, scope_id, chunk, contents);
-                        query.push(
-                            " ON CONFLICT (scope_id, digest) DO NOTHING RETURNING id, digest",
-                        );
+                        query.push(if PG {
+                            " ON CONFLICT (scope_id, digest) DO UPDATE SET gc_candidate_at=NULL, gc_mark_xid=NULL \
+                              WHERE contents.gc_candidate_at IS NOT NULL AND contents.storage_kind=0 RETURNING id, digest"
+                        } else {
+                            " ON CONFLICT (scope_id, digest) DO NOTHING RETURNING id, digest"
+                        });
                         let inserted: Vec<(i64, Vec<u8>)> = query
                             .build_query_as()
                             .fetch_all(&mut *connection)
@@ -552,62 +560,6 @@ macro_rules! backend {
                 Ok(query.build_query_as().fetch_all(&mut *connection).await?)
             }
 
-            /// 引用方删除引用后，在同一事务内登记失去最后引用的内容。
-            ///
-            /// 行锁后端先对候选行加 `FOR NO KEY UPDATE`：它与回收方的 `FOR UPDATE`、以及另一个
-            /// 同时删除兄弟引用的事务互斥。这样既不会在回收方「仍有引用→移出队列」的同一刻
-            /// 因冲突而漏登记，也不会因看不到兄弟事务尚未提交的删除而两边都漏登记。锁取得
-            /// 之后才做引用重检（新语句，新快照）。
-            pub async fn enqueue_unreferenced(
-                connection: &mut $conn,
-                ids: &[i64],
-            ) -> anyhow::Result<u64> {
-                if ids.is_empty() {
-                    return Ok(0);
-                }
-                let journal_exists: bool = sqlx::query_scalar($journal_exists)
-                    .fetch_one(&mut *connection).await?;
-                let mut unique: Vec<i64> = ids.to_vec();
-                unique.sort_unstable();
-                unique.dedup();
-                let mut enqueued = 0;
-                for chunk in unique.chunks(400) {
-                    if !$no_key_update.is_empty() {
-                        let mut lock = sqlx::QueryBuilder::<$db>::new(
-                            "SELECT id FROM contents WHERE id IN (",
-                        );
-                        let mut list = lock.separated(",");
-                        for id in chunk {
-                            list.push_bind(*id);
-                        }
-                        list.push_unseparated(") ORDER BY id");
-                        lock.push($no_key_update);
-                        lock.build().execute(&mut *connection).await?;
-                    }
-                    let mut query = sqlx::QueryBuilder::<$db>::new(if PG {
-                        "UPDATE contents c SET gc_candidate_at=now() WHERE c.gc_candidate_at IS NULL AND c.id IN ("
-                    } else {
-                        "INSERT INTO content_gc(content_id) SELECT c.id FROM contents c WHERE c.id IN ("
-                    });
-                    let mut list = query.separated(",");
-                    for id in chunk {
-                        list.push_bind(*id);
-                    }
-                    list.push_unseparated(")");
-                    query.push(" AND ");
-                    query.push(unreferenced!("c.id"));
-                    if journal_exists {
-                        query.push(" AND NOT EXISTS(SELECT 1 FROM vendor_atomic_journal_nodes r WHERE r.content_id=c.id)");
-                    }
-                    if !PG { query.push(" ON CONFLICT(content_id) DO NOTHING"); }
-                    enqueued += query
-                        .build()
-                        .execute(&mut *connection)
-                        .await?
-                        .rows_affected();
-                }
-                Ok(enqueued)
-            }
 
             /// 删除既无节点、也无正文的 scope。
             ///
@@ -659,107 +611,481 @@ macro_rules! backend {
                 Ok(())
             }
 
-            /// 内容回收：循环领取一批、提交、释放写协调，直到队列排空。每批至多
-            /// [`CONTENT_BATCH`] 行或 [`CONTENT_BYTES`] 字节（ADR-0076），因此单次事务与
-            /// 写租约占用都有界；ADR-0076 要求批次之间让出写协调。
-            pub async fn sweep(pool: &$pool) -> anyhow::Result<u64> {
-                let mut removed = 0u64;
-                loop {
-                    let mut transaction = pool.begin_write().await?;
-                    let journal_exists: bool = sqlx::query_scalar($journal_exists)
-                        .fetch_one(&mut *transaction).await?;
-                    let claim_sql = sqlx::AssertSqlSafe(format!(
-                        "{}{CONTENT_BATCH}{}",
-                        $claim_before, $claim_after
-                    ));
-                    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(claim_sql)
-                        .fetch_all(&mut *transaction)
-                        .await?;
-                    if rows.is_empty() {
-                        transaction.commit().await?;
-                        return Ok(removed);
-                    }
-                    let mut selected = Vec::with_capacity(rows.len());
-                    let mut bytes = 0i64;
-                    for row in rows {
-                        if !selected.is_empty() && bytes.saturating_add(row.2) > CONTENT_BYTES {
-                            break;
-                        }
-                        bytes = bytes.saturating_add(row.2);
-                        selected.push(row);
-                    }
-                    let mut delete = sqlx::QueryBuilder::<$db>::new(
-                        "DELETE FROM contents WHERE id IN (",
-                    );
-                    let mut list = delete.separated(",");
-                    for row in &selected {
-                        list.push_bind(row.0);
-                    }
-                    list.push_unseparated(")");
-                    delete.push(" AND ");
-                    delete.push(unreferenced!("contents.id"));
-                    if journal_exists {
-                        delete.push(" AND NOT EXISTS(SELECT 1 FROM vendor_atomic_journal_nodes r WHERE r.content_id=contents.id)");
-                    }
-                    removed += delete
-                        .build()
-                        .execute(&mut *transaction)
-                        .await?
-                        .rows_affected();
-                    // 仍被引用的候选只移出队列；最后一条引用删除时会再次入队。
-                    let mut queue =
-                        sqlx::QueryBuilder::<$db>::new(if PG {
-                            "UPDATE contents SET gc_candidate_at=NULL WHERE id IN ("
-                        } else {
-                            "DELETE FROM content_gc WHERE content_id IN ("
-                        });
-                    let mut list = queue.separated(",");
-                    for row in &selected {
-                        list.push_bind(row.0);
-                    }
-                    list.push_unseparated(")");
-                    queue.build().execute(&mut *transaction).await?;
-                    let scopes: Vec<i64> = selected.iter().map(|row| row.1).collect();
-                    prune_scopes(&mut transaction, &scopes).await?;
-                    transaction.commit().await?;
-                }
-            }
         }
     };
 }
 
-// SQLite：共享写租约 + BEGIN IMMEDIATE；没有行锁语句。
+mod sqlite_gc {
+    use super::*;
+    const JOURNAL_EXISTS: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='vendor_atomic_journal_nodes')";
+
+    pub async fn enqueue_unreferenced(
+        connection: &mut sqlx::SqliteConnection<'_>,
+        ids: &[i64],
+    ) -> anyhow::Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let journal_exists: bool = sqlx::query_scalar(JOURNAL_EXISTS)
+            .fetch_one(&mut *connection)
+            .await?;
+        let mut unique = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut enqueued = 0;
+        for chunk in unique.chunks(400) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO content_gc(content_id) SELECT c.id FROM contents c WHERE c.id IN (",
+            );
+            let mut list = query.separated(",");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            list.push_unseparated(") AND ");
+            query.push(unreferenced!("c.id"));
+            if journal_exists {
+                query.push(" AND NOT EXISTS(SELECT 1 FROM vendor_atomic_journal_nodes r WHERE r.content_id=c.id)");
+            }
+            query.push(" ON CONFLICT(content_id) DO NOTHING");
+            enqueued += query
+                .build()
+                .execute(&mut *connection)
+                .await?
+                .rows_affected();
+        }
+        Ok(enqueued)
+    }
+
+    /// 内容回收：循环领取一批、提交、释放写协调，直到队列排空。每批至多
+    /// [`CONTENT_BATCH`] 行或 [`CONTENT_BYTES`] 字节（ADR-0076），因此单次事务与
+    /// 写租约占用都有界；ADR-0076 要求批次之间让出写协调。
+    pub async fn sweep(pool: &SqlitePool) -> anyhow::Result<u64> {
+        let mut removed = 0u64;
+        loop {
+            let mut transaction = pool.begin_write().await?;
+            let journal_exists: bool = sqlx::query_scalar(JOURNAL_EXISTS)
+                .fetch_one(&mut *transaction)
+                .await?;
+            let claim_sql = sqlx::AssertSqlSafe(format!(
+                "WITH candidates AS MATERIALIZED (SELECT content_id FROM content_gc ORDER BY content_id LIMIT {CONTENT_BATCH}) {} FROM candidates g JOIN contents c ON c.id=g.content_id ORDER BY c.id",
+                claim_columns!("length(c.body)")
+            ));
+            let rows: Vec<(i64, i64, i64)> = sqlx::query_as(claim_sql)
+                .fetch_all(&mut *transaction)
+                .await?;
+            if rows.is_empty() {
+                transaction.commit().await?;
+                return Ok(removed);
+            }
+            let mut selected = Vec::with_capacity(rows.len());
+            let mut bytes = 0i64;
+            for row in rows {
+                if !selected.is_empty() && bytes.saturating_add(row.2) > CONTENT_BYTES {
+                    break;
+                }
+                bytes = bytes.saturating_add(row.2);
+                selected.push(row);
+            }
+            let mut delete =
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM contents WHERE id IN (");
+            let mut list = delete.separated(",");
+            for row in &selected {
+                list.push_bind(row.0);
+            }
+            list.push_unseparated(")");
+            delete.push(" AND ");
+            delete.push(unreferenced!("contents.id"));
+            if journal_exists {
+                delete.push(" AND NOT EXISTS(SELECT 1 FROM vendor_atomic_journal_nodes r WHERE r.content_id=contents.id)");
+            }
+            removed += delete
+                .build()
+                .execute(&mut *transaction)
+                .await?
+                .rows_affected();
+            // 仍被引用的候选只移出队列；最后一条引用删除时会再次入队。
+            let mut queue = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "DELETE FROM content_gc WHERE content_id IN (",
+            );
+            let mut list = queue.separated(",");
+            for row in &selected {
+                list.push_bind(row.0);
+            }
+            list.push_unseparated(")");
+            queue.build().execute(&mut *transaction).await?;
+            let scopes: Vec<i64> = selected.iter().map(|row| row.1).collect();
+            super::sqlite::prune_scopes(&mut transaction, &scopes).await?;
+            transaction.commit().await?;
+        }
+    }
+}
+
 backend!(
     sqlite,
     sqlite_bind,
-    sqlx::SqlitePool,
     sqlx::Sqlite,
     sqlx::SqliteConnection<'_>,
     "",
     "",
-    "",
-    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='vendor_atomic_journal_nodes')",
-    "WITH candidates AS MATERIALIZED (SELECT content_id FROM content_gc ORDER BY content_id LIMIT ",
-    concat!(
-        ") ",
-        claim_columns!("length(c.body)"),
-        " FROM candidates g JOIN contents c ON c.id=g.content_id ORDER BY c.id"
-    )
+    sqlite_gc
 );
-// PostgreSQL：行锁协议；GC 跳过在途写入锁住的行。`FOR UPDATE` 必须位于 LIMIT 之后。
 backend!(
     postgres,
     postgres_bind,
-    sqlx::PgPool,
     sqlx::Postgres,
     sqlx::PgConnection<'_>,
     " FOR KEY SHARE",
-    " FOR NO KEY UPDATE",
     " FOR UPDATE SKIP LOCKED",
-    "SELECT to_regclass('vendor_atomic_journal_nodes') IS NOT NULL",
-    concat!(
-        claim_columns!("CAST(octet_length(c.body) AS BIGINT)"),
-        " FROM contents c WHERE gc_candidate_at IS NOT NULL ORDER BY gc_candidate_at,c.id LIMIT "
-    ),
-    " FOR UPDATE OF c SKIP LOCKED"
+    postgres_gc
 );
+
+pub(crate) mod postgres_gc {
+    use super::*;
+    use sqlx::PgConnection;
+    use std::collections::HashSet;
+
+    // pg_snapshot_xmin 是集群水位，即使独立测试库也会受其他库的在途事务影响。
+    // 单轮排空断言先等夹具正文成为老行；不重试 GC，也不改变产品水位。
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_for_fixture_watermark(pool: &PgPool) -> anyhow::Result<()> {
+        let latest: Option<String> =
+            sqlx::query_scalar("SELECT max(created_xid)::text FROM contents")
+                .fetch_one(pool)
+                .await?;
+        let Some(latest) = latest else {
+            return Ok(());
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT pg_snapshot_xmin(pg_current_snapshot()) > $1::text::xid8",
+            )
+            .bind(&latest)
+            .fetch_one(pool)
+            .await?
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, sqlx::Error>(())
+        })
+        .await
+        .context("fixture contents still above GC watermark")??;
+        Ok(())
+    }
+
+    #[derive(Default)]
+    pub struct SweepStats {
+        pub deleted: usize,
+        pub referenced: usize,
+        pub blocked: usize,
+        pub external_keys: Vec<String>,
+    }
+
+    // 不能 DO NOTHING：删除方必须产生新行版本，否则旧快照的 GC 会吃掉并发入队。
+    pub const DIRTY_SCOPES: &str = "INSERT INTO content_gc_dirty_scopes(scope_id)
+        SELECT DISTINCT id FROM unnest($1::bigint[]) t(id) ORDER BY id
+        ON CONFLICT(scope_id) DO UPDATE SET marked_at=clock_timestamp()";
+
+    pub async fn enqueue_unreferenced(
+        conn: &mut PgConnection<'_>,
+        ids: &[i64],
+    ) -> anyhow::Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let scopes: Vec<i64> =
+            sqlx::query_scalar("SELECT DISTINCT scope_id FROM contents WHERE id=ANY($1)")
+                .bind(ids)
+                .fetch_all(&mut *conn)
+                .await?;
+        Ok(sqlx::query(DIRTY_SCOPES)
+            .bind(scopes)
+            .execute(conn)
+            .await?
+            .rows_affected())
+    }
+
+    // 掉日分区仍产生旧候选；进程也可能在两阶段之间退出。先将到期标记重新交给
+    // 脏队列，不沿用丢失了 xmin 的旧结论。并发回收者的旧 CAS 会自然失效。
+    async fn recover(pool: &PgPool, scope: i64, limit: usize) -> anyhow::Result<HashSet<i64>> {
+        let mut recovered = HashSet::new();
+        // 并行扫描可重新标记刚清掉的行；游标保证每个 ID 本轮至多处理一次。
+        let mut cursor = i64::MIN;
+        while recovered.len() < limit {
+            let n = CONTENT_BATCH.min(limit - recovered.len());
+            let mut tx = pool.begin_write().await?;
+            sqlx::query(DIRTY_SCOPES)
+                .bind(vec![scope])
+                .execute(&mut *tx)
+                .await?;
+            let ids: Vec<i64> = sqlx::query_scalar(
+                "WITH locked AS (
+                SELECT id FROM contents WHERE scope_id=$1 AND id>$3 AND gc_candidate_at<=now()
+                ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
+                UPDATE contents c SET gc_candidate_at=NULL,gc_mark_xid=NULL FROM locked l
+                WHERE c.id=l.id RETURNING c.id",
+            )
+            .bind(scope)
+            .bind(n as i64)
+            .bind(cursor)
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            if let Some(last) = ids.iter().max() {
+                cursor = *last;
+            }
+            let full = ids.len() == n;
+            recovered.extend(ids);
+            if !full {
+                break;
+            }
+        }
+        Ok(recovered)
+    }
+
+    pub(crate) struct Snapshot {
+        pub(crate) scope: i64,
+        generation: String,
+        xmin: String,
+        pub(crate) suspects: Vec<(i64, i64)>,
+        complete: bool,
+    }
+
+    pub(crate) async fn snapshot(pool: &PgPool, scope: i64) -> anyhow::Result<Option<Snapshot>> {
+        let mut tx = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let version: Option<(String, String)> = sqlx::query_as(
+            "SELECT xmin::text, pg_snapshot_xmin(pg_current_snapshot())::text
+            FROM content_gc_dirty_scopes WHERE scope_id=$1",
+        )
+        .bind(scope)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((generation, xmin)) = version else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        // 0018 前 observation_event_contents 是权威全集，不能按事件年龄裁剪。
+        // 年轻孤儿也必须保留脏标，直到阻挡 xmin 的长事务结束。
+        let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "WITH live(id) AS (
+            SELECT unnest(content_ids) FROM turn_nodes WHERE scope_id=$1
+            UNION ALL SELECT content_id FROM history_marker_contents
+            UNION ALL SELECT content_id FROM vendor_atomic_journal_nodes
+            UNION ALL SELECT content_id FROM observation_event_contents)
+            SELECT c.id, CASE WHEN c.created_xid<$2::text::xid8 THEN coalesce(octet_length(c.body),0)::bigint END
+            FROM contents c WHERE c.scope_id=$1 AND c.gc_candidate_at IS NULL
+            AND NOT EXISTS (SELECT FROM live WHERE live.id=c.id) ORDER BY c.id",
+        )
+        .bind(scope).bind(&xmin).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        let n = rows.len();
+        let suspects: Vec<_> = rows
+            .into_iter()
+            .filter_map(|(id, bytes)| bytes.map(|b| (id, b)))
+            .collect();
+        Ok(Some(Snapshot {
+            scope,
+            generation,
+            xmin,
+            complete: suspects.len() == n,
+            suspects,
+        }))
+    }
+
+    pub(crate) struct Mark {
+        xid: String,
+        pub(crate) ids: Vec<i64>,
+    }
+
+    pub(crate) async fn mark(pool: &PgPool, ids: &[i64]) -> anyhow::Result<Mark> {
+        let mut tx = pool.begin_write().await?;
+        let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+            .fetch_one(&mut *tx)
+            .await?;
+        let ids = sqlx::query_scalar(
+            "WITH locked AS (
+            SELECT id FROM contents WHERE id=ANY($1) AND gc_candidate_at IS NULL
+            ORDER BY id FOR UPDATE SKIP LOCKED)
+            UPDATE contents c SET gc_candidate_at=clock_timestamp(),gc_mark_xid=pg_current_xact_id()
+            FROM locked l WHERE c.id=l.id RETURNING c.id",
+        )
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Mark { xid, ids })
+    }
+
+    // 每批提交后再用同一个新快照核验。旧正文的创建时间不能代表新引用的时间。
+    pub(crate) async fn verify(
+        pool: &PgPool,
+        s: &Snapshot,
+        marks: Vec<Mark>,
+        stats: &mut SweepStats,
+    ) -> anyhow::Result<()> {
+        if marks.is_empty() {
+            return Ok(());
+        }
+        let live: HashSet<i64> = sqlx::query_scalar(
+            "SELECT unnest(content_ids) FROM turn_nodes
+            WHERE scope_id=$1 AND (created_xid::text)::numeric >= ($2::text)::numeric
+            UNION ALL SELECT r.content_id FROM observation_events e JOIN observation_event_contents r
+            USING(partition_day,sequence) WHERE e.commit_xid >= $2::text::xid8
+            UNION ALL SELECT content_id FROM history_marker_contents
+            UNION ALL SELECT content_id FROM vendor_atomic_journal_nodes",
+        )
+        .bind(s.scope).bind(&s.xmin).fetch_all(pool).await?.into_iter().collect();
+        for Mark { xid, ids } in marks {
+            let (rescued, doomed): (Vec<_>, Vec<_>) =
+                ids.into_iter().partition(|id| live.contains(id));
+            if !rescued.is_empty() {
+                stats.referenced += sqlx::query(
+                    "WITH locked AS (
+                    SELECT id FROM contents WHERE id=ANY($1) AND gc_mark_xid=$2::text::xid8
+                    ORDER BY id FOR UPDATE SKIP LOCKED)
+                    UPDATE contents c SET gc_candidate_at=NULL,gc_mark_xid=NULL FROM locked l
+                    WHERE c.id=l.id AND c.gc_mark_xid=$2::text::xid8",
+                )
+                .bind(rescued)
+                .bind(&xid)
+                .execute(pool)
+                .await?
+                .rows_affected() as usize;
+            }
+            reap(pool, &xid, &doomed, stats).await?;
+        }
+        Ok(())
+    }
+
+    async fn reap(
+        pool: &PgPool,
+        xid: &str,
+        ids: &[i64],
+        stats: &mut SweepStats,
+    ) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = pool.begin_write().await?;
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            .execute(&mut *tx)
+            .await?;
+        // 未知外键仍需隔离并退避；只报告成功提交的外部对象。
+        let mut pending = vec![ids];
+        while let Some(batch) = pending.pop() {
+            let mut sp = tx.begin().await?;
+            let rows = sqlx::query_as::<_, (Option<String>, i64)>(
+                "WITH doomed AS (
+                SELECT id FROM contents WHERE id=ANY($1) AND gc_candidate_at IS NOT NULL
+                AND gc_mark_xid=$2::text::xid8 ORDER BY id FOR UPDATE SKIP LOCKED)
+                DELETE FROM contents c USING doomed d WHERE c.id=d.id AND c.gc_candidate_at IS NOT NULL
+                AND c.gc_mark_xid=$2::text::xid8 RETURNING c.external_key,c.scope_id",
+            )
+            .bind(batch).bind(xid).fetch_all(&mut *sp).await;
+            match rows {
+                Ok(rows) => {
+                    sp.commit().await?;
+                    stats.deleted += rows.len();
+                    stats
+                        .external_keys
+                        .extend(rows.into_iter().filter_map(|r| r.0));
+                }
+                Err(sqlx::Error::Database(err))
+                    if matches!(err.code().as_deref(), Some("23001" | "23503")) =>
+                {
+                    sp.rollback().await?;
+                    if batch.len() > 1 {
+                        let (left, right) = batch.split_at(batch.len() / 2);
+                        pending.extend([right, left]);
+                    } else {
+                        sqlx::query("UPDATE contents SET gc_candidate_at=clock_timestamp()+interval '60 seconds',gc_mark_xid=NULL
+                            WHERE id=$1 AND gc_mark_xid=$2::text::xid8")
+                            .bind(batch[0]).bind(xid).execute(&mut *tx).await?;
+                        stats.blocked += 1;
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn collect(pool: &PgPool, mut limit: usize) -> anyhow::Result<SweepStats> {
+        let mut stats = SweepStats::default();
+        let scopes: Vec<(i64, bool)> = sqlx::query_as(
+            "SELECT scope_id,bool_or(recovery) FROM (
+            SELECT scope_id,false AS recovery FROM content_gc_dirty_scopes
+            UNION ALL SELECT scope_id,true FROM contents WHERE gc_candidate_at<=now()) q
+            GROUP BY scope_id ORDER BY scope_id",
+        )
+        .fetch_all(pool)
+        .await?;
+        for (scope, recovery) in scopes {
+            if limit == 0 {
+                break;
+            }
+            let mut old = if recovery {
+                recover(pool, scope, limit).await?
+            } else {
+                HashSet::new()
+            };
+            let Some(mut s) = snapshot(pool, scope).await? else {
+                continue;
+            };
+            for (id, _) in &s.suspects {
+                old.remove(id);
+            }
+            stats.referenced += old.len();
+            limit = limit.saturating_sub(old.len());
+            let mut marks = Vec::new();
+            let mut remaining = s.suspects.as_slice();
+            while !remaining.is_empty() && limit > 0 {
+                let mut bytes = 0;
+                let batch: Vec<i64> = remaining
+                    .iter()
+                    .take(limit.min(CONTENT_BATCH))
+                    .take_while(|(_, size)| {
+                        let first = bytes == 0;
+                        bytes += size;
+                        first || bytes <= CONTENT_BYTES
+                    })
+                    .map(|r| r.0)
+                    .collect();
+                remaining = &remaining[batch.len()..];
+                let m = mark(pool, &batch).await?;
+                s.complete &= m.ids.len() == batch.len();
+                limit -= m.ids.len();
+                if !m.ids.is_empty() {
+                    marks.push(m);
+                }
+            }
+            verify(pool, &s, marks, &mut stats).await?;
+            if s.complete && remaining.is_empty() {
+                let mut tx = pool.begin_write().await?;
+                // 若只剩空 scope 而有写者持锁，保留队列；否则写者回滚后将无人再清理它。
+                let ack = sqlx::query(
+                    "DELETE FROM content_gc_dirty_scopes WHERE scope_id=$1 AND xmin::text=$2
+                     AND (EXISTS (SELECT FROM contents WHERE scope_id=$1)
+                       OR EXISTS (SELECT FROM turn_nodes WHERE scope_id=$1)
+                       OR NOT EXISTS (SELECT FROM content_scopes WHERE id=$1)
+                       OR EXISTS (SELECT FROM content_scopes WHERE id=$1 FOR UPDATE SKIP LOCKED))",
+                )
+                .bind(scope)
+                .bind(&s.generation)
+                .execute(&mut *tx)
+                .await?;
+                if ack.rows_affected() > 0 {
+                    postgres::prune_scopes(&mut tx, &[scope]).await?;
+                }
+                tx.commit().await?;
+            }
+        }
+        Ok(stats)
+    }
+
+    pub async fn sweep(pool: &PgPool) -> anyhow::Result<u64> {
+        Ok(collect(pool, usize::MAX).await?.deleted as u64)
+    }
+}
