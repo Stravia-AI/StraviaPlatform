@@ -5,6 +5,17 @@ ANALYZE _stravia_v1_interaction_observations(id), _stravia_v1_history_search_pro
 CREATE INDEX ON _stravia_v1_personal_key_owners(api_key_id);
 ANALYZE _stravia_v1_personal_key_owners(api_key_id);
 
+-- 两种来源共用同一份有序投影。原始暂存列是 text，排序与唯一性检查必须按数值进行。
+ANALYZE _stravia_v1_turn_nodes(node_pk), _stravia_v1_turn_node_payloads(node_pk),
+        _stravia_v1_turn_node_retention(node_pk), _stravia_v1_turn_node_atomic_checkpoints(node_pk);
+CREATE TEMP TABLE _stravia_v1_turn_refs AS
+ SELECT node_pk, scope_id, array_agg(content_id::bigint ORDER BY ordinal::bigint) content_ids,
+        min(ordinal::bigint) = 0 AND max(ordinal::bigint) = count(*) - 1
+        AND count(DISTINCT ordinal::bigint) = count(*)
+        AND count(DISTINCT content_id::bigint) = count(*) AS valid
+ FROM _stravia_v1_turn_node_contents GROUP BY node_pk, scope_id;
+ANALYZE _stravia_v1_turn_refs(node_pk,scope_id);
+
 CREATE TEMP VIEW _stravia_v1_guard_keys AS
  SELECT provider_id,array_agg(allowance_key ORDER BY allowance_key) keys FROM _stravia_v1_provider_allowance_guards GROUP BY provider_id;
 CREATE TEMP VIEW _stravia_v1_recovery_keys AS

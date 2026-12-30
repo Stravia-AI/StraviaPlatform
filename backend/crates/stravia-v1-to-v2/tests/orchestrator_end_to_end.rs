@@ -35,7 +35,35 @@ async fn postgres_required_stop_and_fingerprint_upgrade() -> Result<()> {
                 .collect(),
         );
         stravia_core::migrations::run_postgres_migrator(&pool, &prefix, None).await?;
+        if version == 111 {
+            sqlx::raw_sql("INSERT INTO content_scopes(id, principal) VALUES(1,'turn-owner');
+                INSERT INTO contents(id, scope_id, digest, format, raw_len, body)
+                    SELECT 9007199254741004-i, 1, sha256(int4send(i)), 0, 4, int4send(i) FROM generate_series(0,11) i;
+                INSERT INTO turn_nodes(node_pk,id,scope_id,kind,parent_pk,payload_version,created_at)
+                    SELECT n,'node-'||n,1,'response',nullif(n-1,0),4,1700000000000 FROM generate_series(1,66) n;
+                INSERT INTO turn_node_payloads(node_pk,payload) SELECT node_pk,int8send(node_pk) FROM turn_nodes;
+                INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id)
+                    SELECT 1,1,i,9007199254741004-i FROM generate_series(11,0,-1) i;
+                INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) VALUES(66,1,1,9007199254740993);")
+                .execute(&pool).await?;
+        }
         let target = LocalPg18Cluster::start()?;
+        if version == 111 {
+            // 末节点缺少 ordinal 0，不能压缩空洞。修复源后同一目标应可重跑。
+            let failed = migrate_and_verify(
+                MigrationSource::Postgres(source.admin_url()),
+                target.admin_url(),
+                &mut Progress::new(&stop, |_| {}),
+            )
+            .await;
+            assert!(
+                matches!(failed,Err(MigrationError::DirtyData { ref report, .. }) if report.details["table"] == "turn_node_contents"),
+                "{failed:?}"
+            );
+            sqlx::query("UPDATE turn_node_contents SET ordinal=0 WHERE node_pk=66")
+                .execute(&pool)
+                .await?;
+        }
         let report = migrate_and_verify(
             MigrationSource::Postgres(source.admin_url()),
             target.admin_url(),
@@ -43,12 +71,103 @@ async fn postgres_required_stop_and_fingerprint_upgrade() -> Result<()> {
         )
         .await?;
         assert!(report.ok);
+        assert!(!report.tables.contains_key("turn_node_contents"));
+        let migrated = sqlx::PgPool::connect(target.admin_url()).await?;
+        let expected: Vec<i64> = (9007199254740993..=9007199254741004).rev().collect();
+        let valid: bool = sqlx::query_scalar("SELECT to_regclass('turn_node_contents') IS NULL AND count(*)=66
+            AND bool_and(is_checkpoint=(node_pk=1) AND parent_pk IS NOT DISTINCT FROM nullif(node_pk-1,0)
+                AND payload=int8send(node_pk) AND array_send(content_ids)=array_send(CASE node_pk
+                    WHEN 1 THEN $1::bigint[] WHEN 66 THEN ARRAY[9007199254740993] ELSE '{}'::bigint[] END)) FROM turn_nodes")
+            .bind(expected).fetch_one(&migrated).await?;
+        assert!(valid);
+        migrated.close().await;
         assert_eq!(
             report.tables.contains_key("provider_model_fingerprints"),
             version == 112
         );
     }
     pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN (PG 18)"]
+async fn sqlite_turn_arrays_preserve_tool_links_and_verify_order() -> Result<()> {
+    use stravia_v1_to_v2::{MigrationSource, migrate_and_verify, verify_only};
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("turns.db");
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true),
+    )
+    .await?;
+    run_sqlite_migrator(
+        &pool,
+        &sqlx::migrate!("../stravia-core/migrations/sqlite"),
+        None,
+    )
+    .await?;
+    sqlx::raw_sql("INSERT INTO content_scopes(id,principal) VALUES(1,'tools'),(2,'other');
+        INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES
+            (4,1,zeroblob(32),0,2,x'00ff'),(7,1,CAST(x'01'||zeroblob(31) AS BLOB),1,2,x'7b7d'),(8,2,zeroblob(32),0,1,x'00');
+        INSERT INTO turn_nodes(node_pk,id,scope_id,kind,payload_version,created_at) VALUES(1,'root',1,'response',4,1700000000000);
+        INSERT INTO turn_node_payloads(node_pk,payload) VALUES(1,x'00ff01');
+        INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) VALUES(1,1,1,4),(1,1,0,7);
+        INSERT INTO observation_events(sequence,occurred_at,kind,tool_id) VALUES(1,1700000000000,'client_tool_result','tool-1');
+        INSERT INTO observation_event_contents(sequence,ordinal,content_id,tool_id,is_error) VALUES(1,0,4,'tool-1',0);")
+        .execute(&pool).await?;
+    // 首次导入模拟 v1 在未启用外键时写入了跨作用域引用。
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF; UPDATE turn_node_contents SET content_id=8 WHERE ordinal=0;",
+    )
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+    let target = LocalPg18Cluster::start()?;
+    let url = target.admin_url();
+    let source = || MigrationSource::Sqlite(&path, &V1SqliteUpgrade);
+    let stop = AtomicBool::new(false);
+    let mut progress = Progress::new(&stop, |_| {});
+    let invalid = migrate_and_verify(source(), url, &mut progress).await;
+    assert!(
+        matches!(invalid, Err(MigrationError::VerifyFailed { ref table, ref message }) if table == "turn_nodes" && message.contains("out-of-scope")),
+        "{invalid:?}"
+    );
+    let pool = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&path)).await?;
+    sqlx::query("UPDATE turn_node_contents SET content_id=7 WHERE ordinal=0")
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let report = migrate_and_verify(source(), url, &mut progress).await?;
+    assert!(report.tables.contains_key("observation_event_contents"));
+    assert!(!report.tables.contains_key("turn_node_contents"));
+    let pg = sqlx::PgPool::connect(url).await?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT to_regclass('turn_node_contents') IS NULL
+        AND array_send(n.content_ids)=array_send(ARRAY[7,4]::bigint[])
+        AND n.payload=decode('00ff01','hex') AND n.is_checkpoint AND c.body=decode('00ff','hex')
+        AND r.content_id=4 AND r.ordinal=0 AND r.tool_id='tool-1' AND NOT r.is_error
+        FROM turn_nodes n JOIN observation_event_contents r ON r.content_id=n.content_ids[2]
+        JOIN contents c ON c.id=r.content_id WHERE n.node_pk=1 AND r.sequence=1",
+    )
+    .fetch_one(&pg)
+    .await?;
+    assert!(valid);
+    assert!(verify_only(source(), url, &mut progress).await?.ok);
+    assert!(matches!(
+        migrate_and_verify(source(), url, &mut progress).await,
+        Err(MigrationError::TargetNotEmpty)
+    ));
+    sqlx::query("UPDATE turn_nodes SET content_ids=ARRAY[4,7]::bigint[]")
+        .execute(&pg)
+        .await?;
+    let failed = verify_only(source(), url, &mut progress).await;
+    assert!(
+        matches!(failed, Err(MigrationError::VerifyFailed { ref table, .. }) if table == "turn_nodes"),
+        "{failed:?}"
+    );
+    pg.close().await;
     Ok(())
 }
 
