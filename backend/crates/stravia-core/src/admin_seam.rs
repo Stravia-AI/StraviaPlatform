@@ -25,15 +25,17 @@ use crate::interaction_observation::RunObserver;
 use crate::plugin::execution::PreparedVendorExecution;
 use crate::provider_models::{ModelChangeSource, ProviderModelSyncSummary};
 use crate::proxy::security::ModelCatalogAccess;
-use crate::runtime_cache::RuntimeCache;
 use crate::storage::DynStorage;
+
+// 供独立的管理实现复用 Core 的原子快照类型。
+#[doc(hidden)]
+pub use arc_swap::ArcSwap;
 
 pub struct AdminInitContext<'a> {
     pub storage: &'a DynStorage,
     pub storage_kind: RuntimeStorageKind,
     pub sqlite_pool: Option<&'a sqlx::SqlitePool>,
     pub postgres_pool: Option<&'a sqlx::Pool<sqlx::Postgres>>,
-    pub runtime_cache: &'a RuntimeCache,
     pub config: &'a GatewayConfig,
 }
 

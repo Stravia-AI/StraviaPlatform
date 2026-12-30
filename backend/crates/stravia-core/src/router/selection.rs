@@ -1515,7 +1515,7 @@ impl RouteSelector {
                     cost: m.cost.clone(),
                 }))
             } else {
-                self.policy_state.pricing(provider_id, model).await
+                self.policy_state.pricing(provider_id, model)
             };
             let pricing = match probe {
                 PricingProbe::Hit(pricing) => pricing,
@@ -1530,8 +1530,7 @@ impl RouteSelector {
                             cost: Some(Arc::new(cost)),
                         });
                     self.policy_state
-                        .store_pricing(generation, provider_id, model, loaded.clone())
-                        .await;
+                        .store_pricing(generation, provider_id, model, loaded.clone());
                     loaded
                 }
             };

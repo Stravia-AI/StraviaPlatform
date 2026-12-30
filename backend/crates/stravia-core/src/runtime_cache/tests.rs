@@ -2,13 +2,33 @@ use super::*;
 
 const TTL: Duration = Duration::from_secs(60);
 
+#[test]
+fn materialized_can_borrow_the_pool_but_keeps_sixteen_of_twenty_eight_units() {
+    use policy::CacheClass::{CredentialMappings, Materialized};
+    assert_eq!(Materialized.quota(28), 16);
+    let mut usage = [0; policy::CLASS_COUNT];
+    assert!(policy::can_admit(28, &usage, Materialized, 28));
+    usage[Materialized.index()] = 28;
+    assert_eq!(
+        policy::victim_class(28, &usage, CredentialMappings, 12),
+        Some(Materialized)
+    );
+    assert!(!policy::can_admit(28, &usage, CredentialMappings, 13));
+}
+
 #[tokio::test]
 async fn a_lower_priority_class_recovers_its_reserved_share_from_a_hot_borrower() {
     let cache = RuntimeCache::tinyufo(32 * KIB);
     let borrowed = Arc::new("x".repeat(30 * KIB));
     for _ in 0..8 {
         cache
-            .put("pricing", "borrowed", borrowed.clone(), 30 * KIB, TTL)
+            .put(
+                "credential_mappings",
+                "borrowed",
+                borrowed.clone(),
+                30 * KIB,
+                TTL,
+            )
             .await;
     }
     cache
@@ -36,7 +56,7 @@ async fn local_identity_type_and_remove() {
     let clone = cache.clone();
     cache
         .put(
-            "generation",
+            "generation.catalog",
             "principal-a:item",
             Arc::new(String::from("派生值")),
             64,
@@ -45,7 +65,7 @@ async fn local_identity_type_and_remove() {
         .await;
     assert_eq!(
         clone
-            .get::<String>("generation", "principal-a:item")
+            .get::<String>("generation.catalog", "principal-a:item")
             .await
             .as_deref()
             .map(String::as_str),
@@ -53,26 +73,26 @@ async fn local_identity_type_and_remove() {
     );
     assert!(
         clone
-            .get::<String>("generation", "principal-b:item")
+            .get::<String>("generation.catalog", "principal-b:item")
             .await
             .is_none()
     );
     assert!(
         clone
-            .get::<String>("pricing", "principal-a:item")
+            .get::<String>("credential_mappings", "principal-a:item")
             .await
             .is_none()
     );
     assert!(
         clone
-            .get::<u64>("generation", "principal-a:item")
+            .get::<u64>("generation.catalog", "principal-a:item")
             .await
             .is_none()
     );
-    clone.remove("generation", "principal-a:item").await;
+    clone.remove("generation.catalog", "principal-a:item").await;
     assert!(
         cache
-            .get::<String>("generation", "principal-a:item")
+            .get::<String>("generation.catalog", "principal-a:item")
             .await
             .is_none()
     );
@@ -97,22 +117,59 @@ fn local_preflight_respects_rounded_budget_and_weight_boundaries() {
 async fn local_budget_zero_ttl_and_eviction() {
     let cache = RuntimeCache::tinyufo(KIB);
     cache
-        .put("generation", "zero", Arc::new(1u64), 8, Duration::ZERO)
+        .put(
+            "generation.catalog",
+            "zero",
+            Arc::new(1u64),
+            8,
+            Duration::ZERO,
+        )
         .await;
     cache
-        .put("generation", "large", Arc::new(1u64), KIB, TTL)
+        .put("generation.catalog", "large", Arc::new(1u64), KIB, TTL)
         .await;
-    assert!(cache.get::<u64>("generation", "zero").await.is_none());
-    assert!(cache.get::<u64>("generation", "large").await.is_none());
-    cache.put("generation", "a", Arc::new(1u64), 8, TTL).await;
-    cache.put("pricing", "b", Arc::new(2u64), 8, TTL).await;
-    assert!(cache.get::<u64>("generation", "a").await.is_none());
-    assert_eq!(cache.get::<u64>("pricing", "b").await.as_deref(), Some(&2));
+    assert!(
+        cache
+            .get::<u64>("generation.catalog", "zero")
+            .await
+            .is_none()
+    );
+    assert!(
+        cache
+            .get::<u64>("generation.catalog", "large")
+            .await
+            .is_none()
+    );
+    cache
+        .put("generation.catalog", "a", Arc::new(1u64), 8, TTL)
+        .await;
+    cache
+        .put("credential_mappings", "b", Arc::new(2u64), 8, TTL)
+        .await;
+    assert!(cache.get::<u64>("generation.catalog", "a").await.is_none());
+    assert_eq!(
+        cache
+            .get::<u64>("credential_mappings", "b")
+            .await
+            .as_deref(),
+        Some(&2)
+    );
     let large = RuntimeCache::tinyufo(128 * 1024 * KIB);
     large
-        .put("generation", "u16", Arc::new(1u64), 65_536 * KIB, TTL)
+        .put(
+            "generation.catalog",
+            "u16",
+            Arc::new(1u64),
+            65_536 * KIB,
+            TTL,
+        )
         .await;
-    assert!(large.get::<u64>("generation", "u16").await.is_none());
+    assert!(
+        large
+            .get::<u64>("generation.catalog", "u16")
+            .await
+            .is_none()
+    );
 }
 
 // 两路后端可用预算均为 32 KiB；Redis 另扣固定开销，本地权重向上取整至 KiB。
@@ -129,7 +186,7 @@ async fn pressure_policy(cache: &RuntimeCache) {
         .await;
     cache
         .put(
-            "pricing",
+            "credential_mappings",
             "borrower",
             Arc::new("borrowed".to_owned()),
             20 * KIB,
@@ -146,7 +203,7 @@ async fn pressure_policy(cache: &RuntimeCache) {
     );
     assert_eq!(
         cache
-            .get::<String>("pricing", "borrower")
+            .get::<String>("credential_mappings", "borrower")
             .await
             .as_deref()
             .map(String::as_str),
@@ -154,10 +211,10 @@ async fn pressure_policy(cache: &RuntimeCache) {
     );
 
     // 低优先级借用不得挤掉其他类别已经占用的保护份额。
-    cache.remove("pricing", "borrower").await;
+    cache.remove("credential_mappings", "borrower").await;
     cache
         .put(
-            "other",
+            "affinity",
             "too-large-to-borrow",
             Arc::new("rejected".to_owned()),
             31 * KIB,
@@ -166,7 +223,7 @@ async fn pressure_policy(cache: &RuntimeCache) {
         .await;
     assert!(
         cache
-            .get::<String>("other", "too-large-to-borrow")
+            .get::<String>("affinity", "too-large-to-borrow")
             .await
             .is_none()
     );
@@ -181,7 +238,7 @@ async fn pressure_policy(cache: &RuntimeCache) {
     cache.remove("generation.catalog", "protected").await;
     cache
         .put(
-            "other",
+            "affinity",
             "large",
             Arc::new("large".to_owned()),
             31 * KIB,
@@ -190,7 +247,7 @@ async fn pressure_policy(cache: &RuntimeCache) {
         .await;
     assert_eq!(
         cache
-            .get::<String>("other", "large")
+            .get::<String>("affinity", "large")
             .await
             .as_deref()
             .map(String::as_str),
@@ -199,7 +256,7 @@ async fn pressure_policy(cache: &RuntimeCache) {
     // 高优先级写入从低优先级借用量回收空间。
     cache
         .put(
-            "pricing",
+            "credential_mappings",
             "important",
             Arc::new("important".to_owned()),
             KIB,
@@ -208,22 +265,28 @@ async fn pressure_policy(cache: &RuntimeCache) {
         .await;
     assert_eq!(
         cache
-            .get::<String>("pricing", "important")
+            .get::<String>("credential_mappings", "important")
             .await
             .as_deref()
             .map(String::as_str),
         Some("important")
     );
-    assert!(cache.get::<String>("other", "large").await.is_none());
+    assert!(cache.get::<String>("affinity", "large").await.is_none());
 }
 
 async fn replacement_and_expiry(cache: &RuntimeCache) {
     cache
-        .put("pricing", "stable", Arc::new("old".to_owned()), 1, TTL)
+        .put(
+            "credential_mappings",
+            "stable",
+            Arc::new("old".to_owned()),
+            1,
+            TTL,
+        )
         .await;
     cache
         .put(
-            "pricing",
+            "credential_mappings",
             "stable",
             Arc::new("oversized".to_owned()),
             64 * KIB,
@@ -232,7 +295,7 @@ async fn replacement_and_expiry(cache: &RuntimeCache) {
         .await;
     assert_eq!(
         cache
-            .get::<String>("pricing", "stable")
+            .get::<String>("credential_mappings", "stable")
             .await
             .as_deref()
             .map(String::as_str),
@@ -240,7 +303,7 @@ async fn replacement_and_expiry(cache: &RuntimeCache) {
     );
     cache
         .put(
-            "pricing",
+            "credential_mappings",
             "stable",
             Arc::new("zero ttl".to_owned()),
             1,
@@ -249,28 +312,34 @@ async fn replacement_and_expiry(cache: &RuntimeCache) {
         .await;
     assert_eq!(
         cache
-            .get::<String>("pricing", "stable")
+            .get::<String>("credential_mappings", "stable")
             .await
             .as_deref()
             .map(String::as_str),
         Some("old")
     );
     cache
-        .put("pricing", "stable", Arc::new("new".to_owned()), 1, TTL)
+        .put(
+            "credential_mappings",
+            "stable",
+            Arc::new("new".to_owned()),
+            1,
+            TTL,
+        )
         .await;
     assert_eq!(
         cache
-            .get::<String>("pricing", "stable")
+            .get::<String>("credential_mappings", "stable")
             .await
             .as_deref()
             .map(String::as_str),
         Some("new")
     );
-    cache.remove("pricing", "stable").await;
+    cache.remove("credential_mappings", "stable").await;
     // 替换值单独可入缓存，但不能挤掉别类已占用的保护份额；拒绝后保留旧值。
     cache
         .put(
-            "pricing",
+            "credential_mappings",
             "protected",
             Arc::new("protected".to_owned()),
             1,
@@ -305,17 +374,17 @@ async fn replacement_and_expiry(cache: &RuntimeCache) {
     );
     assert_eq!(
         cache
-            .get::<String>("pricing", "protected")
+            .get::<String>("credential_mappings", "protected")
             .await
             .as_deref()
             .map(String::as_str),
         Some("protected")
     );
     cache.remove("generation.catalog", "replace").await;
-    cache.remove("pricing", "protected").await;
+    cache.remove("credential_mappings", "protected").await;
     cache
         .put(
-            "pricing",
+            "credential_mappings",
             "expiring",
             Arc::new("short".to_owned()),
             31 * KIB,
@@ -324,7 +393,7 @@ async fn replacement_and_expiry(cache: &RuntimeCache) {
         .await;
     assert_eq!(
         cache
-            .get::<String>("pricing", "expiring")
+            .get::<String>("credential_mappings", "expiring")
             .await
             .as_deref()
             .map(String::as_str),
@@ -334,17 +403,22 @@ async fn replacement_and_expiry(cache: &RuntimeCache) {
     // 已过期的高优先级借用不能阻塞低优先级写入。
     cache
         .put(
-            "other",
+            "affinity",
             "after-expiry",
             Arc::new("fresh".to_owned()),
             31 * KIB,
             TTL,
         )
         .await;
-    assert!(cache.get::<String>("pricing", "expiring").await.is_none());
+    assert!(
+        cache
+            .get::<String>("credential_mappings", "expiring")
+            .await
+            .is_none()
+    );
     assert_eq!(
         cache
-            .get::<String>("other", "after-expiry")
+            .get::<String>("affinity", "after-expiry")
             .await
             .as_deref()
             .map(String::as_str),
@@ -369,7 +443,7 @@ async fn local_concurrent_writes_preserve_protected_entry_and_budget() {
 
 async fn concurrent_pressure(cache: &RuntimeCache) {
     cache
-        .put("pricing", "protected", Arc::new(99u64), 8, TTL)
+        .put("credential_mappings", "protected", Arc::new(99u64), 8, TTL)
         .await;
     let mut tasks = Vec::new();
     for index in 0..16 {
@@ -377,7 +451,7 @@ async fn concurrent_pressure(cache: &RuntimeCache) {
         tasks.push(tokio::spawn(async move {
             let key = format!("entry-{index}");
             cache
-                .put("other", &key, Arc::new(index), 4 * KIB, TTL)
+                .put("affinity", &key, Arc::new(index), 4 * KIB, TTL)
                 .await;
         }));
     }
@@ -385,13 +459,16 @@ async fn concurrent_pressure(cache: &RuntimeCache) {
         task.await.unwrap();
     }
     assert_eq!(
-        cache.get::<u64>("pricing", "protected").await.as_deref(),
+        cache
+            .get::<u64>("credential_mappings", "protected")
+            .await
+            .as_deref(),
         Some(&99)
     );
     let mut retained = 0;
     for index in 0..16 {
         let key = format!("entry-{index}");
-        if let Some(value) = cache.get::<i32>("other", &key).await {
+        if let Some(value) = cache.get::<i32>("affinity", &key).await {
             assert_eq!(*value, index);
             retained += 1;
         }
@@ -402,11 +479,17 @@ async fn concurrent_pressure(cache: &RuntimeCache) {
 
 async fn bulk_pressure(cache: &RuntimeCache) {
     cache
-        .put("pricing", "protected", Arc::new(99u64), 8, TTL)
+        .put("credential_mappings", "protected", Arc::new(99u64), 8, TTL)
         .await;
     for index in 0..28u64 {
         cache
-            .put("other", &format!("cold-{index}"), Arc::new(index), 8, TTL)
+            .put(
+                "affinity",
+                &format!("cold-{index}"),
+                Arc::new(index),
+                8,
+                TTL,
+            )
             .await;
     }
     cache
@@ -427,12 +510,15 @@ async fn bulk_pressure(cache: &RuntimeCache) {
         Some("materialized")
     );
     assert_eq!(
-        cache.get::<u64>("pricing", "protected").await.as_deref(),
+        cache
+            .get::<u64>("credential_mappings", "protected")
+            .await
+            .as_deref(),
         Some(&99)
     );
-    assert!(cache.get::<u64>("other", "cold-0").await.is_none());
+    assert!(cache.get::<u64>("affinity", "cold-0").await.is_none());
     assert_eq!(
-        cache.get::<u64>("other", "cold-27").await.as_deref(),
+        cache.get::<u64>("affinity", "cold-27").await.as_deref(),
         Some(&27)
     );
 }
@@ -446,9 +532,16 @@ async fn local_bulk_pressure_preserves_protected_and_recent_cold_values() {
 async fn local_zero_and_sub_kib_budgets_never_cache_entries() {
     for capacity in [0, KIB - 1] {
         let cache = RuntimeCache::tinyufo(capacity);
-        assert!(!cache.can_admit::<u64>("pricing", "key", 8));
-        cache.put("pricing", "key", Arc::new(1u64), 8, TTL).await;
-        assert!(cache.get::<u64>("pricing", "key").await.is_none());
+        assert!(!cache.can_admit::<u64>("credential_mappings", "key", 8));
+        cache
+            .put("credential_mappings", "key", Arc::new(1u64), 8, TTL)
+            .await;
+        assert!(
+            cache
+                .get::<u64>("credential_mappings", "key")
+                .await
+                .is_none()
+        );
     }
 }
 
@@ -463,13 +556,18 @@ async fn redis_public_policy_and_namespace() {
     cache.shutdown().await;
     replacement_and_expiry(&cache).await;
     independent
-        .put("pricing", "isolated", Arc::new(42u64), 8, TTL)
+        .put("credential_mappings", "isolated", Arc::new(42u64), 8, TTL)
         .await;
-    assert!(cache.get::<u64>("pricing", "isolated").await.is_none());
+    assert!(
+        cache
+            .get::<u64>("credential_mappings", "isolated")
+            .await
+            .is_none()
+    );
     cache.shutdown().await;
     assert_eq!(
         independent
-            .get::<u64>("pricing", "isolated")
+            .get::<u64>("credential_mappings", "isolated")
             .await
             .as_deref(),
         Some(&42)
@@ -484,7 +582,7 @@ async fn redis_public_policy_and_namespace() {
     for _ in 0..8 {
         reclaim
             .put(
-                "pricing",
+                "credential_mappings",
                 "borrowed",
                 Arc::new("hot".to_owned()),
                 29 * KIB,
@@ -494,7 +592,7 @@ async fn redis_public_policy_and_namespace() {
     }
     assert_eq!(
         reclaim
-            .get::<String>("pricing", "borrowed")
+            .get::<String>("credential_mappings", "borrowed")
             .await
             .as_deref()
             .map(String::as_str),
@@ -517,12 +615,22 @@ async fn redis_public_policy_and_namespace() {
             .map(String::as_str),
         Some("catalog")
     );
-    assert!(reclaim.get::<String>("pricing", "borrowed").await.is_none());
+    assert!(
+        reclaim
+            .get::<String>("credential_mappings", "borrowed")
+            .await
+            .is_none()
+    );
     reclaim.shutdown().await;
     let zero = RuntimeCache::redis(&url, REDIS_BASE_OVERHEAD)
         .await
         .unwrap();
-    zero.put("pricing", "key", Arc::new(1u64), 8, TTL).await;
-    assert!(zero.get::<u64>("pricing", "key").await.is_none());
+    zero.put("credential_mappings", "key", Arc::new(1u64), 8, TTL)
+        .await;
+    assert!(
+        zero.get::<u64>("credential_mappings", "key")
+            .await
+            .is_none()
+    );
     zero.shutdown().await;
 }

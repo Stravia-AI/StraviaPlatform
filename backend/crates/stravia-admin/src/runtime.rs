@@ -1,11 +1,12 @@
 //! `stravia-admin` runtime state & [`AdminRuntimeSeam`] implementation.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use stravia_core::admin_seam::{AdminInitContext, AdminRuntimeSeam};
+use stravia_core::admin_seam::{AdminInitContext, AdminRuntimeSeam, ArcSwap};
 use stravia_core::db::models::{OAuthCredential, RouteConfig};
 use stravia_core::interaction_observation::RunObserver;
 use stravia_core::plugin::execution::PreparedVendorExecution;
@@ -24,7 +25,75 @@ use crate::updates::{UpdateChannel, UpdateCheckMode, UpdateService};
 const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+pub(crate) fn insert_snapshot<V, T: Ord>(
+    entries: &mut HashMap<String, V>,
+    key: String,
+    value: V,
+    limit: usize,
+    now: T,
+    deadline: impl Fn(&V) -> T,
+) {
+    entries.retain(|_, value| deadline(value) > now);
+    if entries.len() >= limit
+        && !entries.contains_key(&key)
+        && let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, value)| deadline(value))
+            .map(|(key, _)| key.clone())
+    {
+        entries.remove(&oldest);
+    }
+    entries.insert(key, value);
+}
+
+const MAX_COMPACTION_ENTRIES: usize = 2048;
+
+#[derive(Default)]
+pub(crate) struct RemoteCompactionCache(ArcSwap<HashMap<String, (Instant, bool)>>);
+
+impl RemoteCompactionCache {
+    pub(crate) fn get(&self, key: &str) -> Option<bool> {
+        let &(expires_at, supported) = self.0.load().get(key)?;
+        (Instant::now() < expires_at).then_some(supported)
+    }
+
+    pub(crate) fn put(&self, key: String, supported: bool) {
+        self.0.rcu(|entries| {
+            let now = Instant::now();
+            let mut next = (**entries).clone();
+            insert_snapshot(
+                &mut next,
+                key.clone(),
+                (now + Duration::from_secs(300), supported),
+                MAX_COMPACTION_ENTRIES,
+                now,
+                |entry| entry.0,
+            );
+            next
+        });
+    }
+}
+
+#[test]
+fn remote_compaction_discards_expired_and_oldest_versions() {
+    let cache = RemoteCompactionCache::default();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut entries: HashMap<_, _> = (0..MAX_COMPACTION_ENTRIES - 1)
+        .map(|i| (i.to_string(), (deadline, true)))
+        .collect();
+    entries.insert("expired".into(), (Instant::now(), false));
+    cache.0.store(Arc::new(entries));
+    assert_eq!(cache.get("expired"), None);
+    cache.put("first".into(), false);
+    assert!(!cache.0.load().contains_key("expired"));
+    cache.put("second".into(), true);
+    assert_eq!(cache.0.load().len(), MAX_COMPACTION_ENTRIES);
+    assert_eq!(cache.get("first"), Some(false));
+    assert_eq!(cache.get("second"), Some(true));
+}
+
 pub(crate) struct AdminRuntimeState {
+    pub(crate) remote_compaction: RemoteCompactionCache,
     pub(crate) copies: Arc<parking_lot::Mutex<crate::provider_connection::CopyLedger>>,
     pub(crate) connect_prompts: crate::connect_prompts::PromptStore,
     pub(crate) provider_allowance_state: ProviderAllowanceState,
@@ -94,7 +163,8 @@ impl AdminRuntime {
         Ok(AdminRuntimeState {
             copies: Default::default(),
             connect_prompts: Default::default(),
-            provider_allowance_state: ProviderAllowanceState::new(gw.runtime_cache.clone()),
+            remote_compaction: Default::default(),
+            provider_allowance_state: ProviderAllowanceState::new(),
             allowance_samples,
             update_service,
             oauth_refresh: Arc::new(OAuthRefreshRuntime::default()),
@@ -130,7 +200,8 @@ impl AdminRuntime {
         Ok(AdminRuntimeState {
             copies: Default::default(),
             connect_prompts: Default::default(),
-            provider_allowance_state: ProviderAllowanceState::new(ctx.runtime_cache.clone()),
+            remote_compaction: Default::default(),
+            provider_allowance_state: ProviderAllowanceState::new(),
             allowance_samples,
             update_service,
             oauth_refresh: Arc::new(OAuthRefreshRuntime::default()),
