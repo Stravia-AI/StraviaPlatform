@@ -77,7 +77,7 @@ export async function exerciseRuleSave(page: Page, trigger: Locator, endpoint: s
   await expect(expression).toHaveValue('internal-(.+)')
   const advanced = editor.getByRole('button', { name: 'Advanced' })
   await advanced.click()
-  const entropy = editor.getByLabel('Minimum randomness (entropy)')
+  const entropy = editor.getByLabel('Minimum complexity')
   await entropy.fill('9')
   await advanced.click()
   await save.click()

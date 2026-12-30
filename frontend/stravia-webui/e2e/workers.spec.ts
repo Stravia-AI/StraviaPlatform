@@ -1176,7 +1176,11 @@ test('a cancelled storage preview cannot unlock or replace the next scan, and cl
   second.resolve()
   await expect(dialog.getByText('22', { exact: true })).toBeVisible()
   await run.click()
-  await expect(dialog.getByRole('alert')).toHaveText('Cleanup unavailable')
+  await expect(dialog.getByRole('alert')).toHaveText('存储清理未完成，请稍后重试。')
+  const detail = dialog.getByText('Cleanup unavailable')
+  await expect(detail).toBeHidden()
+  await dialog.getByText('技术详情').click()
+  await expect(detail).toBeVisible()
   await expect(dialog.getByText('22', { exact: true })).toBeVisible()
   await run.click()
   await expect(dialog).toHaveCount(0)
@@ -1670,10 +1674,10 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
       })
       await page.goto(`${path}?view=models`)
       await expect(page.locator('[data-installed-model-id="logit"]')).toContainText(
-        locale === 'zh-CN' ? /原始/ : /Raw logit/,
+        locale === 'zh-CN' ? /原始/ : /Raw relevance score/,
       )
       await expect(page.locator('[data-installed-model-id="yes_probability"]')).toContainText(
-        locale === 'zh-CN' ? /概率/ : /yes probability/,
+        locale === 'zh-CN' ? /概率/ : /Relevance probability/,
       )
       await page.getByRole('button', { name: /本地导入|Import Local/ }).click()
       const dialog = page.getByRole('dialog')

@@ -1035,17 +1035,24 @@ function selectMatch(match: CredentialMatch): void {
       <Sheet.Description>{m.reversible_redaction_summary()}</Sheet.Description>
     </Sheet.Header>
     <div class="flex min-h-0 flex-col gap-5 overflow-y-auto px-4 pb-6">
-      <p class="text-sm text-muted-foreground">{m.reversible_redaction_scope()}</p>
-      <div class="flex flex-col gap-3 text-sm text-muted-foreground">
-        <p>{m.reversible_redaction_protection()}</p>
-        <p>{m.reversible_redaction_mapping()}</p>
-        <p>{m.reversible_redaction_failures()}</p>
-        <p>{m.reversible_redaction_off()}</p>
-        <p>{m.reversible_redaction_tools_warning()}</p>
-        <p>{m.reversible_redaction_limits()}</p>
-        <p>{m.credential_protection_hits_limits()}</p>
-      </div>
+      <ul class="list-disc space-y-3 ps-4 text-sm text-muted-foreground">
+        <li>{m.reversible_redaction_key_point_1()}</li>
+        <li>{m.reversible_redaction_key_point_2()}</li>
+        <li>{m.reversible_redaction_key_point_3()}</li>
+      </ul>
       <Accordion.Root type="single">
+        <Accordion.Item value="mechanism">
+          <Accordion.Trigger>{m.reversible_redaction_details()}</Accordion.Trigger>
+          <Accordion.Content>
+            <div class="flex flex-col gap-3 text-sm text-muted-foreground">
+              <p>{m.reversible_redaction_protection()}</p>
+              <p>{m.reversible_redaction_mapping()}</p>
+              <p>{m.reversible_redaction_off()}</p>
+              <p>{m.reversible_redaction_limits()}</p>
+              <p>{m.credential_protection_hits_limits()}</p>
+            </div>
+          </Accordion.Content>
+        </Accordion.Item>
         <Accordion.Item value="shared-conditions">
           <Accordion.Trigger>{m.credential_protection_catalog_conditions()}</Accordion.Trigger>
           <Accordion.Content>

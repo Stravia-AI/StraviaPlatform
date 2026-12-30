@@ -151,11 +151,11 @@ describe('buildPreflightReportSummary', () => {
     const dep = report.checks[0]
     expect(dep.title).toBe('语音引擎系统运行库')
     expect(dep.summary).toContain('libgomp.so.1、libvulkan.so.1')
-    expect(dep.summary).toContain('宿主机缺少系统运行库')
+    expect(dep.summary).toContain('当前系统缺少所需运行库')
     expect(dep.remediation).toContain('NixOS')
     expect(dep.remediation).toContain('programs.nix-ld')
     expect(dep.remediation).toContain('hardware.graphics')
-    expect(dep.remediation).toContain('缺少 Vulkan 加载器')
+    expect(dep.remediation).toContain('缺少 Vulkan 运行库')
 
     const debianPreflight: ComponentPreflightResult = {
       ...preflight,
@@ -172,7 +172,7 @@ describe('buildPreflightReportSummary', () => {
     }
     const debReport = buildPreflightReportSummary(debianPreflight, 'zh-CN')
     expect(debReport.checks[0].remediation).toContain('sudo apt-get update && sudo apt-get install -y libgomp1')
-    expect(debReport.checks[0].remediation).toContain('请运行')
+    expect(debReport.checks[0].remediation).toContain('运行 sudo apt-get update')
     expect(debReport.checks[0].remediationCommand).toBe('sudo apt-get update && sudo apt-get install -y libgomp1')
     expect(dep.remediationSteps).toHaveLength(2)
     expect(dep.remediationCommand).toBeNull()
@@ -182,7 +182,7 @@ describe('buildPreflightReportSummary', () => {
 describe('tokenizePreflightText & formatRawPreflightDiagnostics', () => {
   it('highlights libraries, NixOS options, paths, env vars, and commands as inline code tokens', () => {
     const nixText =
-      '缺少 Vulkan 加载器（libvulkan.so.1）：NixOS 请启用 hardware.graphics（提供 /run/opengl-driver/lib）并将 pkgs.vulkan-loader 的 lib 目录加入 LD_LIBRARY_PATH，或切换为 CPU 版本。'
+      '缺少 Vulkan 运行库（libvulkan.so.1）：在 NixOS 中启用 hardware.graphics（/run/opengl-driver/lib）并将 pkgs.vulkan-loader 的 lib 目录加入 LD_LIBRARY_PATH，或改用 CPU 版本。'
     const segments = tokenizePreflightText(nixText)
     const codeTokens = segments.filter((s) => s.kind === 'code').map((s) => s.text)
     expect(codeTokens).toEqual([
@@ -195,7 +195,7 @@ describe('tokenizePreflightText & formatRawPreflightDiagnostics', () => {
     expect(segments.map((s) => s.text).join('')).toBe(nixText)
 
     const aptText =
-      '缺少 GNU OpenMP 运行库（libgomp.so.1）：请运行 sudo apt-get update && sudo apt-get install -y libgomp1 安装。'
+      '缺少 OpenMP 运行库（libgomp.so.1）：运行 sudo apt-get update && sudo apt-get install -y libgomp1 安装。'
     const aptTokens = tokenizePreflightText(aptText)
       .filter((s) => s.kind === 'code')
       .map((s) => s.text)

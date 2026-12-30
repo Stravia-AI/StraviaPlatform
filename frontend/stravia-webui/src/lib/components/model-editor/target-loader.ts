@@ -4,6 +4,15 @@ import * as m from '#lib/paraglide/messages.js'
 import type { RoutePurpose, ThinkingLevelMapping } from '#lib/types.js'
 import { mergeThinkingDefaults, type RouteTargetForm } from '../route-targets-form.js'
 
+export class LocalizedTargetError extends Error {
+  constructor(
+    readonly localizedMessage: string,
+    cause: unknown,
+  ) {
+    super(localizedMessage, { cause })
+  }
+}
+
 /** Load or supersede one draft's inventory/details. False denotes failure or supersession; current errors stay on the draft. */
 export interface TargetLoader {
   load: (target: RouteTargetForm, stage?: 'inventory' | 'details') => Promise<boolean>
@@ -21,6 +30,7 @@ export function createTargetLoader(
     requests.delete(target)
     target.loading = false
     target.loadError = ''
+    target.loadErrorCause = undefined
   }
 
   async function load(target: RouteTargetForm, stage: 'inventory' | 'details' = 'inventory'): Promise<boolean> {
@@ -81,6 +91,7 @@ export function createTargetLoader(
       else if (purpose() === 'inference' && target.thinkingLevelMap === thinkingLevelMap) {
         target.loadError = m.model_editor_model_details_load_failed({ error: message })
       }
+      if (target.loadError) target.loadErrorCause = error
       return false
     } finally {
       if (current()) {

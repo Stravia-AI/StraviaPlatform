@@ -17,7 +17,8 @@ import { onDestroy } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 
 import { admin, isResourceConflictError, workerWriteGuard, runWorkerWrite } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import TechnicalDetails from '#lib/components/technical-details.svelte'
+import { backendErrorDetail, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatBytes } from '#lib/format.js'
 import type { Route } from '#lib/types/route.js'
 import type {
@@ -29,6 +30,7 @@ import type {
 } from '#lib/types/worker.js'
 import { licenseClassPresentation, type ModelCardTarget } from '#lib/worker-models-workspace.js'
 import {
+  localizeWorkerTaskErrorCode,
   TEXT_ENGINE,
   isTextPurpose,
   textCapabilityLabels,
@@ -265,23 +267,29 @@ let gcPreview = $state.raw<{
   removed_staging_dirs: number
 } | null>(null)
 let gcError = $state('')
+let gcErrorDetail = $state<string>()
 
 async function openGcDialog(): Promise<void> {
   const generation = ++gcGeneration
   gcDialogOpen = true
   gcPreview = null
   gcError = ''
+  gcErrorDetail = undefined
   gcLoading = true
   try {
     const res = await admin.workers.storageGc(worker.id, { dry_run: true, prune_stale_staging: true })
     if (generation !== gcGeneration) return
     if (res.error) {
-      gcError = res.error.message
+      gcError = localizeWorkerTaskErrorCode(res.error.code, undefined, m.workers_models_gc_scan_failed())
+      gcErrorDetail = backendErrorDetail(res.error)
     } else {
       gcPreview = res
     }
   } catch (err) {
-    if (generation === gcGeneration) gcError = localizeBackendErrorMessage(err)
+    if (generation === gcGeneration) {
+      gcError = localizeBackendErrorMessage(err, undefined, m.workers_models_gc_scan_failed())
+      gcErrorDetail = backendErrorDetail(err)
+    }
   } finally {
     if (generation === gcGeneration) gcLoading = false
   }
@@ -290,12 +298,14 @@ async function openGcDialog(): Promise<void> {
 async function runStorageGc(): Promise<void> {
   if (verifying || gcRunning || gcLoading || !gcPreview) return
   gcRunning = true
+  gcErrorDetail = undefined
   gcError = ''
   try {
     await runWorkerWrite(queryClient, 'worker-models', worker.id, async () => {
       const res = await admin.workers.storageGc(worker.id, { dry_run: false, prune_stale_staging: true })
       if (res.error) {
-        gcError = res.error.message
+        gcError = localizeWorkerTaskErrorCode(res.error.code, undefined, m.workers_models_gc_run_failed())
+        gcErrorDetail = backendErrorDetail(res.error)
         return
       }
       toast.success(
@@ -312,7 +322,10 @@ async function runStorageGc(): Promise<void> {
       gcPreview = null
       gcDialogOpen = false
       toast.error(localizeBackendErrorMessage(err))
-    } else gcError = localizeBackendErrorMessage(err)
+    } else {
+      gcError = localizeBackendErrorMessage(err, undefined, m.workers_models_gc_run_failed())
+      gcErrorDetail = backendErrorDetail(err)
+    }
   } finally {
     gcRunning = false
   }
@@ -728,6 +741,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
 
     {#if gcError}
       <p class="text-sm wrap-anywhere text-destructive" role="alert">{gcError}</p>
+      <TechnicalDetails summary={gcError} detail={gcErrorDetail} />
       {#if !gcPreview}
         <Button type="button" variant="outline" onclick={() => void openGcDialog()}>{m.common_retry()}</Button>
       {/if}

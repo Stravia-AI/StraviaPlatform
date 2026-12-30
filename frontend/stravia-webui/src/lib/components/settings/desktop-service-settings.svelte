@@ -12,14 +12,15 @@ import { toast } from 'svelte-sonner'
 import { copyText } from '#lib/clipboard.js'
 import { openapiDocsUrlsQueryKey } from '#lib/openapi-docs.js'
 import {
-  asDesktopPortOperationError,
+  localizeDesktopSettingsError,
   getDesktopClientSettings,
   getDesktopPortState,
   recheckDesktopFixedPort,
   setDesktopExternalAccess,
   setDesktopFixedPort,
 } from '#lib/desktop-client.js'
-import type { DesktopPortOperationError, PortOwner } from '#lib/desktop-client.js'
+import TechnicalDetails from '#lib/components/technical-details.svelte'
+import type { PortOwner } from '#lib/desktop-client.js'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '@dawnroof/ui/components/settings-section'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
@@ -50,7 +51,8 @@ const clientQuery = createQuery(() => ({ queryKey: ['desktop-client-settings'], 
 
 let portDraft = $state<string>()
 let validationError = $state<string>()
-let operationError = $state<DesktopPortOperationError>()
+type SettingsError = ReturnType<typeof localizeDesktopSettingsError>
+let operationError = $state<SettingsError>()
 let saving = $state(false)
 let portSaved = $state(false)
 let portSavedTimer: ReturnType<typeof setTimeout> | undefined
@@ -59,7 +61,7 @@ let confirmationOpen = $state(false)
 let pendingPort = $state<number>()
 
 let externalConfirmOpen = $state(false)
-let externalError = $state<DesktopPortOperationError>()
+let externalError = $state<SettingsError>()
 let externalToggling = $state(false)
 let lanSelection = $state<string>()
 
@@ -74,8 +76,9 @@ const busy = $derived(saving || rechecking || externalToggling)
 registerInlineDraft({ dirty: () => portDirty, busy: () => busy })
 onDestroy(() => clearTimeout(portSavedTimer))
 const displayedOperationError = $derived(
-  operationError &&
-    (portState?.candidatePort === parsedPort ? (portState?.candidateError ?? operationError) : operationError),
+  operationError?.operation && portState?.candidatePort === parsedPort && portState?.candidateError
+    ? localizeDesktopSettingsError(portState.candidateError, 'port')
+    : operationError,
 )
 const bindHost = $derived(portState?.externalAccess ? '0.0.0.0' : '127.0.0.1')
 const lanAddresses = $derived(clientState?.lanAddresses ?? [])
@@ -153,11 +156,8 @@ async function savePort(port: number): Promise<void> {
     clearTimeout(portSavedTimer)
     portSavedTimer = setTimeout(() => (portSaved = false), 2400)
   } catch (error) {
-    operationError = asDesktopPortOperationError(error)
-    if (operationError?.ownerLookup === 'identifying') void portQuery.refetch()
-    if (!operationError) {
-      validationError = error instanceof Error ? error.message : String(error)
-    }
+    operationError = localizeDesktopSettingsError(error, 'port')
+    if (operationError.operation?.ownerLookup === 'identifying') void portQuery.refetch()
   } finally {
     saving = false
   }
@@ -171,10 +171,7 @@ async function recheckPort(): Promise<void> {
   try {
     await updatePort(recheckDesktopFixedPort)
   } catch (error) {
-    operationError = asDesktopPortOperationError(error)
-    if (!operationError) {
-      validationError = error instanceof Error ? error.message : String(error)
-    }
+    operationError = localizeDesktopSettingsError(error, 'port')
   } finally {
     rechecking = false
   }
@@ -199,13 +196,7 @@ async function applyExternalAccess(enabled: boolean): Promise<void> {
     externalConfirmOpen = false
     void clientQuery.refetch()
   } catch (error) {
-    externalError = asDesktopPortOperationError(error) ?? {
-      code: 'bindFailed',
-      message: error instanceof Error ? error.message : String(error),
-      bindingFailure: null,
-      ownerLookup: 'notApplicable',
-      owners: [],
-    }
+    externalError = localizeDesktopSettingsError(error, 'external')
   } finally {
     externalToggling = false
   }
@@ -223,6 +214,18 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
 }
 </script>
 
+{#snippet settingsError(error: SettingsError)}
+  {error.summary}
+  {#if error.operation?.ownerLookup === 'identifying'}
+    <span class="mt-1 block font-normal text-muted-foreground">{m.common_identifying_occupying_application()}</span>
+  {:else if error.operation?.ownerLookup === 'found'}
+    <span class="mt-1 block font-technical font-normal">{ownersLabel(error.operation.owners)}</span>
+  {:else if error.operation?.ownerLookup === 'unknown'}
+    <span class="mt-1 block font-normal">{m.common_occupying_application_not_identified()}</span>
+  {/if}
+  <TechnicalDetails summary={error.summary} detail={error.rawDetail} />
+{/snippet}
+
 <SettingsSection id="client" title={m.desktop_client_title()}>
   {#if portQuery.isPending || clientQuery.isPending}
     <p role="status" class="flex items-center gap-2 px-4 py-3 text-sm text-muted-foreground">
@@ -230,16 +233,18 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
     </p>
   {:else if portQuery.isError && !portState}
     <div class="p-4" role="alert">
-      <p class="text-sm font-medium text-destructive">{m.desktop_client_unavailable()}</p>
-      <p class="mt-1 text-sm text-muted-foreground">{String(portQuery.error)}</p>
+      <div class="text-sm font-medium text-destructive">
+        {@render settingsError(localizeDesktopSettingsError(portQuery.error, 'portQuery'))}
+      </div>
       <Button class="mt-3" variant="outline" onclick={() => void portQuery.refetch()}>
         {m.common_retry()}
       </Button>
     </div>
   {:else if clientQuery.isError && !clientState}
     <div class="p-4" role="alert">
-      <p class="text-sm font-medium text-destructive">{m.desktop_client_settings_unavailable()}</p>
-      <p class="mt-1 text-sm text-muted-foreground">{String(clientQuery.error)}</p>
+      <div class="text-sm font-medium text-destructive">
+        {@render settingsError(localizeDesktopSettingsError(clientQuery.error, 'clientQuery'))}
+      </div>
       <Button class="mt-3" variant="outline" onclick={() => void clientQuery.refetch()}>
         {m.common_retry()}
       </Button>
@@ -295,7 +300,9 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
       <div class="mx-4 mb-3 border-s-2 border-warning ps-4 text-sm" role="status">
         <p>{m.desktop_client_using_temporary_port()}</p>
         {#if portState.bindingFailure}
-          <p class="mt-1 text-muted-foreground">{portState.bindingFailure.message}</p>
+          <TechnicalDetails
+            summary={m.desktop_client_using_temporary_port()}
+            detail={portState.bindingFailure.message} />
         {/if}
         {#if portState.ownerLookup === 'identifying'}
           <p class="mt-1 text-muted-foreground">{m.common_identifying_occupying_application()}</p>
@@ -308,7 +315,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
     {:else if portState.mode === 'configError'}
       <div class="mx-4 mb-3 border-s-2 border-destructive ps-4 text-sm" role="alert">
         <p>{m.desktop_client_port_settings_unreadable()}</p>
-        <p class="mt-1 text-muted-foreground">{portState.configError}</p>
+        <TechnicalDetails summary={m.desktop_client_port_settings_unreadable()} detail={portState.configError} />
       </div>
     {/if}
     {#if validationError}<Field.FieldError id="desktop-port-error" class="px-4 pb-3">
@@ -316,21 +323,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
       </Field.FieldError>{/if}
     {#if displayedOperationError}
       <Field.FieldError id="desktop-port-error" class="px-4 pb-3">
-        {displayedOperationError.code === 'bindFailed'
-          ? m.desktop_client_port_not_bound()
-          : displayedOperationError.code === 'storeWriteFailed'
-            ? m.desktop_client_port_not_saved()
-            : displayedOperationError.message}
-        <span class="mt-1 block font-normal text-muted-foreground">{displayedOperationError.message}</span>
-        {#if displayedOperationError.ownerLookup === 'identifying'}
-          <span class="mt-1 block font-normal text-muted-foreground">
-            {m.common_identifying_occupying_application()}
-          </span>
-        {:else if displayedOperationError.ownerLookup === 'found'}
-          <span class="mt-1 block font-technical font-normal">{ownersLabel(displayedOperationError.owners)}</span>
-        {:else if displayedOperationError.ownerLookup === 'unknown'}
-          <span class="mt-1 block font-normal">{m.common_occupying_application_not_identified()}</span>
-        {/if}
+        {@render settingsError(displayedOperationError)}
       </Field.FieldError>
     {/if}
 
@@ -387,10 +380,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
     {/if}
     {#if externalError}
       <Field.FieldError id="desktop-access-error" class="px-4 pb-3">
-        {externalError.code === 'bindFailed'
-          ? m.desktop_client_external_not_switched()
-          : m.desktop_client_settings_not_saved()}
-        <span class="mt-1 block font-normal text-muted-foreground">{externalError.message}</span>
+        {@render settingsError(externalError)}
       </Field.FieldError>
     {/if}
   {/if}
@@ -408,7 +398,11 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
       </AlertDialog.Description>
     </AlertDialog.Header>
     {#if validationError || displayedOperationError}
-      <Field.Error>{validationError || displayedOperationError?.message}</Field.Error>
+      <Field.Error>
+        {#if validationError}{validationError}{:else if displayedOperationError}{@render settingsError(
+            displayedOperationError,
+          )}{/if}
+      </Field.Error>
     {/if}
     <AlertDialog.Footer>
       <AlertDialog.Cancel>
@@ -427,7 +421,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
         {m.desktop_client_external_confirm_description()}
       </AlertDialog.Description>
     </AlertDialog.Header>
-    {#if externalError}<Field.Error>{externalError.message}</Field.Error>{/if}
+    {#if externalError}<Field.Error>{@render settingsError(externalError)}</Field.Error>{/if}
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action onclick={() => void applyExternalAccess(true)}>

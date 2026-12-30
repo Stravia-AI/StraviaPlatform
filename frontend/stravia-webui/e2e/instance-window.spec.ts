@@ -148,11 +148,11 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await expect(quota).not.toContainText('10,000')
     code = 'instance_clock_anomaly'
     await reload.click()
-    await expect(quota.getByRole('alert')).toContainText(zh ? '请校准主机时间' : 'Sync the host time')
+    await expect(quota.getByRole('alert')).toContainText(zh ? '请先校准主机时间' : 'Sync the host time')
     await expect(quota.getByRole('alert')).toContainText(
       zh
-        ? '等时钟追平最后记录时间再刷新，重启不会清除该限制'
-        : 'last recorded time before refreshing; restarting does not clear this',
+        ? '需等待当前时间超过上次记录时间后再刷新（重启不会解除限制）'
+        : 'last recorded time before refreshing (restarting does not clear this)',
     )
     await expect(quota).not.toContainText('10,000')
     await capture(page, `clock-anomaly-${locale}`)

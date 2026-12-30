@@ -3,7 +3,13 @@ import * as m from '#lib/paraglide/messages.js'
 import { createQuery } from '@tanstack/svelte-query'
 import { createSettingWrite } from './setting-write.js'
 
-import { getDesktopClientSettings, setDesktopLaunchAtLogin, setDesktopSilentStart } from '#lib/desktop-client.js'
+import TechnicalDetails from '#lib/components/technical-details.svelte'
+import {
+  localizeDesktopSettingsError,
+  getDesktopClientSettings,
+  setDesktopLaunchAtLogin,
+  setDesktopSilentStart,
+} from '#lib/desktop-client.js'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '@dawnroof/ui/components/settings-section'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -19,18 +25,18 @@ type Preference = keyof typeof commands
 const saveStartup = createSettingWrite(queryKey, ({ key, enabled }: { key: Preference; enabled: boolean }) =>
   commands[key](enabled),
 )
-const errors = $state<Partial<Record<Preference, string>>>({})
+const errors = $state<Partial<Record<Preference, ReturnType<typeof localizeDesktopSettingsError>>>>({})
 let pending = $state<Preference>()
 
 async function applyStartupToggle(key: Preference, enabled: boolean): Promise<void> {
   // 静默启动依赖开机启动的已保存状态，提交期间不能切换另一项。
   if (pending) return
   pending = key
-  errors[key] = ''
+  errors[key] = undefined
   try {
     await saveStartup({ key, enabled })
   } catch (error) {
-    errors[key] = error instanceof Error ? error.message : String(error)
+    errors[key] = localizeDesktopSettingsError(error, 'startup')
   } finally {
     pending = undefined
   }
@@ -40,8 +46,8 @@ async function applyStartupToggle(key: Preference, enabled: boolean): Promise<vo
 {#snippet startupError(key: Preference)}
   {#if errors[key]}
     <Field.Error id={`startup-${key}-error`} class="px-4 pb-3">
-      {m.desktop_client_settings_not_saved()}
-      <span class="mt-1 block font-normal text-muted-foreground">{errors[key]}</span>
+      {errors[key].summary}
+      <TechnicalDetails summary={errors[key].summary} detail={errors[key].rawDetail} />
     </Field.Error>
   {/if}
 {/snippet}

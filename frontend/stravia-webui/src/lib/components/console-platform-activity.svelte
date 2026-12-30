@@ -5,6 +5,8 @@ import CircleXIcon from '@lucide/svelte/icons/circle-x'
 import GlobeIcon from '@lucide/svelte/icons/globe'
 import SparklesIcon from '@lucide/svelte/icons/sparkles'
 import WrenchIcon from '@lucide/svelte/icons/wrench'
+import TechnicalDetails from '#lib/components/technical-details.svelte'
+import { localizePlatformActivityError } from '#lib/backend-error.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { ConsolePlatformActivityBlock, ConsolePlatformActivityStep } from '#lib/console-chat-types.js'
 import { cn } from '#lib/utils.js'
@@ -82,6 +84,12 @@ function stepLabel({ phase, message }: ConsolePlatformActivityStep): string {
   return message ? m.console_platform_activity_step_message({ label, message }) : label
 }
 </script>
+
+{#snippet activityError(kind: 'web_search' | 'web_fetch', code: string)}
+  {@const summary = localizePlatformActivityError(kind, code)}
+  <p class="text-xs text-destructive">{summary}</p>
+  <TechnicalDetails {summary} detail={code} />
+{/snippet}
 
 {#snippet activityHeader()}
   <Marker.Icon title={statusLabel}>
@@ -168,7 +176,7 @@ function stepLabel({ phase, message }: ConsolePlatformActivityStep): string {
                   </ul>
                 </div>
               {:else if block.result.error_code}
-                <p class="font-technical text-xs text-destructive">{block.result.error_code}</p>
+                {@render activityError(block.result.kind, block.result.error_code)}
               {:else}
                 <p class="text-xs text-muted-foreground">{m.console_platform_activity_no_sources()}</p>
               {/if}
@@ -189,7 +197,7 @@ function stepLabel({ phase, message }: ConsolePlatformActivityStep): string {
                 {#if block.result.summary}
                   <p class="text-xs text-muted-foreground">{block.result.summary}</p>
                 {:else if block.result.error_code}
-                  <p class="font-technical text-xs text-destructive">{block.result.error_code}</p>
+                  {@render activityError(block.result.kind, block.result.error_code)}
                 {/if}
               </div>
             {:else if block.result?.kind === 'summary'}
