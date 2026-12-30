@@ -976,7 +976,7 @@ impl Input<'_> {
 }
 
 // 预检只打开父目录，审批和远端执行期间不产生任何文件。
-struct Destination<'a> {
+pub(super) struct Destination<'a> {
     #[cfg(unix)]
     dir: std::os::fd::OwnedFd,
     path: &'a Path,
@@ -1003,8 +1003,17 @@ fn destination(secret: bool, path: Option<&Path>, tty: bool) -> Result<Option<De
 }
 
 impl<'a> Destination<'a> {
+    pub(super) fn publish_file(self, mut file: std::fs::File) -> io::Result<()> {
+        use std::io::Seek;
+        self.write(|out| {
+            file.rewind()?;
+            io::copy(&mut file, out)?;
+            out.sync_all()
+        })
+    }
+
     #[cfg(unix)]
-    fn prepare(path: &'a Path) -> io::Result<Self> {
+    pub(super) fn prepare(path: &'a Path) -> io::Result<Self> {
         use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, statat};
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut dir = openat(CWD, ".", flags, Mode::empty())?;
@@ -1024,7 +1033,7 @@ impl<'a> Destination<'a> {
     }
 
     #[cfg(windows)]
-    fn prepare(path: &'a Path) -> io::Result<Self> {
+    pub(super) fn prepare(path: &'a Path) -> io::Result<Self> {
         use std::os::windows::fs::MetadataExt;
         for parent in path
             .ancestors()
@@ -2428,7 +2437,6 @@ async fn diagnostic_response(
     let status = response.status();
     let save_error =
         |_| Error::Failed("Cannot save diagnostic. Choose a new writable --output path.");
-    use std::io::Seek;
     let destination = output
         .map(Destination::prepare)
         .transpose()
@@ -2438,14 +2446,8 @@ async fn diagnostic_response(
         .transpose()
         .map_err(save_error)?;
     let finish = |file: Option<std::fs::File>, mut summary: Value| -> Result<Value> {
-        if let (Some(mut file), Some(path), Some(destination)) = (file, output, destination) {
-            destination
-                .write(|out| {
-                    file.rewind()?;
-                    io::copy(&mut file, out)?;
-                    out.sync_all()
-                })
-                .map_err(save_error)?;
+        if let (Some(file), Some(path), Some(destination)) = (file, output, destination) {
+            destination.publish_file(file).map_err(save_error)?;
             summary["output"] = json!(path);
         } else {
             summary["hint"] = json!("Pass --output PATH to save the full diagnostic privately.");

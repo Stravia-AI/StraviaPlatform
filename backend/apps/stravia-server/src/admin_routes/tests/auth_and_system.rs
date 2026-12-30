@@ -708,6 +708,9 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
         archive.headers()["content-disposition"],
         "attachment; filename=\"stravia-performance.zip\""
     );
+    let manifest = archive.headers()["x-stravia-archive-entries"]
+        .to_str()?
+        .to_owned();
     let archive_body = to_bytes(archive.into_body(), usize::MAX).await?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive_body.to_vec()))?;
     let mut names = archive
@@ -715,6 +718,7 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
         .map(|name| name.map(|name| name.into_owned()))
         .collect::<Result<Vec<_>, _>>()?;
     names.sort_unstable();
+    assert_eq!(manifest, names.join(","));
     assert_eq!(
         names,
         [
