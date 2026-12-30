@@ -123,6 +123,7 @@ pub(crate) struct Registered {
     project_scoped: bool,
     method: axum::http::Method,
     path: String,
+    summary: String,
     params: Vec<Value>,
     request_body_required: bool,
     request_schema: Value,
@@ -136,22 +137,24 @@ pub(crate) struct Registered {
 pub(super) struct ManagementCatalog<'a> {
     version: u8,
     capabilities: &'static [&'static str],
-    commands: Vec<ManagementCommand<'a>>,
+    pub(super) commands: Vec<ManagementCommand<'a>>,
     tasks: Vec<&'a ExecutableTask>,
     components: CatalogComponents<'a>,
 }
 
 #[derive(Serialize, ToSchema)]
 struct CatalogComponents<'a> {
-    schemas: BTreeMap<&'a str, &'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schemas: Option<BTreeMap<&'a str, &'a Value>>,
 }
 
 #[derive(Serialize, ToSchema)]
-struct ManagementCommand<'a> {
+pub(super) struct ManagementCommand<'a> {
     operation_id: &'static str,
     command_path: &'static [&'static str],
     method: &'a str,
     path_template: &'a str,
+    summary: &'a str,
     params: &'a [Value],
     request_body_required: bool,
     request_schema: &'a Value,
@@ -169,6 +172,28 @@ struct ManagementCommand<'a> {
     /// Present only for operations with a separate shared-key permission.
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_key_allowed: Option<bool>,
+}
+
+fn describe_parameter(path: &str, mut param: Value) -> Value {
+    if param["description"].as_str().is_some_and(|s| !s.is_empty()) {
+        return param;
+    }
+    let description = match param["name"].as_str().unwrap_or_default() {
+        "start_at" | "end_at" if path.starts_with("/stats/") => {
+            "Unix time in milliseconds. Supply both bounds aligned to 15-minute boundaries (multiples of 900000 ms)."
+        }
+        "bucket" if path == "/stats/series" => {
+            "Bucket width in seconds, a positive multiple of 900."
+        }
+        "group_by" if path == "/stats/models" => "Group by route (default) or upstream.",
+        "limit" => "Maximum number of items to return.",
+        "offset" => "Number of items to skip.",
+        "cursor" => "Opaque cursor from the previous page. Omit for the first page.",
+        "project_id" => "Project ID, not the display name.",
+        _ => return param,
+    };
+    param["description"] = description.into();
+    param
 }
 
 // 在装配期计算每个命令的引用闭包，按名称去重也允许自引用 schema。
@@ -640,7 +665,21 @@ impl Catalog {
                         p.name == "project_id"
                             && matches!(p.parameter_in, ParameterIn::Path | ParameterIn::Query)
                     }),
-                params: params.into_iter().map(|(_, v)| v.clone()).collect(),
+                summary: ["summary", "description"]
+                    .iter()
+                    .find_map(|field| {
+                        op[*field]
+                            .as_str()?
+                            .lines()
+                            .map(str::trim)
+                            .find(|s| !s.is_empty())
+                    })
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| meta.operation_id.replace('_', " ")),
+                params: params
+                    .into_iter()
+                    .map(|(_, v)| describe_parameter(path, v.clone()))
+                    .collect(),
                 request_body_required: body
                     .get("required")
                     .map(bool::deserialize)
@@ -906,12 +945,26 @@ impl Catalog {
         Ok(visible)
     }
 
-    pub(super) async fn view(
+    #[cfg(test)]
+    async fn view(
         &self,
         user: &AdminPrincipal,
         authorizer: &dyn AdminAuthorizer,
         project: Option<&str>,
         admin: &AdminService,
+    ) -> Result<ManagementCatalog<'_>> {
+        self.selected_view(user, authorizer, project, admin, None, true)
+            .await
+    }
+
+    pub(super) async fn selected_view(
+        &self,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        project: Option<&str>,
+        admin: &AdminService,
+        operation: Option<&str>,
+        include_schemas: bool,
     ) -> Result<ManagementCatalog<'_>> {
         let discovery_grants = self.discovery_grants(user, authorizer, admin).await?;
         let observations = self
@@ -921,7 +974,7 @@ impl Catalog {
         let mut targets = HashMap::new();
         let mut commands = Vec::new();
         let mut visible = HashSet::new();
-        let mut schemas = BTreeMap::new();
+        let mut schemas = include_schemas.then(BTreeMap::new);
         for command in &self.commands {
             let meta = command.meta;
             // 显式项目写入不能使用目录项目，也不能把创建项目的集合权限当作目标权限。
@@ -1152,10 +1205,16 @@ impl Catalog {
                 continue;
             };
             visible.insert(meta.operation_id);
-            for name in &command.schemas {
-                schemas.insert(name.as_str(), &self.schemas[name]);
+            if operation.is_some_and(|id| id != meta.operation_id) {
+                continue;
+            }
+            if let Some(schemas) = &mut schemas {
+                for name in &command.schemas {
+                    schemas.insert(name.as_str(), &self.schemas[name]);
+                }
             }
             commands.push(ManagementCommand {
+                summary: &command.summary,
                 operation_id: meta.operation_id,
                 command_path: meta.command,
                 method: command.method.as_str(),
@@ -1184,7 +1243,7 @@ impl Catalog {
         let tasks = self
             .tasks
             .iter()
-            .filter(|t| t.operations.iter().all(|id| visible.contains(id)))
+            .filter(|t| operation.is_none() && t.operations.iter().all(|id| visible.contains(id)))
             .collect();
         Ok(ManagementCatalog {
             version: 2,

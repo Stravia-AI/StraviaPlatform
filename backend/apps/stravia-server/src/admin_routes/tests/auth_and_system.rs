@@ -170,7 +170,8 @@ async fn account_preferences_require_admin_and_bind_updates_to_current_owner() -
 }
 
 #[tokio::test]
-async fn desktop_cli_tools_require_oauth_and_read_the_current_project() -> anyhow::Result<()> {
+async fn desktop_cli_tools_reject_native_sessions_and_read_the_current_project()
+-> anyhow::Result<()> {
     use serde_json::{Value, from_value, json};
     let directory = tempfile::tempdir()?;
     let (gateway, app, native) = contents_fixture(directory.path()).await?;
@@ -200,7 +201,21 @@ async fn desktop_cli_tools_require_oauth_and_read_the_current_project() -> anyho
             let response = app.clone().oneshot(request).await?;
             assert_eq!(response.status(), status);
             if status == StatusCode::OK {
-                assert_eq!(response.headers()["cache-control"], "no-store");
+                assert_eq!(response.headers()["cache-control"], "private, no-cache");
+                let etag = &response.headers()["etag"];
+                assert!(etag.to_str()?.starts_with('"'));
+                let cached = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/api/v1/cli/{endpoint}"))
+                            .header("authorization", format!("Bearer {token}"))
+                            .header("if-none-match", etag)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(cached.headers()["etag"], etag);
+                assert!(to_bytes(cached.into_body(), 0).await?.is_empty());
                 let catalog: Value = serde_json::from_slice(
                     &to_bytes(response.into_body(), 4 * 1024 * 1024).await?,
                 )?;
@@ -300,7 +315,14 @@ async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
             .await?;
         let status = response.status();
         if status == StatusCode::OK {
-            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(
+                response.headers()["cache-control"],
+                if path.starts_with("/cli/v2/catalog") {
+                    "private, no-cache"
+                } else {
+                    "no-store"
+                }
+            );
         }
         let bytes = to_bytes(response.into_body(), usize::MAX).await?;
         Ok((
@@ -315,6 +337,45 @@ async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
     let (_, catalog) = call("GET", "/cli/v2/catalog", &token, None, None).await?;
     assert_eq!(catalog["version"], 2);
     let commands = catalog["commands"].as_array().unwrap();
+    let (_, thin) = call("GET", "/cli/v2/catalog?schemas=none", &token, None, None).await?;
+    assert!(thin.pointer("/components/schemas").is_none());
+    assert_eq!(thin["commands"], catalog["commands"]);
+    for id in ["oauth_status", "connect_clients_preview"] {
+        let entry = commands.iter().find(|e| e["operation_id"] == id).unwrap();
+        assert_eq!(entry["secret_output"], false);
+        assert!(!entry["summary"].as_str().unwrap().is_empty());
+    }
+    let stats = commands
+        .iter()
+        .find(|e| e["operation_id"] == "stats_workers")
+        .unwrap();
+    let help = stats["params"][0]["description"].as_str().unwrap();
+    assert!(help.contains("milliseconds") && help.contains("15-minute"));
+    let (_, one) = call(
+        "GET",
+        "/cli/v2/catalog?operation=api_key_create",
+        &token,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(one["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(one["commands"][0]["operation_id"], "api_key_create");
+    let schemas = one["components"]["schemas"].as_object().unwrap();
+    assert!(schemas.contains_key("IssuedKeyResult") && schemas.contains_key("IssuedKey"));
+    assert!(schemas.len() * 5 < catalog["components"]["schemas"].as_object().unwrap().len());
+    assert_eq!(
+        call(
+            "GET",
+            "/cli/v2/catalog?operation=unknown",
+            &token,
+            None,
+            None
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
     for id in [
         "observation_events",
         "observation_interaction_live",

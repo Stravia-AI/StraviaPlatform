@@ -278,7 +278,7 @@ impl AuthorizedTools {
             .list_visible_tools(&self.gateway, &self.context, &self.scope)
             .await?
             .iter()
-            .any(|tool| tool.exposed_name == name && self.cli_exposes(name))
+            .any(|tool| tool.exposed_name == name && self.subject_exposes(name))
         {
             Ok(())
         } else {
