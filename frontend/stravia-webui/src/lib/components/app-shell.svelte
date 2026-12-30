@@ -621,7 +621,8 @@ onMount(() => {
           {#if !hasNavigation || !sidebarCollapsed}
             <div
               class="shell-brand flex min-w-0 items-center gap-2 overflow-hidden ps-1 pe-2"
-              aria-label="Stravia 观策行">
+              role="img"
+              aria-label={m.common_brand_aria_label()}>
               <BrandMark class="size-7" state="launch" />
               <BrandWordmark class="text-lg" />
             </div>

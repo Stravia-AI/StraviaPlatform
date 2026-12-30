@@ -312,10 +312,13 @@ test.describe('Setup', () => {
 
     // 非正整数的连接池值会在 Advanced 折叠后仍可见地阻止测试。
     await page.locator('#min-connections').fill('0')
-    const invalid = page.getByText('Connection pool values must be whole numbers greater than 0.', { exact: true })
+    const invalid = page.getByText(
+      'Maximum connections, minimum connections and idle timeout must be positive integers or left blank.',
+      { exact: true },
+    )
     await expect(invalid).toBeVisible()
     await expect(page.locator('#min-connections')).toHaveAccessibleDescription(
-      'Connection pool values must be whole numbers greater than 0.',
+      'Maximum connections, minimum connections and idle timeout must be positive integers or left blank.',
     )
     await expect(page.locator('#min-connections')).toHaveAttribute('aria-invalid', 'true')
     await expect(page.locator('#postgres-url')).toHaveAttribute('aria-invalid', 'false')
@@ -753,6 +756,17 @@ function desktopCalls(page: Page): Promise<string[]> {
 }
 
 test.describe('Desktop startup', () => {
+  for (const locale of ['en-US', 'zh-CN'] as const) {
+    test(`startup brand has a localized accessible name (${locale})`, async ({ page }) => {
+      await installDesktop(page, { state: desktopFailure, locale })
+      await page.goto('/')
+      await expect(
+        page
+          .getByRole('img', { name: locale === 'en-US' ? 'Stravia' : 'Stravia 观策行', exact: true })
+          .and(page.locator('header > div')),
+      ).toBeVisible()
+    })
+  }
   test('shows only the real operation and progress while starting', async ({ page }) => {
     await installDesktop(page, {
       state: {

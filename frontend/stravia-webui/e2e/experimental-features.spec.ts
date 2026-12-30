@@ -156,7 +156,7 @@ test('a managed worker keeps its task history across tabs without exposing deskt
   await expect(page.locator('a[href="/admin/logs?interaction=voice-1"]')).toBeVisible()
   await page.getByRole('button', { name: 'More actions for Edge A' }).click()
   await expect(page.getByRole('menu')).toBeVisible()
-  await expect(page.getByRole('menuitem', { name: /Restart local worker|Open logs/ })).toHaveCount(0)
+  await expect(page.getByRole('menuitem', { name: /Restart local node|Open logs/ })).toHaveCount(0)
 })
 
 test('model editor hides worker backend source when experimental features are off and shows it when enabled', async ({

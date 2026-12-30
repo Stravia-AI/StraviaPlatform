@@ -1,6 +1,6 @@
 import * as m from '#lib/paraglide/messages.js'
 import { getLocale, type Locale } from '#lib/paraglide/runtime.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { backendErrorDetail, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { asDesktopWorkerError, type DesktopWorkerProcessState, type DesktopWorkerState } from '#lib/desktop-worker.js'
 import type { OnlineWorkerRef, WorkerDeploymentMode, WorkerSummaryView } from '#lib/types/worker.js'
 import { resolveWorkerStatus, type WorkerStatusTone } from '#lib/workers.js'
@@ -191,10 +191,14 @@ export function formatDesktopWorkerError(error: unknown, locale: Locale = getLoc
   const options = { locale }
   const parsed = asDesktopWorkerError(error)
   if (!parsed) {
-    return { code: null, message: localizeBackendErrorMessage(error), rawDetail: null }
+    return {
+      code: null,
+      message: localizeBackendErrorMessage(error, locale),
+      rawDetail: backendErrorDetail(error) ?? null,
+    }
   }
 
-  let localized: string | null
+  let localized: string
   switch (parsed.code) {
     case 'SIGNATURE_VERIFICATION_FAILED':
       localized = m.workers_desktop_err_signature_failed({}, options)
@@ -254,17 +258,12 @@ export function formatDesktopWorkerError(error: unknown, locale: Locale = getLoc
       localized = m.workers_desktop_err_purge_failed({}, options)
       break
     default:
-      localized = null
+      localized = localizeBackendErrorMessage(error, locale)
   }
 
-  if (localized) {
-    return {
-      code: parsed.code,
-      message: localized,
-      rawDetail: parsed.message && parsed.message !== localized ? parsed.message : null,
-    }
-  }
-  return { code: parsed.code, message: parsed.message, rawDetail: null }
+  const detail = backendErrorDetail(error)
+  const rawDetail = detail?.startsWith(`${parsed.code}: `) ? detail.slice(parsed.code.length + 2) : detail
+  return { code: parsed.code, message: localized, rawDetail: rawDetail && rawDetail !== localized ? rawDetail : null }
 }
 
 export function localizeDesktopWorkerError(error: unknown, locale: Locale = getLocale()): string {

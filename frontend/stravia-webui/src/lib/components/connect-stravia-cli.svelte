@@ -127,11 +127,13 @@ async function openReleases() {
         </div>
       </SettingsSection>
       <Alert.Root role="note">
-        <Alert.Title>{m.connect_stravia_migration()}</Alert.Title>
-        <Alert.Description>
-          <p>{m.connect_stravia_mcp()}</p>
-          <p>{m.connect_stravia_upload()}</p>
-        </Alert.Description>
+        <details>
+          <summary class="cursor-pointer font-medium">{m.connect_stravia_migration()}</summary>
+          <Alert.Description>
+            <p>{m.connect_stravia_mcp()}</p>
+            <p>{m.connect_stravia_upload()}</p>
+          </Alert.Description>
+        </details>
       </Alert.Root>
     </div>
   </div>

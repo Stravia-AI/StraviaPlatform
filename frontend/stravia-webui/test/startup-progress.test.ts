@@ -27,7 +27,7 @@ describe('startupPhaseLabel', () => {
 
   test.each([
     ['en-US', 'Upgrading provider configurations'],
-    ['zh-CN', '正在升级 Provider 配置'],
+    ['zh-CN', '正在升级供应商配置'],
   ] as const)('localizes provider_config_upgrade in %s without falling back to backend label', (locale, expected) => {
     const progress = {
       phase: 'provider_config_upgrade',

@@ -95,7 +95,7 @@ test('project key row opens the editor without a duplicate edit action in the me
   await expect(page.getByRole('menu')).toBeVisible()
   await expect(page.getByRole('menuitem', { name: '编辑 API 密钥' })).toHaveCount(0)
   await page.keyboard.press('Escape')
-  await row.getByText('RPM 60').click()
+  await row.getByText('每分钟请求数：60').click()
   await expect(page.getByRole('heading', { name: '编辑 API 密钥' })).toBeVisible()
 })
 

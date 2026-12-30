@@ -59,7 +59,7 @@ test('number scale follows the account across languages and updates open usage r
     }),
   )
   await page.goto('/account')
-  const scale = page.getByRole('radiogroup', { name: 'Number scale preference' })
+  const scale = page.getByRole('radiogroup', { name: 'Number abbreviations' })
   await expect(scale.getByRole('radio', { name: 'International (K/M/B/T)' })).toBeChecked()
   await report.goto('/stats')
   const strip = report.locator('.route-metric-strip')

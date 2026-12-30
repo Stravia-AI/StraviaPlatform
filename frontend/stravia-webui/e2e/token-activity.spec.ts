@@ -803,7 +803,7 @@ async function usageBoxes(page: Page) {
     breakdown: await box('Token breakdown'),
     models: await box('Models'),
     providers: await box('Providers'),
-    keys: await box('API Key usage'),
+    keys: await box('API key usage'),
   }
 }
 
@@ -818,7 +818,7 @@ test.describe('usage workspace layout', () => {
     await expect(wrapper.locator('.token-activity-cell').first()).toBeVisible()
     const latencyChart = page.getByLabel('Latency and speed chart', { exact: true })
     await expect(latencyChart).toBeVisible()
-    const keyTable = page.getByRole('region', { name: 'API Key usage', exact: true }).getByRole('table')
+    const keyTable = page.getByRole('region', { name: 'API key usage', exact: true }).getByRole('table')
     await expect(keyTable).toBeVisible()
     const boxes = await usageBoxes(page)
     expect(Math.round(boxes.page.width)).toBe(120 * rem)
@@ -882,7 +882,7 @@ test.describe('usage workspace layout', () => {
   })
 
   for (const [locale, providerRegion, keyRegion, projectRegion, projectsTab] of [
-    ['en-US', 'Providers', 'API Key usage', 'Project usage', 'Projects'],
+    ['en-US', 'Providers', 'API key usage', 'Project usage', 'Projects'],
     ['zh-CN', '供应商', 'API 密钥使用', '项目使用', '项目'],
   ] as const) {
     test(`${locale} pairs provider and usage tables at 80rem and 2560 without scrolling`, async ({ page }) => {
@@ -942,7 +942,7 @@ test.describe('usage workspace layout', () => {
     await populateResources(page)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/stats')
-    const keyTable = page.getByRole('region', { name: 'API Key usage', exact: true }).getByRole('table')
+    const keyTable = page.getByRole('region', { name: 'API key usage', exact: true }).getByRole('table')
     await expect(keyTable).toBeVisible()
     const boxes = await usageBoxes(page)
     expect(boxes.keys.y).toBeGreaterThanOrEqual(boxes.providers.y + boxes.providers.height - 1)

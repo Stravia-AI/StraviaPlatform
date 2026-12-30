@@ -1,4 +1,6 @@
 <script lang="ts">
+import TechnicalDetails from '#lib/components/technical-details.svelte'
+import { backendErrorDetail } from '#lib/backend-error.js'
 import RoutePage from '@dawnroof/ui/components/route-page'
 import { browser } from '$app/env'
 import { afterNavigate, goto } from '$app/navigation'
@@ -322,10 +324,10 @@ onMount(() => {
         {#await publicModule then mod}
           {#if mod && matchedPublicRoute}<mod.default params={matchedPublicRoute.params} />{/if}
         {:catch error}
+          {@const summary = m.error_reason_module_load()}
           <RoutePage variant="standalone" class="h-svh overflow-y-auto">
-            <p class="text-sm text-destructive">
-              {error instanceof Error ? error.message : m.workers_detail_load_failed()}
-            </p>
+            <p class="text-sm text-destructive" role="alert">{summary}</p>
+            <TechnicalDetails {summary} detail={backendErrorDetail(error)} />
           </RoutePage>
         {/await}
       {/key}

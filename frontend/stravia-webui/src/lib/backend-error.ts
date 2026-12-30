@@ -614,12 +614,14 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
 export function backendErrorDetail(error: unknown): string | undefined {
   if (error == null) return undefined
   const { raw, payload } = resolveErrorPayload(error)
+  const code = typeof payload?.code === 'string' && /^[a-z0-9_.-]+$/i.test(payload.code) ? payload.code : undefined
   if (error instanceof Error && 'status' in error) {
-    return payload?.code ?? (typeof error.status === 'number' ? `HTTP ${error.status}` : undefined)
+    return code ?? (typeof error.status === 'number' ? `HTTP ${error.status}` : undefined)
   }
   const message = payload?.message ?? payload?.error ?? raw
-  if (typeof message !== 'string' || !isSafeInferenceStreamMessage(message)) return payload?.code
-  return [payload?.code, message === '[object Object]' ? undefined : message].filter(Boolean).join(': ')
+  // 模块加载错误可能包含完整 URL，查询参数和片段不应进入页面。
+  if (typeof message !== 'string' || /[?#]/.test(message) || !isSafeInferenceStreamMessage(message)) return code
+  return [code, message === '[object Object]' ? undefined : message].filter(Boolean).join(': ')
 }
 
 export function localizePlatformActivityError(

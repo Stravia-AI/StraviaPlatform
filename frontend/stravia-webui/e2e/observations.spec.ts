@@ -2203,7 +2203,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(table.getByRole('columnheader')).toHaveText([
       'Time',
       'Type',
-      'Client / API Key',
+      'Client / API key',
       'Model',
       'Provider',
       'Error source',
@@ -3725,7 +3725,7 @@ test.describe('Interaction Observation canvas', () => {
     await runRow.click()
     // Attempt-local output / full duration: 1110 / 18.75 = 59.2; first-token wait is not subtracted.
     const attempt = diagnostics.getByRole('button', { name: /59\.2 tok\/s/ })
-    await expect(attempt).toHaveAccessibleName(/Equivalent usage cost\s*\$1\.25.*Charged to key\s*\$2\.50/)
+    await expect(attempt).toHaveAccessibleName(/Equivalent usage cost\s*\$1\.25.*Charged to API key\s*\$2\.50/)
     await expect(attempt).not.toContainText('Attempt cost')
     const groups = diagnostics.locator('button[data-group="tools"]')
     await expect(groups).toHaveCount(2)
@@ -6196,7 +6196,7 @@ test.describe('Interaction Observation canvas', () => {
       await expect(page.getByRole('alertdialog', { name: 'Clear history' })).toBeHidden()
       if (entry === 'system settings') await sections.getByRole('link', { name: 'Advanced' }).click()
       else await page.goto('/admin/settings?view=advanced')
-      await expect(diagnostics).toContainText('Rolling 0 B')
+      await expect(diagnostics).toContainText('Last hour: 0 B')
       await expect(diagnostics).not.toContainText('GiB')
     })
   }
@@ -6526,8 +6526,8 @@ test.describe('Interaction Observation canvas', () => {
       'Time',
       'Execution backend',
       'Upstream model',
-      'Route model',
-      'Client / API Key',
+      'Model',
+      'Client / API key',
       'Status',
       'Error',
       'Result',
@@ -6674,7 +6674,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.goto('/logs?tab=platform-errors&domain=mcp&subject_id=web_search')
     const table = page.getByRole('table', { name: 'Platform errors', exact: true })
     await expect(table).toBeVisible()
-    await expect(table.getByRole('columnheader')).toHaveText(['Pinned at', 'Domain', 'Subject', 'Summary'])
+    await expect(table.getByRole('columnheader')).toHaveText(['Saved at', 'Operation', 'Subject', 'Summary'])
     await expect(table).toContainText('web_search')
     await expect(table).toContainText('upstream MCP search failed')
     await expect(page.getByRole('status').filter({ hasText: '1 / 1' })).toBeVisible()
@@ -6684,7 +6684,7 @@ test.describe('Interaction Observation canvas', () => {
     // 深链接带入的操作域和主体仅在应用后才改变列表；清空后恢复所有平台错误。
     await page.getByRole('button', { name: /Filters.*2/ }).click()
     await page.getByRole('button', { name: 'Clear subject filter' }).click()
-    await page.getByLabel('Domain', { exact: true }).click()
+    await page.getByLabel('Operation', { exact: true }).click()
     await page.getByRole('option', { name: 'Allowance sampling' }).click()
     expect(queries).toHaveLength(1)
     await page.getByRole('button', { name: 'Apply filters' }).click()

@@ -51,6 +51,26 @@ for (const clientLocale of ['zh-TW', 'zh-HK', 'zh-Hant']) {
   })
 }
 
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`brand has a localized accessible name in the shell, CLI authorization and login (${locale})`, async ({
+    page,
+  }) => {
+    await prepareLocalePage(page, [locale], locale)
+    const name = locale === 'en-US' ? 'Stravia' : 'Stravia 观策行'
+    const brand = page.getByRole('img', { name, exact: true })
+    const authBrand = brand.and(page.locator('main.auth-page div'))
+    await page.goto('/admin')
+    await expect(brand.and(page.locator('.shell-brand'))).toBeVisible()
+    await page.goto('/cli/authorize?device')
+    await expect(authBrand).toBeVisible()
+    await page.route('**/api/v1/auth/state', (route) =>
+      route.fulfill({ json: { mode: 'server', authenticated: false, setup_authorized: false, username: null } }),
+    )
+    await page.goto('/login')
+    await expect(authBrand).toBeVisible()
+  })
+}
+
 test('global overview title follows language and navigation', async ({ page }) => {
   await prepareLocalePage(page, ['en-US'])
   await page.goto('/admin')

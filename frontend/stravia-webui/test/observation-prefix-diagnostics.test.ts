@@ -270,7 +270,7 @@ describe('formatPrefixDiagnostics & i18n (en-US / zh-CN)', () => {
       expect(summary.facts).toContainEqual({ label: 'Provider switched', value: 'Switched' })
 
       const legacy = observationEventSummary(makeEvent(5, 'checkpoint', { stage: 'routing' }))
-      expect(legacy.title).toBe('Diagnostic checkpoint recorded')
+      expect(legacy.title).toBe('Diagnostic checkpoint')
       expect(legacy.tone).toBe('neutral')
       expect(legacy.facts).toEqual([{ label: 'Stage', value: 'routing' }])
     } finally {

@@ -459,7 +459,7 @@ test('destination inventories ignore late successes and failures across provider
   await workerModel.click()
   await expect(page.getByRole('option', { name: /stale/ })).toHaveCount(0)
   await page.getByRole('option', { name: /installed/ }).click()
-  await source.getByRole('radio', { name: 'Model service' }).click()
+  await source.getByRole('radio', { name: 'Provider' }).click()
   await choose('A')
   const model = dialog.getByRole('combobox', { name: 'Destination 1 model', exact: true })
   await expect(model).toBeEnabled()

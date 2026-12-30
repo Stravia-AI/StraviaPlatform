@@ -155,7 +155,7 @@ test('real management persists root and destination RPM limits and queue setting
   await expect(keyLimit).toHaveAttribute('placeholder', 'Unlimited')
   await expect(editor.getByLabel(/RPM/)).toBeVisible()
   await keyLimit.fill('7')
-  await editor.getByRole('button', { name: 'Save API Key', exact: true }).click()
+  await editor.getByRole('button', { name: 'Save API key', exact: true }).click()
   await expect(editor).toBeHidden()
   expect((await api<{ items: ApiKey[] }>(page, '/api-keys')).items.find((item) => item.id === key.id)?.rpm_limit).toBe(
     7,
@@ -163,7 +163,7 @@ test('real management persists root and destination RPM limits and queue setting
   await openKey()
   await expect(keyLimit).toHaveValue('7')
   await keyLimit.fill('')
-  await editor.getByRole('button', { name: 'Save API Key', exact: true }).click()
+  await editor.getByRole('button', { name: 'Save API key', exact: true }).click()
   await expect(editor).toBeHidden()
   expect(
     (await api<{ items: ApiKey[] }>(page, '/api-keys')).items.find((item) => item.id === key.id)?.rpm_limit,

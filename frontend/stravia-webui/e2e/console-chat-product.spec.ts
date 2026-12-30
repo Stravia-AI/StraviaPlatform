@@ -228,7 +228,7 @@ test('real gateway accepts original images and persisted reasoning replay under 
     )
     const chatPath = origin + '/projects/' + projectId + '/chat'
     await page.goto(chatPath)
-    await page.getByRole('combobox', { name: 'API Key', exact: true }).click()
+    await page.getByRole('combobox', { name: 'API key', exact: true }).click()
     await page.getByRole('option', { name: 'Selected console ownership', exact: true }).click()
     await page
       .locator('input[type=file]')

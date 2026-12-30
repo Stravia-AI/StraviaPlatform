@@ -223,7 +223,7 @@ const safeNotes = $derived.by(() => {
             <ul class="mt-2 flex flex-col gap-2.5 text-sm">
               {#if retiredConnections.length > 0}
                 <li class="min-w-0">
-                  <p class="font-medium">{m.vendor_plugins_retired_channels()}</p>
+                  <p class="font-medium whitespace-pre-line">{m.vendor_plugins_retired_channels()}</p>
                   <ul class="mt-1 flex flex-col gap-1">
                     {#each retiredConnections as provider (provider.id)}
                       <li class="break-words">

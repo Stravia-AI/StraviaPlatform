@@ -350,13 +350,30 @@ describe('desktop-worker IPC bridge', () => {
     }
   })
 
+  test('unknown desktop errors use localized summaries and only safe details', () => {
+    const error = { code: 'FUTURE_CODE', message: 'check disk format' }
+    expect(formatDesktopWorkerError(error, 'en-US')).toEqual({
+      code: error.code,
+      message: 'Request failed',
+      rawDetail: error.message,
+    })
+    expect(formatDesktopWorkerError({ ...error, message: 'Authorization: private-diagnostic' }, 'zh-CN')).toEqual({
+      code: error.code,
+      message: '请求失败',
+      rawDetail: error.code,
+    })
+    expect(
+      formatDesktopWorkerError(Object.assign(new Error('private response'), { status: 503 }), 'en-US').rawDetail,
+    ).toBe('HTTP 503')
+  })
+
   test('resolves migration-specific operation progress stage labels in en-US and zh-CN', () => {
-    expect(desktopOperationStageLabel('preparing', 'en-US', 'migration')).toContain('Stopping Sidecar')
+    expect(desktopOperationStageLabel('preparing', 'en-US', 'migration')).toContain('Stopping the local component')
     expect(desktopOperationStageLabel('copying', 'en-US', 'migration')).toContain('Copying')
     expect(desktopOperationStageLabel('verifying', 'en-US', 'migration')).toContain('SHA-256')
     expect(desktopOperationStageLabel('renamed', 'en-US', 'migration')).toContain('Switching')
     expect(desktopOperationStageLabel('verifying', 'zh-CN', 'migration')).toContain('SHA-256')
-    expect(desktopOperationStageLabel('preparing', 'zh-CN', 'migration')).toContain('Sidecar')
+    expect(desktopOperationStageLabel('preparing', 'zh-CN', 'migration')).toContain('停止本地组件')
   })
 
   test('resolves core update draining and verifying_health stage labels in en-US and zh-CN', () => {
@@ -371,8 +388,8 @@ describe('desktop-worker IPC bridge', () => {
     expect(enDraining).not.toBe(enFallback)
     expect(zhDraining).not.toBe(zhFallback)
     expect(enDraining).not.toBe(zhDraining)
-    expect(enDraining).toContain('Draining')
-    expect(zhDraining).toContain('排空')
+    expect(enDraining).toContain('Waiting for active tasks')
+    expect(zhDraining).toContain('等待当前任务完成')
 
     expect(enHealth).not.toBe(enFallback)
     expect(zhHealth).not.toBe(zhFallback)
