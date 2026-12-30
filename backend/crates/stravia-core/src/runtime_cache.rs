@@ -127,14 +127,11 @@ impl RuntimeCache {
 fn warn(operation: &'static str, domain: &str) {
     // 不记录可能包含凭据的底层错误；domain 也使用白名单。
     let safe_domain = match domain {
-        "generation" | "generation.materialized" => "generation",
-        "pricing" => "pricing",
+        "generation.materialized" => "generation",
         "affinity" => "affinity",
         "vendor_rejection" => "vendor_rejection",
         "generation.catalog" => "generation_catalog",
-        "provider_allowance" => "provider_allowance",
         "credential_mappings" => "credential_mappings",
-        "credential_mapping_presence" => "credential_mapping_presence",
         "runtime" => "runtime",
         _ => "other",
     };

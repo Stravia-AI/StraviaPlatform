@@ -16,9 +16,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::AdminService;
+use stravia_core::admin_seam::ArcSwap;
 use stravia_core::db::models::{OAuthCredential, Provider, ProviderCredentialVersion};
 use stravia_core::plugin::{VendorCallContext, VendorRequest};
-use stravia_core::runtime_cache::RuntimeCache;
 
 use super::samples::{
     AllowanceSample, AllowanceSampleStore, SAMPLE_RETENTION_MILLIS, sample_key, scoped_items,
@@ -35,7 +35,7 @@ use super::{
 // 后台周期采样时跳过近 5 分钟内刚成功采样过的 Provider，避免与手动刷新或刚完成的事件刷新重复打上游。
 const BACKGROUND_RESAMPLE_DEDUP_AGE: Duration = Duration::from_secs(5 * 60);
 const SNAPSHOT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const CACHE_DOMAIN: &str = "provider_allowance";
+const MAX_SNAPSHOT_IDENTITIES: usize = 1024;
 pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MIN_FORECAST_SPAN_MILLIS: i64 = 24 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,11 +75,12 @@ pub(crate) struct ProviderAllowanceState {
 }
 
 impl ProviderAllowanceState {
-    pub(crate) fn new(runtime_cache: RuntimeCache) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(ProviderAllowanceStateInner {
                 changed: tokio::sync::Notify::new(),
-                cache: runtime_cache,
+                cache: ArcSwap::default(),
+                cache_write: parking_lot::Mutex::new(()),
                 started_at: Instant::now(),
                 gate: refresh_gate::RefreshGate::new(),
                 inflight: Mutex::new(HashMap::new()),
@@ -100,19 +101,23 @@ impl ProviderAllowanceState {
             .clone()
     }
 
-    async fn evict(&self, identity: &str) {
-        self.inner.cache.remove(CACHE_DOMAIN, identity).await;
+    fn evict(&self, identity: &str) {
+        let _write = self.inner.cache_write.lock();
+        self.remove_locked(identity);
     }
 
-    async fn cached(&self, identity: &str) -> Option<Arc<CacheEntry>> {
-        let entry: Arc<CacheEntry> = self.inner.cache.get(CACHE_DOMAIN, identity).await?;
-        if entry
-            .last_good_expires_at_millis
-            .is_some_and(|expires_at| self.elapsed_millis() >= expires_at)
-        {
-            return None;
+    fn remove_locked(&self, identity: &str) {
+        let current = self.inner.cache.load();
+        if current.contains_key(identity) {
+            let mut next = (**current).clone();
+            next.remove(identity);
+            self.inner.cache.store(Arc::new(next));
         }
-        Some(entry)
+    }
+
+    fn cached(&self, identity: &str) -> Option<Arc<CacheEntry>> {
+        let entry = self.inner.cache.load().get(identity)?.clone();
+        (self.elapsed_millis() < entry.expires_at_millis).then_some(entry)
     }
 
     fn elapsed_millis(&self) -> u64 {
@@ -127,38 +132,42 @@ impl ProviderAllowanceState {
         })
     }
 
-    async fn cache_snapshot(
+    fn cache_snapshot(
         &self,
         identity: &str,
         snapshot: ProviderAllowanceSnapshot,
     ) -> ProviderAllowanceSnapshot {
-        self.publish_snapshot(identity, snapshot, false).await
+        self.publish_snapshot(identity, snapshot, false)
     }
 
-    async fn publish_snapshot(
+    fn publish_snapshot(
         &self,
         identity: &str,
         mut snapshot: ProviderAllowanceSnapshot,
         manual: bool,
     ) -> ProviderAllowanceSnapshot {
+        // 读取旧期限和发布必须串行，否则迟到的失败刷新可能复活已移除的身份。
+        let _write = self.inner.cache_write.lock();
         let now = self.elapsed_millis();
+        let retention_end = now.saturating_add(SNAPSHOT_RETENTION.as_millis() as u64);
         let successful_at_millis =
             (snapshot.status == ProviderAllowanceStatus::Fresh).then_some(now);
         let last_good_expires_at_millis = if successful_at_millis.is_some() {
-            Some(now.saturating_add(SNAPSHOT_RETENTION.as_millis() as u64))
+            Some(retention_end)
         } else if snapshot.status == ProviderAllowanceStatus::Stale {
             // Read the raw entry, not `cached`: a refresh may have held the
             // previous snapshot while its absolute retention deadline elapsed.
             // 同一账号续期不会改变键；身份变化后不得继承旧读数。
-            let previous: Option<Arc<CacheEntry>> =
-                self.inner.cache.get(CACHE_DOMAIN, identity).await;
-            let expires_at = previous
-                .as_ref()
+            let expires_at = self
+                .inner
+                .cache
+                .load()
+                .get(identity)
                 .and_then(|entry| entry.last_good_expires_at_millis);
-            if !expires_at.is_some_and(|expires_at| self.elapsed_millis() < expires_at) {
+            if !expires_at.is_some_and(|expires_at| now < expires_at) {
                 // A missing/evicted entry cannot establish a new last-good
                 // lifetime from the stale snapshot's old values.
-                self.inner.cache.remove(CACHE_DOMAIN, identity).await;
+                self.remove_locked(identity);
                 snapshot.status = ProviderAllowanceStatus::Error;
                 snapshot.plan_label = None;
                 snapshot.account_label = None;
@@ -173,28 +182,23 @@ impl ProviderAllowanceState {
         } else {
             None
         };
-        let ttl = last_good_expires_at_millis
-            .map(|expires_at| {
-                Duration::from_millis(expires_at.saturating_sub(self.elapsed_millis()))
-            })
-            .unwrap_or(SNAPSHOT_RETENTION);
         let entry = CacheEntry {
+            expires_at_millis: last_good_expires_at_millis.unwrap_or(retention_end),
             snapshot: snapshot.clone(),
             manual_at_millis: manual.then_some(now),
             successful_at_millis,
             last_good_expires_at_millis,
         };
-        let estimated_bytes = entry.estimated_bytes();
-        self.inner
-            .cache
-            .put(
-                CACHE_DOMAIN,
-                identity,
-                Arc::new(entry),
-                estimated_bytes,
-                ttl,
-            )
-            .await;
+        let mut next = (**self.inner.cache.load()).clone();
+        crate::runtime::insert_snapshot(
+            &mut next,
+            identity.to_owned(),
+            Arc::new(entry),
+            MAX_SNAPSHOT_IDENTITIES,
+            now,
+            |entry| entry.expires_at_millis,
+        );
+        self.inner.cache.store(Arc::new(next));
         snapshot
     }
 
@@ -212,7 +216,8 @@ impl ProviderAllowanceState {
 
 struct ProviderAllowanceStateInner {
     changed: tokio::sync::Notify,
-    cache: RuntimeCache,
+    cache: ArcSwap<HashMap<String, Arc<CacheEntry>>>,
+    cache_write: parking_lot::Mutex<()>,
     started_at: Instant,
     gate: refresh_gate::RefreshGate,
     inflight: Mutex<HashMap<String, InflightAllowanceFetch>>,
@@ -232,7 +237,8 @@ struct ResetSubmission {
 #[derive(Serialize, Deserialize)]
 struct CacheEntry {
     snapshot: ProviderAllowanceSnapshot,
-    // Process-local monotonic offset; RuntimeCache namespaces never cross restarts.
+    // 即使从未成功，错误快照也必须过期。
+    expires_at_millis: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manual_at_millis: Option<u64>,
     successful_at_millis: Option<u64>,
@@ -245,69 +251,6 @@ impl CacheEntry {
         self.manual_at_millis
             .and_then(|at| now.checked_sub(at))
             .is_some_and(|age| age < 1000)
-    }
-
-    fn estimated_bytes(&self) -> usize {
-        fn allowance_bytes(item: &Allowance) -> usize {
-            std::mem::size_of::<Allowance>()
-                + item.key.len()
-                + item.label.len()
-                + item.blocked_by.as_ref().map_or(0, String::len)
-                + [&item.used, &item.remaining, &item.limit]
-                    .into_iter()
-                    .flatten()
-                    .map(|amount| {
-                        amount.unit.len() + amount.currency.as_ref().map_or(0, String::len)
-                    })
-                    .sum::<usize>()
-        }
-        let snapshot = &self.snapshot;
-        std::mem::size_of::<Self>()
-            + snapshot.provider_id.len()
-            + snapshot.provider_name.len()
-            + snapshot.catalog_provider_id.len()
-            + snapshot.channel.len()
-            + snapshot.plan_label.as_ref().map_or(0, String::len)
-            + snapshot.account_label.as_ref().map_or(0, String::len)
-            + snapshot.billing.as_ref().map_or(0, |billing| {
-                billing
-                    .price
-                    .as_ref()
-                    .map_or(0, |price| price.amount.len() + price.currency.len())
-            })
-            + snapshot.resets.as_ref().map_or(0, |resets| {
-                resets
-                    .grants
-                    .iter()
-                    .map(|grant| {
-                        std::mem::size_of::<super::ProviderAllowanceResetGrant>()
-                            + grant.id.len()
-                            + grant.label.as_ref().map_or(0, String::len)
-                    })
-                    .sum::<usize>()
-            })
-            + snapshot.fetched_at.as_ref().map_or(0, String::len)
-            + snapshot.error.as_ref().map_or(0, |error| {
-                error.message.len()
-                    + error.verification.as_ref().map_or(0, |verification| {
-                        verification.url.as_ref().map_or(0, String::len)
-                            + verification.learn_more_url.as_ref().map_or(0, String::len)
-                    })
-            })
-            + snapshot
-                .allowances
-                .iter()
-                .map(allowance_bytes)
-                .sum::<usize>()
-            + snapshot
-                .models
-                .iter()
-                .map(|model| {
-                    std::mem::size_of::<ModelAllowance>()
-                        + model.model.len()
-                        + model.allowances.iter().map(allowance_bytes).sum::<usize>()
-                })
-                .sum::<usize>()
     }
 }
 
@@ -505,7 +448,7 @@ impl AdminService {
                 .await;
         }
         // 缓存失效也可能等待 I/O；先移除旧展示读数，避免身份复核与提交之间再次等待。
-        state.inner.cache.remove(CACHE_DOMAIN, &identity).await;
+        state.evict(&identity);
         state.notify_changed();
         // 同 Provider 由 operation_lock 串行化；全局请求表只在登记时短暂持锁。
         // 最后一次存储读取在同一快照中复核启用状态、凭据状态及两种代际。
@@ -555,7 +498,7 @@ impl AdminService {
                 &context,
             )
             .await;
-        state.inner.cache.remove(CACHE_DOMAIN, &identity).await;
+        state.evict(&identity);
         state.notify_changed();
         let result = result.and_then(|execution| {
             let stravia_vendor_sdk::OperationOutput::Allowance(response) = execution.output else {
@@ -635,10 +578,7 @@ impl AdminService {
         let identity = provider_identity(self, &provider).await?;
         let previous = self
             .provider_allowance_state()
-            .inner
-            .cache
-            .get::<CacheEntry>(CACHE_DOMAIN, &identity)
-            .await
+            .cached(&identity)
             .map(|entry| entry.snapshot.clone());
         if previous.as_ref().is_some_and(|snapshot| {
             keys.iter().any(|key| {
@@ -687,7 +627,7 @@ impl AdminService {
             op.finish_ok().await;
         }
         let state = &self.provider_allowance_state();
-        let previous = state.cached(&identity).await;
+        let previous = state.cached(&identity);
         let mut snapshot = previous.as_ref().map(|entry| entry.snapshot.clone());
         let refreshing = provider.is_enabled && !provider.credential_invalid();
         if refreshing {
@@ -770,7 +710,7 @@ impl AdminService {
                     .lock()
                     .await
                     .contains_key(&inflight_key);
-            let cached = state.cached(&identity).await;
+            let cached = state.cached(&identity);
             let recently_sampled = cached
                 .as_ref()
                 .is_some_and(|entry| state.is_recently_sampled(entry));
@@ -825,7 +765,6 @@ impl AdminService {
             let mut snapshot = self
                 .provider_allowance_state()
                 .cached(&identity)
-                .await
                 .map(|entry| {
                     let mut snapshot = entry.snapshot.clone();
                     snapshot.status = ProviderAllowanceStatus::Stale;
@@ -881,7 +820,7 @@ impl AdminService {
                 None => Ok(ProviderAllowanceLookup::Unavailable),
             };
         }
-        let Some(entry) = state.cached(&identity).await else {
+        let Some(entry) = state.cached(&identity) else {
             if let Some(hold) = self.get_provider_account_hold(&provider.id).await? {
                 return Ok(ProviderAllowanceLookup::Snapshot(Box::new(
                     account_held_snapshot(self, &provider, &identity, hold).await,
@@ -905,7 +844,7 @@ impl AdminService {
         let Ok(identity) = provider_identity(self, &provider).await else {
             return;
         };
-        self.provider_allowance_state().evict(&identity).await;
+        self.provider_allowance_state().evict(&identity);
     }
 
     /// 便捷封装：等待进行中的刷新或返回缓存快照；不支持额度或尚未缓存时返回 `Ok(None)`。
@@ -1164,7 +1103,6 @@ async fn fetch_provider_allowance_outcome(
         let mut snapshot = admin
             .provider_allowance_state()
             .cached(&identity)
-            .await
             .map(|entry| {
                 let mut snapshot = entry.snapshot.clone();
                 snapshot.status = ProviderAllowanceStatus::Stale;
@@ -1233,7 +1171,7 @@ async fn fetch_provider_allowance_outcome(
     let shared_fetch = if let Some(fetch) = pending {
         fetch
     } else {
-        let previous = state.cached(&identity).await;
+        let previous = state.cached(&identity);
         if purpose == AllowanceFetchPurpose::Sample
             && let Some(entry) = previous.as_ref()
             && state.is_recently_sampled(entry)
@@ -1393,7 +1331,7 @@ async fn register_allowance_fetch(
                 }
                 let operation_lock = state.operation_lock(&provider_id).await;
                 let _operation_guard = operation_lock.lock().await;
-                let previous = state.cached(&identity_for_future).await;
+                let previous = state.cached(&identity_for_future);
                 let result: anyhow::Result<Option<AllowanceProbeOutcome>> = async {
                     let _permits = state.inner.gate.enter(channel).await?;
                     let Some(current) = admin.gw.storage.providers().get(&provider_id).await?
@@ -1818,7 +1756,7 @@ async fn register_allowance_fetch(
                         &publication_identity,
                         snapshot,
                         purpose == AllowanceFetchPurpose::ManualRefresh,
-                    ).await;
+                    );
                     Ok(Some(AllowanceProbeOutcome {
                         snapshot,
                         fresh_links,
@@ -1872,7 +1810,7 @@ async fn cache_invalid_snapshot(
     identity: &str,
 ) -> ProviderAllowanceSnapshot {
     let state = &admin.provider_allowance_state();
-    let previous = state.cached(identity).await;
+    let previous = state.cached(identity);
     let snapshot = stale_or_error_snapshot(
         provider,
         previous.as_ref().map(|entry| &entry.snapshot),
@@ -1884,7 +1822,7 @@ async fn cache_invalid_snapshot(
             verification: None,
         },
     );
-    state.cache_snapshot(identity, snapshot).await
+    state.cache_snapshot(identity, snapshot)
 }
 
 async fn invalid_credential_snapshot(
@@ -1950,7 +1888,7 @@ async fn account_held_snapshot(
     hold: stravia_core::db::models::ProviderAccountHold,
 ) -> ProviderAllowanceSnapshot {
     let state = &admin.provider_allowance_state();
-    let previous = state.cached(identity).await;
+    let previous = state.cached(identity);
     let mut snapshot = held_snapshot(
         provider,
         previous.as_ref().map(|entry| &entry.snapshot),
@@ -3285,51 +3223,64 @@ mod tests {
         assert!(!allowance_increased(&previous, &current));
     }
 
-    #[tokio::test]
-    async fn only_manual_publication_debounces_repeated_clicks() {
-        let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+    #[test]
+    fn only_manual_publication_debounces_repeated_clicks() {
+        let state = ProviderAllowanceState::new();
         let snapshot = cached_snapshot(ProviderAllowanceStatus::Fresh);
-        state
-            .publish_snapshot("scope", snapshot.clone(), true)
-            .await;
-        let entry = state.cached("scope").await.unwrap();
+        state.publish_snapshot("scope", snapshot.clone(), true);
+        let entry = state.cached("scope").unwrap();
         let published = entry.manual_at_millis.unwrap();
         assert!(entry.manual_refresh_is_recent(published + 999));
         assert!(!entry.manual_refresh_is_recent(published + 1000));
-        state.cache_snapshot("scope", snapshot).await;
+        state.cache_snapshot("scope", snapshot);
         assert!(
             !state
                 .cached("scope")
-                .await
                 .unwrap()
                 .manual_refresh_is_recent(published)
         );
     }
 
-    #[tokio::test]
-    async fn cached_snapshots_are_shared_and_isolated_by_provider_identity() {
-        let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
-        let clone = state.clone();
-        let snapshot = cached_snapshot(ProviderAllowanceStatus::Fresh);
-        state
-            .cache_snapshot("old-identity-hash", snapshot.clone())
-            .await;
-
-        let cached = clone
-            .cached("old-identity-hash")
-            .await
-            .expect("shared snapshot");
-        assert_eq!(cached.snapshot, snapshot);
-        assert!(clone.is_recently_sampled(&cached));
-        assert!(clone.cached("new-credential-identity-hash").await.is_none());
-        assert!(clone.cached("new-channel-identity-hash").await.is_none());
+    #[test]
+    fn snapshot_writes_prune_rotated_identities_including_errors() {
+        let mut state = ProviderAllowanceState::new();
+        let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        state.cache_snapshot("old", fresh.clone());
+        state.cache_snapshot("failed", cached_snapshot(ProviderAllowanceStatus::Error));
+        Arc::get_mut(&mut state.inner).unwrap().started_at = Instant::now() - SNAPSHOT_RETENTION;
+        assert!(state.cached("failed").is_none());
+        state.cache_snapshot("current", fresh.clone());
+        assert_eq!(state.inner.cache.load().len(), 1);
+        for i in 0..MAX_SNAPSHOT_IDENTITIES {
+            state.cache_snapshot(&i.to_string(), fresh.clone());
+        }
+        assert_eq!(state.inner.cache.load().len(), MAX_SNAPSHOT_IDENTITIES);
+        assert!(
+            state
+                .cached(&(MAX_SNAPSHOT_IDENTITIES - 1).to_string())
+                .is_some()
+        );
     }
 
-    #[tokio::test]
-    async fn failed_refresh_does_not_extend_last_good_retention() {
-        let mut state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+    #[test]
+    fn cached_snapshots_are_shared_and_isolated_by_provider_identity() {
+        let state = ProviderAllowanceState::new();
+        let clone = state.clone();
+        let snapshot = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        state.cache_snapshot("old-identity-hash", snapshot.clone());
+
+        let cached = clone.cached("old-identity-hash").expect("shared snapshot");
+        assert_eq!(cached.snapshot, snapshot);
+        assert!(clone.is_recently_sampled(&cached));
+        assert!(clone.cached("new-credential-identity-hash").is_none());
+        assert!(clone.cached("new-channel-identity-hash").is_none());
+    }
+
+    #[test]
+    fn failed_refresh_does_not_extend_last_good_retention() {
+        let mut state = ProviderAllowanceState::new();
         let mut stale = cached_snapshot(ProviderAllowanceStatus::Fresh);
-        state.cache_snapshot("identity-hash", stale.clone()).await;
+        state.cache_snapshot("identity-hash", stale.clone());
         Arc::get_mut(&mut state.inner)
             .expect("sole state owner")
             .started_at = Instant::now() - SNAPSHOT_RETENTION - Duration::from_secs(1);
@@ -3337,16 +3288,16 @@ mod tests {
         stale.error = Some(safe_error(
             ProviderAllowanceErrorCategory::UpstreamUnavailable,
         ));
-        state.cache_snapshot("identity-hash", stale).await;
+        state.cache_snapshot("identity-hash", stale);
 
-        assert!(state.cached("identity-hash").await.is_none());
+        assert!(state.cached("identity-hash").is_none());
     }
 
-    #[tokio::test]
-    async fn repeated_failures_retain_values_only_until_original_success_expires() {
-        let mut state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+    #[test]
+    fn repeated_failures_retain_values_only_until_original_success_expires() {
+        let mut state = ProviderAllowanceState::new();
         let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
-        state.cache_snapshot("identity-hash", fresh.clone()).await;
+        state.cache_snapshot("identity-hash", fresh.clone());
         Arc::get_mut(&mut state.inner)
             .expect("sole state owner")
             .started_at = Instant::now() - SNAPSHOT_RETENTION / 2;
@@ -3355,47 +3306,45 @@ mod tests {
         stale.error = Some(safe_error(
             ProviderAllowanceErrorCategory::UpstreamUnavailable,
         ));
-        let first_failure = state.cache_snapshot("identity-hash", stale).await;
+        let first_failure = state.cache_snapshot("identity-hash", stale);
         assert_eq!(first_failure.allowances, fresh.allowances);
         assert_eq!(first_failure.fetched_at, fresh.fetched_at);
-        assert!(state.cached("identity-hash").await.is_some());
+        assert!(state.cached("identity-hash").is_some());
 
         Arc::get_mut(&mut state.inner)
             .expect("sole state owner")
             .started_at = Instant::now() - SNAPSHOT_RETENTION - Duration::from_secs(1);
-        assert!(state.cached("identity-hash").await.is_none());
-        let expired = state
-            .cache_snapshot("identity-hash", first_failure.clone())
-            .await;
+        assert!(state.cached("identity-hash").is_none());
+        let expired = state.cache_snapshot("identity-hash", first_failure.clone());
         assert_eq!(expired.status, ProviderAllowanceStatus::Error);
         assert!(expired.allowances.is_empty());
         assert!(expired.models.is_empty());
         assert!(expired.fetched_at.is_none());
-        assert!(state.cached("identity-hash").await.is_none());
+        assert!(state.cached("identity-hash").is_none());
 
         // The previous read already expired, and the cache entry is now gone.
         // An in-flight failure holding that snapshot must not resurrect it.
-        let later_failure = state.cache_snapshot("identity-hash", first_failure).await;
+        let later_failure = state.cache_snapshot("identity-hash", first_failure);
         assert_eq!(later_failure, expired);
-        assert!(state.cached("identity-hash").await.is_none());
+        assert!(state.cached("identity-hash").is_none());
 
-        state.cache_snapshot("identity-hash", fresh.clone()).await;
-        let recovered = state.cached("identity-hash").await.expect("new success");
+        state.cache_snapshot("identity-hash", fresh.clone());
+        let recovered = state.cached("identity-hash").expect("new success");
         assert_eq!(recovered.snapshot, fresh);
         assert!(state.is_recently_sampled(&recovered));
     }
 
-    #[tokio::test]
-    async fn stale_retention_cannot_cross_workspaces() {
-        let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+    #[test]
+    fn stale_retention_cannot_cross_workspaces() {
+        let state = ProviderAllowanceState::new();
         let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
-        state.cache_snapshot("first-workspace", fresh.clone()).await;
+        state.cache_snapshot("first-workspace", fresh.clone());
         let mut stale = fresh;
         stale.status = ProviderAllowanceStatus::Stale;
-        let discarded = state.cache_snapshot("other-workspace", stale).await;
+        let discarded = state.cache_snapshot("other-workspace", stale);
         assert_eq!(discarded.status, ProviderAllowanceStatus::Error);
         assert!(discarded.allowances.is_empty());
-        assert!(state.cached("other-workspace").await.is_none());
+        assert!(state.cached("other-workspace").is_none());
     }
 
     #[test]
@@ -3460,21 +3409,20 @@ mod tests {
         assert_ne!(initial_id, disconnected_id);
     }
 
-    #[tokio::test]
-    async fn failed_refresh_keeps_last_good_values_but_is_not_recently_sampled() {
-        let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+    #[test]
+    fn failed_refresh_keeps_last_good_values_but_is_not_recently_sampled() {
+        let state = ProviderAllowanceState::new();
         let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
-        state.cache_snapshot("identity-hash", fresh.clone()).await;
+        state.cache_snapshot("identity-hash", fresh.clone());
         let mut stale = fresh.clone();
         stale.status = ProviderAllowanceStatus::Stale;
         stale.error = Some(safe_error(
             ProviderAllowanceErrorCategory::UpstreamUnavailable,
         ));
-        state.cache_snapshot("identity-hash", stale.clone()).await;
+        state.cache_snapshot("identity-hash", stale.clone());
 
         let cached = state
             .cached("identity-hash")
-            .await
             .expect("stale snapshot retained");
         assert_eq!(cached.snapshot, stale);
         assert_eq!(cached.snapshot.allowances, fresh.allowances);

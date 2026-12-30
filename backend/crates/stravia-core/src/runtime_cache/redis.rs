@@ -265,7 +265,7 @@ const PUT: &str = r#"
 local function put()
     local weight, budget, expiry, incoming = tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6]) + 1
     local now = now_ms()
-    -- 各类 score 占用 2^50 的区间，七个类别仍保持整数精确；越界值不入缓存。
+    -- 各类 score 占用 2^50 的区间，四个类别仍保持整数精确；越界值不入缓存。
     if weight > budget or expiry <= now or expiry > 9007199254740991 or now >= 1125899906842624 then return 0 end
     -- 先按过期索引清理，工作量与过期条目数相关，不扫描整个缓存。
     while true do
@@ -375,28 +375,58 @@ mod tests {
         let independent = RedisCache::new(&url, capacity).await.unwrap();
         let ttl = Duration::from_secs(60);
         cache
-            .put("generation", "a", Arc::new("a".to_owned()), 1, ttl)
+            .put("generation.catalog", "a", Arc::new("a".to_owned()), 1, ttl)
             .await;
-        assert!(clone.get::<String>("generation", "a").await.is_some());
-        assert!(independent.get::<String>("generation", "a").await.is_none());
-        assert!(cache.get::<String>("pricing", "a").await.is_none());
-        clone.remove("generation", "a").await;
-        assert!(cache.get::<String>("generation", "a").await.is_none());
+        assert!(
+            clone
+                .get::<String>("generation.catalog", "a")
+                .await
+                .is_some()
+        );
+        assert!(
+            independent
+                .get::<String>("generation.catalog", "a")
+                .await
+                .is_none()
+        );
+        assert!(
+            cache
+                .get::<String>("credential_mappings", "a")
+                .await
+                .is_none()
+        );
+        clone.remove("generation.catalog", "a").await;
+        assert!(
+            cache
+                .get::<String>("generation.catalog", "a")
+                .await
+                .is_none()
+        );
         cache
             .put(
-                "generation",
+                "generation.catalog",
                 "expires",
                 Arc::new(1u64),
                 8,
                 Duration::from_millis(100),
             )
             .await;
-        assert!(cache.get::<u64>("generation", "expires").await.is_some());
+        assert!(
+            cache
+                .get::<u64>("generation.catalog", "expires")
+                .await
+                .is_some()
+        );
         tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(cache.get::<u64>("generation", "expires").await.is_none());
+        assert!(
+            cache
+                .get::<u64>("generation.catalog", "expires")
+                .await
+                .is_none()
+        );
         cache
             .put(
-                "generation",
+                "generation.catalog",
                 "a",
                 Arc::new("a".repeat(3 * KIB)),
                 3 * KIB,
@@ -404,13 +434,29 @@ mod tests {
             )
             .await;
         cache
-            .put("pricing", "b", Arc::new("b".repeat(3 * KIB)), 3 * KIB, ttl)
+            .put(
+                "credential_mappings",
+                "b",
+                Arc::new("b".repeat(3 * KIB)),
+                3 * KIB,
+                ttl,
+            )
             .await;
-        assert!(cache.get::<String>("generation", "a").await.is_none());
-        assert!(cache.get::<String>("pricing", "b").await.is_some());
+        assert!(
+            cache
+                .get::<String>("generation.catalog", "a")
+                .await
+                .is_none()
+        );
+        assert!(
+            cache
+                .get::<String>("credential_mappings", "b")
+                .await
+                .is_some()
+        );
         cache
             .put(
-                "generation",
+                "generation.catalog",
                 "oversize",
                 Arc::new("x".repeat(capacity)),
                 capacity,
@@ -419,7 +465,7 @@ mod tests {
             .await;
         assert!(
             cache
-                .get::<String>("generation", "oversize")
+                .get::<String>("generation.catalog", "oversize")
                 .await
                 .is_none()
         );
@@ -443,8 +489,13 @@ mod tests {
             .await
             .unwrap();
         assert!(entries * REDIS_ENTRY_OVERHEAD <= used);
-        clone.remove("pricing", "b").await;
-        assert!(cache.get::<String>("pricing", "b").await.is_none());
+        clone.remove("credential_mappings", "b").await;
+        assert!(
+            cache
+                .get::<String>("credential_mappings", "b")
+                .await
+                .is_none()
+        );
         let exists: usize = ::redis::cmd("EXISTS")
             .arg(&cache.keys)
             .query_async(&mut connection)
@@ -452,14 +503,25 @@ mod tests {
             .unwrap();
         assert_eq!(exists, 0);
         independent
-            .put("pricing", "keep", Arc::new(2u64), 8, ttl)
+            .put("credential_mappings", "keep", Arc::new(2u64), 8, ttl)
             .await;
         cache
-            .put("generation", "shutdown", Arc::new(1u64), 8, ttl)
+            .put("generation.catalog", "shutdown", Arc::new(1u64), 8, ttl)
             .await;
         cache.shutdown().await;
-        assert!(cache.get::<u64>("generation", "shutdown").await.is_none());
-        assert_eq!(*independent.get::<u64>("pricing", "keep").await.unwrap(), 2);
+        assert!(
+            cache
+                .get::<u64>("generation.catalog", "shutdown")
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            *independent
+                .get::<u64>("credential_mappings", "keep")
+                .await
+                .unwrap(),
+            2
+        );
         independent.shutdown().await;
     }
 }

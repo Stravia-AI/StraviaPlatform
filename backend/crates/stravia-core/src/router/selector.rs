@@ -321,8 +321,7 @@ pub struct RoutePolicyState {
     inner: Arc<Mutex<RoutePolicyStateInner>>,
     worker_release_notify: Arc<tokio::sync::Notify>,
     worker_release_version: Arc<std::sync::atomic::AtomicU64>,
-    runtime_cache: RuntimeCache,
-    pricing_namespace: Arc<str>,
+    pricing: Arc<arc_swap::ArcSwap<PricingTable>>,
     affinity: super::cache_affinity::RouteAffinityStore,
     vendor_rejections: super::vendor_rejection::VendorRejectionCache,
 }
@@ -382,6 +381,8 @@ struct RoutePolicyStateInner {
 pub(super) struct TargetPricing {
     pub(super) cost: Option<Arc<crate::provider_models::ModelCost>>,
 }
+
+type PricingTable = HashMap<(String, String), Option<TargetPricing>>;
 
 /// Result of a `RoutePolicyState::pricing` probe.
 pub(super) enum PricingProbe {
@@ -487,8 +488,7 @@ impl Default for RoutePolicyState {
 impl RoutePolicyState {
     pub(crate) fn new(runtime_cache: RuntimeCache) -> Self {
         let affinity = super::cache_affinity::RouteAffinityStore::new(runtime_cache.clone());
-        let vendor_rejections =
-            super::vendor_rejection::VendorRejectionCache::new(runtime_cache.clone());
+        let vendor_rejections = super::vendor_rejection::VendorRejectionCache::new(runtime_cache);
         Self {
             pg18: Default::default(),
             model_routing_holds: Default::default(),
@@ -496,8 +496,7 @@ impl RoutePolicyState {
             inner: Arc::new(Mutex::new(RoutePolicyStateInner::default())),
             worker_release_notify: Arc::new(tokio::sync::Notify::new()),
             worker_release_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            runtime_cache,
-            pricing_namespace: uuid::Uuid::new_v4().to_string().into(),
+            pricing: Arc::default(),
             affinity,
             vendor_rejections,
         }
@@ -790,56 +789,33 @@ impl RoutePolicyState {
     /// Probe the shared pricing cache for `(provider_id, requested model)`.
     /// On `Miss` the caller loads outside the lock and stores the result under
     /// the carried generation; `Hit` covers both priced and negative entries.
-    pub(super) async fn pricing(&self, provider_id: &str, model: &str) -> PricingProbe {
-        let generation = self.inner.lock().pricing_generation;
-        let key = self.pricing_key(generation, provider_id, model);
-        let cached = self
-            .runtime_cache
-            .get::<Option<TargetPricing>>("pricing", &key)
-            .await;
-        let current_generation = self.inner.lock().pricing_generation;
-        if current_generation != generation {
-            return PricingProbe::Miss(current_generation);
-        }
-        match cached {
-            Some(pricing) => PricingProbe::Hit(pricing.as_ref().clone()),
-            None => PricingProbe::Miss(generation),
+    pub(super) fn pricing(&self, provider_id: &str, model: &str) -> PricingProbe {
+        let key = (provider_id.to_owned(), model.to_owned());
+        match self.pricing.load().get(&key) {
+            Some(pricing) => PricingProbe::Hit(pricing.clone()),
+            None => PricingProbe::Miss(self.inner.lock().pricing_generation),
         }
     }
 
     /// Store a freshly loaded pricing result under the generation it was
     /// loaded against. A generation mismatch means an invalidation landed
     /// while the load was in flight, so the possibly-stale value is dropped.
-    pub(super) async fn store_pricing(
+    pub(super) fn store_pricing(
         &self,
         generation: u64,
         provider_id: &str,
         model: &str,
         pricing: Option<TargetPricing>,
     ) {
-        if self.inner.lock().pricing_generation != generation {
-            return;
-        }
-        // A concurrent clear may land during the put. Its new generation has
-        // a different key, so the late write can never become a current hit.
-        let key = self.pricing_key(generation, provider_id, model);
-        self.runtime_cache
-            .put(
-                "pricing",
-                &key,
-                Arc::new(pricing),
-                std::mem::size_of::<Option<TargetPricing>>(),
-                Duration::from_secs(86_400),
-            )
-            .await;
-    }
-
-    fn pricing_key(&self, generation: u64, provider_id: &str, model: &str) -> String {
-        format!(
-            "{}:{generation}:{}:{provider_id}{model}",
-            self.pricing_namespace,
-            provider_id.len()
-        )
+        // clear 替换整张表；若它抢先发布，rcu 重试时必须重新校验代次。
+        self.pricing.rcu(|current| {
+            if self.inner.lock().pricing_generation != generation {
+                return Arc::clone(current);
+            }
+            let mut next = (**current).clone();
+            next.insert((provider_id.to_owned(), model.to_owned()), pricing.clone());
+            Arc::new(next)
+        });
     }
 
     /// Drop every cached price: a local admin write committed or a config
@@ -848,6 +824,7 @@ impl RoutePolicyState {
     pub fn clear_pricing(&self) {
         let mut inner = self.inner.lock();
         inner.pricing_generation = inner.pricing_generation.wrapping_add(1);
+        self.pricing.store(Arc::default());
     }
 }
 
@@ -3573,8 +3550,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn stale_pricing_load_cannot_repopulate_after_invalidation() {
+    #[test]
+    fn stale_pricing_load_cannot_repopulate_after_invalidation() {
         let state = RoutePolicyState::default();
         let priced = |input: u64| TargetPricing {
             cost: Some(Arc::new(crate::provider_models::ModelCost {
@@ -3589,34 +3566,40 @@ mod tests {
         let fresh = priced(9);
 
         // A load that probed before invalidation must not reinsert afterwards.
-        let PricingProbe::Miss(stale_generation) = state.pricing("p", "m").await else {
+        let PricingProbe::Miss(stale_generation) = state.pricing("p", "m") else {
             panic!("empty cache must miss")
         };
-        state.clear_pricing();
-        state
-            .store_pricing(stale_generation, "p", "m", Some(stale))
-            .await;
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|workers| {
+            workers.spawn(|| {
+                gate.wait();
+                state.store_pricing(stale_generation, "p", "m", Some(stale));
+            });
+            gate.wait();
+            state.clear_pricing();
+        });
+        state.store_pricing(stale_generation, "p", "m", None);
         assert!(
-            matches!(state.pricing("p", "m").await, PricingProbe::Miss(_)),
+            matches!(state.pricing("p", "m"), PricingProbe::Miss(_)),
             "pre-invalidation load must not repopulate the cache"
         );
 
         // Negative results cache identically to priced ones until the next
         // invalidation.
-        let PricingProbe::Miss(generation) = state.pricing("p", "missing").await else {
+        let PricingProbe::Miss(generation) = state.pricing("p", "missing") else {
             panic!("missing model must miss")
         };
-        state.store_pricing(generation, "p", "missing", None).await;
+        state.store_pricing(generation, "p", "missing", None);
         assert!(matches!(
-            state.pricing("p", "missing").await,
+            state.pricing("p", "missing"),
             PricingProbe::Hit(None)
         ));
 
-        let PricingProbe::Miss(generation) = state.pricing("p", "m").await else {
+        let PricingProbe::Miss(generation) = state.pricing("p", "m") else {
             panic!("post-clear cache must miss")
         };
-        state.store_pricing(generation, "p", "m", Some(fresh)).await;
-        match state.pricing("p", "m").await {
+        state.store_pricing(generation, "p", "m", Some(fresh));
+        match state.pricing("p", "m") {
             PricingProbe::Hit(Some(pricing)) => assert_eq!(
                 pricing.cost.as_ref().and_then(|cost| cost.prices.input),
                 Some(rust_decimal::Decimal::from(9))
@@ -3625,8 +3608,8 @@ mod tests {
         }
         state.clear_pricing();
         assert!(
-            matches!(state.pricing("p", "m").await, PricingProbe::Miss(_))
-                && matches!(state.pricing("p", "missing").await, PricingProbe::Miss(_)),
+            matches!(state.pricing("p", "m"), PricingProbe::Miss(_))
+                && matches!(state.pricing("p", "missing"), PricingProbe::Miss(_)),
             "clear must drop positive and negative entries"
         );
     }

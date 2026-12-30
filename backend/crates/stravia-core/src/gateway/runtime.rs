@@ -606,7 +606,6 @@ impl Gateway {
                 storage_kind,
                 sqlite_pool: persistence.sqlite_pool(),
                 postgres_pool: persistence.postgres_pool(),
-                runtime_cache: &runtime_cache,
                 config: &config,
             })
             .await?;

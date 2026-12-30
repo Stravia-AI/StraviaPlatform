@@ -330,12 +330,12 @@ mod tests {
         let cache = Arc::new(LocalCache::new(KIB));
         let shared = Arc::clone(&cache);
         let value = Arc::new(String::from("retained"));
-        cache.put("generation", "a", Arc::clone(&value), 8, TTL);
-        let usage = cache.mutation.lock().domains["generation"].clone();
+        cache.put("generation.catalog", "a", Arc::clone(&value), 8, TTL);
+        let usage = cache.mutation.lock().domains["generation.catalog"].clone();
         assert_eq!(usage.totals(), (1, KIB as u64));
         drop(cache);
         assert_eq!(
-            shared.get::<String>("generation", "a").as_deref(),
+            shared.get::<String>("generation.catalog", "a").as_deref(),
             Some(value.as_ref())
         );
         assert_eq!(usage.totals(), (1, KIB as u64));
@@ -348,34 +348,47 @@ mod tests {
     fn hot_small_shard_can_be_reclaimed() {
         let cache = LocalCache::new(100 * KIB);
         // 热借用条目位于未达到 small 队列阈值的类别，提升后仍须能从 main 淘汰。
-        cache.put("pricing", "large", Arc::new(1u64), 98 * KIB, TTL);
-        cache.put("other", "hot", Arc::new(2u64), 8, TTL);
+        cache.put(
+            "credential_mappings",
+            "large",
+            Arc::new(1u64),
+            91 * KIB,
+            TTL,
+        );
+        // Catalog 的保护量为 7 KiB，借到 8 KiB 仍低于 small 阈值。
+        cache.put("generation.catalog", "hot", Arc::new(2u64), 7 * KIB, TTL);
         for _ in 0..3 {
-            assert_eq!(*cache.get::<u64>("other", "hot").unwrap(), 2);
+            assert_eq!(*cache.get::<u64>("generation.catalog", "hot").unwrap(), 2);
         }
-        cache.put("pricing", "new", Arc::new(3u64), 8, TTL);
-        assert!(cache.get::<u64>("other", "hot").is_none());
-        assert_eq!(*cache.get::<u64>("pricing", "large").unwrap(), 1);
-        assert_eq!(*cache.get::<u64>("pricing", "new").unwrap(), 3);
+        cache.put("credential_mappings", "new", Arc::new(3u64), 8, TTL);
+        assert!(cache.get::<u64>("generation.catalog", "hot").is_none());
+        assert_eq!(
+            *cache.get::<u64>("credential_mappings", "large").unwrap(),
+            1
+        );
+        assert_eq!(*cache.get::<u64>("credential_mappings", "new").unwrap(), 3);
     }
 
     #[test]
     fn repeated_replacements_and_removals_preserve_values_under_pressure() {
         let cache = LocalCache::new(2 * KIB);
-        cache.put("generation", "anchor", Arc::new(42u64), 8, TTL);
+        cache.put("generation.catalog", "anchor", Arc::new(42u64), 8, TTL);
         for n in 0..200u64 {
-            cache.put("generation", "a", Arc::new(n), 8, TTL);
-            cache.put("generation", "a", Arc::new(n + 1), 8, TTL);
-            assert_eq!(*cache.get::<u64>("generation", "a").unwrap(), n + 1);
-            cache.remove("generation", "a");
-            assert!(cache.get::<u64>("generation", "a").is_none());
-            assert_eq!(*cache.get::<u64>("generation", "anchor").unwrap(), 42);
+            cache.put("generation.catalog", "a", Arc::new(n), 8, TTL);
+            cache.put("generation.catalog", "a", Arc::new(n + 1), 8, TTL);
+            assert_eq!(*cache.get::<u64>("generation.catalog", "a").unwrap(), n + 1);
+            cache.remove("generation.catalog", "a");
+            assert!(cache.get::<u64>("generation.catalog", "a").is_none());
+            assert_eq!(
+                *cache.get::<u64>("generation.catalog", "anchor").unwrap(),
+                42
+            );
         }
-        cache.put("generation", "a", Arc::new(1u64), 8, TTL);
-        cache.put("generation", "c", Arc::new(3u64), 8, TTL);
-        assert_eq!(*cache.get::<u64>("generation", "c").unwrap(), 3);
-        let retained = usize::from(cache.get::<u64>("generation", "anchor").is_some())
-            + usize::from(cache.get::<u64>("generation", "a").is_some());
+        cache.put("generation.catalog", "a", Arc::new(1u64), 8, TTL);
+        cache.put("generation.catalog", "c", Arc::new(3u64), 8, TTL);
+        assert_eq!(*cache.get::<u64>("generation.catalog", "c").unwrap(), 3);
+        let retained = usize::from(cache.get::<u64>("generation.catalog", "anchor").is_some())
+            + usize::from(cache.get::<u64>("generation.catalog", "a").is_some());
         assert_eq!(retained, 1);
         let ledger = cache.mutation.lock();
         assert_eq!(ledger.usage.iter().sum::<usize>(), 2);
@@ -384,15 +397,15 @@ mod tests {
     #[test]
     fn local_expiry_and_hash_collision_are_misses() {
         let cache = LocalCache::new(4 * KIB);
-        let class = CacheClass::for_domain("generation").index();
-        let hash = local_hash("generation", "requested");
+        let class = CacheClass::for_domain("generation.catalog").index();
+        let hash = local_hash("generation.catalog", "requested");
         let entry = |key: &str, expires_at| {
             Arc::new(LocalEntry {
-                domain: "generation",
+                domain: "generation.catalog",
                 key: key.into(),
                 value: Arc::new(9u64),
                 expires_at,
-                _usage: ResourceUsage::new("runtime_cache_local_estimate", "generation")
+                _usage: ResourceUsage::new("runtime_cache_local_estimate", "generation.catalog")
                     .lease(1, KIB as u64),
             })
         };
@@ -400,8 +413,12 @@ mod tests {
         cache.values[class]
             .write()
             .insert(hash, entry("collision", Instant::now() + TTL));
-        assert!(cache.get::<u64>("generation", "requested").is_none());
-        cache.remove("generation", "requested");
+        assert!(
+            cache
+                .get::<u64>("generation.catalog", "requested")
+                .is_none()
+        );
+        cache.remove("generation.catalog", "requested");
         assert_eq!(
             cache.values[class].read().get(&hash).unwrap().key.as_ref(),
             "collision"
@@ -410,9 +427,16 @@ mod tests {
         cache.values[class]
             .write()
             .insert(hash, entry("requested", Instant::now() - TTL));
-        assert!(cache.get::<u64>("generation", "requested").is_none());
-        cache.put("generation", "requested", Arc::new(10u64), 8, TTL);
-        assert_eq!(*cache.get::<u64>("generation", "requested").unwrap(), 10);
+        assert!(
+            cache
+                .get::<u64>("generation.catalog", "requested")
+                .is_none()
+        );
+        cache.put("generation.catalog", "requested", Arc::new(10u64), 8, TTL);
+        assert_eq!(
+            *cache.get::<u64>("generation.catalog", "requested").unwrap(),
+            10
+        );
     }
 
     #[test]
