@@ -44,6 +44,8 @@ def isolated_cli(binary, home, repo):
     env.update(
         HOME=str(home),
         USERPROFILE=str(home),
+        # 临时目录可能位于仓库的 target/ 中，不能继承宿主检出的 Git 工作区。
+        GIT_CEILING_DIRECTORIES=str(repo.parent.resolve()),
         NO_PROXY="localhost,127.0.0.1,::1,*",
         no_proxy="localhost,127.0.0.1,::1,*",
     )
@@ -399,7 +401,9 @@ def test_login_text_aligns_summary_without_terminal_controls(cli, admin_env):
     stdout, prompt = authorize(cli, admin_env, options=("--text",))
     assert "\x1b" not in prompt + stdout
     rows = stdout.splitlines()
-    assert [line.split(":", 1)[0].strip() for line in rows] == ["Instance", "User", "Project", "Source"]
+    assert [line.split(":", 1)[0].strip() for line in rows] == [
+        "Profile", "Storage", "Workspace", "Instance", "User", "Project", "Source",
+    ]
     assert len({line.index(line.split(":", 1)[1].strip()) for line in rows}) == 1
 
 
@@ -434,7 +438,10 @@ def test_device_plain_terminal(cli, admin_env, login_terminal, options, override
         else:
             process.send_signal(signal.SIGINT)
             assert process.wait(timeout=5) == 1 and not process.stdout.read()
-            output = prompt + read_until(master, b"Login cancelled.\r\n")
+            diagnostic = read_until(master, b"}\r\n")
+            error = json.loads(diagnostic.splitlines()[-1])
+            assert error["message"] == "Login cancelled." and error["code"] == "command_failed"
+            output = prompt + diagnostic
     assert not re.search(rb"[\x00-\x1f\x7f]", output.replace(b"\r\n", b""))
 
 

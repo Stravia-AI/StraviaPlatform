@@ -473,12 +473,16 @@ fn print_status(
         writeln!(io::stdout(), "{scope}")
             .map_err(|_| Error::Failed("Cannot write command output."))?;
     }
+    let (indent, width) = if login { ("  ", 10) } else { ("", 0) };
     writeln!(
         io::stdout(),
-        "Profile: {} ({})\nStorage: {}\nWorkspace: {:?}",
+        "{indent}{:<width$} {} ({})\n{indent}{:<width$} {}\n{indent}{:<width$} {:?}",
+        "Profile:",
         status.profile,
         status.identity,
+        "Storage:",
         status.credential_storage,
+        "Workspace:",
         status.workspace
     )
     .map_err(|_| Error::Failed("Cannot write command output."))?;
@@ -493,7 +497,6 @@ fn print_status(
             .map_err(|_| Error::Failed("Cannot write command output."))?;
         }
     }
-    let (indent, width) = if login { ("  ", 9) } else { ("", 0) };
     writeln!(
         io::stdout(),
         "{indent}{:<width$} {}\n{indent}{:<width$} {}\n{indent}{:<width$} {} ({})\n{indent}{:<width$} {}",
@@ -503,6 +506,34 @@ fn print_status(
         "Source:", status.project_source
     )
     .map_err(|_| Error::Failed("Cannot write command output."))
+}
+
+fn write_error(
+    mut stderr: impl Write,
+    value: &serde_json::Value,
+    structured: bool,
+) -> io::Result<()> {
+    if structured {
+        return writeln!(stderr, "{value}");
+    }
+    writeln!(
+        stderr,
+        "error: {}",
+        value["message"].as_str().unwrap_or_default().escape_debug()
+    )?;
+    for field in [
+        "code",
+        "field",
+        "params",
+        "blockers",
+        "hint",
+        "did_you_mean",
+    ] {
+        if !value[field].is_null() {
+            writeln!(stderr, "{field}: {}", value[field])?;
+        }
+    }
+    Ok(())
 }
 
 async fn login_cancelled() -> io::Result<()> {
@@ -567,26 +598,8 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let (code, value) = output::envelope(&error);
-            if structured {
-                eprintln!("{value}");
-            } else {
-                eprintln!(
-                    "error: {}",
-                    value["message"].as_str().unwrap_or_default().escape_debug()
-                );
-                for field in [
-                    "code",
-                    "field",
-                    "params",
-                    "blockers",
-                    "hint",
-                    "did_you_mean",
-                ] {
-                    if !value[field].is_null() {
-                        eprintln!("{field}: {}", value[field]);
-                    }
-                }
-            }
+            // 终端可能已经挂断；无法写出诊断时仍保留原来的退出码。
+            write_error(io::stderr().lock(), &value, structured).ok();
             ExitCode::from(code)
         }
     }
