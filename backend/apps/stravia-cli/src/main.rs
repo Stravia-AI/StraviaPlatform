@@ -80,12 +80,21 @@ enum Command {
     Project(ProjectCommand),
     /// Discover commands from the signed-in instance and the selected project.
     Commands(catalog::Filter),
-    /// Print a management operation and its schemas.
+    /// Show a command skeleton. Use --schema for a slice or --full for the complete definition.
     Describe {
         #[arg(long, conflicts_with = "project")]
         global: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all=["schema","full"])]
         skeleton: bool,
+        /// Request, response, all, or a reachable schema name (case sensitive).
+        #[arg(
+            long,
+            value_name = "request|response|all|SchemaName",
+            conflicts_with = "full"
+        )]
+        schema: Option<String>,
+        #[arg(long)]
+        full: bool,
         #[arg(required = true)]
         command: Vec<String>,
     },
@@ -354,7 +363,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Describe {
             command,
             global,
-            skeleton,
+            schema,
+            full,
+            ..
         } => {
             return catalog::describe(
                 &api,
@@ -363,7 +374,7 @@ async fn run(cli: Cli) -> Result<()> {
                 project.as_deref(),
                 &command,
                 global,
-                skeleton,
+                schema.as_deref().or(full.then_some("all")),
             )
             .await;
         }

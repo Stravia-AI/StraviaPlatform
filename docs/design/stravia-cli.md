@@ -53,13 +53,13 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 ### 在线发现业务命令
 
-登录后执行 `stravia commands` 列出实例的管理命令和当前项目的工具命令，管道输出包含 `instance`、`project_id` 和 `commands`（命令路径数组）。用 `stravia project --help`、`stravia tools call --help` 或 `stravia read --help` 查看当前用法。业务帮助和调用都需要连接实例；命令、参数或权限变化在下次请求时生效。不缓存旧目录，不用旧语法兜底。发现和帮助不执行操作，也不提交文件、路径或调用正文。
+登录后执行 `stravia commands` 查看当前可用的命令组、数量和示例。用 `stravia commands --group project` 或 `stravia commands --search create` 查看匹配的操作摘要；`stravia commands --all` 的管道输出包含 `instance`、`project_id` 和 `commands`（命令路径数组）。用 `stravia project --help`、`stravia tools call --help` 或 `stravia read --help` 查看当前用法。业务帮助和调用都需要连接实例；目录缓存仅在实例重新校验权限并返回 304 后复用，无法写入缓存不影响调用。发现和帮助不执行操作，也不提交文件、路径或调用正文。
 
 管理目录与项目工具目录分开获取。`GET /api/v1/cli/projects/{project_id}/commands` 只返回该项目可见的工具命令；没有工具权限时仍可发现和执行管理命令。两个目录均使用版本 2，不协商旧协议。目录只提供声明，不能指定本地文件或替代权限校验。
 
 ### 管理目录 v2 与单次审批
 
-`GET /api/v1/cli/v2/catalog` 使用 CLI OAuth，按登录默认项目或显式 `project_id` 返回静态管理命令、任务和解析 schema 引用所需的 `components`。动态工具仍从项目工具目录发现。目录只用于发现，不授予执行权限。使用 `stravia describe project update --json` 查看完整操作定义。路径参数按顺序传入，项目范围由 `--project` 或当前项目确定；查询参数用连字符选项，例如 `--model-id`。
+`GET /api/v1/cli/v2/catalog` 使用 CLI OAuth，按登录默认项目或显式 `project_id` 返回静态管理命令、任务和解析 schema 引用所需的 `components`。动态工具仍从项目工具目录发现。目录只用于发现，不授予执行权限。`stravia describe project update` 默认只列出操作骨架和参数。追加 `--schema request` 或 `--schema response` 查看单侧定义，`--schema <SchemaName>` 查看该操作引用的指定类型，`--full` 或 `--schema all` 查看完整定义。操作名或类型不存在时不下载完整目录。路径参数按顺序传入，项目范围由 `--project` 或当前项目确定；查询参数用连字符选项，例如 `--model-id`。
 
 `cli_auth_supported` 表示该静态 HTTP 路径是否接受 CLI OAuth，不代表旧版桥接命令的可用性。`request_body_required` 区分可省略正文与必填正文；`error_codes` 列出已声明的错误码。`shared_key_allowed` 为 `false` 时，个人密钥操作仍可用，但不能操作共享密钥。实际执行仍会检查目标资源和当前权限。
 
@@ -110,9 +110,9 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 每次执行项目命令重新解析工作目录，不改写其他终端的当前项目。`status` 和项目操作结果明确目标实例、当前项目或其标识；`status` 另显示用户和选择来源。
 
-1. `stravia status --project <ID>` 只在本次显式选择项目。否则依次查找 `--local` 绑定、Git 主工作区绑定或最近父目录绑定、登录默认项目。绑定保存在本机 `~/.stravia-cli/profiles.json`，不在项目中写入配置。
+1. `stravia status --project <ID>` 只在本次显式选择项目。否则选择最近的工作区绑定，同一工作区的 `--local` 优先于 Git 共享绑定。没有匹配绑定时使用登录默认项目。档案切换实例后须重新绑定。绑定保存在本机 `~/.stravia-cli/profiles.json`，不在项目中写入配置。
 2. 运行 `stravia init` 或 `stravia project bind` 选择已有项目。Git 仓库默认按公共 Git 目录共享绑定，`--local` 仅绑定当前工作树。非 Git 目录的子目录继承绑定。脚本示例：`stravia init --project default --no-key`，替换已有绑定另加 `--yes`。
-3. `--no-key` 使用登录身份，`--with-key` 从隐藏输入或标准输入录入已有项目 Key，`--create-key` 创建常规项目 API Key（不只限工具权限）。凭据优先使用 `STRAVIA_API_KEY`，再按 `--profile`、`STRAVIA_PROFILE`、工作区绑定和默认档案选择。`stravia status` 显示凭据存放位置。
+3. `--no-key` 使用登录身份，`--with-key` 从隐藏输入或标准输入录入已有项目 Key，`--create-key` 创建常规项目 API Key（不只限工具权限），非交互使用必须显式传入 `--yes`。同名冲突时不会覆盖旧 Key。凭据优先使用 `STRAVIA_API_KEY`，再按 `--profile`、`STRAVIA_PROFILE`、工作区绑定和默认档案选择。`stravia status` 显示凭据存放位置。
 
 用户全局偏好写入 `~/.stravia-cli/config.toml`，只允许 `[tools]`。请使用不超过 64 KiB 的 UTF-8 普通文件，不使用符号链接。例如全局关闭网页读取和一个动态工具：
 
@@ -236,7 +236,7 @@ stravia tools describe extension.count --scope group/reports
 stravia tools call extension.count --scope group/reports --args '{"text":"notes.txt"}'
 ```
 
-- 只在项目公开了对应 Agent 时，`stravia commands` 才会列出 `agent <名称>`。快捷名称去掉 `agent_` 并把下划线换成连字符；无法写成命令段的名称使用 `tools call`。位置参数是提示文本，`--file` 可重复指定，`--file -` 读取管道文本作为附件。`--previous-path` 使用上一轮返回的 `structured_content.path`（后台完成时为 `structured_content.result.path`），不是任务引用。已有附件引用用通用调用传入。只有当前目录允许查询任务时，才能加 `--wait`。
+- 只在项目公开了对应 Agent 时，`stravia commands --group agent` 才会列出 `agent <名称>`。快捷名称去掉 `agent_` 并把下划线换成连字符；无法写成命令段的名称使用 `tools call`。位置参数是提示文本，`--file` 可重复指定，`--file -` 读取管道文本作为附件。`--previous-path` 使用上一轮返回的 `structured_content.path`（后台完成时为 `structured_content.result.path`），不是任务引用。已有附件引用用通用调用传入。只有当前目录允许查询任务时，才能加 `--wait`。
 - 宿主扩展通过 `tools` 使用原名，示例中的 `notes.txt` 是字符串，不读取文件。全局和最近目录的 `[tools]` 均按**原工具名**控制，例如 `agent_report_writer = false` 或 `"extension.count" = false`；对同名工具的各作用域和通用调用同样生效。
 - `--scope` 仅影响本次工具命令或 `commands` 的工具部分，不可用于管理操作。省略时不发送 `scope`。选择后，项目命令目录、工具列表、说明和调用使用同一个作用域；无权或未知不会改用默认作用域。若所选作用域没有 `StraviaRead`，拿到任务引用后可在原项目用默认作用域执行 `stravia tasks "$task_path"`，仍须通过原工具和原作用域的权限检查。
 - 工具发现和调用支持 `--scope`，未指定时使用统一目录。
@@ -276,7 +276,7 @@ stravia read "$read_path" --output extracted.txt
 
 ### 图片生成、编辑与语音合成
 
-先用 `stravia commands` 确认当前项目提供的生成类型，执行 `stravia generate image --help` 或 `stravia generate speech --help` 查看可用模型和参数。`--model` 必填，精确填写对应类型的公开 Route ID；以下 ID 仅作示例。模型下线、类型禁用或所选模型不支持本次输入时不会自动换模型。
+先用 `stravia commands --group generate` 确认当前项目提供的生成类型，执行 `stravia generate image --help` 或 `stravia generate speech --help` 查看可用模型和参数。`--model` 必填，精确填写对应类型的公开 Route ID；以下 ID 仅作示例。模型下线、类型禁用或所选模型不支持本次输入时不会自动换模型。
 
 ```sh
 stravia generate image '画一座雪山' --model Studio --aspect-ratio 16:9 --output mountain.png

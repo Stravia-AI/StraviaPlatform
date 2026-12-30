@@ -32,6 +32,8 @@ async fn discovery_and_binding() {
                 ]}),
                 "/api/v1/cli/projects/demo/tools" => json!({"project_id":"demo","tools":[]}),
                 "/api/v1/cli/projects/demo/tools/MockSearch" => json!({"project_id":"demo","name":"MockSearch","is_error":false,"structured_content":{"ok":true},"content":[]}),
+                "/api/v1/cli/v2/catalog" if uri.query().unwrap_or_default().contains("operation=project_create&section=response") => return StatusCode::BAD_REQUEST.into_response(),
+                "/api/v1/cli/v2/catalog" if uri.query().unwrap_or_default().contains("operation=typo") => return (StatusCode::NOT_FOUND,Json(json!({"code":"operation_not_found","message":"Operation not found."}))).into_response(),
                 "/api/v1/cli/v2/catalog" => json!({
                     "version":2,"commands":[{
                         "command_path":["project","create"],"operation_id":"project_create",
@@ -95,6 +97,19 @@ async fn discovery_and_binding() {
     assert!(unconfirmed["message"].as_str().unwrap().contains("--yes"));
     cli(&["read", "disabled"], 4).await;
     cli(&["init", "--project", "demo", "--no-key"], 0).await;
+    let index_path = dir.join("profiles.json");
+    let original = std::fs::read(&index_path).unwrap();
+    let mut changed: Value = serde_json::from_slice(&original).unwrap();
+    changed["bindings"][0]["instance"] = json!("http://127.0.0.1:1");
+    std::fs::write(&index_path, changed.to_string()).unwrap();
+    let stale = cli(&["status", "--profile", "default"], 2).await;
+    assert!(
+        stale["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed instance")
+    );
+    std::fs::write(&index_path, original).unwrap();
     cli(&["tools", "list"], 0).await;
     assert_eq!(cli(&["search"], 0).await["structured_content"]["ok"], true);
     assert_eq!(cli(&["tools", "list", "--quiet"], 0).await, Value::Null);
@@ -112,16 +127,57 @@ async fn discovery_and_binding() {
             .iter()
             .any(|(url, cached)| url.ends_with("/commands") && *cached)
     );
+    let groups = cli(&["commands"], 0).await;
+    assert_eq!(groups["groups"]["project"]["count"], 1);
+    assert!(groups.to_string().len() < 3000);
     let page = cli(&["commands", "--limit", "1"], 0).await;
     assert_eq!(page["next_cursor"], 1);
     let next = cli(&["commands", "--limit", "1", "--cursor", "1"], 0).await;
     assert_ne!(next["commands"], page["commands"]);
     let list = cli(&["commands", "--limit", "1", "--search", "create"], 0).await;
-    assert_eq!(list["commands"], json!(["project create"]));
+    assert_eq!(
+        list["commands"],
+        json!([{"path":"project create","summary":"project_create"}])
+    );
     let op = cli(&["describe", "project", "create", "--global"], 0).await;
     assert!(op.to_string().len() < 15000);
     assert_eq!(op["operation_id"], "project_create");
-    assert!(requests.lock().unwrap().iter().any(|(url,_)|url.contains("global=true")&&url.contains("operation=project_create")));
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(url, _)| url.contains("global=true")
+                && url.contains("operation=project+create&section=skeleton"))
+    );
+    assert_eq!(op["params"][0]["name"], "name");
+    assert!(op.get("components").is_none());
+    let request = cli(&["describe", "project_create", "--schema", "request"], 0).await;
+    assert_eq!(
+        request["components"]["schemas"].as_object().unwrap().len(),
+        1
+    );
+    let response = cli(&["describe", "project_create", "--schema", "response"], 0).await;
+    assert!(
+        response["components"]["schemas"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    let named = cli(&["describe", "project_create", "--schema", "New"], 0).await;
+    assert_eq!(named["schema"]["properties"]["name"]["type"], "string");
+    cli(&["describe", "project_create", "--schema", "Extra"], 2).await;
+    let before = requests.lock().unwrap().len();
+    let err = cli(&["describe", "typo"], 2).await;
+    assert_eq!(err["code"], "operation_not_found");
+    assert_eq!(
+        requests.lock().unwrap()[before..]
+            .iter()
+            .filter(|(u, _)| u.contains("/catalog"))
+            .map(|(u, _)| u.as_str())
+            .collect::<Vec<_>>(),
+        ["/api/v1/cli/v2/catalog?project_id=demo&operation=typo&section=skeleton"]
+    );
     assert_eq!(
         cli(&["describe", "project_create", "--skeleton"], 0).await["params"][0]["name"],
         "name"
@@ -194,6 +250,10 @@ async fn discovery_and_binding() {
     let alias = status["profile"].as_str().unwrap();
     cli(&["auth", "switch", alias], 0).await;
     cli(&["auth", "logout", "--profile", alias], 0).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(index_path).unwrap()).unwrap()["bindings"],
+        json!([])
+    );
     #[cfg(unix)]
     for entry in std::fs::read_dir(dir).unwrap() {
         use std::os::unix::fs::PermissionsExt;
@@ -218,6 +278,7 @@ async fn discovery_and_binding() {
         .await
         .unwrap();
     assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("optional CLI catalog cache"));
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["tools"],
         json!([])

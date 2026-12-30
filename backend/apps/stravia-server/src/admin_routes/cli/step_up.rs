@@ -127,6 +127,11 @@ struct CatalogSelection {
     global: bool,
     schemas: Option<String>,
     operation: Option<String>,
+    view: Option<String>,
+    group: Option<String>,
+    search: Option<String>,
+    section: Option<String>,
+    schema: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -299,7 +304,7 @@ async fn decide(
     }
 }
 
-#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query),("global"=Option<bool>,Query),("schemas"=Option<String>,Query,description="Use none to omit component schemas."),("operation"=Option<String>,Query,description="Select one operation by operation_id.")),responses((status=304,description="Catalog unchanged"),(status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
+#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query),("global"=Option<bool>,Query),("schemas"=Option<String>,Query,description="Use none to omit component schemas."),("operation"=Option<String>,Query,description="Select by operation_id or space-separated command path."),("view"=Option<String>,Query,description="groups or commands"),("group"=Option<String>,Query),("search"=Option<String>,Query),("section"=Option<String>,Query,description="skeleton, request, response or all"),("schema"=Option<String>,Query,description="Select a reachable schema by name.")),responses((status=304,description="Catalog unchanged"),(status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
 async fn management_catalog(
     State(flow): State<Flow>,
     Extension(catalog): Extension<Arc<Catalog>>,
@@ -327,7 +332,22 @@ async fn management_catalog(
             Err(e) => return failure(e),
         }
     };
-    if !matches!(selection.schemas.as_deref(), None | Some("none")) {
+    let discovery =
+        selection.view.is_some() || selection.group.is_some() || selection.search.is_some();
+    let project_section = selection.section.is_some() || selection.schema.is_some();
+    if !matches!(selection.schemas.as_deref(), None | Some("none"))
+        || !matches!(
+            selection.view.as_deref(),
+            None | Some("groups" | "commands")
+        )
+        || !matches!(
+            selection.section.as_deref(),
+            None | Some("skeleton" | "request" | "response" | "all")
+        )
+        || discovery && selection.operation.is_some()
+        || project_section && (selection.operation.is_none() || selection.schemas.is_some())
+        || selection.schema.is_some() && selection.section.as_deref() == Some("skeleton")
+    {
         return failure(CliError::InvalidRequest);
     }
     let Ok(view) = catalog
@@ -337,7 +357,7 @@ async fn management_catalog(
             selected,
             &flow.gateway.admin(),
             selection.operation.as_deref(),
-            selection.schemas.is_none(),
+            selection.schemas.is_none() && !discovery,
         )
         .await
     else {
@@ -352,6 +372,35 @@ async fn management_catalog(
             )),
         )
             .into_response();
+    }
+    if discovery {
+        return super::conditional_json(
+            &headers,
+            view.discovery(
+                selection.view.as_deref() == Some("groups"),
+                selection.group.as_deref(),
+                selection.search.as_deref(),
+            ),
+        );
+    }
+    if project_section {
+        let Some(description) = view.description(
+            selection.section.as_deref().unwrap_or("all"),
+            selection.schema.as_deref(),
+        ) else {
+            return (
+                StatusCode::NOT_FOUND,
+                success(ErrorEnvelope::new(
+                    "schema_not_found",
+                    "Schema not found for this operation.",
+                )),
+            )
+                .into_response();
+        };
+        return super::conditional_json(
+            &headers,
+            serde_json::json!({"version":2,"commands":[],"description":description}),
+        );
     }
     super::conditional_json(&headers, view)
 }

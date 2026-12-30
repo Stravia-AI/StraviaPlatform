@@ -174,6 +174,59 @@ pub(super) struct ManagementCommand<'a> {
     shared_key_allowed: Option<bool>,
 }
 
+impl ManagementCatalog<'_> {
+    pub(super) fn discovery(
+        &self,
+        groups_only: bool,
+        group: Option<&str>,
+        search: Option<&str>,
+    ) -> Value {
+        use stravia_api_contract::cli_schema::{Groups, add_group};
+        let mut groups = Groups::new();
+        let mut items = Vec::new();
+        let search = search.map(str::to_lowercase);
+        for command in &self.commands {
+            let Some(&root) = command.command_path.first() else {
+                continue;
+            };
+            if !command.cli_auth_supported
+                || command.guard == Guard::ChannelOnly
+                || group.is_some_and(|g| g != root)
+            {
+                continue;
+            }
+            if groups_only {
+                add_group(
+                    &mut groups,
+                    root,
+                    command
+                        .command_path
+                        .get(1)
+                        .copied()
+                        .unwrap_or(command.summary),
+                );
+                continue;
+            }
+            let path = command.command_path.join(" ");
+            if search.as_ref().is_some_and(|q| {
+                !format!("{path} {} {}", command.operation_id, command.summary)
+                    .to_lowercase()
+                    .contains(q)
+            }) {
+                continue;
+            }
+            items.push(serde_json::json!({"path":path,"operation_id":command.operation_id,"summary":command.summary.chars().take(128).collect::<String>(),"method":command.method,"guard":command.guard}));
+        }
+        serde_json::json!({"version":self.version,"capabilities":self.capabilities,"commands":[],"groups":groups,"items":items})
+    }
+
+    pub(super) fn description(&self, section: &str, name: Option<&str>) -> Option<Value> {
+        let mut op = serde_json::to_value(self.commands.first()?).ok()?;
+        op["components"] = serde_json::to_value(&self.components).ok()?;
+        stravia_api_contract::cli_schema::section(op, section, name)
+    }
+}
+
 fn describe_parameter(path: &str, mut param: Value) -> Value {
     if param["description"].as_str().is_some_and(|s| !s.is_empty()) {
         return param;
@@ -591,6 +644,22 @@ impl Catalog {
         tasks: Vec<ExecutableTask>,
     ) -> Result<Self> {
         let mut document = serde_json::to_value(doc)?;
+        // RunDetail 只投影前缀诊断。复用已经封闭的变体，避免引入平台错误的所有检查点。
+        let schemas = &mut document["components"]["schemas"];
+        if schemas["RunDetail"]["properties"]["prefix_diagnostics"]["items"]["$ref"]
+            == "#/components/schemas/DecisionCheckpoint"
+        {
+            let prefix = schemas["DecisionCheckpoint"]["oneOf"]
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .find(|v| v["properties"]["checkpoint"]["enum"][0] == "prefix_diagnostics")
+                })
+                .context("missing prefix diagnostics checkpoint")?
+                .clone();
+            schemas["RunDetail"]["properties"]["prefix_diagnostics"]["items"] = prefix;
+        }
         let resolve = |value: &Value| {
             value["$ref"]
                 .as_str()
@@ -1205,7 +1274,9 @@ impl Catalog {
                 continue;
             };
             visible.insert(meta.operation_id);
-            if operation.is_some_and(|id| id != meta.operation_id) {
+            if operation.is_some_and(|id| {
+                id != meta.operation_id && !meta.command.iter().copied().eq(id.split_whitespace())
+            }) {
                 continue;
             }
             if let Some(schemas) = &mut schemas {
@@ -1285,6 +1356,61 @@ mod tests {
     async fn fixture() -> Result<(tempfile::TempDir, AdminService, AdminPrincipal)> {
         let (dir, gw, user) = gateway_fixture().await?;
         Ok((dir, gw.admin(), user))
+    }
+
+    #[tokio::test]
+    async fn progressive_discovery_limits_catalog_and_schema_closure() -> Result<()> {
+        let (_dir, admin, user) = fixture().await?;
+        let catalog = crate::admin_routes::operations().into_registered()?.1;
+        let all = catalog
+            .view(&user, &SingleAdminAuthorizer, None, &admin)
+            .await?;
+        let groups = all.discovery(true, None, None);
+        assert!(groups["groups"]["project"]["count"].as_u64().unwrap() > 0);
+        assert!(groups.to_string().len() <= 3000);
+        let filtered = all.discovery(false, Some("project"), Some("create"));
+        assert!(
+            filtered["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["operation_id"] == "project_create")
+        );
+        assert!(filtered.get("components").is_none());
+        let selected = catalog
+            .selected_view(
+                &user,
+                &SingleAdminAuthorizer,
+                None,
+                &admin,
+                Some("logs interaction"),
+                true,
+            )
+            .await?;
+        let skeleton = selected.description("skeleton", None).unwrap();
+        assert_eq!(skeleton["operation_id"], "observation_interaction_detail");
+        assert!(skeleton.to_string().len() < 2000 && skeleton.get("components").is_none());
+        for section in ["request", "response", "all"] {
+            let op = selected.description(section, None).unwrap();
+            assert!(op.to_string().len() < 15000);
+            assert!(
+                op["components"]["schemas"]
+                    .get("DecisionCheckpoint")
+                    .is_none()
+            );
+            if section == "request" {
+                assert!(op.get("response_schema").is_none());
+            } else {
+                assert!(op["components"]["schemas"].get("RunDetail").is_some());
+            }
+        }
+        assert!(
+            selected
+                .description("all", Some("DecisionCheckpoint"))
+                .is_none()
+        );
+        assert!(selected.description("all", Some("RunDetail")).is_some());
+        Ok(())
     }
 
     #[test]

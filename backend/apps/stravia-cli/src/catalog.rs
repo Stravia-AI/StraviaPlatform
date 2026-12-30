@@ -1,5 +1,4 @@
 //! 只解释版本化的纯数据目录。引导、全局参数、确认和本机 I/O 不接受远端重定义。
-mod schema;
 use crate::{
     Error, Identity, Options, Result, admin, api::Api, credentials::Credentials, print_json,
     project::DirectoryConfig, tools,
@@ -16,6 +15,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
+use stravia_api_contract::cli_schema as schema;
 
 pub(super) const INVALID: Error =
     Error::Failed("Invalid or unsupported command catalog. Check the instance and CLI versions.");
@@ -356,21 +356,48 @@ fn command_meta(raw: &Value) -> Result<admin::CommandMeta<'_>> {
     admin::CommandMeta::deserialize(raw).map_err(|_| INVALID)
 }
 
+#[derive(Deserialize)]
+struct Discovery {
+    #[serde(flatten)]
+    catalog: Management,
+    #[serde(default)]
+    groups: schema::Groups,
+    #[serde(default)]
+    items: Vec<Item>,
+    description: Option<Value>,
+}
+
 impl Management {
     async fn load(
         api: &Api,
         credentials: &Credentials,
         project: Option<&str>,
         global: bool,
-        operation: Option<&str>,
-    ) -> Result<Self> {
+        query: &[(&str, &str)],
+    ) -> Result<Discovery> {
         if credentials.is_key() {
             return Err(Error::Usage("Management requires an OAuth profile."));
         }
-        let doc: Self = api
-            .management(&credentials.access_token, project, global, operation)
-            .await?;
-        if doc.version != 2 || doc.capabilities.iter().any(|name| !segment(name)) {
+        let request = async |q: &[(&str, &str)]| {
+            api.management::<Discovery>(&credentials.access_token, project, global, q)
+                .await
+        };
+        let doc = match request(query).await {
+            // 旧实例拒绝新增查询参数，只回退轻索引或已解析的单个操作。
+            Err(Error::Remote(2, e))
+                if !query.is_empty() && e["code"] == "unsupported_catalog_query" =>
+            {
+                let index = request(&[]).await?;
+                if let Some((_, target)) = query.iter().find(|(k, _)| *k == "operation") {
+                    let op = index.catalog.description(&[target.to_string()])?;
+                    request(&[("operation", op["operation_id"].as_str().ok_or(INVALID)?)]).await?
+                } else {
+                    index
+                }
+            }
+            result => result?,
+        };
+        if doc.catalog.version != 2 || doc.catalog.capabilities.iter().any(|name| !segment(name)) {
             return Err(INVALID);
         }
         Ok(doc)
@@ -383,7 +410,10 @@ impl Management {
             if meta.guard == "channel_only" {
                 continue;
             }
-            if meta.command_path == path || (path.len() == 1 && meta.operation_id == path[0]) {
+            if meta.command_path == path
+                || (path.len() == 1
+                    && (meta.operation_id == path[0] || meta.command_path.join(" ") == path[0]))
+            {
                 schema::attach(&mut op, self.components);
                 return Ok(op);
             }
@@ -425,7 +455,7 @@ pub(super) async fn describe(
     explicit: Option<&str>,
     path: &[String],
     global: bool,
-    skeleton: bool,
+    requested: Option<&str>,
 ) -> Result<()> {
     let project = if global {
         None
@@ -437,30 +467,23 @@ pub(super) async fn describe(
     };
     let global = global || project.is_none() && explicit.is_none();
     let project = explicit.or(project);
-    let id = if path.len() == 1 {
-        path[0].clone()
-    } else {
-        let light = Management::load(api, credentials, project, global, None).await?;
-        let mut found = None;
-        for op in &light.commands {
-            let meta = command_meta(op)?;
-            if meta.command_path == path {
-                found = Some(meta.operation_id.to_owned());
-                break;
-            }
-        }
-        match found {
-            Some(id) => id,
-            None => return light.description(path).map(|_| ()),
-        }
+    let target = path.join(" ");
+    let (section, name) = match requested {
+        None => ("skeleton", None),
+        Some(s @ ("request" | "response" | "all")) => (s, None),
+        Some(name) => ("all", Some(name)),
     };
-    let doc = Management::load(api, credentials, project, global, Some(&id)).await?;
-    let op = doc.description(path)?;
-    if skeleton {
-        print_json(&schema::skeleton(&op))
-    } else {
-        print_json(&op)
+    let mut query = vec![("operation", target.as_str()), ("section", section)];
+    if let Some(name) = name {
+        query.push(("schema", name));
     }
+    let doc = Management::load(api, credentials, project, global, &query).await?;
+    let result = match doc.description {
+        Some(v) => v,
+        None => schema::section(doc.catalog.description(path)?, section, name)
+            .ok_or(Error::Usage("Unknown schema for this operation."))?,
+    };
+    print_json(&result)
 }
 fn unknown_command(input: &str, names: Vec<String>) -> Error {
     let mut cmd = Command::new("stravia")
@@ -579,6 +602,9 @@ async fn append_tools(
 
 #[derive(clap::Args, Default)]
 pub struct Filter {
+    /// List every visible command instead of the default group index.
+    #[arg(long)]
+    all: bool,
     #[arg(long)]
     group: Option<String>,
     #[arg(long)]
@@ -593,14 +619,32 @@ pub struct Filter {
     #[arg(long,conflicts_with_all=["project","scope"])]
     global: bool,
 }
+#[derive(Deserialize, serde::Serialize)]
+struct Item {
+    path: String,
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard: Option<String>,
+}
 impl Filter {
-    fn apply(&self, entries: &mut Vec<Entry>) -> Option<usize> {
+    fn apply(&self, entries: &mut Vec<Item>) -> Option<usize> {
         entries.retain(|e| {
-            self.group.as_ref().is_none_or(|s| s == e.root())
+            self.group
+                .as_ref()
+                .is_none_or(|s| Some(s.as_str()) == e.path.split_whitespace().next())
                 && self.search.as_ref().is_none_or(|s| {
-                    format!("{} {}", e.path, e.about)
-                        .to_lowercase()
-                        .contains(&s.to_lowercase())
+                    format!(
+                        "{} {} {}",
+                        e.path,
+                        e.summary,
+                        e.operation_id.as_deref().unwrap_or_default()
+                    )
+                    .to_lowercase()
+                    .contains(&s.to_lowercase())
                 })
         });
         entries.drain(..self.cursor.min(entries.len()));
@@ -610,6 +654,45 @@ impl Filter {
         next
     }
 }
+/// 给已授权的分组补充业务含义；未知扩展组保留实例给出的操作示例。
+fn group_summary(root: &str) -> Option<&'static str> {
+    Some(match root {
+        "account" => "Account preferences",
+        "api-key" => "Project API keys and access",
+        "catalog" => "Available models and providers",
+        "connect-clients" => "Client configuration previews and prompts",
+        "currency" => "Display currency settings",
+        "download" => "Save an artifact or text snapshot",
+        "fingerprint" => "Client fingerprint profiles",
+        "history" => "Find and read conversations",
+        "logs" => "Interactions, traces and platform errors",
+        "media-generation" => "Image and speech generation settings",
+        "media-understanding" => "Image and audio understanding settings",
+        "model-change" => "Model availability changes",
+        "oauth" => "Provider authorization sessions",
+        "performance" => "Performance metrics, traces and exports",
+        "platform-llm" => "Models used by platform features",
+        "plugin" => "Plugin sources, installation and updates",
+        "project" => "Projects, model access and budgets",
+        "provider" => "Upstream connections and accounts",
+        "quota" => "Usage limits",
+        "read" => "Read files, URLs and tool results",
+        "redaction" => "Sensitive data rules and diagnostics",
+        "route" => "Model routing and targets",
+        "settings" => "Instance configuration",
+        "spend" => "Spending limits and resets",
+        "stats" => "Request, token and cost reports",
+        "system" => "Instance status and capabilities",
+        "tasks" => "Background tool executions",
+        "tools" => "Discover and call project tools",
+        "updates" => "Software updates",
+        "vendor" => "Vendor definitions and configuration fields",
+        "web" => "Web search and fetching",
+        "worker" => "Worker nodes, models and tasks",
+        _ => return None,
+    })
+}
+
 /// 在线列出可发现的命令，不加载业务正文，也不执行命令。
 pub(super) async fn list(
     api: &Api,
@@ -627,12 +710,28 @@ pub(super) async fn list(
     } else {
         Some(config.select(me, explicit)?.0.id.as_str())
     };
+    let filtered = filter.group.is_some() || filter.search.is_some();
+    let index =
+        !filtered && !filter.all && !filter.summary && filter.limit.is_none() && filter.cursor == 0;
+    let mut groups = schema::Groups::new();
+    let mut items = Vec::new();
     let (mut entries, capabilities) = if credentials.is_key() {
         (vec![], vec![])
     } else {
-        Management::load(api, credentials, project, global, None)
-            .await?
-            .entries()?
+        let mut query = vec![];
+        if index {
+            query.push(("view", "groups"));
+        }
+        if let Some(group) = &filter.group {
+            query.push(("group", group.as_str()));
+        }
+        if let Some(search) = &filter.search {
+            query.push(("search", search.as_str()));
+        }
+        let discovery = Management::load(api, credentials, project, global, &query).await?;
+        groups = discovery.groups;
+        items = discovery.items;
+        discovery.catalog.entries()?
     };
     if let Some(project) = project {
         let preferences = preferences(config, capabilities, scope)?;
@@ -643,16 +742,59 @@ pub(super) async fn list(
             Err(e) => return Err(e),
         }
     }
-    let next = filter.apply(&mut entries);
     if crate::output::quiet() {
         return Ok(());
     }
+    for entry in entries {
+        if index {
+            let (root, action) = entry
+                .path
+                .split_once(' ')
+                .unwrap_or((&entry.path, &entry.about));
+            schema::add_group(&mut groups, root, action);
+        } else {
+            items.push(Item {
+                path: entry.path,
+                summary: entry.about,
+                operation_id: None,
+                method: None,
+                guard: None,
+            });
+        }
+    }
+    if index {
+        for (name, group) in &mut groups {
+            if let Some(summary) = group_summary(name) {
+                group.summary = summary.into();
+            }
+        }
+        if json {
+            return print_json(
+                &serde_json::json!({"groups":groups,"hint":"commands --group NAME | --search WORD | --all"}),
+            );
+        }
+        let mut out = io::stdout().lock();
+        for (name, g) in groups {
+            writeln!(
+                out,
+                "{} ({}): {}",
+                name.escape_debug(),
+                g.count,
+                g.summary.escape_debug()
+            )
+            .map_err(|_| Error::Failed("Cannot write command output."))?;
+        }
+        return Ok(());
+    }
+    let next = filter.apply(&mut items);
     if json {
-        let commands = entries
+        let commands = items
             .iter()
             .map(|e| {
-                if filter.summary {
-                    serde_json::json!({"path":e.path,"about":e.about})
+                if filtered {
+                    serde_json::json!(e)
+                } else if filter.summary {
+                    serde_json::json!({"path":e.path,"about":e.summary})
                 } else {
                     Value::String(e.path.clone())
                 }
@@ -665,12 +807,17 @@ pub(super) async fn list(
         return print_json(&list);
     }
     let mut out = io::stdout().lock();
-    for entry in entries {
+    for entry in items {
         writeln!(
             out,
             "{}: {}",
-            entry.path,
-            entry.about.lines().next().unwrap_or_default()
+            entry.path.escape_debug(),
+            entry
+                .summary
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .escape_debug()
         )
         .map_err(|_| Error::Failed("Cannot write command output."))?;
     }
@@ -739,19 +886,7 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         }
     }
     crate::profiles::select(profile, true)?;
-    let (api, credentials, me) = match Credentials::resume(project_arg).await {
-        Err(Error::LoginRequired)
-            if root == "project" && options(args).any(|a| a == "--help" || a == "-h") =>
-        {
-            if let Err(e) = <crate::Cli as clap::Parser>::try_parse_from(args)
-                && !e.use_stderr()
-            {
-                return e.print().map_err(|_| Error::Failed("Cannot write help."));
-            }
-            return Err(Error::LoginRequired);
-        }
-        result => result?,
-    };
+    let (api, credentials, me) = Credentials::resume(project_arg).await?;
     let config = DirectoryConfig::nearest();
     let project_result = config
         .as_ref()
@@ -772,9 +907,10 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
             &credentials,
             project_arg.or(selected_id),
             explicit_global,
-            None,
+            &[],
         )
         .await?
+        .catalog
         .entries()?
     };
     let selected = if entries.iter().any(|cmd| cmd.root() == root) {

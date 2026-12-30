@@ -220,16 +220,17 @@ impl Api {
         use sha2::{Digest, Sha256};
         #[derive(serde::Serialize, serde::Deserialize)]
         struct Cache {
+            fingerprint: String,
             etag: String,
             doc: serde_json::Value,
         }
         let bucket = serde_json::to_vec(&(url.as_str(), token, disabled, crate::profiles::name()))
             .map_err(|_| crate::catalog::INVALID)?;
         use base64::Engine;
-        let name = format!(
-            "catalog-{}.json",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(bucket))
-        );
+        // 固定槽位限制轮换授权和逐项查询产生的文件数。碰撞只淘汰旧项，不复用其 ETag。
+        let digest = Sha256::digest(bucket);
+        let name = format!("catalog-slot-{:02x}.json", digest[0]);
+        let fingerprint = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
         let dir = credentials::directory()?;
         let path = dir.join(&name);
         let cache =
@@ -237,9 +238,11 @@ impl Api {
                 std::fs::File::open(&path)
                     .ok()
                     .and_then(|f| serde_json::from_reader::<_, Cache>(f).ok())
+                    .filter(|entry| entry.fingerprint == fingerprint)
             } else {
                 None
             };
+        let project_tools = url.path().starts_with("/api/v1/cli/projects/");
         let mut request = self.client.get(url).bearer_auth(token);
         for cap in disabled {
             request = request.header("X-Stravia-Disabled-Capabilities", *cap);
@@ -254,7 +257,29 @@ impl Api {
                 .map_err(|_| crate::catalog::INVALID);
         }
         if status.is_client_error() {
-            let body = Self::decode(response).await.unwrap_or_default();
+            let body = Self::decode::<serde_json::Value>(response)
+                .await
+                .unwrap_or_default();
+            if project_tools {
+                return Err(Self::tool_error(status, body));
+            }
+            if status == StatusCode::BAD_REQUEST && body.is_null() {
+                return Err(Error::Remote(
+                    2,
+                    serde_json::json!({"code":"unsupported_catalog_query","message":"Instance rejected catalog query."}),
+                ));
+            }
+            if status == StatusCode::NOT_FOUND
+                && matches!(
+                    body["code"].as_str(),
+                    Some("operation_not_found" | "schema_not_found")
+                )
+            {
+                return Err(Error::Remote(
+                    2,
+                    serde_json::json!({"code":body["code"],"message":"Unknown operation or schema. Run stravia commands --search WORD."}),
+                ));
+            }
             return Err(crate::admin::http_error(status, body, false));
         }
         let response = Self::checked(response)?;
@@ -267,7 +292,16 @@ impl Api {
         let result = serde_json::from_value(doc.clone()).map_err(|_| crate::catalog::INVALID)?;
         if let Some(etag) = etag
             && Locked::acquire()
-                .and_then(|lock| lock.write(&name, &Cache { etag, doc }))
+                .and_then(|lock| {
+                    lock.write(
+                        &name,
+                        &Cache {
+                            fingerprint,
+                            etag,
+                            doc,
+                        },
+                    )
+                })
                 .is_err()
         {
             eprintln!("Warning: cannot save the optional CLI catalog cache.");
@@ -287,7 +321,7 @@ impl Api {
         token: &str,
         project: Option<&str>,
         global: bool,
-        operation: Option<&str>,
+        query: &[(&str, &str)],
     ) -> Result<T> {
         let mut url = self.endpoint("/api/v1/cli/v2/catalog");
         if global {
@@ -295,15 +329,25 @@ impl Api {
         } else if let Some(id) = project {
             url.query_pairs_mut().append_pair("project_id", id);
         }
-        let mut selected = url.clone();
-        let (name, value) = operation.map_or(("schemas", "none"), |op| ("operation", op));
-        selected.query_pairs_mut().append_pair(name, value);
-        match self.catalog(selected, token, &[]).await {
-            Err(Error::Remote(1, _))
-            | Err(Error::Failed("Instance rejected the management request.")) => {
-                self.catalog(url, token, &[]).await
-            }
-            result => result,
+        if !query.iter().any(|(k, _)| *k == "operation") {
+            url.query_pairs_mut().append_pair("schemas", "none");
+        }
+        url.query_pairs_mut().extend_pairs(query);
+        self.catalog(url, token, &[]).await
+    }
+
+    fn tool_error(status: StatusCode, body: serde_json::Value) -> Error {
+        let error = crate::admin::http_error(status, body, false);
+        let exit = match status {
+            StatusCode::BAD_REQUEST => 2,
+            StatusCode::UNAUTHORIZED => 3,
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => 4,
+            _ => return error,
+        };
+        match error {
+            Error::Remote(_, fields) => Error::Remote(exit, fields),
+            _ if exit == 4 => Error::Denied,
+            _ => error,
         }
     }
 
@@ -363,13 +407,7 @@ impl Api {
                 .await
                 .unwrap_or_default();
             if body["code"].is_string() && body["message"].is_string() {
-                let error = crate::admin::http_error(status, body, false);
-                return Err(match error {
-                    Error::Remote(_, details) if status == StatusCode::BAD_REQUEST => {
-                        Error::Remote(2, details)
-                    }
-                    other => other,
-                });
+                return Err(Self::tool_error(status, body));
             }
             return Err(match status {
                 StatusCode::BAD_REQUEST => {
