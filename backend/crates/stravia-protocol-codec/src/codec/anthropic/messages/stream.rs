@@ -213,6 +213,8 @@ pub fn normalize_client_history_item(item: &mut AiItem) {
     let original = std::mem::take(blocks);
     for block in original {
         match block {
+            // Responses 原生搜索项在 Anthropic 输出中不可见，不能参与客户端回放匹配。
+            ContentBlock::ToolSearchCall { .. } | ContentBlock::ToolSearchOutput { .. } => {}
             ContentBlock::Reasoning {
                 summary, content, ..
             } => {

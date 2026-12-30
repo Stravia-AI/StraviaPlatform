@@ -1321,6 +1321,7 @@ impl ResponsesStreamParser {
                 let native = validate_output_type(item_type)?;
                 let item_id = item
                     .get("id")
+                    .filter(|value| !value.is_null())
                     .or_else(|| item.get("call_id"))
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())

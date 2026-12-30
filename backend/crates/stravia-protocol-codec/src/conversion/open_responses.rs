@@ -526,6 +526,31 @@ fn tool_search_client_history_preserves_order_and_payload() {
 }
 
 #[test]
+fn tool_search_null_id_and_missing_id_share_call_identity() {
+    let created = crate::codec::open_responses::formatter::response_resource_snapshot(
+        "resp_test",
+        "model",
+        "in_progress",
+        vec![],
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    for kind in ["tool_search_call", "tool_search_output"] {
+        let mut parser = ResponsesStreamParser::new();
+        parser
+            .parse_websocket_event(
+                &json!({"type":"response.created","sequence_number":0,"response":created}),
+            )
+            .unwrap();
+        parser.parse_websocket_event(&json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":kind,"id":null,"call_id":"c1"}})).unwrap();
+        let item = json!({"type":kind,"call_id":"c1"});
+        let deltas = parser.parse_websocket_event(&json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":item})).unwrap();
+        assert!(deltas.iter().any(|delta| matches!(delta, IrStreamDelta::ItemDone { item: done, .. } if done.tool_search_payload()==Some(&item))));
+    }
+}
+
+#[test]
 fn tool_search_native_outputs_match_across_transports() {
     use crate::codec::open_responses::{
         formatter::response_resource_snapshot, stream::ResponsesStreamFormatter,
