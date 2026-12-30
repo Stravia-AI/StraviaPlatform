@@ -23,8 +23,9 @@ use crate::provider_models::ProviderModelMetadata;
 use crate::provider_models::{ProviderModelPresence, ProviderModelRecord};
 
 use super::{
-    AutomaticInstall, InstalledPlugin, PluginStorageError, PluginStore, PluginStoreBackend,
-    ProviderReset, automatic, batch_key, parse_install_origin, status_key, storage_error,
+    AutomaticInstall, InstallIdentity, InstalledPlugin, PluginStorageError, PluginStore,
+    PluginStoreBackend, ProviderReset, automatic, batch_key, parse_install_origin, status_key,
+    storage_error,
 };
 #[cfg(any(test, feature = "test-support"))]
 use super::{MemoryPluginStore, MemoryPrivateState, resolve_installed_plugin};
@@ -244,6 +245,36 @@ impl PluginStore {
                 .await
                 .map_err(storage_error),
         }
+    }
+
+    /// 每次准入都从主库同一快照解析专属包或候选回退包，不能缓存专属包缺失。
+    pub(crate) async fn resolve_installs(
+        &self,
+        vendor_id: &str,
+    ) -> Result<Vec<InstallIdentity>, PluginStorageError> {
+        if let Some(pool) = &self.pg18_pool {
+            return sqlx::query_as(
+                "SELECT vendor_id,version,source,origin,digest,revision,data_epoch,
+                        (descriptor->>'kind'='fallback') IS TRUE AS is_fallback
+                 FROM vendor_plugins WHERE vendor_id=$1 OR (
+                    NOT EXISTS (SELECT FROM vendor_plugins WHERE vendor_id=$1)
+                    AND descriptor->>'kind'='fallback') ORDER BY vendor_id",
+            )
+            .bind(vendor_id)
+            .fetch_all(pool.primary())
+            .await
+            .map_err(storage_error);
+        }
+        if let Some(record) = self.get(vendor_id).await? {
+            return Ok(vec![InstallIdentity::from(&record)]);
+        }
+        Ok(self
+            .list()
+            .await?
+            .iter()
+            .map(InstallIdentity::from)
+            .filter(|identity| identity.is_fallback)
+            .collect())
     }
 
     pub(crate) async fn list(&self) -> Result<Vec<InstalledPlugin>, PluginStorageError> {

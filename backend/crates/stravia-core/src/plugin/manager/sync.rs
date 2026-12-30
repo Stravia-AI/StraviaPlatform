@@ -1,30 +1,8 @@
+use super::super::store::InstallIdentity;
 use super::*;
 use futures::FutureExt;
 
 const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-
-#[derive(PartialEq, Eq)]
-struct InstallIdentity {
-    revision: i64,
-    digest: String,
-    source: String,
-    origin: Option<String>,
-    data_epoch: i64,
-    version: String,
-}
-
-impl From<&InstalledPlugin> for InstallIdentity {
-    fn from(record: &InstalledPlugin) -> Self {
-        Self {
-            revision: record.revision,
-            digest: record.digest.clone(),
-            source: record.source.clone(),
-            origin: record.origin.clone(),
-            data_epoch: record.data_epoch,
-            version: record.version.clone(),
-        }
-    }
-}
 
 pub(super) struct RecoveryFailure {
     identity: InstallIdentity,
@@ -32,22 +10,15 @@ pub(super) struct RecoveryFailure {
     failed_at: Instant,
 }
 
-/// Catalog overlays are an effective descriptor view, not installation identity.
-fn same_install(left: &InstalledPlugin, right: &InstalledPlugin) -> bool {
-    left.revision == right.revision
-        && left.digest == right.digest
-        && left.source == right.source
-        && left.origin == right.origin
-        && left.data_epoch == right.data_epoch
-        && left.version == right.version
-}
-
 impl VendorPlugins {
-    fn has_loaded_install(&self, record: &InstalledPlugin) -> bool {
+    fn has_loaded_install(&self, identity: &InstallIdentity) -> bool {
         self.entries
             .read()
-            .get(&record.vendor_id)
-            .is_some_and(|entry| same_install(&entry.record, record) && entry.loaded.is_some())
+            .get(&identity.vendor_id)
+            .is_some_and(|entry| {
+                entry.loaded.is_some()
+                    && InstallIdentity::new(&entry.record, entry_is_fallback(entry)) == *identity
+            })
     }
 
     /// Reconciles all committed installations for management reads and background
@@ -94,22 +65,25 @@ impl VendorPlugins {
         let records = {
             let _update = self.updates.lock().await;
             if let Some(vendor_id) = vendor_id {
-                match self.store.get(vendor_id).await? {
-                    // This read already holds updates, just like the post-queue check.
-                    // Only a fully loaded, unchanged install can skip recovery and its reread.
-                    Some(record) if self.has_loaded_install(&record) => return Ok(()),
-                    Some(record) => vec![record],
-                    None => {
-                        self.entries.write().remove(vendor_id);
-                        self.recovery_failures.write().remove(vendor_id);
-                        self.store
-                            .list()
-                            .await?
-                            .into_iter()
-                            .filter(InstalledPlugin::is_fallback)
-                            .collect()
-                    }
+                let mut candidates = self.store.resolve_installs(vendor_id).await?;
+                if !candidates.iter().any(|item| item.vendor_id == vendor_id) {
+                    // 缺失时还要撤销其他实例已卸载的 fallback，不能让 resolved_entry 再选到它。
+                    let mut entries = self.entries.write();
+                    let mut failures = self.recovery_failures.write();
+                    entries.remove(vendor_id);
+                    failures.remove(vendor_id);
+                    entries.retain(|id, entry| {
+                        if entry_is_fallback(entry)
+                            && !candidates.iter().any(|item| item.vendor_id == *id)
+                        {
+                            failures.remove(id);
+                            return false;
+                        }
+                        true
+                    });
                 }
+                candidates.retain(|item| !self.has_loaded_install(item));
+                candidates
             } else {
                 let records = self.store.list().await?;
                 let installed: BTreeSet<_> = records
@@ -122,13 +96,13 @@ impl VendorPlugins {
                 self.recovery_failures
                     .write()
                     .retain(|id, _| installed.contains(id.as_str()));
-                records
+                records.iter().map(InstallIdentity::from).collect()
             }
         };
         let mut first_error = None;
         for record in records {
             if catalog_only
-                && !record.is_fallback()
+                && !record.is_fallback
                 && !self
                     .entries
                     .read()
@@ -137,7 +111,7 @@ impl VendorPlugins {
             {
                 continue;
             }
-            if let Err(error) = self.synchronize_record(gw, record).await
+            if let Err(error) = self.synchronize_record(gw, record.vendor_id).await
                 && first_error.is_none()
             {
                 first_error = Some(error);
@@ -152,7 +126,7 @@ impl VendorPlugins {
     async fn synchronize_record(
         &self,
         gw: Option<&Gateway>,
-        mut record: InstalledPlugin,
+        vendor_id: String,
     ) -> anyhow::Result<()> {
         // Locks are per package and weakly retained, so an unrelated vendor never
         // waits for this package's network or compiler. Cancellation drops the
@@ -160,33 +134,31 @@ impl VendorPlugins {
         let recovery = {
             let mut locks = self.recovery_locks.lock();
             locks.retain(|_, lock| lock.strong_count() != 0);
-            match locks
-                .get(&record.vendor_id)
-                .and_then(std::sync::Weak::upgrade)
-            {
+            match locks.get(&vendor_id).and_then(std::sync::Weak::upgrade) {
                 Some(lock) => lock,
                 None => {
                     let lock = Arc::new(Mutex::new(()));
-                    locks.insert(record.vendor_id.clone(), Arc::downgrade(&lock));
+                    locks.insert(vendor_id.clone(), Arc::downgrade(&lock));
                     lock
                 }
             }
         };
         let _recovery = recovery.lock().await;
+        let mut record;
         let identity;
         {
             let _update = self.updates.lock().await;
-            let current = self.store.get(&record.vendor_id).await?;
+            let current = self.store.get(&vendor_id).await?;
             let Some(current) = current else {
-                self.entries.write().remove(&record.vendor_id);
-                self.recovery_failures.write().remove(&record.vendor_id);
+                self.entries.write().remove(&vendor_id);
+                self.recovery_failures.write().remove(&vendor_id);
                 return Err(super::super::store::PluginStorageError::Changed.into());
             };
             // A queued caller adopts the snapshot current when its package lock
             // becomes available, rather than redownloading an obsolete revision.
             record = current;
             identity = InstallIdentity::from(&record);
-            if self.has_loaded_install(&record) {
+            if self.has_loaded_install(&identity) {
                 return Ok(());
             }
             // An observed committed revision must never execute as an older local
@@ -219,15 +191,14 @@ impl VendorPlugins {
         let current = self.store.get(&record.vendor_id).await?;
         if !current
             .as_ref()
-            .is_some_and(|current| same_install(current, &record))
+            .is_some_and(|current| InstallIdentity::from(current) == identity)
         {
             match current {
                 Some(mut current) => {
                     let mut entries = self.entries.write();
-                    if !entries
-                        .get(&current.vendor_id)
-                        .is_some_and(|entry| same_install(&entry.record, &current))
-                    {
+                    if !entries.get(&current.vendor_id).is_some_and(|entry| {
+                        InstallIdentity::from(&entry.record) == InstallIdentity::from(&current)
+                    }) {
                         current.component = Bytes::new();
                         entries.insert(
                             current.vendor_id.clone(),

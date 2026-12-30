@@ -259,6 +259,58 @@ async fn vendor_sync_rechecks_loaded_install_on_every_admission() -> anyhow::Res
 }
 
 #[tokio::test]
+async fn pg18_vendor_sync_tracks_fallback_and_dedicated_installations() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let dir = tempfile::tempdir()?;
+    let gw = Gateway::new(crate::config::GatewayConfig {
+        data_dir: dir.path().to_owned(),
+        update_source_url: Some("https://127.0.0.1:1".into()),
+        ..Default::default()
+    })
+    .await?;
+    gw.stop_background_tasks_for_test().await;
+    let vendor =
+        crate::plugin::test_support::install_test_fixture_vendor(&gw, "lifecycle-v1").await?;
+    let plugins = VendorPlugins::open(
+        crate::plugin::store::PluginStore::pg18(db.pool().clone()),
+        dir.path().join("plugins"),
+        None,
+        gw.vendor_plugins.shapes.clone(),
+    )
+    .await?;
+    let store = &plugins.store;
+    let base = gw.vendor_plugins.store.get("base").await?.unwrap();
+    store.install(&base, None, &[]).await?;
+    let mut stored = store.get("base").await?.unwrap();
+    assert!(stored.is_fallback());
+    stored.descriptor = r#"{"kind":"dedicated","nested":{"kind":"fallback"}}"#.into();
+    assert!(!stored.is_fallback());
+    plugins.synchronize_vendor(&gw, &vendor).await?;
+    assert!(plugins.acquire_fallback_package().is_ok());
+    assert!(plugins.acquire_package(&vendor).is_err());
+
+    let mut dedicated = gw.vendor_plugins.store.get(&vendor).await?.unwrap();
+    store.install(&dedicated, None, &[]).await?;
+    plugins.synchronize_vendor(&gw, &vendor).await?;
+    assert_eq!(plugins.acquire(&vendor)?.2, dedicated.data_epoch);
+    let previous = dedicated.revision;
+    dedicated.revision += 1;
+    dedicated.data_epoch += 1;
+    store.install(&dedicated, Some(previous), &[]).await?;
+    plugins.synchronize_vendor(&gw, &vendor).await?;
+    assert_eq!(plugins.acquire(&vendor)?.2, dedicated.data_epoch);
+    store.uninstall(&vendor, dedicated.revision).await?;
+    plugins.synchronize_vendor(&gw, &vendor).await?;
+    assert!(plugins.acquire_package(&vendor).is_err());
+    assert!(plugins.acquire_fallback_package().is_ok());
+    store.uninstall("base", base.revision).await?;
+    plugins.synchronize_vendor(&gw, &vendor).await?;
+    assert!(plugins.acquire_fallback_package().is_err());
+    gw.shutdown().await;
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn plugin_uninstall_stale_revision_after_cancellation() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let gw = Gateway::new(crate::config::GatewayConfig {

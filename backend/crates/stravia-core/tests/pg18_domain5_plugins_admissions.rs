@@ -535,7 +535,44 @@ async fn journal_fork_retention_and_fences() -> anyhow::Result<()> {
     let mut b = a.clone();
     b.id = "b".into();
     b.parent_id = Some("a".into());
-    assert!(s.admit_plugin(&b, 0, Some("cp"), "b1", 1).await?);
+    // 复制 cells 的 provider 外键可能阻塞，不能从等待前开始消耗 120 秒租期。
+    let mut gate = db.pool().primary().begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM providers WHERE id='p' FOR UPDATE")
+            .fetch_one(&mut *gate)
+            .await?;
+    let unlock = async {
+        blocked_by(&db, pid).await?;
+        let earliest: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT clock_timestamp()+interval '120 seconds'")
+                .fetch_one(&mut *gate)
+                .await?;
+        gate.commit().await?;
+        Ok::<_, anyhow::Error>(earliest)
+    };
+    let (inserted, earliest) =
+        tokio::try_join!(s.admit_plugin(&b, 0, Some("cp"), "b1", 1), unlock)?;
+    assert!(inserted);
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT expires_at >= $1 FROM vendor_atomic_leases WHERE principal='u' AND admission_id='b' AND lease_id='b1'"
+    ).bind(earliest).fetch_one(db.pool().primary()).await?);
+    // 已有子分支申请另一份租约时不能重复制 cells；上限失败必须保留原租约和计数。
+    let limited = s
+        .admit_plugin(&b, 0, Some("cp"), "b2", 1)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        limited.downcast_ref::<PluginError>(),
+        Some(&PluginError::Limit)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT fork_count FROM vendor_atomic_checkpoints WHERE checkpoint_id='cp'"
+        )
+        .fetch_one(db.pool().primary())
+        .await?,
+        1
+    );
     let child = Journal {
         lease: Lease {
             admission: "b",
