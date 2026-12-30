@@ -236,7 +236,7 @@ pub(crate) fn infer(
     ) {
         let alias = crate::acp::feedback_alias(&provider);
         Some((
-            take_top_level_instruction_parts(&mut request)?,
+            prepare_prefixed_instructions(&mut request)?,
             crate::acp::FeedbackHistory::collect(&request, alias),
             alias,
         ))
@@ -853,7 +853,8 @@ fn invalid_upstream(message: &str) -> PluginError {
     common::model_error(AiErrorKind::ServerError, message)
 }
 
-fn take_top_level_instruction_parts(request: &mut AiRequest) -> Result<Vec<Value>, PluginError> {
+fn prepare_prefixed_instructions(request: &mut AiRequest) -> Result<Vec<Value>, PluginError> {
+    crate::prompt_filter::sanitize_inline_instructions(&mut request.items);
     let instructions = request.instructions.take();
     // Gemini 的原生多 part 快照会盖过独立 System / Developer items；必须先取走。
     if let Some(mut raw) =
@@ -2772,7 +2773,7 @@ mod tests {
         for acp in [false, true] {
             let encode = |mut req: AiRequest| -> Result<Value, PluginError> {
                 let parts = acp
-                    .then(|| take_top_level_instruction_parts(&mut req))
+                    .then(|| prepare_prefixed_instructions(&mut req))
                     .transpose()?;
                 let mut body = encode_history(&protocol, &mut req)?;
                 sanitize_request(&mut body)?;
@@ -2786,6 +2787,51 @@ mod tests {
                 }
                 Ok(body)
             };
+            let switch = |body: &str| {
+                format!(
+                    "<model_switch>\nThe user was previously using a different model. Please continue the conversation according to the following instructions:\n\n{body}\n</model_switch>"
+                )
+            };
+            let raw = "You are Codex, a coding agent based on GPT-5.\nKeep `Claude Code`.";
+            let filtered = if acp {
+                "You are a coding agent.\nKeep `Claude Code`."
+            } else {
+                raw
+            };
+            let reminder = |body: &str| format!("<system-reminder>{body}</system-reminder>");
+            let req = stravia_protocol_codec::registry::ProtocolRegistry::global()
+                .adapter(&stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1)
+                .unwrap()
+                .decode_request(json!({"model":"test", "messages":[
+                    {"role":"system","content":raw},
+                    {"role":"user","content":raw},
+                    {"role":"assistant","content":switch(raw)},
+                    {"role":"user","content":[{"type":"text","text":switch(raw)}]},
+                    {"role":"user","content":reminder(raw)},
+                    {"role":"developer","content":raw},
+                    {"role":"system","content":raw}
+                ]}))
+                .unwrap();
+            let body = encode(req).unwrap();
+            let top = if acp {
+                &body["contents"][0]
+            } else {
+                &body["systemInstruction"]
+            };
+            assert_eq!(top["parts"][0]["text"], filtered);
+            let history = &body["contents"].as_array().unwrap()[if acp { 2 } else { 0 }..];
+            assert_eq!(
+                history,
+                [
+                    json!({"role":"user","parts":[{"text":raw}]}),
+                    json!({"role":"model","parts":[{"text":switch(raw)}]}),
+                    json!({"role":"user","parts":[{"text":switch(filtered)}]}),
+                    json!({"role":"user","parts":[{"text":reminder(raw)}]}),
+                    json!({"role":"user","parts":[{"text":reminder(filtered)}]}),
+                    json!({"role":"user","parts":[{"text":reminder(filtered)}]})
+                ]
+            );
+
             let mut req = decode("tail");
             req.items[2].role = Role::Developer;
             let parts = json!([{"text":"base"},{"text":"policy"}]);

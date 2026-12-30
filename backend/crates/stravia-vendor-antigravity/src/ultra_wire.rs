@@ -47,6 +47,9 @@ pub(crate) fn infer(
 
     let token = crate::ultra_catalog::access_token(&provider)?.to_owned();
     let prefix_enabled = opencode_prompt::system_prompt_prefix_enabled(&provider);
+    if prefix_enabled {
+        crate::prompt_filter::sanitize_inline_instructions(&mut request.items);
+    }
 
     let (body, tool_names) = build_request_body(&provider, &request, &model, prefix_enabled)?;
 

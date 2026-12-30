@@ -2559,7 +2559,99 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
             assert_eq!(contents, &history);
         }
     }
+    for enabled in [true, false] {
+        provider
+            .options
+            .insert("system_prompt_prefix".into(), json!(enabled));
+        run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Infer {
+                provider: provider.clone(),
+                request: switch_history(),
+            },
+        )
+        .await
+        .unwrap();
+        let received = fixture.received.lock();
+        let envelope: Value = serde_json::from_slice(&received.last().unwrap().2).unwrap();
+        let body = &envelope["request"];
+        assert_switch_history(
+            &body["contents"],
+            &body["systemInstruction"]["parts"][0]["text"],
+            enabled,
+            false,
+        );
+    }
     server.abort();
+}
+
+const POLICY: &str = "You are Codex, a coding agent based on GPT-5.\nKeep `Claude Code`.";
+fn model_switch(body: &str) -> String {
+    format!(
+        "<model_switch>\nThe user was previously using a different model. Please continue the conversation according to the following instructions:\n\n{body}\n</model_switch>"
+    )
+}
+
+fn switch_history() -> stravia_runtime_contract::protocol::ir::AiRequest {
+    use stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
+    ProtocolTransform::global()
+        .bind(
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        )
+        .unwrap()
+        .decode_request(json!({"model":"test-route", "messages":[
+            {"role":"system","content":POLICY},
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":model_switch(POLICY)},
+            {"role":"user","content":model_switch(POLICY)},
+            {"role":"user","content":POLICY},
+            {"role":"developer","content":POLICY},
+            {"role":"user","content":format!("<system-reminder>{POLICY}</system-reminder>")},
+            {"role":"system","content":POLICY},
+            {"role":"user","content":model_switch("You are Codex.")}
+        ]}))
+        .unwrap()
+}
+
+fn assert_switch_history(input: &Value, system: &Value, enabled: bool, ultra: bool) {
+    let (role, user, model, parts) = if ultra {
+        ("type", "user_input", "model_output", "content")
+    } else {
+        ("role", "user", "model", "parts")
+    };
+    let policy = if enabled {
+        "You are a coding agent.\nKeep `Claude Code`."
+    } else {
+        POLICY
+    };
+    let mut history = input.as_array().unwrap().as_slice();
+    if enabled {
+        assert_eq!(history[0][role], user);
+        assert_eq!(history[0][parts][0]["text"], policy);
+        assert_eq!(history[1][role], model);
+        history = &history[2..];
+    } else {
+        assert_eq!(system, POLICY);
+    }
+    let expected = [
+        (user, "first".to_owned()),
+        (model, model_switch(POLICY)),
+        (user, model_switch(policy)),
+        (user, POLICY.to_owned()),
+        (user, format!("<system-reminder>{policy}</system-reminder>")),
+        (user, format!("<system-reminder>{POLICY}</system-reminder>")),
+        (user, format!("<system-reminder>{policy}</system-reminder>")),
+        (user, model_switch("You are Codex.")),
+    ];
+    assert_eq!(history.len(), expected.len());
+    for (step, (kind, text)) in history.iter().zip(expected) {
+        assert_eq!(step[role], kind);
+        assert_eq!(step[parts].as_array().unwrap().len(), 1);
+        assert_eq!(step[parts][0]["text"], text);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -6583,6 +6675,31 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
     );
     assert_eq!(sent["input"][3]["type"], "function_result");
     assert_eq!(sent["input"][3]["call_id"], "replayed_call");
+
+    for enabled in [true, false] {
+        let mut provider = ultra_provider.clone();
+        provider
+            .options
+            .insert("opencode_system_prompt_prefix".into(), json!(enabled));
+        run_dual(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Infer {
+                provider,
+                request: switch_history(),
+            },
+        )
+        .await
+        .unwrap();
+        let captured = captured_body.lock().take().unwrap();
+        assert_switch_history(
+            &captured["input"],
+            &captured["system_instruction"],
+            enabled,
+            true,
+        );
+    }
 
     // 工具完成时下一项正文还在输出，不能截断正文或把尾段移到后续工具之后。
     *response_sse.lock() = concat!(

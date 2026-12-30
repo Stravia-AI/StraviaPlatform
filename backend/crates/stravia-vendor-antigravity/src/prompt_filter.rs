@@ -1,6 +1,84 @@
 use std::ops::Range;
 
 use serde_json::Value;
+use stravia_protocol_contract::protocol::ir::{
+    AiItem, ContentBlock, MessageContent, Role, instructions::leading_count,
+};
+
+const SWITCH_PREFIX: &str = concat!(
+    "<model_switch>\n",
+    "The user was previously using a different model. ",
+    "Please continue the conversation according to the following instructions:\n\n",
+);
+const SWITCH_SUFFIX: &str = "\n</model_switch>";
+
+fn single_text(content: &MessageContent) -> Option<&str> {
+    match content {
+        MessageContent::Text(text) => Some(text),
+        MessageContent::Blocks(blocks) => match blocks.as_slice() {
+            [block] => block.as_text(),
+            _ => None,
+        },
+    }
+}
+
+/// 仅在出站副本、协议投影前调用。已有 user 标签不能证明它曾是指令。
+pub(crate) fn sanitize_inline_instructions(items: &mut [AiItem]) {
+    let (leading, history) = items.split_at_mut(leading_count(items));
+    let system = leading
+        .first()
+        .filter(|item| {
+            item.role == Role::System
+                && !item.is_configuration_update()
+                && item.tool_calls.is_none()
+                && item.tool_call_id.is_none()
+        })
+        .and_then(|item| single_text(&item.content));
+
+    for item in history {
+        if item.tool_calls.is_some()
+            || item.tool_call_id.is_some()
+            || item.is_configuration_update()
+        {
+            continue;
+        }
+        let replacement = match item.role {
+            Role::System | Role::Developer => {
+                // 投影会无分隔拼接纯文本块。整段处理以保留跨块代码保护区，
+                // 非文本块仍交给原协议校验，不把签名、思考或工具内容转成文本。
+                if let Some(text) = single_text(&item.content) {
+                    sanitize_text(text)
+                } else if let MessageContent::Blocks(blocks) = &item.content
+                    && blocks.iter().all(|block| block.as_text().is_some())
+                {
+                    sanitize_text(&item.content.to_text())
+                } else {
+                    None
+                }
+            }
+            Role::User => {
+                let Some(body) = single_text(&item.content)
+                    .and_then(|text| text.strip_prefix(SWITCH_PREFIX))
+                    .and_then(|text| text.strip_suffix(SWITCH_SUFFIX))
+                    .filter(|body| Some(*body) == system)
+                else {
+                    continue;
+                };
+                sanitize_text(body).map(|text| format!("{SWITCH_PREFIX}{text}{SWITCH_SUFFIX}"))
+            }
+            _ => continue,
+        };
+        if let Some(text) = replacement {
+            if let MessageContent::Blocks(blocks) = &mut item.content
+                && let [ContentBlock::Text { text: part, .. }] = blocks.as_mut_slice()
+            {
+                *part = text.into();
+            } else {
+                item.content = MessageContent::Text(text.into());
+            }
+        }
+    }
+}
 
 const NEUTRAL_CODING_AGENT: &str = "You are a coding agent";
 const NEUTRAL_CODING_ASSISTANT_IDENTITY: &str = "You are a coding assistant";
@@ -805,6 +883,84 @@ fn overlaps_protected(start: usize, end: usize, ranges: &[Range<usize>]) -> bool
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn inline_filter_requires_the_whole_switch_and_an_original_system_source() {
+        use stravia_protocol_contract::protocol::ir::ToolCall;
+
+        let raw = "You are Codex, a coding agent based on GPT-5.";
+        let switch = format!("{SWITCH_PREFIX}{raw}{SWITCH_SUFFIX}");
+        let message = |role, text: &str| {
+            let mut item = AiItem::output_text(text);
+            item.role = role;
+            item
+        };
+        let mut mixed = message(Role::User, "");
+        mixed.content = MessageContent::Blocks(vec![
+            ContentBlock::Text {
+                text: switch.clone().into(),
+                cache_control: None,
+            },
+            ContentBlock::Thinking {
+                thinking: raw.into(),
+                signature: Some(raw.into()),
+            },
+        ]);
+        let mut items = vec![
+            message(Role::System, raw),
+            message(Role::User, &format!("quote: {switch}")),
+            message(Role::User, &format!("```\n{switch}\n```")),
+            message(Role::User, &format!("{switch}\n")),
+            message(Role::User, &format!("<model_switch>{raw}</model_switch>")),
+            message(Role::User, &format!("{SWITCH_PREFIX}{raw} {SWITCH_SUFFIX}")),
+            message(
+                Role::User,
+                &format!("<system-reminder>{raw}</system-reminder>"),
+            ),
+            mixed,
+            AiItem::thinking(raw, Some(switch.clone())),
+            AiItem::function_call(ToolCall::json(
+                "call",
+                "read",
+                json!({"text":switch}).to_string(),
+            )),
+            AiItem::function_call_output("call", json!(switch)),
+        ];
+        let before = json!(items);
+        sanitize_inline_instructions(&mut items);
+        assert_eq!(json!(items), before);
+        let mut no_source = [message(Role::User, &switch)];
+        sanitize_inline_instructions(&mut no_source);
+        assert_eq!(no_source[0].content.to_text(), switch);
+    }
+
+    #[test]
+    fn inline_filter_preserves_shared_history_and_cross_block_code() {
+        let mut instruction = AiItem::output_text("");
+        instruction.role = Role::Developer;
+        instruction.content = MessageContent::Blocks(
+            [
+                "You are Codex, a coding ",
+                "agent based on GPT-5. `",
+                "Claude Code`",
+            ]
+            .map(|text| ContentBlock::Text {
+                text: text.to_owned().into(),
+                cache_control: None,
+            })
+            .into(),
+        );
+        let original = [AiItem::output_text("previous"), instruction];
+        let before = json!(original);
+        let mut outbound = original.clone();
+        sanitize_inline_instructions(&mut outbound);
+        assert_eq!(
+            outbound[1].content.to_text(),
+            "You are a coding agent. `Claude Code`"
+        );
+        assert_eq!(outbound[1].role, Role::Developer);
+        assert_eq!(json!(original), before);
+    }
 
     #[test]
     fn rewrites_confirmed_codex_gpt_identity_across_case_whitespace_and_versions() {
