@@ -29,7 +29,7 @@ def write(cli, *args, payload):
     result = piped(cli, json.dumps(payload), *args, "--input", "-", "--yes")
     assert result.returncode == 0, result.stderr
     response = json.loads(args[args.index("--to-file") + 1].read_text() if "--to-file" in args else result.stdout)
-    assert response["instance"] in result.stderr
+    assert not result.stderr and response["instance"] == success(cli("status"))["instance"]
     return response["data"]
 
 
@@ -44,7 +44,7 @@ def session(cli, env, home, tmp):
     initial = json.loads(path.read_bytes())
     assert path.stat().st_mode & 0o777 == 0o600
     # 只推进隔离登录的访问期限；两个终端使用真实刷新与本机锁。
-    _run_sql(env, [("UPDATE cli_grants SET access_expires_at=now() WHERE id=%s", (initial["device_id"],))])
+    _run_sql(env, [("UPDATE cli_grants SET access_expires_at=date_trunc('second', now()) WHERE id=%s", (initial["device_id"],))])
     with ThreadPoolExecutor(2) as pool:
         pending = [pool.submit(cli, "status") for _ in range(2)]
         assert all(success(run.result()) == status for run in pending)

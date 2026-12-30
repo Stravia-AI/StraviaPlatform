@@ -780,9 +780,6 @@ impl Operation {
                 approve = true;
                 continue;
             }
-            if status.is_client_error() && !(self.secret || hub_credentials || worker_response) {
-                return Err(http_error(status, error, may_write));
-            }
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
             if plugin {
                 sanitize_plugin_failure(&mut error);
@@ -794,8 +791,7 @@ impl Operation {
                 return Err(media_http_failure(status, &error, may_write));
             }
             if web && let Some(fields) = error.as_object_mut() {
-                fields.remove("field");
-                fields.remove("blockers");
+                retain_error_status(fields);
                 fields.insert(
                     "message".into(),
                     json!(if fields.get("code").and_then(Value::as_str)
@@ -831,12 +827,7 @@ impl Operation {
             if (self.secret || hub_credentials || worker_response)
                 && let Some(fields) = error.as_object_mut()
             {
-                fields.retain(|k, _| {
-                    matches!(
-                        k.as_str(),
-                        "code" | "message" | "retryable" | "commit_state"
-                    )
-                });
+                retain_error_status(fields);
                 if let Some(message) = fields.get_mut("message") {
                     *message = if worker_response {
                         json!("Worker operation failed.")
@@ -1265,10 +1256,18 @@ fn report_data(mut result: Value, route: &str) -> Result<Value> {
     Ok(data)
 }
 
+fn retain_error_status(fields: &mut serde_json::Map<String, Value>) {
+    fields.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "code" | "message" | "retryable" | "commit_state"
+        )
+    });
+}
+
 fn sanitize_plugin_failure(error: &mut Value) {
     if let Some(fields) = error.as_object_mut() {
-        fields.remove("field");
-        fields.remove("blockers");
+        retain_error_status(fields);
         fields.insert("message".into(), json!("Plugin operation failed."));
         if let Some(code) = fields.get_mut("code")
             && !code.as_str().is_some_and(|s| {
@@ -3166,6 +3165,12 @@ mod tests {
                 "Details":"PLACEHOLDER", "Error_Message":"PLACEHOLDER",
                 "hf_mirrors":["https://mirror.example.test"]
             });
+            if uri.path().ends_with("/rejected") {
+                return (StatusCode::BAD_REQUEST, axum::Json(json!({
+                    "code":"HTTP_400", "message":"private detail", "params":{"name":"private detail"},
+                    "hint":"private detail", "field":"name", "blockers":["blocked"]
+                }))).into_response();
+            }
             if uri.path() == "/api/v1/platform-llm" {
                 data["revision"] = json!(1);
                 data["status"] = json!("unset");
@@ -3191,6 +3196,10 @@ mod tests {
             "web-providers",
             "platform-llm",
             "workers/events",
+            "reversible-redaction/rejected",
+            "vendor-plugins/rejected",
+            "web-providers/rejected",
+            "projects/rejected",
         ] {
             let op = Operation {
                 method: Method::GET,
@@ -3209,21 +3218,38 @@ mod tests {
             };
             let matches = op.decorate(Command::new("test")).get_matches_from(args);
             let mut out = Vec::new();
-            op.execute(
-                Context {
-                    api: &api,
-                    credentials: &credentials,
-                    project: None,
-                    json: false,
-                    global: false,
-                    read_only: true,
-                },
-                &[],
-                &matches,
-                &mut out,
-            )
-            .await
-            .unwrap();
+            let result = op
+                .execute(
+                    Context {
+                        api: &api,
+                        credentials: &credentials,
+                        project: None,
+                        json: false,
+                        global: false,
+                        read_only: true,
+                    },
+                    &[],
+                    &matches,
+                    &mut out,
+                )
+                .await;
+            if route.ends_with("/rejected") {
+                let Err(Error::Remote(_, payload)) = result else {
+                    panic!("{route}")
+                };
+                if route == "projects/rejected" {
+                    assert_eq!(payload["field"], "name");
+                    assert_eq!(payload["blockers"], json!(["blocked"]));
+                    assert_eq!(payload["params"]["name"], "private detail");
+                } else {
+                    assert!(!payload.to_string().contains("private detail"), "{route}");
+                    for field in ["params", "field", "blockers", "hint"] {
+                        assert!(payload.get(field).is_none(), "{route}: {field}");
+                    }
+                }
+                continue;
+            }
+            result.unwrap();
             let output = String::from_utf8(out).unwrap();
             assert!(output.contains("Basic Models"), "{route}");
             assert!(!output.contains("PLACEHOLDER"), "{route}");

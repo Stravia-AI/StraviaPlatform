@@ -33,7 +33,7 @@ async fn discovery_and_binding() {
                 "/api/v1/cli/projects/demo/tools" => json!({"project_id":"demo","tools":[]}),
                 "/api/v1/cli/projects/demo/tools/MockSearch" => json!({"project_id":"demo","name":"MockSearch","is_error":false,"structured_content":{"ok":true},"content":[]}),
                 "/api/v1/cli/v2/catalog" if uri.query().unwrap_or_default().contains("operation=project_create&section=response") => return StatusCode::BAD_REQUEST.into_response(),
-                "/api/v1/cli/v2/catalog" if uri.query().unwrap_or_default().contains("operation=typo") => return (StatusCode::NOT_FOUND,Json(json!({"code":"operation_not_found","message":"Operation not found."}))).into_response(),
+                "/api/v1/cli/v2/catalog" if uri.query().unwrap_or_default().contains("operation=project_creat&") => return (StatusCode::NOT_FOUND,Json(json!({"code":"operation_not_found","message":"Operation not found.","params":{"did_you_mean":"project_create"}}))).into_response(),
                 "/api/v1/cli/v2/catalog" => json!({
                     "version":2,"commands":[{
                         "command_path":["project","create"],"operation_id":"project_create",
@@ -168,15 +168,16 @@ async fn discovery_and_binding() {
     assert_eq!(named["schema"]["properties"]["name"]["type"], "string");
     cli(&["describe", "project_create", "--schema", "Extra"], 2).await;
     let before = requests.lock().unwrap().len();
-    let err = cli(&["describe", "typo"], 2).await;
+    let err = cli(&["describe", "project_creat"], 2).await;
     assert_eq!(err["code"], "operation_not_found");
+    assert_eq!(err["did_you_mean"], "project_create");
     assert_eq!(
         requests.lock().unwrap()[before..]
             .iter()
             .filter(|(u, _)| u.contains("/catalog"))
             .map(|(u, _)| u.as_str())
             .collect::<Vec<_>>(),
-        ["/api/v1/cli/v2/catalog?project_id=demo&operation=typo&section=skeleton"]
+        ["/api/v1/cli/v2/catalog?project_id=demo&operation=project_creat&section=skeleton"]
     );
     assert_eq!(
         cli(&["describe", "project_create", "--skeleton"], 0).await["params"][0]["name"],

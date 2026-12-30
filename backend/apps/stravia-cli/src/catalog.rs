@@ -886,7 +886,7 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         }
     }
     crate::profiles::select(profile, true)?;
-    let (api, credentials, me) = Credentials::resume(project_arg).await?;
+    let (api, credentials, me) = Credentials::resume(project_arg, true).await?;
     let config = DirectoryConfig::nearest();
     let project_result = config
         .as_ref()

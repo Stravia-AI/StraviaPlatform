@@ -275,9 +275,12 @@ impl Api {
                     Some("operation_not_found" | "schema_not_found")
                 )
             {
+                let suggestion = body["params"]["did_you_mean"]
+                    .as_str()
+                    .filter(|s| crate::catalog::segment(s));
                 return Err(Error::Remote(
                     2,
-                    serde_json::json!({"code":body["code"],"message":"Unknown operation or schema. Run stravia commands --search WORD."}),
+                    serde_json::json!({"code":body["code"],"message":"Unknown operation or schema. Run stravia commands --search WORD.","did_you_mean":suggestion}),
                 ));
             }
             return Err(crate::admin::http_error(status, body, false));

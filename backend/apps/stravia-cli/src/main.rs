@@ -247,16 +247,14 @@ async fn run(cli: Cli) -> Result<()> {
         profile,
         ..
     } = cli.options;
-    profiles::select(
-        profile.as_deref(),
-        !matches!(
-            cli.command,
-            Command::Login(_)
-                | Command::Auth(Auth::Login(_) | Auth::Switch { .. })
-                | Command::Init(_)
-                | Command::Project(_)
-        ),
-    )?;
+    let workspace = !matches!(
+        cli.command,
+        Command::Login(_)
+            | Command::Auth(Auth::Login(_) | Auth::Switch { .. })
+            | Command::Init(_)
+            | Command::Project(_)
+    );
+    profiles::select(profile.as_deref(), workspace)?;
     if scope.is_some() && !matches!(cli.command, Command::Commands(_)) {
         return Err(Error::Usage("--scope requires a tool command or commands."));
     }
@@ -331,10 +329,14 @@ async fn run(cli: Cli) -> Result<()> {
         return writeln!(io::stdout(), "Signed out of {}.", instance.escape_debug())
             .map_err(|_| Error::Failed("Cannot write command output."));
     }
-    if let Command::Init(b) | Command::Project(ProjectCommand::Bind(b)) = &cli.command {
-        b.check(project.as_deref())?;
-    }
-    let (api, credentials, me) = credentials::Credentials::resume(project.as_deref()).await?;
+    let explicit = match &cli.command {
+        Command::Init(b) | Command::Project(ProjectCommand::Bind(b)) => {
+            b.check(project.as_deref())?;
+            project.as_deref().or(b.id.as_deref())
+        }
+        _ => project.as_deref(),
+    };
+    let (api, credentials, me) = credentials::Credentials::resume(explicit, workspace).await?;
     let (project, project_source) = match cli.command {
         Command::Init(b) | Command::Project(ProjectCommand::Bind(b)) => {
             let p = b

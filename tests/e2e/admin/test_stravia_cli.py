@@ -644,6 +644,26 @@ def test_untrusted_directory_cannot_change_login_or_fall_back(cli, admin_env, tm
     assert cli("logout").returncode == 0
 
 
+def test_relogin_to_another_instance_allows_explicit_rebind(cli, admin_env):
+    from tests.e2e.admin.test_stravia_cli_files import Relay
+    from tests.e2e.admin.test_stravia_cli_resources import loopback
+
+    class Alternate(Relay):
+        base = admin_env["admin"]
+
+    authorize(cli, admin_env)
+    assert cli("init", "default", "--no-key").returncode == 0
+    with loopback(Alternate) as alternate:
+        for instance, command in [(alternate, ("init",)), (admin_env["admin"], ("project", "bind"))]:
+            authorize(cli, admin_env, instance=instance)
+            blocked = cli("status")
+            assert blocked.returncode == 2 and "changed instance" in blocked.stderr
+            rebound = cli(*command, "default", "--no-key", "--yes")
+            assert rebound.returncode == 0, rebound.stderr
+            status = json.loads(cli("status").stdout)
+            assert status["instance"] == instance and status["project_source"] == "workspace"
+
+
 def test_bind_checks_target_and_preserves_local_preferences(cli, admin_env, tmp_path):
     other = create_scoped_project(admin_env["admin"], admin_env["auth"], [])
     authorize(cli, admin_env)

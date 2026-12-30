@@ -138,6 +138,8 @@ pub(super) struct ManagementCatalog<'a> {
     version: u8,
     capabilities: &'static [&'static str],
     pub(super) commands: Vec<ManagementCommand<'a>>,
+    #[serde(skip)]
+    pub(super) suggestion: Option<String>,
     tasks: Vec<&'a ExecutableTask>,
     components: CatalogComponents<'a>,
 }
@@ -1316,7 +1318,23 @@ impl Catalog {
             .iter()
             .filter(|t| operation.is_none() && t.operations.iter().all(|id| visible.contains(id)))
             .collect();
+        // 复用本次授权得到的可见 ID，不为纠错再生成或传输整份目录。
+        let suggestion = operation
+            .filter(|s| commands.is_empty() && s.len() <= 128)
+            .and_then(|input| {
+                use clap::error::{ContextKind, ContextValue};
+                let error = clap::Command::new("describe")
+                    .disable_help_subcommand(true)
+                    .subcommands(visible.into_iter().map(clap::Command::new))
+                    .try_get_matches_from(["describe", &input.replace([' ', '-'], "_")])
+                    .err()?;
+                match error.get(ContextKind::SuggestedSubcommand) {
+                    Some(ContextValue::Strings(names)) => names.last().cloned(),
+                    _ => None,
+                }
+            });
         Ok(ManagementCatalog {
+            suggestion,
             version: 2,
             capabilities: super::super::cli_tools::CAPABILITIES,
             commands,
@@ -1377,6 +1395,25 @@ mod tests {
                 .any(|v| v["operation_id"] == "project_create")
         );
         assert!(filtered.get("components").is_none());
+        for (input, expected) in [
+            ("projet list", "project_list"),
+            ("project lsit", "project_list"),
+            ("project_creat", "project_create"),
+            ("project creat", "project_create"),
+        ] {
+            let miss = catalog
+                .selected_view(
+                    &user,
+                    &SingleAdminAuthorizer,
+                    None,
+                    &admin,
+                    Some(input),
+                    true,
+                )
+                .await?;
+            assert!(miss.commands.is_empty());
+            assert_eq!(miss.suggestion.as_deref(), Some(expected), "{input}");
+        }
         let selected = catalog
             .selected_view(
                 &user,

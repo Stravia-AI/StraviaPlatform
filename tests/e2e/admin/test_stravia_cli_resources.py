@@ -52,12 +52,16 @@ def test_global_provider_and_route_serve_a_real_client_with_a_broken_binding(cli
         if payload is not None:
             source = tmp_path / "request.json"
             source.write_text(json.dumps(payload))
+            preview = cli(*args, "--input", source, "--dry-run")
+            assert preview.returncode == 0 and secret not in preview.stdout + preview.stderr
+            change = json.loads(preview.stdout)
+            assert change["instance"] == admin_env["admin"] and change["scope"] == "global"
             args = (*args, "--input", source, "--yes")
         result = cli(*args)
         assert secret not in result.stdout + result.stderr
         assert result.returncode == 0, result.stderr
         if payload is not None:
-            assert admin_env["admin"] in result.stderr and "global" in result.stderr.lower()
+            assert not result.stderr
         return json.loads(result.stdout)["data"]
 
     provider = run("provider", "create", payload=upstream(admin_env, "cli-upstream", secret))
@@ -91,10 +95,11 @@ def test_global_provider_and_route_serve_a_real_client_with_a_broken_binding(cli
     assert run("route", "target-statuses", "cli-route")["items"][0]["provider_id"] == pid
     for resource, target, collection in (("route", "cli-route", "models"), ("provider", pid, "providers")):
         assert cli(resource, "delete", "--yes").returncode == 2
-        assert cli(resource, "delete", target).returncode != 0
+        blocked = cli(resource, "delete", target)
+        assert blocked.returncode != 0 and target in blocked.stderr
         assert console(admin_env, f"/{collection}/{target}")["id"]
         removed = cli(resource, "delete", target, "--yes")
-        assert removed.returncode == 0 and target in removed.stderr, removed.stderr
+        assert removed.returncode == 0 and not removed.stderr, removed.stderr
         assert http_request("GET", f"{admin_env['admin']}/api/v1/{collection}/{target}", headers=admin_env["auth"])[0] == 404
 
 
@@ -526,7 +531,12 @@ def test_worker_nested_task_errors_do_not_report_success(cli, admin_env, tmp_pat
             result = cli("worker", group, action, worker, "--input", source, "--yes")
             assert marker not in result.stdout + result.stderr
             assert not result.stdout and result.returncode == exit_code, result.stderr
-            assert ("commit_state=unknown" if exit_code == 5 else "commit_state=none") in result.stderr
+            error = json.loads(result.stderr.splitlines()[-1])
+            if action == "card":  # HTTP 503 的结构化错误直接携带提交状态。
+                assert error["commit_state"] == "none" and error["code"] == "upstream_unavailable"
+            else:  # HTTP 200 的嵌套任务失败由客户端生成安全消息。
+                state = "unknown" if exit_code == 5 else "none"
+                assert f"commit_state={state}" in error["message"]
 
 
 def test_remote_worker_switch_requires_confirmation_and_rejects_a_stale_source(cli, admin_env, tmp_path):
@@ -662,9 +672,12 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
     def set_feature(feature, enabled):
         body = {"mode": "inherit"} if enabled is None else {"mode": "override", "config": {"enabled": enabled}}
         source.write_text(json.dumps(body))
-        saved = cli("project", "capabilities", "set-" + feature.replace("/", "-"), "--input", source, "--yes")
-        assert saved.returncode == 0, saved.stderr
-        assert all(part in saved.stderr for part in (base, project, feature, body["mode"]))
+        args = ("project", "capabilities", "set-" + feature.replace("/", "-"), "--input", source)
+        blocked = cli(*args)
+        assert blocked.returncode != 0 and not blocked.stdout
+        assert all(part in blocked.stderr for part in (base, project, feature, body["mode"]))
+        saved = cli(*args, "--yes")
+        assert saved.returncode == 0 and not saved.stderr, saved.stderr
         view = json.loads(saved.stdout)["data"]
         assert view["project_id"] == project
         return view

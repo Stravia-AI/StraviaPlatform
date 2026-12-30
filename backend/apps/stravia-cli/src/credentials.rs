@@ -270,7 +270,10 @@ impl Credentials {
     pub(super) fn is_key(&self) -> bool {
         self.project_key
     }
-    pub(super) async fn resume(explicit: Option<&str>) -> Result<(Api, Self, Identity)> {
+    pub(super) async fn resume(
+        explicit: Option<&str>,
+        workspace: bool,
+    ) -> Result<(Api, Self, Identity)> {
         let profile = Index::current()?;
         let env = std::env::var_os("STRAVIA_API_KEY")
             .map(|s| {
@@ -284,7 +287,7 @@ impl Credentials {
             .as_ref()
             .filter(|b| b.profile == profiles::name());
         let check_instance = |instance: &str| {
-            if explicit.is_none() && binding.is_some_and(|b| b.instance != instance) {
+            if workspace && explicit.is_none() && binding.is_some_and(|b| b.instance != instance) {
                 return Err(Error::Usage(
                     "The workspace profile changed instance. Rebind with stravia init.",
                 ));

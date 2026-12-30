@@ -364,14 +364,11 @@ async fn management_catalog(
         return storage_unavailable();
     };
     if selection.operation.is_some() && view.commands.is_empty() {
-        return (
-            StatusCode::NOT_FOUND,
-            success(ErrorEnvelope::new(
-                "operation_not_found",
-                "Operation not found.",
-            )),
-        )
-            .into_response();
+        let mut error = ErrorEnvelope::new("operation_not_found", "Operation not found.");
+        error.params = view
+            .suggestion
+            .map(|id| serde_json::json!({"did_you_mean":id}));
+        return (StatusCode::NOT_FOUND, success(error)).into_response();
     }
     if discovery {
         return super::conditional_json(
