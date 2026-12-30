@@ -8,7 +8,7 @@
 //! 1. 从 `pool.direct()` 获取连接后立即 `detach()` 脱离连接池，在独立物理连接上获取会话级
 //!    咨询锁；无论成功、出错、解锁失败还是调用方在 `await` 期间取消 Future，连接均显式关闭
 //!    或随 drop 断连，PostgreSQL 立即自动释放会话级咨询锁，绝不将持锁连接归还连接池。
-//! 2. 常规迁移与账本 `INSERT` 同事务。0013、0014 先在维护锁下分批提交可续跑的准备段，
+//! 2. 常规迁移与账本 `INSERT` 同事务。0013..0015 先在维护锁下分批提交可续跑的准备段，
 //!    最后核验或发布与账本写入同事务；账本仍校验完整文件。
 
 use std::time::Instant;
@@ -29,6 +29,8 @@ pub const CE_BASELINE_V2_SQL: &str =
 const OBS_DETACH_SQL: &str = include_str!("../../../migrations/postgres-v2/0013_obs_detach_o1.sql");
 const TAIL_INDEX_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0014_tail_source_index.sql");
+const OBS_INDEX_SQL: &str =
+    include_str!("../../../migrations/postgres-v2/0015_observation_keys_and_members.sql");
 const ATOMIC_LEDGER: &str = "-- CE_ATOMIC_LEDGER";
 
 pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
@@ -114,6 +116,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         version: 14,
         description: "0014_tail_source_index",
         sql: TAIL_INDEX_SQL,
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 15,
+        description: "0015_observation_keys_and_members",
+        sql: OBS_INDEX_SQL,
         sha256: "",
     },
 ];
@@ -335,10 +343,12 @@ async fn run_migrations_on_locked_conn(
         }
 
         let started = Instant::now();
-        // 顶层 DO 分批释放叶锁；会话锁跨事务持有至连接关闭。
+        // 顶层 DO 分批释放叶锁；会话锁跨事务持有至全部迁移完成。
         let atomic_sql = if ledger_table == CE_MIGRATION_LEDGER_TABLE
-            && matches!(migration.sql, OBS_DETACH_SQL | TAIL_INDEX_SQL)
-        {
+            && matches!(
+                migration.sql,
+                OBS_DETACH_SQL | TAIL_INDEX_SQL | OBS_INDEX_SQL
+            ) {
             let (prepare, verify) = migration
                 .sql
                 .split_once(ATOMIC_LEDGER)
@@ -400,6 +410,14 @@ async fn run_migrations_on_locked_conn(
         applied_versions.push(migration.version);
     }
 
+    // 正常启动后维护器可能立即 try_lock；不等断连异步释放。异常和取消仍由脱池连接关闭兜底。
+    if maintenance_locked {
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(crate::PARTITION_MAINTAINER_ADVISORY_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_error)?;
+    }
     Ok(applied_versions)
 }
 
@@ -654,7 +672,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(counts().await.unwrap(), (14, 0, leaves));
+        assert_eq!(counts().await.unwrap(), (15, 0, leaves));
     }
 
     #[cfg(feature = "test-harness")]
@@ -699,13 +717,64 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(state().await.unwrap(), (14, 0, leaves));
+        assert_eq!(state().await.unwrap(), (15, 0, leaves));
         assert!(pool.check_ce_migrations_applied().await.unwrap());
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL 18"]
+    async fn projections_follow_imported_leaves_cascades_and_detach() -> Result<(), DbError> {
+        let db = crate::test_harness::TemplateDb::shared(&[])
+            .await?
+            .clone_isolated()
+            .await?;
+        let maintainer = db.pool().partition_maintainer();
+        let day = chrono::NaiveDate::from_ymd_opt(2030, 1, 15).unwrap();
+        for spec in crate::CE_DAILY_PARTITION_SPECS {
+            maintainer.ensure_import_partitions(spec, &[day]).await?;
+            maintainer.ensure_daily_partitions(spec, day, day).await?;
+        }
+        let pool = db.pool().primary();
+        sqlx::raw_sql("INSERT INTO interaction_observations
+            (partition_day,id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+            VALUES ('2030-01-15','i','owner','root','r','route','completed','epoch','epoch'),
+                   ('2030-01-15','later','owner','root','r2','route','completed','epoch',now());
+            INSERT INTO rejected_request_observations
+            (partition_day,id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence)
+            VALUES ('2030-01-15','bad',now(),'POST','/','http','auth','bad',400,false,1);
+            INSERT INTO observation_events(partition_day,interaction_id,rejection_id,kind,occurred_at)
+            VALUES ('2030-01-15','i',NULL,'run_admitted',now()),('2030-01-15',NULL,'bad','rejected',now());")
+            .execute(pool).await.unwrap();
+        let state = || {
+            sqlx::query_as::<_, (i64, Option<bool>)>(
+                "SELECT
+            (SELECT count(*) FROM observation_event_keys),max(last_active_at)='epoch'
+            FROM observation_member_index WHERE root_id='root'",
+            )
+            .fetch_one(pool)
+        };
+        assert_eq!(state().await.unwrap(), (2, Some(false)));
+        sqlx::raw_sql(
+            "DELETE FROM rejected_request_observations WHERE id='bad';
+            DELETE FROM interaction_observations WHERE id='later'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(state().await.unwrap(), (1, Some(true)));
+        for parent in crate::CE_DAILY_DETACH_ORDER {
+            maintainer
+                .detach_and_drop_partition_concurrently(parent, &format!("{parent}_p20300115"))
+                .await?;
+        }
+        assert_eq!(state().await.unwrap(), (0, None));
+        db.cleanup().await
     }
 
     #[test]
     fn batched_migrations_have_one_atomic_ledger_boundary() {
-        for sql in [OBS_DETACH_SQL, TAIL_INDEX_SQL] {
+        for sql in [OBS_DETACH_SQL, TAIL_INDEX_SQL, OBS_INDEX_SQL] {
             assert_eq!(sql.matches(ATOMIC_LEDGER).count(), 1);
         }
     }
@@ -717,7 +786,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=14)
+                .eq(1..=15)
         );
     }
 

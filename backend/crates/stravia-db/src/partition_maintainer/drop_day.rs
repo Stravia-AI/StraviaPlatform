@@ -17,7 +17,7 @@ pub(super) fn tail_cleanup_sql(child: &str) -> String {
     )
 }
 
-fn append_drop(sql: &mut String, parent: &str, child: &str, pending: bool, verified_family: bool) {
+pub(super) fn append_cleanup(sql: &mut String, parent: &str, child: &str, day: Option<NaiveDate>) {
     match parent {
         // 候选不等于删除授权。GC 在持有正文行锁后用新快照重检全部域和跨日引用。
         "observation_event_contents" => {
@@ -32,12 +32,33 @@ fn append_drop(sql: &mut String, parent: &str, child: &str, pending: bool, verif
                 ON CONFLICT (name) DO UPDATE SET position=greatest(w.position,excluded.position), updated_at=now()
                 WHERE w.position < excluded.position;");
         }
-        "observation_tail_sources" if !verified_family => sql.push_str(&tail_cleanup_sql(child)),
+        "observation_tail_sources" if day.is_none() => sql.push_str(&tail_cleanup_sql(child)),
         _ => {}
     }
+    let (projection, key) = match parent {
+        "observation_events" => ("observation_event_keys", "sequence"),
+        "interaction_observations" => ("observation_member_index", "id"),
+        _ => return,
+    };
+    // 整日入口已核验真实边界；单叶入口只能按实际键删除。旧库恢复 pending 时尚无投影。
+    let predicate = match day {
+        Some(day) => format!("WHERE partition_day=DATE '{day}'"),
+        None => {
+            format!("t USING {child} s WHERE t.partition_day=s.partition_day AND t.{key}=s.{key}")
+        }
+    };
+    let _ = write!(
+        sql,
+        "DO $projection$ BEGIN IF to_regclass('{projection}') IS NOT NULL THEN
+        DELETE FROM {projection} {predicate}; END IF; END $projection$;"
+    );
+}
+
+fn append_drop(sql: &mut String, parent: &str, child: &str, pending: bool, day: Option<NaiveDate>) {
+    append_cleanup(sql, parent, child, day);
     // 0013：外键两端已在同一日族内，按逆拓扑直接删叶子；不使用 CASCADE。
     // 单表入口没有核验归属，仍需 DETACH 确认父子关系。
-    if verified_family {
+    if day.is_some() {
         let _ = write!(sql, "DROP TABLE {child};");
         return;
     }
@@ -77,7 +98,7 @@ impl PartitionMaintainer {
         let mut sql = format!(
             "{BEGIN_DDL} LOCK TABLE ONLY {parent}, {child}{contents} IN ACCESS EXCLUSIVE MODE NOWAIT;"
         );
-        append_drop(&mut sql, parent, child, pending, false);
+        append_drop(&mut sql, parent, child, pending, None);
         // 锁超时的 ErrorResponse 可能先于服务端清理到达；返回前等到回滚完成，
         // 避免随后的维护连接与本轮刚失败的 DROP 争抢同一父表。
         let mut tx = conn.begin().await.map_err(map_sqlx_error)?;
@@ -238,7 +259,7 @@ impl PartitionMaintainer {
                 parent,
                 &format!("{parent}_p{suffix}"),
                 false,
-                true,
+                Some(day),
             );
         }
         sql.push_str(" END $retention$;");

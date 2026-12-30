@@ -25,7 +25,7 @@ Stravia 是面向 AI 编程客户端与智能体应用的本地运行、自托�
 | `stravia-web-access` / `stravia-web-access-contract` | 公共资源读取与外部 [Web Provider](web-access-providers.md) 契约 |
 | `stravia-server` / `stravia-desktop` / `stravia-webui` | HTTP transport、桌面原生集成与共用管理界面 |
 
-按 [ADR-0120](../adr/0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)，服务端与桌面端统一使用 PostgreSQL 18。表和索引见[参考结构](../database/postgres.sql)，对应 `backend/migrations/postgres-v2/` 的 `0001..0014`；存储与派生缓存见[数据布局](data-layout-performance.md)。
+按 [ADR-0120](../adr/0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)，服务端与桌面端统一使用 PostgreSQL 18。表和索引见[参考结构](../database/postgres.sql)，对应 `backend/migrations/postgres-v2/` 的 `0001..0015`；存储与派生缓存见[数据布局](data-layout-performance.md)。
 
 观测准入事务在 Interaction 行维护 `tool_lineage_tip`。只有从首个 Run 开始、每次都接续当前末端的交互，才能在该末端按工具 ID 直接查本交互事件。分叉或旧数据保留空值，非末端和无证明的查询按父链接回溯。跨交互仍需校验父 Run 与 Principal。清理以整个交互为单位；若引入交互内部单独删除或重挂 Run 的路径，必须在同一事务中先清空该证明。等待判定仅收集等待中 Run 的调用及同交互内同 ID 的全部证据，不改变历史事件读取。
 
@@ -38,6 +38,10 @@ Stravia 是面向 AI 编程客户端与智能体应用的本地运行、自托�
 `0014` 增加非分区表 `observation_tail_source_index`。尾部候选按主体与哈希检索，没有可推断的归属日。项目在交互入场后不变；写入、覆盖和补写生成节点时，以来源的最终行和同日交互的项目同步更新投影。读取在一条语句内按调用者时钟筛选未过期行，避免分两次查询漏掉并发提交。迁移及 v1 导入保留全部来源，不按数据库时钟提前淘汰。升级前须停止旧写者和维护器，预留全量回填空间并授予迁移连接临时表权限；不支持新旧写者混跑或绕过存储接口改项目、删来源。与 `0013` 一样，`0014` 的准备段须独立执行：迁移器持分区维护锁，每 16 个同日叶对提交一次，复跑时核对未发布表中的既有行，最终检查总数、发布投影与登记版本同事务完成。v1 导入及复核也按 16 日分批释放关系锁。
 
 投影没有指向分区表的外键。逐行清理和清空历史时同步删除对应键；整日卸载先锁定当天叶子，再按主键前缀 `partition_day` 删除投影，与删除叶子同事务提交。清理成本随当日来源数增长，不要求锁住其他日期的叶子。
+
+`0015` 增加两个不分区的存活行索引：`observation_event_keys` 提供快照上下界和后缀缺口核验，删除高水位与原事件父表的写者屏障不变；`observation_member_index` 用于默认根分页、整根成员日定位和按交互查询主体。精确总数仍需聚合候选成员，复杂过滤及跨日大根仍可能访问历史叶。为覆盖级联删除、直接写入和 v1 导入，这两表例外使用日叶行触发器，不在父表安装，也不由应用双写。只通过维护器建叶和卸载，不支持绕过触发器、直接 TRUNCATE 或手工换挂分区。整日卸载在父表锁内同步删除两表当日行，需预留相应 WAL 和维护时间。
+
+升级 `0015` 沿用 `0014` 的停写和维护锁要求。准备段按真实叶边界每 16 日提交，核对每个键及成员字段，最后核对总数并原子发布。中断后须保持停写并重跑同版迁移器，不能在触发器已安装、投影尚未发布时恢复旧版写入。
 
 v0.8.x 实例必须先升级到 v0.9.0，再升级到后续版本。v0.9.0 是最后一个内置 SQLite 自动迁移的版本；旧 PostgreSQL 库通过 `stravia-tools migrate-v2` 离线迁移。v0.9.0 发布后将移除 SQLite 和旧 PostgreSQL 的 v1 迁移链。
 关闭宿主时先停止新请求并取消 Gateway 后台任务，再排空 HTTP，最后关闭观测与缓存；手动同步可能在等待同一后台任务，不能等 HTTP 排空后才请求取消。

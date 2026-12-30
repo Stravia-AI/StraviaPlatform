@@ -772,6 +772,7 @@ async fn execute_connected(
             staging::import(&pool, &mut db, plan, sqlite.as_deref(), migrate, progress).await?;
         if let Some(deferred) = deferred {
             deferred.restore(&pool, &mut db, progress).await?;
+            // 两种导入都保留 0015 日叶触发器；只有 0014 需要显式构建。
             mapping::build_tail_index(&mut db)
                 .await
                 .context("building observation_tail_source_index")?;
@@ -927,7 +928,7 @@ async fn reset(db: &mut Pg) -> Result<()> {
  FOR col IN SELECT r.relname AS table_name,a.attname AS column_name FROM pg_class r
  JOIN pg_attribute a ON a.attrelid=r.oid WHERE r.relnamespace=pg_catalog.quote_ident(current_schema())::regnamespace
  AND NOT r.relispartition AND a.attidentity<>'' AND NOT a.attisdropped LOOP
- EXECUTE format('SELECT max(%I) FROM %I',col.column_name,col.table_name) INTO maximum;
+ EXECUTE format('SELECT max(%I) FROM %I',col.column_name,CASE WHEN col.table_name='observation_events' THEN 'observation_event_keys' ELSE col.table_name END) INTO maximum;
  PERFORM setval(pg_get_serial_sequence(quote_ident(col.table_name),col.column_name),greatest(maximum,1),coalesce(maximum>=1,false));
  END LOOP;
  SELECT greatest((SELECT max(generation::bigint) FROM _stravia_v1_vendor_plugin_check_sequence),(SELECT max(check_generation) FROM vendor_plugin_sources),
