@@ -37,7 +37,7 @@ import {
   type ModelEditorDraftSnapshot,
   type ModelEditorFormState,
 } from './target-display.js'
-import type { TargetLoader } from './target-loader.js'
+import { LocalizedTargetError, type TargetLoader } from './target-loader.js'
 
 interface Options {
   queryClient: QueryClient
@@ -179,7 +179,7 @@ export function createModelPersistence({
 
   // 即时写入只推进受影响的映射基线，不能吞掉其他未保存编辑。
   async function writeThinkingMap(write: () => Promise<Route>): Promise<Route> {
-    if (writeLocked || saving || deleting) throw new Error(m.operation_refresh_failed())
+    if (writeLocked || saving || deleting) throw LocalizedTargetError.refreshFailed()
     const id = savedRouteId()
     let updated: Route
     try {
@@ -192,10 +192,11 @@ export function createModelPersistence({
       }
       try {
         updated = await rereadCommittedRoute(queryClient, id)
-      } catch {
+      } catch (cause) {
         writeLocked = true
-        saveError = m.operation_refresh_failed()
-        throw new Error(saveError)
+        const failure = LocalizedTargetError.refreshFailed(cause)
+        saveError = failure.localizedMessage
+        throw failure
       }
       toast.warning(m.operation_committed())
     }

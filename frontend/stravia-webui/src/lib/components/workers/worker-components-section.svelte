@@ -865,7 +865,7 @@ async function executeUninstall(
                                     {m.common_copied()}
                                   {:else}
                                     <CopyIcon data-icon="inline-start" class="size-3" />
-                                    {m.common_copy()}
+                                    {m.workers_enrollment_copy_command()}
                                   {/if}
                                 </Button>
                               {/if}
@@ -875,7 +875,7 @@ async function executeUninstall(
                                 <summary class="cursor-pointer">
                                   {m.workers_comp_preflight_install_guide_toggle()}
                                 </summary>
-                                {@render preflightText(check.summary)}
+                                <p class="mt-1 leading-relaxed">{@render preflightText(check.summary)}</p>
                                 {@render steps()}
                               </details>
                             {:else}

@@ -1,5 +1,4 @@
 import { admin } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatList } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
 import type {
@@ -18,7 +17,7 @@ import {
   type RouteTargetForm,
   type RouteTargetGroupScope,
 } from '../route-targets-form.js'
-import type { TargetLoader } from './target-loader.js'
+import { localizeTargetError, type TargetLoader } from './target-loader.js'
 
 interface Options {
   targets: RouteTargetForm[]
@@ -178,7 +177,7 @@ export function createTargetEditor({
       const fresh = updated.targets.find((candidate) => candidate.id === target.id)
       if (fresh && draft === target) acceptImmediateThinkingMap(target, fresh.thinking_level_map, level)
     } catch (error) {
-      if (draft === target) target.validationError = localizeBackendErrorMessage(error)
+      if (draft === target) target.validationError = localizeTargetError(error).summary
     } finally {
       saving = false
     }
