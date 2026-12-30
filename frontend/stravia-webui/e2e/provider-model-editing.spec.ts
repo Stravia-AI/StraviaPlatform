@@ -198,9 +198,14 @@ test('fingerprint target edits, conflicts and probe state follow the selected mo
   let top = 3
   let probing = false
   const active = { run_id: 'run', started_at_unix_ms: 1 }
-  await page.route('**/api/v1/fingerprints/bank', (route) =>
-    route.fulfill({ json: { data: { available: true, read_only: false, models: [] } } }),
-  )
+  const bank = {
+    available: true,
+    read_only: false,
+    models: [],
+    bank_version: '2026-12-27T08:59:18.383Z',
+    bank_sha256: '0123456789abcdef'.repeat(4),
+  }
+  await page.route('**/api/v1/fingerprints/bank', (route) => route.fulfill({ json: { data: bank } }))
   const bankResponse = page.waitForResponse('**/api/v1/fingerprints/bank')
   await page.route('**/fingerprints/detail?*', async (route) => {
     // 首次打开时参考库先返回，详情还未渲染参考库状态。
@@ -224,7 +229,7 @@ test('fingerprint target edits, conflicts and probe state follow the selected mo
             automatic_match_kind: 'exact',
             resolved_target_id: target,
             target_match_kind: 'exact',
-            last_scores: [],
+            last_scores: model_id === 'model-b' ? [{ model_id: target, probability: 0.9945, score: 0.9412 }] : [],
             last_samples: [],
           },
         },
@@ -261,15 +266,18 @@ test('fingerprint target edits, conflicts and probe state follow the selected mo
   })
   await openModel(page, 'Alpha Model')
   const save = page.getByRole('button', { name: 'Save', exact: true })
-  await expect(page.locator('#fp-target')).toHaveValue(/ref-model-a/)
-  await expect(page.getByText('Reference bank · Available')).toBeVisible()
+  await expect(page.locator('#fp-target')).toHaveValue('Auto · ref-model-a')
+  await expect(page.getByTitle(`${bank.bank_version} 0123456789`, { exact: true })).toHaveText(
+    /^Fingerprint bank · \d+\/\d+\/\d{4} \d{2}:\d{2}:\d{2}$/,
+  )
+  await expect(page.getByRole('button', { name: 'Update', exact: true })).toBeEnabled()
   await expect(page.getByRole('button', { name: 'Check now' })).toBeEnabled()
   await expect(save).toHaveCount(0)
-  await page.getByRole('button', { name: 'Advanced parameters' }).click()
+  await page.getByRole('button', { name: 'Advanced', exact: true }).click()
   const input = page.locator('#fp-top')
   await input.fill('4')
   await save.click()
-  await expect(page.getByText(/The settings changed elsewhere/)).toBeVisible()
+  await expect(page.getByText('Settings changed elsewhere. Refresh to reload.')).toBeVisible()
   await page.getByRole('alert').getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(input).toHaveValue('3')
   await input.fill('5')
@@ -279,12 +287,17 @@ test('fingerprint target edits, conflicts and probe state follow the selected mo
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
   await openModel(page, 'Beta Model')
   await expect(page.locator('#fp-target')).toHaveValue(/ref-model-b/)
-  await page.getByRole('button', { name: 'Advanced parameters' }).click()
+  await page.getByRole('button', { name: 'Advanced', exact: true }).click()
   await expect(input).toHaveValue('1')
   await page.getByRole('button', { name: 'Check now' }).click()
   await expect(page.getByRole('status').filter({ hasText: 'Checking' })).toHaveText('Checking…')
+  await expect(page.getByText('Previous', { exact: true })).toBeVisible()
+  await expect(page.getByText('Closest', { exact: true })).toBeVisible()
+  await expect(page.getByText('Probability', { exact: true })).toBeVisible()
+  await expect(page.getByText('99.45%', { exact: true })).toBeVisible()
   probing = false
   await expect(page.getByRole('button', { name: 'Check now' })).toBeEnabled()
+  await expect(page.getByText('Previous', { exact: true })).toHaveCount(0)
   await expect(page.locator('[data-extension-slot^="provider-model-"]')).toHaveCount(0)
 })
 

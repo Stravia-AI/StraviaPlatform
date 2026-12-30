@@ -1,3 +1,6 @@
+import { parseAbsolute } from '@internationalized/date'
+import { formatLogTime } from '#lib/format.js'
+import type { Locale } from '#lib/paraglide/runtime.js'
 import type {
   FingerprintDetail,
   FingerprintStatusProjection,
@@ -32,19 +35,20 @@ export function stateOf(status?: FingerprintStatusProjection): FingerprintState 
 }
 
 export function automaticLabel(status: FingerprintStatusProjection) {
-  const kinds = {
-    exact: m.fp_exact,
-    normalized: m.fp_normalized,
-    manual: m.fp_manual,
-    unmatched: m.fp_target_unmatched,
+  return [m.fp_auto(), status.automatic_target_id || m.fp_unmatched()].join(' · ')
+}
+
+export function bankVersionLabel(version: string | null | undefined, locale: Locale) {
+  if (!version) return '—'
+  try {
+    return formatLogTime(parseAbsolute(version, 'UTC').toDate(), locale)
+  } catch {
+    return version
   }
-  return [
-    m.fp_auto(),
-    status.automatic_target_id ? kinds[status.automatic_match_kind]() : m.fp_target_unmatched(),
-    status.automatic_target_id,
-  ]
-    .filter(Boolean)
-    .join(' · ')
+}
+
+export function bankVersionTitle(version?: string | null, sha256?: string | null) {
+  return [version, sha256?.slice(0, 10)].filter(Boolean).join(' ') || undefined
 }
 
 export function canRefreshBank(bank: { isFetching: boolean; isError: boolean; data?: { read_only: boolean } }) {
@@ -53,7 +57,7 @@ export function canRefreshBank(bank: { isFetching: boolean; isError: boolean; da
 
 export function actionError(error: unknown, refreshingBank = false) {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
-  if (code === 'fingerprint_probe_in_progress') return refreshingBank ? m.fp_refreshing() : m.fp_progress()
+  if (code === 'fingerprint_probe_in_progress') return refreshingBank ? m.fp_bank_busy() : m.fp_progress()
   if (code === 'fingerprint_model_ineligible') return m.fp_ineligible()
   if (code === 'invalid_fingerprint_target') return m.fp_invalid()
   if (code === 'fingerprint_revision_conflict') return m.fp_conflict()

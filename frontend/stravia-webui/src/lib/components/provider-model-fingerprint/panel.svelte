@@ -16,7 +16,8 @@ import { Button } from '#lib/components/ui/button/index.js'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import Parameters from './parameters.svelte'
 import Result from './result.svelte'
-import { actionError, canRefreshBank, dirty, targetForm, valid } from './state.js'
+import { localeState } from '#lib/localization.svelte.js'
+import { actionError, bankVersionLabel, bankVersionTitle, canRefreshBank, dirty, targetForm, valid } from './state.js'
 
 let {
   providerId,
@@ -59,6 +60,11 @@ let busy = $state<'bank' | 'save' | 'probe' | 'reload'>()
 let error = $state('')
 const locked = $derived(disabled || !!busy || !!detail.data?.status.active_probe)
 const bankAvailable = $derived(bank.data?.available === true)
+const bankStatus = $derived.by(() => {
+  if (bank.isPending) return m.common_loading()
+  if (!bankAvailable) return m.common_unavailable()
+  if (bank.data?.read_only) return m.fp_read_only()
+})
 async function onChanged() {
   await Promise.all([detail.refetch(), refreshList()])
 }
@@ -130,18 +136,14 @@ async function run(action: NonNullable<typeof busy>) {
         disabled={locked}
         onChange={(next: FingerprintTargetUpdate) => (draft = dirty(current, next) ? next : undefined)} />
       <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <span>
-          {m.fp_bank()} · {bank.isPending
-            ? m.common_loading()
-            : !bankAvailable
-              ? m.common_unavailable()
-              : bank.data?.read_only
-                ? m.fp_read_only()
-                : m.fp_available()}
-        </span>
-        <span class="font-technical wrap-anywhere">
-          {bank.data?.bank_version}
-          {bank.data?.bank_sha256?.slice(0, 10)}
+        <span class="wrap-anywhere" title={bankVersionTitle(bank.data?.bank_version, bank.data?.bank_sha256)}>
+          {[
+            m.fp_bank(),
+            bankStatus,
+            bank.data?.bank_version && bankVersionLabel(bank.data.bank_version, localeState.current),
+          ]
+            .filter(Boolean)
+            .join(' · ')}
         </span>
         <Button
           type="button"
