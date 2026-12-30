@@ -550,6 +550,13 @@ pub enum ContentBlock {
     CompactionTrigger {},
     /// Mid-conversation Open Responses `configuration_update` control item.
     ConfigurationUpdate(Box<ConfigurationUpdate>),
+    /// Responses tool discovery carries an extensible, opaque wire object.
+    ToolSearchCall {
+        raw: Value,
+    },
+    ToolSearchOutput {
+        raw: Value,
+    },
     /// Redacted thinking block (Anthropic `RedactedThinkingBlockParam`).
     RedactedThinking {
         data: String,
@@ -1524,6 +1531,18 @@ impl AiItem {
     pub fn is_compaction_trigger(&self) -> bool {
         matches!(&self.content, MessageContent::Blocks(blocks)
             if matches!(blocks.as_slice(), [ContentBlock::CompactionTrigger {}]))
+    }
+
+    pub fn tool_search_payload(&self) -> Option<&Value> {
+        match &self.content {
+            MessageContent::Blocks(blocks) => match blocks.as_slice() {
+                [ContentBlock::ToolSearchCall { raw } | ContentBlock::ToolSearchOutput { raw }] => {
+                    Some(raw)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn is_configuration_update(&self) -> bool {

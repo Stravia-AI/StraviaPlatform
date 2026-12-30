@@ -1032,8 +1032,11 @@ impl ProviderOperation for LiveOperation<'_> {
             Action::Local {
                 reroute: failure.try_next_target && !requires_conversation,
             }
-        } else if failure.vendor_invalid_request {
-            Action::Vendor
+        } else if let Some(rejection) = failure.rejection {
+            match rejection {
+                UpstreamRejection::VendorRequest => Action::Vendor,
+                UpstreamRejection::Protocol => Action::Protocol,
+            }
         } else if request_level_failure(&failure) {
             Action::Request
         } else {
@@ -1231,6 +1234,13 @@ struct PreparedAttempt {
     sent: Arc<AtomicBool>,
 }
 
+/// These rejections concern the request or codec, not the Target's health.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UpstreamRejection {
+    VendorRequest,
+    Protocol,
+}
+
 struct AttemptFailure {
     error: Box<ModelTurnError>,
     diagnostic: Box<crate::interaction_observation::FailureDiagnostic>,
@@ -1240,7 +1250,7 @@ struct AttemptFailure {
     retry_after: Option<Duration>,
     transport_failure: Option<TransportFailure>,
     account_hold: Option<stravia_vendor_sdk::AccountHoldSignal>,
-    vendor_invalid_request: bool,
+    rejection: Option<UpstreamRejection>,
 }
 
 impl AttemptFailure {
@@ -1257,7 +1267,7 @@ impl AttemptFailure {
 
     async fn suspend_model_allowance(&self, gateway: &Gateway, target: &SelectedTarget) -> bool {
         if self.is_upstream()
-            && !self.vendor_invalid_request
+            && self.rejection.is_none()
             && let Some(delay) = super::model_allowance_retry_after(
                 target,
                 self.error.upstream_error_kind.as_ref(),
@@ -1282,7 +1292,7 @@ impl AttemptFailure {
             retry_after: None,
             transport_failure: None,
             account_hold: None,
-            vendor_invalid_request: false,
+            rejection: None,
         }
     }
 
@@ -1306,7 +1316,7 @@ impl AttemptFailure {
             retry_after,
             transport_failure: None,
             account_hold: None,
-            vendor_invalid_request: false,
+            rejection: None,
         }
     }
 
@@ -1320,8 +1330,8 @@ impl AttemptFailure {
         self
     }
 
-    fn with_vendor_invalid_request(mut self) -> Self {
-        self.vendor_invalid_request = true;
+    fn with_rejection(mut self, rejection: UpstreamRejection) -> Self {
+        self.rejection = Some(rejection);
         self
     }
 
@@ -1354,7 +1364,7 @@ impl AttemptFailure {
             retry_after: None,
             transport_failure: None,
             account_hold: None,
-            vendor_invalid_request: false,
+            rejection: None,
         }
     }
 
@@ -2508,7 +2518,7 @@ async fn finish_vendor_failure(
     if lifecycle.committed()
         && failure.is_upstream()
         && failure.error.code != "deadline_exceeded"
-        && !failure.vendor_invalid_request
+        && failure.rejection.is_none()
         && !request_level_failure(&failure)
         && !failure.suspend_model_allowance(gateway, target).await
     {
@@ -2536,72 +2546,36 @@ async fn finish_vendor_failure(
 
 fn classify_vendor_error(error: anyhow::Error) -> AttemptFailure {
     match error.downcast::<RuntimeError>() {
-        Ok(error) => {
-            if let Some(signal) = error.account_hold_signal() {
-                return AttemptFailure::upstream(
-                    stravia_runtime_contract::protocol::ir::AiErrorKind::AuthorizationError,
-                    error.upstream_status(),
-                    "provider_account_held",
-                    "Provider account requires manual intervention",
-                    None,
-                )
-                .with_status(error.upstream_status())
-                .with_diagnostic_message(error.diagnostic_message().map(str::to_owned))
-                .with_account_hold(signal);
+        Ok(error) => match error {
+            RuntimeError::Plugin {
+                kind,
+                diagnostic_message,
+                upstream_status,
+                ..
+            } => classify_vendor_kind(
+                kind,
+                upstream_status,
+                (!diagnostic_message.trim().is_empty()).then_some(diagnostic_message),
+            ),
+            RuntimeError::Cancelled => {
+                AttemptFailure::terminal("cancelled", "Vendor operation was cancelled")
             }
-            if error.is_vendor_invalid_request() {
-                return AttemptFailure::upstream(
-                    stravia_runtime_contract::protocol::ir::AiErrorKind::InvalidRequest,
-                    error.upstream_status(),
-                    "upstream_invalid_request",
-                    "Vendor rejected request as invalid",
-                    None,
-                )
-                .with_client_status(Some(400))
-                .with_diagnostic_message(error.diagnostic_message().map(str::to_owned))
-                .with_vendor_invalid_request();
+            RuntimeError::DeadlineExceeded => AttemptFailure::terminal(
+                "deadline_exceeded",
+                "Vendor operation exceeded its deadline",
+            ),
+            RuntimeError::ResourceExhausted => AttemptFailure::terminal(
+                "vendor_resource_exhausted",
+                "Vendor plugin exceeded a resource limit",
+            ),
+            RuntimeError::Trapped => {
+                AttemptFailure::terminal("vendor_plugin_trapped", "Vendor plugin execution failed")
             }
-            if error.is_upstream_failure() {
-                return classify_upstream_failure(
-                    error.model_error_kind(),
-                    error.upstream_status(),
-                    error.retry_after(),
-                    error.transport_failure(),
-                    error.diagnostic_message().map(str::to_owned),
-                );
-            }
-            match error {
-                RuntimeError::Plugin {
-                    kind,
-                    diagnostic_message,
-                    upstream_status,
-                    ..
-                } => classify_vendor_kind(
-                    kind,
-                    upstream_status,
-                    (!diagnostic_message.trim().is_empty()).then_some(diagnostic_message),
-                ),
-                RuntimeError::Cancelled => {
-                    AttemptFailure::terminal("cancelled", "Vendor operation was cancelled")
-                }
-                RuntimeError::DeadlineExceeded => AttemptFailure::terminal(
-                    "deadline_exceeded",
-                    "Vendor operation exceeded its deadline",
-                ),
-                RuntimeError::ResourceExhausted => AttemptFailure::terminal(
-                    "vendor_resource_exhausted",
-                    "Vendor plugin exceeded a resource limit",
-                ),
-                RuntimeError::Trapped => AttemptFailure::terminal(
-                    "vendor_plugin_trapped",
-                    "Vendor plugin execution failed",
-                ),
-                RuntimeError::InvalidOutput => AttemptFailure::terminal(
-                    "vendor_output_invalid",
-                    "Vendor plugin returned an invalid typed result",
-                ),
-            }
-        }
+            RuntimeError::InvalidOutput => AttemptFailure::terminal(
+                "vendor_output_invalid",
+                "Vendor plugin returned an invalid typed result",
+            ),
+        },
         Err(_) => AttemptFailure::terminal(
             "vendor_runtime_failed",
             "Vendor operation could not be executed",
@@ -2675,7 +2649,23 @@ fn classify_vendor_kind(
         )
         .with_client_status(Some(400))
         .with_diagnostic_message(diagnostic_message)
-        .with_vendor_invalid_request();
+        .with_rejection(UpstreamRejection::VendorRequest);
+    }
+    if kind.is_protocol_violation() {
+        tracing::warn!(
+            code = "STRAVIA_STREAM_PARSE_ERROR",
+            "upstream response violated its protocol"
+        );
+        return AttemptFailure::upstream(
+            AiErrorKind::Unknown,
+            upstream_status,
+            "STRAVIA_STREAM_PARSE_ERROR",
+            "Upstream response violated its protocol",
+            None,
+        )
+        .with_client_status(Some(502))
+        .with_diagnostic_message(diagnostic_message)
+        .with_rejection(UpstreamRejection::Protocol);
     }
     let model_error_kind = kind.model_error_kind();
     let retry_after = kind.retry_after();
@@ -2836,7 +2826,7 @@ fn attempt_failure_retryable(failure: &AttemptFailure) -> bool {
     if !failure.is_upstream() {
         return failure.try_next_target;
     }
-    if failure.vendor_invalid_request || request_level_failure(failure) {
+    if failure.rejection.is_some() || request_level_failure(failure) {
         return false;
     }
     failure_kind(failure).is_some_and(|kind| kind.is_retryable())

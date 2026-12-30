@@ -249,6 +249,7 @@ pub enum CapabilitySupport {
 #[non_exhaustive]
 pub enum ChannelFeature {
     NativeCustomTool,
+    ToolSearch,
     ToolFeedback,
     Other(String),
 }
@@ -257,6 +258,7 @@ impl Serialize for ChannelFeature {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(match self {
             Self::NativeCustomTool => "native_custom_tool",
+            Self::ToolSearch => "tool_search",
             Self::ToolFeedback => "tool_feedback",
             Self::Other(value) => value,
         })
@@ -268,6 +270,7 @@ impl<'de> Deserialize<'de> for ChannelFeature {
         let value = String::deserialize(deserializer)?;
         Ok(match value.as_str() {
             "native_custom_tool" => Self::NativeCustomTool,
+            "tool_search" => Self::ToolSearch,
             "tool_feedback" => Self::ToolFeedback,
             _ => Self::Other(value),
         })
@@ -368,7 +371,7 @@ impl ChannelDescriptor {
         match feature {
             ChannelFeature::NativeCustomTool => vendor.native_custom_tool,
             ChannelFeature::ToolFeedback => vendor.supports_tool_feedback,
-            ChannelFeature::Other(_) => false,
+            ChannelFeature::ToolSearch | ChannelFeature::Other(_) => false,
         }
     }
 

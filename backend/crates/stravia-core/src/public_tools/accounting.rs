@@ -1,4 +1,4 @@
-//! 只在 OAuth 目录的新执行入口检查额度。工具、Agent 轮次及后台交接继承同一个 Run。
+//! CLI 工具根请求准入。工具、Agent 轮次及后台交接继承同一个 Run。
 use super::{AuthorizedTools, ToolContext, ToolError, ToolFile, ToolOutput, bridge, read};
 use crate::{
     error::GatewayError,
@@ -15,6 +15,72 @@ use stravia_runtime_contract::{
     identifier::{new_type_id, prefix},
 };
 use stravia_web_access_contract::read_path::{ReadTarget, decode_read_input_ref, parse_read_input};
+
+use crate::proxy::{
+    ingress::admission::{Admission, QuotaError},
+    security::{AuthenticatedPrincipal, ClientCredential, Security},
+};
+
+/// 绑定一次项目 Key 验证结果，目录和上传结束复验不消耗调用额度。
+pub struct CliToolKey<'a> {
+    gateway: &'a crate::Gateway,
+    auth: AuthenticatedPrincipal,
+}
+
+impl crate::Gateway {
+    pub async fn authenticate_tool_key(
+        &self,
+        credential: &ClientCredential,
+    ) -> Result<CliToolKey<'_>, GatewayError> {
+        let auth = Security::new(self.storage.auth())
+            .authenticated_principal(credential)
+            .await?;
+        Ok(CliToolKey {
+            gateway: self,
+            auth,
+        })
+    }
+}
+
+impl CliToolKey<'_> {
+    pub fn context(&self) -> ToolContext {
+        ToolContext::new(
+            self.auth
+                .principal
+                .api_key_id()
+                .expect("authenticated API key")
+                .to_owned(),
+        )
+        .with_project_id(self.auth.project_id.clone())
+    }
+
+    /// 仅在作用域校验成功后执行一次；具体能力策略仍由各工具按 Key 校验。
+    pub async fn admit(self) -> Result<(), ToolError> {
+        let admission = Admission::new(self.auth, Default::default(), Default::default());
+        admission
+            .admit_http(self.gateway)
+            .await
+            .map_err(|error| match error {
+                QuotaError::Window(error) => {
+                    ToolError::new(error.code(), "Instance window unavailable")
+                }
+                QuotaError::Access(error) => quota_error(error),
+            })
+    }
+}
+
+fn quota_error(error: GatewayError) -> ToolError {
+    let code = match error {
+        GatewayError::ProjectSpendLimitReached => "project_spend_limit",
+        GatewayError::UserSpendLimitReached => "user_spend_limit",
+        GatewayError::ApiKeySpendLimitReached => "api_key_spend_limit",
+        GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+        GatewayError::UserRpmExceeded { .. } => "user_rpm_limit",
+        GatewayError::PrincipalRpmExceeded { .. } => "api_key_rpm_limit",
+        _ => return unavailable(error.into()),
+    };
+    ToolError::new(code, error.message())
+}
 
 enum Action {
     Execute,
@@ -171,18 +237,7 @@ impl AuthorizedTools {
         ingress.set_authenticated_project(&project.id, &project.name);
         ingress.set_authenticated_cli(user);
         if let Err(error) = self.admit_cli(user, &project).await {
-            let code = match error {
-                GatewayError::ProjectSpendLimitReached => "project_spend_limit",
-                GatewayError::UserSpendLimitReached => "user_spend_limit",
-                GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
-                GatewayError::UserRpmExceeded { .. } => "user_rpm_limit",
-                _ => "configuration_unavailable",
-            };
-            let error = if code == "configuration_unavailable" {
-                unavailable(error.into())
-            } else {
-                ToolError::new(code, "Tool quota exceeded")
-            };
+            let error = quota_error(error);
             ingress.reject(RejectedOutcome {
                 stage: "admission".into(),
                 code: error.code.into(),

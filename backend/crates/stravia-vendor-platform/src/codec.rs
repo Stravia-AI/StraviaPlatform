@@ -49,13 +49,11 @@ fn map_response_transform_error(error: TransformError) -> CodecError {
                 raw_error: None,
             }
         }
-        // 确定性协议违约映射为不可重试的上游 model-error(unknown)：
-        // 既有 Wasm 插件 SDK 无需发版即可透传为 ModelErrorKind::Unknown，
-        // 单目标快速失败不触发 RetrySame 退避，多目标可直接故障转移且保留上游诊断与 502 语义。
+        // 现有 Wasm SDK 通过 model-error-kind::other 透传，普通 Unknown 仍按目标故障处理。
         TransformError::Protocol { .. } => CodecError {
             code: "model-error".into(),
             message: error.to_string(),
-            model_error_kind: Some(ai_error_kind_wire(&AiErrorKind::Unknown).into()),
+            model_error_kind: Some(CodecError::PROTOCOL_VIOLATION.into()),
             raw_error: None,
         },
         TransformError::Wire { .. } => CodecError {
@@ -367,12 +365,11 @@ pub fn parse_responses_compaction_stream(
                     raw_error: upstream.raw.clone(),
                 };
             }
-            CodecError {
-                code: "server-error".into(),
-                message: error.to_string(),
-                model_error_kind: None,
-                raw_error: None,
-            }
+            map_response_transform_error(stravia_protocol_codec::transform::upstream_decode_error(
+                stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24,
+                stravia_protocol_codec::transform::TransformDirection::UpstreamStream,
+                error,
+            ))
         },
     )
 }
@@ -676,11 +673,35 @@ mod tests {
     }
 
     #[test]
-    fn host_decoder_maps_protocol_violations_to_non_retryable_unknown_and_keeps_wire_server_error()
-    {
+    fn compaction_protocol_failures_are_distinct_from_wire_damage() {
+        for invalid in [
+            &b"event: response.created\ndata: {\"type\":\"response.completed\"}\n\n"[..],
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n",
+        ] {
+            let error = parse_responses_compaction_stream(invalid).unwrap_err();
+            assert_eq!(error.code, "model-error");
+            assert!(error.into_response_plugin_error().kind.is_protocol_violation());
+        }
+        for damaged in [
+            &b"\xff"[..],
+            b"event: response.created\ndata: {\n\n",
+            b"",
+            b"data: [DONE]\n\n",
+        ] {
+            let error = parse_responses_compaction_stream(damaged).unwrap_err();
+            assert_eq!(error.code, "server-error");
+            assert_eq!(
+                error.into_response_plugin_error().kind.model_error_kind(),
+                Some(AiErrorKind::ServerError)
+            );
+        }
+    }
+
+    #[test]
+    fn host_decoder_distinguishes_protocol_violations_from_wire_server_errors() {
         let protocol = OPEN_RESPONSES_2026_04_24.to_string();
 
-        // 确定性协议违约 -> model-error(unknown)（不可重试）
+        // 确定性违约使用单独的结构化分类，不能与普通 Unknown 上游故障混淆。
         let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
         let mismatch = decoder
             .decode_chunk(
@@ -691,7 +712,10 @@ data: {"type":"response.refusal.delta","sequence_number":0,"delta":"no"}
             )
             .expect_err("mismatched event type must fail");
         assert_eq!(mismatch.code, "model-error");
-        assert_eq!(mismatch.model_error_kind.as_deref(), Some("unknown"));
+        assert_eq!(
+            mismatch.model_error_kind.as_deref(),
+            Some("protocol-violation")
+        );
 
         // 瞬时故障：坏 JSON / 无效 UTF-8 / EOF 截断 -> server-error（可重试）
         let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
@@ -715,7 +739,7 @@ data: {"type":"response.refusal.delta","sequence_number":0,"delta":"no"}
         assert_eq!(truncated.code, "server-error");
         assert_eq!(truncated.model_error_kind, None);
 
-        // 非流式响应：坏 JSON 保持 server-error，合法 JSON 但协议违约映射为 model-error(unknown)。
+        // 非流式也必须保留违约与瞬时故障的区别。
         let unary_bad_json =
             decode_response(&protocol, b"{not json", None).expect_err("bad JSON unary");
         assert_eq!(unary_bad_json.code, "server-error");
@@ -727,6 +751,9 @@ data: {"type":"response.refusal.delta","sequence_number":0,"delta":"no"}
         )
         .expect_err("protocol violation unary");
         assert_eq!(unary_protocol.code, "model-error");
-        assert_eq!(unary_protocol.model_error_kind.as_deref(), Some("unknown"));
+        assert_eq!(
+            unary_protocol.model_error_kind.as_deref(),
+            Some("protocol-violation")
+        );
     }
 }

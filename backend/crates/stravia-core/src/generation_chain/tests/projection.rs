@@ -311,6 +311,39 @@ async fn explicit_chat_reasoning_field_survives_persisted_client_history() {
 }
 
 #[tokio::test]
+async fn anthropic_replay_tracks_visible_answer_without_responses_tool_search() {
+    use serde_json::json;
+    let pair = ProtocolTransform::global()
+        .bind(ANTHROPIC_MESSAGES_2023_06_01, OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    let user = json!({"role":"user","content":"question"});
+    let mut seed = json!({"model":"model","max_tokens":256,"messages":[user]});
+    let chain = generation_chain().await;
+    let owner = principal("anthropic-tool-search");
+    let mut root = chain
+        .begin(owner.clone(), pair.decode_request(seed.clone()).unwrap())
+        .await
+        .unwrap();
+    let mut response = pair.decode_response(stravia_protocol_codec::codec::open_responses::formatter::response_resource_snapshot(
+        "resp_search", "model", "completed", vec![
+            json!({"type":"tool_search_call","id":"ts1","call_id":"pair","execution":"server"}),
+            json!({"type":"tool_search_output","id":"ts2","call_id":"pair","tools":[]}),
+            json!({"type":"message","id":"msg1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"answer","annotations":[]}]}),
+        ], json!(null), json!(null), json!(null))).unwrap();
+    assert!(root.stage(&mut response, &generation_source(), None));
+    root.persist().await.unwrap();
+    let public = pair.encode_response(&response).unwrap();
+    assert_eq!(public["content"], json!([{"type":"text","text":"answer"}]));
+    assert!(response.items[0].tool_search_payload().is_some());
+    seed["messages"] = json!([user, {"role":"assistant","content":public["content"]}, {"role":"user","content":"again"}]);
+    let resumed = chain
+        .begin(owner, pair.decode_request(seed).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resumed.parent_id(), Some(root.id()));
+}
+
+#[tokio::test]
 async fn explicit_chat_reasoning_field_survives_effective_history_across_ingress_protocols() {
     use stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_META;
 

@@ -72,12 +72,13 @@ pub fn platform_redaction_stream_error_raw(code: &'static str, message: &str) ->
     })
 }
 
-/// Recursively removes the internal platform redaction marker from an untrusted
-/// JSON error payload so upstreams cannot impersonate or echo local markers.
+/// Recursively removes internal platform markers from untrusted JSON error
+/// payloads so upstreams cannot impersonate or echo local failures.
 pub fn strip_platform_redaction_marker_value(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             map.remove(PLATFORM_REDACTION_ERROR_MARKER);
+            map.remove(crate::protocol::PARSE_ERROR_MARKER);
             for child in map.values_mut() {
                 strip_platform_redaction_marker_value(child);
             }
@@ -294,6 +295,19 @@ mod tests {
                 }
             }));
         assert_eq!(platform_redaction_stream_error(&missing_marker), None);
+    }
+
+    #[test]
+    fn stream_parse_error_requires_a_trusted_marker_and_no_retry_hint() {
+        use crate::protocol::{is_platform_stream_parse_error, platform_stream_parse_error};
+        let mut error = platform_stream_parse_error();
+        assert!(is_platform_stream_parse_error(&error));
+        error.retry_after = Some("1".into());
+        assert!(!is_platform_stream_parse_error(&error));
+        error.retry_after = None;
+        strip_platform_redaction_marker(&mut error);
+        assert!(!is_platform_stream_parse_error(&error));
+        assert_eq!(error.raw.unwrap()["code"], "STRAVIA_STREAM_PARSE_ERROR");
     }
 
     #[test]

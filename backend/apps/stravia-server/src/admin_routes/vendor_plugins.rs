@@ -42,6 +42,7 @@ macro_rules! register {
             guard: Guard::$guard,
             secret_output: false,
             idempotency: Idempotency::None,
+            timeout_hint_secs: None, response_mode: None,
             dry_run: false,
             sources: &[],
         });

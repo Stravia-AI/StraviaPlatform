@@ -14,6 +14,7 @@ use stravia_runtime_contract::{
 };
 
 mod accounting;
+pub use accounting::CliToolKey;
 pub(crate) mod bridge;
 pub(crate) mod catalog;
 mod files;
@@ -258,9 +259,12 @@ impl ToolError {
             "authorization_failed" | "tool_unavailable" => StatusCode::FORBIDDEN,
             "tool_not_found" => StatusCode::NOT_FOUND,
             "invalid_input" => StatusCode::BAD_REQUEST,
-            "user_spend_limit" | "project_spend_limit" | "user_rpm_limit" | "project_rpm_limit" => {
-                StatusCode::TOO_MANY_REQUESTS
-            }
+            "api_key_spend_limit"
+            | "api_key_rpm_limit"
+            | "user_spend_limit"
+            | "project_spend_limit"
+            | "user_rpm_limit"
+            | "project_rpm_limit" => StatusCode::TOO_MANY_REQUESTS,
             "timeout" => StatusCode::GATEWAY_TIMEOUT,
             code => crate::instance_window::WindowError::status_for_code(code)
                 .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
@@ -335,6 +339,7 @@ pub trait PublicTool: Send + Sync + 'static {
     /// Resolves description and schemas together so a tool can share one scoped snapshot.
     async fn resolve_metadata(&self, context: &ToolContext) -> Result<ResolvedTool, ToolError> {
         Ok(ResolvedTool {
+            timeout_hint_secs: None,
             exposed_name: self.name().to_owned(),
             description: self.description_for(context).await,
             input_schema: self.input_schema_for(context).await,
@@ -541,6 +546,8 @@ impl PublicToolRegistry {
 /// 同一授权作用域内的动态描述及参数、结果约束，不能用作后续调用凭据。
 #[derive(Debug, Clone)]
 pub struct ResolvedTool {
+    /// CLI 单次调用的建议超时；未声明时沿用客户端默认值。
+    pub timeout_hint_secs: Option<u64>,
     pub exposed_name: String,
     pub description: Option<String>,
     pub input_schema: Value,
@@ -721,9 +728,13 @@ impl AuthorizedTools {
         &self.scope
     }
 
-    fn cli_exposes(&self, name: &str) -> bool {
+    fn subject_exposes(&self, name: &str) -> bool {
         if self.context.read_disabled && name == read::TOOL_NAME {
             return false;
+        }
+        // Key 的工具范围由宿主按主体和作用域解析，不套用 OAuth 专属的扩展白名单。
+        if matches!(self.context.subject, ToolSubject::ApiKey(_)) {
+            return true;
         }
         let extension = catalog::is_catalog_call(name);
         if let Some(tool) = self.gateway.public_tool_registry.tools.get(name) {
@@ -745,9 +756,7 @@ impl AuthorizedTools {
             .tool_catalog_provider
             .list_visible_tools(&self.gateway, &self.context, &self.scope)
             .await?;
-        if matches!(self.context.subject, ToolSubject::Cli { .. }) {
-            tools.retain(|tool| self.cli_exposes(&tool.exposed_name));
-        }
+        tools.retain(|tool| self.subject_exposes(&tool.exposed_name));
         Ok(tools)
     }
 
@@ -764,7 +773,7 @@ impl AuthorizedTools {
             .map(|(output, _)| output)
     }
 
-    /// 与 `call` 共用准入、调度和取消。仅 CLI 可携带显式文件；按声明顺序消费原始流，
+    /// 与 `call` 共用准入、调度和取消。按声明顺序消费显式文件原始流，
     /// 调用方负责在 EOF 前复验入口授权。收存失败不执行，成功交付时附上同序源资产。
     pub async fn call_with_files(
         &self,
@@ -775,6 +784,9 @@ impl AuthorizedTools {
     ) -> Result<(ToolOutput, Vec<ArtifactRef>), ToolError> {
         self.check_principal().await?;
         let mut context = self.context.clone();
+        if !self.subject_exposes(name) {
+            return Err(ToolError::new("tool_not_found", "Unknown tool"));
+        }
         if matches!(context.subject, ToolSubject::Cli { .. }) {
             // 可见性须按请求的生成类型检查；另一种可用不能代替本次授权。
             if name == crate::media_generation::platform::TOOL_NAME {
@@ -791,9 +803,6 @@ impl AuthorizedTools {
                 }
             }
             // 不让已收回的扩展或只在其他作用域存在的同名工具进入根准入。
-            if !self.cli_exposes(name) {
-                return Err(ToolError::new("tool_not_found", "Unknown tool"));
-            }
             if files.is_none() && catalog::is_catalog_call(name) {
                 self.check_cli_visibility(name).await?;
             }
@@ -805,17 +814,20 @@ impl AuthorizedTools {
                     Box::pin(self.call_cli(user_id, name, arguments, &mut context, files)).await
                 }
                 ToolSubject::ApiKey(_) => {
-                    if files.is_some() {
-                        return Err(ToolError::new(
-                            "authorization_failed",
-                            "CLI authorization required",
-                        ));
-                    }
+                    let (arguments, artifacts) = if let Some((files, source)) = files {
+                        let attached = self
+                            .attach_cli_files(name, arguments, files, source)
+                            .await?;
+                        self.check_principal().await?;
+                        attached
+                    } else {
+                        (arguments, Vec::new())
+                    };
                     self.gateway
                         .tool_catalog_provider
                         .call_visible_tool(&self.gateway, name, arguments, &context, &self.scope)
                         .await
-                        .map(|output| (output, Vec::new()))
+                        .map(|output| (output, artifacts))
                 }
             }
         })

@@ -1,10 +1,10 @@
-//! Server 和 Desktop 共用 OAuth 工具目录；既不接受控制台会话，也不接受模型 API Key。
-use super::cli::{failure, success};
+//! Server 和 Desktop 共用 OAuth 与项目 Key 工具目录；不接受控制台会话。
+use super::cli::{conditional_json, failure, success};
 use crate::http_auth::bearer_token;
 use axum::{
     Json, Router,
     extract::{FromRequest, Path, Query, Request, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -16,6 +16,7 @@ use stravia_admin::identity::cli::{CliAuth, CliError};
 use stravia_core::{
     Gateway,
     media_generation::MediaGenerationKind,
+    proxy::security::ClientCredential,
     public_tools::{
         AuthorizedTools, ResolvedTool, ToolAccessError, ToolContext, ToolError, ToolFile,
     },
@@ -69,14 +70,64 @@ impl Tools {
         headers: &HeaderMap,
         project: &str,
         query: &Scope,
-    ) -> Result<AuthorizedTools, CliError> {
-        let token = bearer_token(headers).ok_or(CliError::Unauthorized)?;
-        let session = self.auth.authenticate(token).await?;
-        self.auth.require_tools(&session.user, project).await?;
-        let mut history = self.auth.may_read_history(&session.user, project).await;
-        let mut context = ToolContext::cli(session.user.user_id, project.to_owned());
+        execute: bool,
+    ) -> Result<AuthorizedTools, Response> {
+        if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+            return Err(failure(CliError::Unauthorized));
+        }
+        let token = bearer_token(headers).ok_or_else(|| failure(CliError::Unauthorized))?;
+        let (mut context, mut history, key) = match self.auth.authenticate(token).await {
+            Ok(session) => {
+                self.auth
+                    .require_tools(&session.user, project)
+                    .await
+                    .map_err(failure)?;
+                let history = self.auth.may_read_history(&session.user, project).await;
+                (
+                    ToolContext::cli(session.user.user_id, project.to_owned()),
+                    history,
+                    None,
+                )
+            }
+            Err(CliError::Unauthorized) => {
+                let credential = ClientCredential::from_secret(Some(token.to_owned()));
+                let key = self
+                    .gateway
+                    .authenticate_tool_key(&credential)
+                    .await
+                    .map_err(|error| {
+                        if error.http_status().is_server_error() {
+                            return problem(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "auth_unavailable",
+                                "Authentication service unavailable.",
+                                "Try again later.",
+                            );
+                        }
+                        problem(
+                            error.http_status(),
+                            error.stable_code(),
+                            &error.message(),
+                            "Check the project API key and its status.",
+                        )
+                    })?;
+                let context = key.context();
+                if context.project_id != project {
+                    return Err(problem(
+                        StatusCode::FORBIDDEN,
+                        "project_key_mismatch",
+                        "The API key does not belong to the selected project.",
+                        "Select the project that issued this key or use a key for the selected project.",
+                    ));
+                }
+                (context, false, Some(key))
+            }
+            Err(error) => return Err(failure(error)),
+        };
         for value in headers.get_all("x-stravia-disabled-capabilities") {
-            let value = value.to_str().map_err(|_| CliError::InvalidRequest)?;
+            let value = value
+                .to_str()
+                .map_err(|_| failure(CliError::InvalidRequest))?;
             for name in value.split(',').map(str::trim) {
                 match name {
                     "web_fetch" => context = context.without_web_fetch(),
@@ -97,42 +148,129 @@ impl Tools {
         if history {
             context = context.with_cli_history();
         }
-        self.gateway
+        let tools = self
+            .gateway
             .authorize_tools(context, query.scope.as_deref().unwrap_or("unified"))
             .await
-            .map_err(|error| match error {
-                ToolAccessError::Internal(message) => {
-                    CliError::Unavailable(anyhow::anyhow!(message))
-                }
-                ToolAccessError::NotFound(_) | ToolAccessError::Forbidden { .. } => {
-                    CliError::Forbidden
-                }
-            })
+            .map_err(access_error)?;
+        if execute && let Some(key) = key {
+            key.admit().await.map_err(tool_error)?;
+        }
+        Ok(tools)
+    }
+}
+
+fn problem(status: StatusCode, code: &str, message: &str, hint: &str) -> Response {
+    let retryable = status == StatusCode::SERVICE_UNAVAILABLE || code.ends_with("_rpm_limit");
+    let body = json!({
+        "error": code, "code": code, "message": message, "hint": hint,
+        "retryable": retryable, "params": {}
+    });
+    (status, success(body)).into_response()
+}
+
+fn access_error(error: ToolAccessError) -> Response {
+    match error {
+        ToolAccessError::Forbidden { code, message } => problem(
+            StatusCode::FORBIDDEN,
+            code,
+            &message,
+            "Check the license, server status and permissions for this scope.",
+        ),
+        ToolAccessError::NotFound(message) => problem(
+            StatusCode::NOT_FOUND,
+            "scope_not_found",
+            &message,
+            "Check the tool scope or omit it for the unified catalog.",
+        ),
+        ToolAccessError::Internal(_) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tool_catalog_unavailable",
+            "Tool catalog unavailable.",
+            "Try again later.",
+        ),
+    }
+}
+
+#[tokio::test]
+async fn cli_forbidden_scope_keeps_host_code_and_message() {
+    for code in [
+        "license_required",
+        "mcp_server_disabled",
+        "mcp_scope_denied",
+    ] {
+        let response = access_error(ToolAccessError::Forbidden {
+            code,
+            message: "Scope unavailable".into(),
+        });
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], code);
+        assert_eq!(body["message"], "Scope unavailable");
+        assert_eq!(body["retryable"], false);
+        assert!(body["params"].is_object() && body["hint"].is_string());
     }
 }
 
 fn tool_error(error: ToolError) -> Response {
-    (error.cli_status(), success(json!({"error":error.code}))).into_response()
+    let status = error.cli_status();
+    if status.is_server_error() {
+        problem(
+            status,
+            error.code,
+            "Tool execution unavailable.",
+            "Check the tool status before retrying.",
+        )
+    } else {
+        problem(
+            status,
+            error.code,
+            &error.message,
+            "Check the tool description and project permissions.",
+        )
+    }
+}
+
+#[test]
+fn cli_tool_timeout_is_scoped_to_the_resolved_name() {
+    let tool = ResolvedTool {
+        exposed_name: "example".into(),
+        description: None,
+        input_schema: json!({}),
+        output_schema: None,
+        timeout_hint_secs: Some(130),
+    };
+    assert_eq!(metadata(tool.clone())["timeout_hint_secs"], 130);
+    let catalog = commands::catalog("example", vec![tool]);
+    let entries = &catalog["commands"];
+    assert_eq!(entries[0]["timeout_hint_secs"], 15);
+    assert_eq!(entries[2]["timeout_hint_secs"], 75);
+    assert_eq!(entries[2]["action"]["tool_timeouts"]["example"], 130);
 }
 
 fn metadata(tool: ResolvedTool) -> Value {
-    json!({"name": tool.exposed_name, "description": tool.description,
-        "input_schema": tool.input_schema, "output_schema": tool.output_schema})
+    let mut entry = json!({"name": tool.exposed_name, "description": tool.description,
+        "input_schema": tool.input_schema, "output_schema": tool.output_schema});
+    commands::delivery(&mut entry, Some(&tool));
+    entry
 }
 
-// 与工具发现共用 OAuth、项目权限和本次能力偏好，不能作为后续调用的授权证明。
+// 与工具发现共用主体、项目权限和本次能力偏好，不能作为后续调用的授权证明。
 async fn project_commands(
     State(state): State<Tools>,
     Path(project): Path<String>,
     Query(scope): Query<Scope>,
     headers: HeaderMap,
 ) -> Response {
-    let catalog = match state.authorize(&headers, &project, &scope).await {
+    let catalog = match state.authorize(&headers, &project, &scope, false).await {
         Ok(catalog) => catalog,
-        Err(error) => return failure(error),
+        Err(response) => return response,
     };
     match catalog.list().await {
-        Ok(tools) => success(commands::catalog(&project, tools)),
+        Ok(tools) => conditional_json(&headers, commands::catalog(&project, tools)),
         Err(error) => tool_error(error),
     }
 }
@@ -143,9 +281,9 @@ async fn list(
     Query(scope): Query<Scope>,
     headers: HeaderMap,
 ) -> Response {
-    let catalog = match state.authorize(&headers, &project, &scope).await {
+    let catalog = match state.authorize(&headers, &project, &scope, false).await {
         Ok(catalog) => catalog,
-        Err(error) => return failure(error),
+        Err(response) => return response,
     };
     match catalog.list().await {
         Ok(tools) => success(
@@ -161,9 +299,9 @@ async fn describe(
     Query(scope): Query<Scope>,
     headers: HeaderMap,
 ) -> Response {
-    let catalog = match state.authorize(&headers, &project, &scope).await {
+    let catalog = match state.authorize(&headers, &project, &scope, false).await {
         Ok(catalog) => catalog,
-        Err(error) => return failure(error),
+        Err(response) => return response,
     };
     match catalog.list().await {
         Ok(tools) => match tools.into_iter().find(|tool| tool.exposed_name == name) {
@@ -227,9 +365,12 @@ async fn call(
     Query(scope): Query<Scope>,
     request: Request,
 ) -> Response {
-    let catalog = match state.authorize(request.headers(), &project, &scope).await {
+    let catalog = match state
+        .authorize(request.headers(), &project, &scope, true)
+        .await
+    {
         Ok(catalog) => catalog,
-        Err(error) => return failure(error),
+        Err(response) => return response,
     };
     let (arguments, files) = if request
         .headers()
@@ -247,10 +388,17 @@ async fn call(
         // 慢上传期间可能撤销登录或项目权限。最后一个文件发布前重新验证。
         let target = project.clone();
         let verify = stream::once(async move {
-            match state.authorize(&parts.headers, &target, &scope).await {
+            match state
+                .authorize(&parts.headers, &target, &scope, false)
+                .await
+            {
                 Ok(_) => Ok(Bytes::new()),
-                Err(CliError::Unauthorized) => Err(ArtifactError::Unauthorized),
-                Err(CliError::Unavailable(error)) => Err(ArtifactError::Storage(error.to_string())),
+                Err(response) if response.status() == StatusCode::UNAUTHORIZED => {
+                    Err(ArtifactError::Unauthorized)
+                }
+                Err(response) if response.status().is_server_error() => Err(
+                    ArtifactError::Storage("Tool authorization unavailable".into()),
+                ),
                 Err(_) => Err(ArtifactError::Forbidden),
             }
         });

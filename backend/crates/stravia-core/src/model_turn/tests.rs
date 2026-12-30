@@ -623,6 +623,28 @@ async fn gateway_with_captured_protocol(
     crate::db::models::ApiKeyWithBindings,
 ) {
     let (base_url, captured) = serve_capture_text(text, protocol).await;
+    let (data_dir, gateway, key) = gateway_with_protocol_url(
+        model_name,
+        bind_key,
+        default_thinking_level,
+        protocol,
+        base_url,
+    )
+    .await;
+    (data_dir, gateway, captured, key)
+}
+
+async fn gateway_with_protocol_url(
+    model_name: &str,
+    bind_key: bool,
+    default_thinking_level: Option<ThinkingLevel>,
+    protocol: &str,
+    base_url: String,
+) -> (
+    tempfile::TempDir,
+    Gateway,
+    crate::db::models::ApiKeyWithBindings,
+) {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let gateway = Gateway::new(GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
@@ -742,7 +764,7 @@ async fn gateway_with_captured_protocol(
         })
         .await
         .expect("API key");
-    (data_dir, gateway, captured, key)
+    (data_dir, gateway, key)
 }
 
 #[tokio::test]

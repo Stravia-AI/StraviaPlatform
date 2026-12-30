@@ -93,6 +93,9 @@ impl RuntimeError {
             ErrorKind::Upstream(_) if kind.is_vendor_invalid_request() => {
                 "vendor rejected request as invalid"
             }
+            ErrorKind::Upstream(_) if kind.is_protocol_violation() => {
+                "vendor upstream response violated the protocol"
+            }
             ErrorKind::Upstream(_) => "vendor upstream request failed",
             ErrorKind::Trapped => "vendor plugin execution failed",
             ErrorKind::Cancelled => "vendor operation was cancelled",

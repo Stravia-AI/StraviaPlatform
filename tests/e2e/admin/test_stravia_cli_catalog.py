@@ -13,6 +13,104 @@ from tests.e2e.admin.test_stravia_cli_tools import rejected, success
 pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 
 
+def test_cold_management_execution_and_recovery(cli, admin_env):
+    catalogs = []
+
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            response = self.forward()
+            if self.path.startswith("/api/v1/cli/v2/catalog"):
+                catalogs.append((self.path, len(response.content)))
+            self.reply(response)
+
+        def do_PATCH(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps({"code": "forbidden" if status == 403 else "project_not_found",
+                                         "message": "private-project", "params": {"id": "private-project"}}).encode())
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        success(cli("stats", "overview", "--global"))
+        assert [path for path, _ in catalogs] == [
+            "/api/v1/cli/v2/catalog?global=true&command=stats&view=paths",
+            "/api/v1/cli/v2/catalog?global=true&command=stats+overview",
+        ]
+        size = sum(length for _, length in catalogs)
+        print(f"cold stats overview: {size} B")
+        assert 0 < size < 5000
+        invalid = cli("stats", "overview", "--start-at", "1735689600100", "--end-at", "1735690499900")
+        rejected(invalid, 1)
+        error = json.loads(invalid.stderr)
+        assert "900000" in error["hint"]
+        assert error["params"]["suggested"] == {"start_at": 1735689600000, "end_at": 1735690500000}
+        bucket = cli("stats", "series", "--bucket", "1")
+        rejected(bucket, 1)
+        assert json.loads(bucket.stderr)["params"]["suggested"] == {"bucket": 900}
+        logs = cli("logs", "interactions", "--start-at", "1000", "--end-at", "90000000")
+        rejected(logs, 1)
+        assert "24 h" in json.loads(logs.stderr)["hint"]
+        for status in (403, 404):
+            result = cli("project", "update", "missing", "--body", '{"name":"example"}', "--yes")
+            rejected(result, 4)
+            assert json.loads(result.stderr)["suggested_cmd"] == "stravia project list"
+            assert json.loads(result.stderr)["code"] == "project_access_denied"
+            assert "private-project" not in result.stderr
+        assert not any("schemas=none" in path or "missing" in path for path, _ in catalogs)
+
+
+def test_project_selection_recovery_and_group_help(cli, admin_env):
+    catalogs = []
+    denied = None
+
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            if self.path == "/api/v1/projects/default/capabilities":
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b'{"code":"HTTP_404","message":"private-project"}')
+                return
+            if self.path.startswith("/api/v1/cli/v2/catalog"):
+                catalogs.append(self.path)
+                if denied:
+                    self.send_response(denied)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"forbidden","project_id":"private-project"}')
+                    return
+            super().do_GET()
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        for project, denied in [("missing", None), ("default", 403), ("default", 404)]:
+            for args in [("stats", "overview"), ("commands",), ("describe", "stats", "overview")]:
+                catalogs.clear()
+                result = cli(*args, "--project", project)
+                rejected(result, 4)
+                error = json.loads(result.stderr)
+                assert error["code"] == "project_access_denied"
+                assert error["suggested_cmd"] == "stravia project list" and error["hint"]
+                assert "private-project" not in result.stderr
+                assert len(catalogs) == (1 if denied else 0)
+        denied = None
+        child = cli("project", "capabilities", "get")
+        rejected(child, 4)
+        assert json.loads(child.stderr)["suggested_cmd"] == "stravia project list"
+        assert "private-project" not in child.stderr
+        for args, expected in [(("stats", "help"), ["overview", "series", "models"]),
+                               (("stats", "help", "overview"), ["--start-at", "--end-at"]),
+                               (("project", "help", "create"), ["--input", "--body"]),
+                               (("project", "capabilities", "help"), ["get", "set-web-fetch"])]:
+            help_text = cli(*args)
+            assert help_text.returncode == 0, help_text.stderr
+            assert all(word in help_text.stdout for word in expected)
+        assert not any("schemas=none" in path or "+help" in path for path in catalogs)
+
+
 def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env, tmp_path):
     requests = []
     option = None
@@ -43,29 +141,38 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
         ref = success(piped(cli, "saved page", "read", "-"))["files"][0]["path"]
-        assert "notebook extract" not in success(cli("commands"))["commands"]
+        assert "notebook extract" not in success(cli("commands", "--all"))["commands"]
         assert "--scope" in cli("tools", "list", "--help").stdout
         for option in ("entry", "page"):
             requests.clear()
-            assert "notebook extract" in success(cli("commands"))["commands"]
+            assert "notebook extract" in success(cli("commands", "--all"))["commands"]
+            assert [p for m, p in requests if "/catalog" in p] == ["/api/v1/cli/v2/catalog?project_id=default&schemas=none"]
+            requests.clear()
             help_text = cli("notebook", "extract", "--help").stdout
             assert "--" + option in help_text and "Reference to the selected page" in help_text
             assert "extract" in cli("help", "notebook").stdout
             if option == "page":
                 rejected(cli("notebook", "extract", "--entry", ref), 2)
-            assert all(method == "GET" and path in ("/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default",
-                                                    "/api/v1/cli/projects/default/commands") for method, path in requests)
+            assert all(method == "GET" and path in (
+                "/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default&command=notebook&view=paths",
+                "/api/v1/cli/projects/default/commands",
+            ) for method, path in requests)
             result = success(cli("notebook", "extract", "--" + option, ref))
             assert result["structured_content"]["content"] == "saved page"
             assert [path for method, path in requests if method == "POST"] == ["/api/v1/cli/projects/default/tools/StraviaRead"]
         requests.clear()
         option = None
-        rejected(cli("notebook", "extract", "--page", ref), 4)
+        missing = cli("notebook", "extract", "--page", ref)
+        rejected(missing, 2)
+        assert json.loads(missing.stderr)["code"] == "usage_error"
         assert all(method == "GET" for method, _ in requests)
         requests.clear()
         assert success(cli("stats", "overview", "--global"))["project_id"] is None
-        assert ("GET", "/api/v1/cli/v2/catalog?global=true") in requests
-        (tmp_path / "repo/.stravia.toml").write_text("[broken")
+        assert [(m, p) for m, p in requests if "/catalog" in p] == [
+            ("GET", "/api/v1/cli/v2/catalog?global=true&command=stats&view=paths"),
+            ("GET", "/api/v1/cli/v2/catalog?global=true&command=stats+overview"),
+        ]
+        (tmp_path / "home/.stravia-cli/config.toml").write_text("[broken")
         assert success(cli("system", "status"))["project_id"] is None
         rejected(cli("commands"), 1)
 
@@ -112,7 +219,7 @@ def test_runtime_management_settings_use_selected_project_or_current_user(cli, a
         assert not writes
         assert _data(cli, *command, "--yes")["web_fetch"]["effective"]["enabled"]
         assert admin(admin_env, "GET", f"projects/{project}/capabilities")["web_fetch"]["effective"]["enabled"]
-        (tmp_path / "repo/.stravia.toml").write_text("[broken")
+        (tmp_path / "home/.stravia-cli/config.toml").write_text("[broken")
         _input(tmp_path, {"rpm_limit": 7})
         _data(cli, "configure", "requests", "--input", source, "--yes")
         assert admin(admin_env, "GET", "user-quota/rpm")["rpm_limit"] == 7
@@ -132,7 +239,7 @@ def test_local_read_preference_disables_wait_before_calling_other_tools(cli, adm
 
     with loopback(Capture) as instance:
         authorize(cli, admin_env, instance=instance)
-        config = tmp_path / "repo/.stravia.toml"
+        config = tmp_path / "home/.stravia-cli/config.toml"
         config.write_text("[tools]\nStraviaRead = false\n")
         help_text = cli("help", "tools", "call")
         assert help_text.returncode == 0 and "--args" in help_text.stdout and "--wait" not in help_text.stdout
@@ -240,7 +347,7 @@ def test_untrusted_catalog_cannot_select_local_files_or_override_guards(cli, adm
             result = cli("project", "create", "--yes")
             rejected(result, 1)
             assert "not for discovery" not in result.stderr and not destination.exists()
-            assert requests == ["/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default"]
+            assert requests == ["/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default&command=project&view=paths"]
 
 
 def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_path):
@@ -284,7 +391,7 @@ def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_pat
 
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
-        assert "fixture patch" in success(cli("commands"))["commands"]
+        assert "fixture patch" in success(cli("commands", "--all"))["commands"]
         source = tmp_path / "body.json"
         source.write_text('[1,2]')
         for method, expected in (("patch", 42), ("delete", None), ("post", None)):
@@ -295,6 +402,34 @@ def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_pat
         assert requests == ["tools", ("PATCH", [1, 2]), ("DELETE", [1, 2]), ("POST", [1, 2])]
 
 
+def test_private_error_routes_drop_untrusted_details(cli, admin_env):
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            if self.path.endswith("&command=oauth+status"):
+                catalog = self.forward().json()
+                next(c for c in catalog["commands"] if c["operation_id"] == "oauth_status")["secret_output"] = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(catalog).encode())
+                return
+            if self.path.split("?")[0] not in ("/api/v1/workers/hub-credentials", "/api/v1/workers/events", "/api/v1/oauth/sessions/example/status"):
+                return super().do_GET()
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(json.dumps({"code": "invalid_input", "message": "private-detail", "params": {"key": "private-detail"},
+                                         "hint": "private-detail", "blockers": ["private-detail"], "field": "private-detail"}).encode())
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        for args in [("worker", "hub-credentials", "get"), ("worker", "events", "--wait"), ("oauth", "status", "example")]:
+            response = cli(*args)
+            assert response.returncode != 0 and not response.stdout
+            assert json.loads(response.stderr)["code"] == "invalid_input"
+            assert "private-detail" not in response.stderr
+
+
 def test_read_only_secret_delivery_race_is_not_a_commit(cli, admin_env, tmp_path):
     dest = tmp_path / "oauth.json"
 
@@ -302,15 +437,31 @@ def test_read_only_secret_delivery_race_is_not_a_commit(cli, admin_env, tmp_path
         base = admin_env["admin"]
 
         def do_GET(self):
+            if self.path.endswith("&command=oauth+status"):
+                catalog = self.forward().json()
+                status = next(c for c in catalog["commands"] if c["operation_id"] == "oauth_status")
+                assert status["secret_output"] is False
+                # 另模拟声明为秘密输出的只读操作，保留文件发布竞争的覆盖。
+                if secret:
+                    status["secret_output"] = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(catalog).encode())
+                return
             if self.path != "/api/v1/oauth/sessions/example/status":
                 return super().do_GET()
-            dest.write_text("other writer")
+            if secret:
+                dest.write_text("other writer")
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b'{"data":{"status":"pending"}}')
 
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
+        secret = False
+        assert success(cli("oauth", "status", "example"))["data"] == {"status": "pending"}
+        assert not dest.exists()
+        secret = True
         result = cli("oauth", "status", "example", "--to-file", dest)
         rejected(result, 1)
         assert "--to-file" in result.stderr and "committed" not in result.stderr
@@ -326,7 +477,7 @@ def test_server_can_require_approval_after_discovery(cli, admin_env, tmp_path):
 
         def do_GET(self):
             response = self.forward()
-            if not self.path.startswith("/api/v1/cli/v2/catalog"):
+            if not self.path.endswith("&command=api-key+reveal"):
                 return self.reply(response)
             catalog = response.json()
             reveal = next(c for c in catalog["commands"] if c["operation_id"] == "api_key_reveal")
@@ -367,6 +518,8 @@ def test_statistic_receipts_fail_closed_without_diagnostics(cli, admin_env):
         def do_GET(self):
             if self.path.startswith("/api/v1/cli/v2/catalog"):
                 catalog = self.forward().json()
+                if "paths" in catalog:
+                    catalog["paths"].append("stats latency")
                 catalog["commands"].append({
                     "operation_id": "host_latency", "command_path": ["stats", "latency"],
                     "method": "GET", "path_template": "/stats/latency", "guard": "direct", "secret_output": False,

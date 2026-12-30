@@ -1565,6 +1565,8 @@ fn content_block_name(block: &ContentBlock) -> &'static str {
         ContentBlock::Compaction { .. } => "compaction",
         ContentBlock::CompactionTrigger {} => "compaction_trigger",
         ContentBlock::AgentMessage(_) => "agent_message",
+        ContentBlock::ToolSearchCall { .. } => "tool_search_call",
+        ContentBlock::ToolSearchOutput { .. } => "tool_search_output",
         ContentBlock::ConfigurationUpdate(_) => "configuration_update",
         ContentBlock::RedactedThinking { .. } => "redacted_thinking",
         ContentBlock::ToolUse { .. } => "tool_use",

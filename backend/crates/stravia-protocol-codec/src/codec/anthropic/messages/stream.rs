@@ -213,6 +213,8 @@ pub fn normalize_client_history_item(item: &mut AiItem) {
     let original = std::mem::take(blocks);
     for block in original {
         match block {
+            // Responses 原生搜索项在 Anthropic 输出中不可见，不能参与客户端回放匹配。
+            ContentBlock::ToolSearchCall { .. } | ContentBlock::ToolSearchOutput { .. } => {}
             ContentBlock::Reasoning {
                 summary, content, ..
             } => {
@@ -1650,7 +1652,12 @@ impl AnthropicStreamFormatter {
                     crate::accumulator::merge_usage_snapshot(&mut self.usage, u);
                 }
                 AiStreamDelta::StreamError { error } => {
-                    let payload = if let Some((code, message)) =
+                    let payload = if let Some(public) = crate::codec::stream_parse_error(
+                        error,
+                        stravia_runtime_contract::protocol::ids::Protocol::AnthropicMessages,
+                    ) {
+                        serde_json::json!({"type":"error", "error":public})
+                    } else if let Some((code, message)) =
                         stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
                     {
                         serde_json::json!({

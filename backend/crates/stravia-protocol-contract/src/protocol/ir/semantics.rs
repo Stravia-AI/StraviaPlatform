@@ -9,6 +9,8 @@ pub enum AiItemKind {
     Compaction,
     CompactionTrigger,
     ConfigurationUpdate,
+    ToolSearchCall,
+    ToolSearchOutput,
     ItemReference,
     Unknown,
 }
@@ -48,7 +50,10 @@ impl AiItemKind {
                 preserve_payload: true,
                 ..message
             },
-            Self::AgentMessage | Self::ConfigurationUpdate => native,
+            Self::AgentMessage
+            | Self::ConfigurationUpdate
+            | Self::ToolSearchCall
+            | Self::ToolSearchOutput => native,
             Self::Compaction | Self::CompactionTrigger => AiItemSemantics {
                 compaction: true,
                 ..native
@@ -111,6 +116,8 @@ fn standalone_kind(block: &ContentBlock) -> Option<AiItemKind> {
         ContentBlock::Compaction { .. } => AiItemKind::Compaction,
         ContentBlock::CompactionTrigger {} => AiItemKind::CompactionTrigger,
         ContentBlock::ConfigurationUpdate(_) => AiItemKind::ConfigurationUpdate,
+        ContentBlock::ToolSearchCall { .. } => AiItemKind::ToolSearchCall,
+        ContentBlock::ToolSearchOutput { .. } => AiItemKind::ToolSearchOutput,
         ContentBlock::Unknown { .. } => AiItemKind::Unknown,
         ContentBlock::Text { .. }
         | ContentBlock::Image { .. }

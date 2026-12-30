@@ -29,7 +29,7 @@ def write(cli, *args, payload):
     result = piped(cli, json.dumps(payload), *args, "--input", "-", "--yes")
     assert result.returncode == 0, result.stderr
     response = json.loads(args[args.index("--to-file") + 1].read_text() if "--to-file" in args else result.stdout)
-    assert response["instance"] in result.stderr
+    assert not result.stderr and response["instance"] == success(cli("status"))["instance"]
     return response["data"]
 
 
@@ -44,7 +44,7 @@ def session(cli, env, home, tmp):
     initial = json.loads(path.read_bytes())
     assert path.stat().st_mode & 0o777 == 0o600
     # 只推进隔离登录的访问期限；两个终端使用真实刷新与本机锁。
-    _run_sql(env, [("UPDATE cli_grants SET access_expires_at=now() WHERE id=%s", (initial["device_id"],))])
+    _run_sql(env, [("UPDATE cli_grants SET access_expires_at=date_trunc('second', now()) WHERE id=%s", (initial["device_id"],))])
     with ThreadPoolExecutor(2) as pool:
         pending = [pool.submit(cli, "status") for _ in range(2)]
         assert all(success(run.result()) == status for run in pending)
@@ -55,17 +55,13 @@ def session(cli, env, home, tmp):
     child = repo / "nested"
     child.mkdir()
     _data(cli, "project", "list")
-    assert cli("project", "bind", "default").returncode == 0
-    local = repo / ".stravia.toml"
+    assert cli("project", "bind", "default", "--no-key").returncode == 0
     assert success(cli("status", cwd=child))["project"]["id"] == "default"
-    (child / ".stravia.toml").write_text("[tools]\nsearch=false\n")
-    assert success(cli("status", cwd=child)) == status
+    assert success(cli("status", cwd=child))["project_source"] == "workspace"
     assert success(cli("status", "--project", login))["project_source"] == "explicit"
     assert success(cli("status"))["project"]["id"] == "default"
-    local.write_text('project_id="unknown"\n')
-    rejected(cli("tools", "list"), 4)
-    local.write_text('instance="http://127.0.0.1:1"\n')
-    rejected(cli("status"), 1)
+    rejected(cli("init", "--project", "unknown", "--no-key"), 4)
+    rejected(cli("tools", "list", "--project", "unknown"), 4)
     assert _data(cli, "system", "status")["status"] == "running"
     assert success(cli("stats", "overview", "--global"))["project_id"] is None
     source = _input(tmp, {"name": "Parity"})
@@ -82,8 +78,7 @@ def session(cli, env, home, tmp):
     project = _data(cli, *create, "--yes")["id"]
     rejected(cli("project", "delete", "--yes"), 2)
     assert admin(env, "GET", f"projects/{project}")["name"] == "Parity"
-    local.unlink()
-    assert cli("project", "bind", project).returncode == 0
+    assert cli("project", "bind", project, "--no-key", "--yes").returncode == 0
     assert success(cli("status"))["project"]["id"] == project
     print("PASS renewal / PTY / pipes / directory / global recovery / confirmation")
     return project
@@ -202,11 +197,11 @@ def search_and_generation(cli, env, tmp, upstream, repo_root, project, route):
         thread.start()
         try:
             model, _ = _search_route(env, search.url)
-            assert "search" not in success(cli("commands"))["commands"]
+            assert "search" not in success(cli("commands", "--all"))["commands"]
             bind_search(env, search, model, project)
             assert "--domain" in cli("search", "--help").stdout
-            config = tmp / "repo/.stravia.toml"
-            binding = config.read_text()
+            config = tmp / "home/.stravia-cli/config.toml"
+            binding = ""
             config.write_text(binding + "\n[tools]\nsearch=false\n")
             blocked = generic("stravia://search", question="disabled")
             rejected(cli("search", "disabled"), 4)
@@ -236,10 +231,10 @@ def search_and_generation(cli, env, tmp, upstream, repo_root, project, route):
     write(cli, "project", "update", project, payload={"allow_all_models": False, "model_ids": [route["id"], models["Studio"]]})
     compare_images(cli, project, upstream, tmp)
     config.unlink()
-    assert cli("project", "bind", "default").returncode == 0
+    assert cli("project", "bind", "default", "--no-key", "--yes").returncode == 0
     with speech_worker(env) as speech:
         compare_speech(cli, speech, tmp)
-    config.unlink()
+    assert cli("project", "bind", project, "--no-key", "--yes").returncode == 0
     print("PASS web range / search sources / revocation / 4 image generations and edits / 3 speech tasks")
     client = _Client(tmp / "extension-home", upstream)
     chat = _route(env, upstream, "interactive")

@@ -234,6 +234,13 @@ impl ErrorKind {
         })
     }
 
+    pub fn is_protocol_violation(&self) -> bool {
+        matches!(self, Self::Upstream(failure) if matches!(
+            &failure.model_error_kind,
+            Some(ModelErrorKind::Other(tag)) if tag == crate::codec::CodecError::PROTOCOL_VIOLATION
+        ))
+    }
+
     pub fn is_vendor_invalid_request(&self) -> bool {
         matches!(
             self,

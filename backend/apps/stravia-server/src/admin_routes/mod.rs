@@ -96,6 +96,7 @@ macro_rules! media_operations {
                 operation_id: $id, command: &[$group, $cmd],
                 permissions: &[Permission { resource: $resource, action: Action::$action } $(, Permission {resource:$resource,action:Action::$extra})?],
                 guard: Guard::$guard, secret_output: $secret,
+                timeout_hint_secs: None, response_mode: None,
                 idempotency: Idempotency::None, dry_run: false, sources: &[],
             });)*
             registry.tasks.push(TaskSpec::Executable(ExecutableTask {
@@ -273,6 +274,7 @@ fn create_router_inner(
     extra_public_routes: Option<Router<Gateway>>,
 ) -> Router {
     let oauth_callbacks = OAuthCallbackManager::new(gateway.clone());
+    // OperationRegistry::register 已合并内置操作，不得再次合并或改挂到控制台专属路由。
     let crate::operations::RegisteredOperations(static_routes, catalog, admin_openapi_json) =
         registry.unwrap_or_else(|| {
             operations()
@@ -430,6 +432,37 @@ pub(crate) use providers::complete_provider_schemas;
 use stravia_api_contract::plugin_output;
 mod settings;
 mod stats;
+
+pub(crate) const STATS_BUCKET: &str = "Seconds; positive multiple of 900 (15 min), e.g. 3600.";
+pub(crate) const STATS_WINDOW: &str = "Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.";
+pub(crate) const LOG_WINDOW: &str = "Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.";
+
+pub(crate) fn time_parameter(path: &str, name: &str) -> Option<&'static str> {
+    match (path, name) {
+        ("/stats/series", "bucket") => Some(STATS_BUCKET),
+        ("/workers/{worker_id}/telemetry/history", "window") => {
+            Some("Preset window: 1h, 6h, 24h or 7d. Example: 1h.")
+        }
+        ("/stats/runtime-resources", "range") => {
+            Some("Preset window: hour, day or month. Example: hour.")
+        }
+        (
+            "/observations/platform-errors" | "/reversible-redaction/discoveries",
+            "start_at" | "end_at",
+        ) => Some(
+            "Unix ms; [start_at,end_at), either bound optional; no rounding or span cap. Example: 1735689600000,1735690500000.",
+        ),
+        (p, "start_at" | "end_at") if p.starts_with("/stats/") => Some(STATS_WINDOW),
+        (p, "start_at" | "end_at") if p.starts_with("/observations/") => Some(LOG_WINDOW),
+        (p, "anchor_at") if p.starts_with("/observations/") => Some(
+            "Unix ms; anchor for 24 h windows without explicit bounds. Example: 1735689600000.",
+        ),
+        (p, "window_index") if p.starts_with("/observations/") => {
+            Some("24 h windows back from anchor_at, e.g. 1 for the previous window.")
+        }
+        _ => None,
+    }
+}
 mod status;
 mod updates;
 mod vendor_plugins;

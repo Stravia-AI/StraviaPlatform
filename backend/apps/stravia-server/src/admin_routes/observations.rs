@@ -40,6 +40,8 @@ pub(super) fn operations() -> OperationRegistry {
                 guard: Guard::Direct,
                 secret_output: false,
                 idempotency: Idempotency::Idempotent,
+                timeout_hint_secs: None,
+                response_mode: None,
                 dry_run: false,
                 sources: &[],
             });
@@ -114,6 +116,8 @@ pub(super) fn operations() -> OperationRegistry {
                 guard: Guard::$guard,
                 secret_output: $secret,
                 idempotency: Idempotency::$idem,
+                timeout_hint_secs: None,
+                response_mode: None,
                 dry_run: false,
                 sources: &[],
             });
@@ -1027,7 +1031,12 @@ fn observation_query_error(error: anyhow::Error) -> Response {
             ObservationQueryError::InvalidFilter => "invalid_observation_filter",
             ObservationQueryError::InvalidContentIds => "invalid_observation_ids",
             ObservationQueryError::IncompleteWindow | ObservationQueryError::InvalidWindow => {
-                "invalid_observation_window"
+                return crate::operations::reject_with(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_observation_window",
+                    &error.to_string(),
+                    serde_json::json!({"hint":super::LOG_WINDOW,"suggested":{"start_at":1735689600000_i64,"end_at":1735690500000_i64}}),
+                );
             }
         };
         return crate::operations::reject(StatusCode::BAD_REQUEST, code, &error.to_string());

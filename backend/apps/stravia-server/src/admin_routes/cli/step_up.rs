@@ -125,6 +125,14 @@ struct CatalogSelection {
     project_id: Option<String>,
     #[serde(default)]
     global: bool,
+    schemas: Option<String>,
+    command: Option<String>,
+    operation: Option<String>,
+    view: Option<String>,
+    group: Option<String>,
+    search: Option<String>,
+    section: Option<String>,
+    schema: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -297,7 +305,7 @@ async fn decide(
     }
 }
 
-#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query),("global"=Option<bool>,Query)),responses((status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
+#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query),("global"=Option<bool>,Query),("schemas"=Option<String>,Query,description="Use none to omit component schemas."),("operation"=Option<String>,Query,description="Select by operation_id or space-separated command path."),("command"=Option<String>,Query,description="Execution metadata under a space-separated command path; view=paths lists matching paths only."),("view"=Option<String>,Query,description="groups, commands or paths"),("group"=Option<String>,Query),("search"=Option<String>,Query),("section"=Option<String>,Query,description="skeleton, request, response or all"),("schema"=Option<String>,Query,description="Select a reachable schema by name.")),responses((status=304,description="Catalog unchanged"),(status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
 async fn management_catalog(
     State(flow): State<Flow>,
     Extension(catalog): Extension<Arc<Catalog>>,
@@ -325,18 +333,85 @@ async fn management_catalog(
             Err(e) => return failure(e),
         }
     };
+    let execution = selection.command.is_some();
+    let discovery =
+        selection.view.is_some() || selection.group.is_some() || selection.search.is_some();
+    let project_section = selection.section.is_some() || selection.schema.is_some();
+    if !matches!(selection.schemas.as_deref(), None | Some("none"))
+        || if execution {
+            selection.operation.is_some()
+                || selection.group.is_some()
+                || selection.search.is_some()
+                || !matches!(selection.view.as_deref(), None | Some("paths"))
+        } else {
+            !matches!(
+                selection.view.as_deref(),
+                None | Some("groups" | "commands")
+            )
+        }
+        || !matches!(
+            selection.section.as_deref(),
+            None | Some("skeleton" | "request" | "response" | "all")
+        )
+        || discovery && selection.operation.is_some()
+        || project_section && (selection.operation.is_none() || selection.schemas.is_some())
+        || selection.schema.is_some() && selection.section.as_deref() == Some("skeleton")
+    {
+        return failure(CliError::InvalidRequest);
+    }
     let Ok(view) = catalog
-        .view(
+        .selected_view(
             &session.user,
             flow.state.authorizer.as_ref(),
             selected,
             &flow.gateway.admin(),
+            selection.operation.as_deref(),
+            selection.schemas.is_none() && !discovery && !execution,
         )
         .await
     else {
         return storage_unavailable();
     };
-    success(view)
+    if let Some(prefix) = selection.command {
+        return super::conditional_json(&headers, view.execution(&prefix, discovery));
+    }
+    if selection.operation.is_some() && view.commands.is_empty() {
+        let mut error = ErrorEnvelope::new("operation_not_found", "Operation not found.");
+        error.params = view
+            .suggestion
+            .map(|id| serde_json::json!({"did_you_mean":id}));
+        return (StatusCode::NOT_FOUND, success(error)).into_response();
+    }
+    if discovery {
+        return super::conditional_json(
+            &headers,
+            view.discovery(
+                selection.view.as_deref() == Some("groups"),
+                selection.group.as_deref(),
+                selection.search.as_deref(),
+            ),
+        );
+    }
+    if project_section {
+        let Some(description) = view.description(
+            selection.section.as_deref().unwrap_or("all"),
+            selection.schema.as_deref(),
+        ) else {
+            return (
+                StatusCode::NOT_FOUND,
+                success(ErrorEnvelope::new(
+                    "schema_not_found",
+                    "Schema not found for this operation.",
+                )),
+            )
+                .into_response();
+        };
+        return super::conditional_json(
+            &headers,
+            serde_json::json!({"version":2,"commands":[],"description":description}),
+        );
+    }
+    super::conditional_json(&headers, view)
 }
 
 #[derive(Clone)]
@@ -479,6 +554,7 @@ pub(in crate::admin_routes) async fn authorize(
             return failure(CliError::Forbidden);
         }
         request.extensions_mut().insert(user);
+        request.extensions_mut().insert(super::CliRequest);
         let mut response = next.run(request).await;
         response.headers_mut().insert(
             header::CACHE_CONTROL,

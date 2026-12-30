@@ -44,7 +44,10 @@ pub(super) struct CommandMeta<'a> {
     secret_output: bool,
     permissions: Vec<Permission<'a>>,
     params: Vec<Param<'a>>,
+    idempotency: Option<&'a str>,
     request_schema: Option<serde::de::IgnoredAny>,
+    response_mode: Option<&'a str>,
+    timeout_hint_secs: Option<u64>,
     #[serde(default)]
     request_body_required: bool,
 }
@@ -63,6 +66,7 @@ struct Param<'a> {
     #[serde(default)]
     required: bool,
     description: Option<&'a str>,
+    schema: Option<Value>,
 }
 
 pub(super) struct Operation {
@@ -72,6 +76,9 @@ pub(super) struct Operation {
     scope: Scope,
     guard: Guard,
     secret: bool,
+    request_key: bool,
+    binary: bool,
+    timeout_hint_secs: Option<u64>,
     write: bool,
 }
 
@@ -158,6 +165,11 @@ impl Operation {
             route,
             guard,
             secret,
+            request_key: write
+                && meta.idempotency == Some("request_key")
+                && meta.request_schema.is_some(),
+            binary: meta.response_mode == Some("binary"),
+            timeout_hint_secs: meta.timeout_hint_secs,
             write,
         };
         let mut args = Vec::new();
@@ -188,6 +200,21 @@ impl Operation {
             }
             let mut param =
                 Parameter::management(field, kind, kind == Kind::Positional || p.required);
+            if kind == Kind::Option
+                && let Some(schema) = &p.schema
+            {
+                if schema["type"] == "boolean" {
+                    param.choices = vec!["true".into(), "false".into()];
+                } else if let Some(values) = schema["enum"].as_array()
+                    && values.iter().all(|v| v.as_str().is_some_and(segment))
+                {
+                    param.choices = values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
             if let Some(description) = p.description.filter(|s| !s.trim().is_empty()) {
                 param.help = description.into();
             }
@@ -262,20 +289,69 @@ impl Operation {
                 Arg::new("wait")
                     .long("wait")
                     .num_args(0..=1)
-                    .require_equals(true)
                     .default_missing_value("120")
                     .value_parser(clap::value_parser!(u32).range(1..=900))
                     .help("Wait for a server event stream (seconds)."),
             );
-        if self.secret {
+        let cmd =
+            if !plugin_upload(&self.route) && cmd.get_arguments().any(|a| a.get_id() == "input") {
+                cmd.mut_arg("input", |a| {
+                    if a.is_required_set() {
+                        a.required(false).required_unless_present("body")
+                    } else {
+                        a
+                    }
+                })
+                .arg(
+                    Arg::new("body")
+                        .long("body")
+                        .conflicts_with("input")
+                        .help("Inline JSON (use --input - for sensitive data)."),
+                )
+            } else {
+                cmd
+            };
+        let cmd =
+            if self.request_key {
+                cmd.arg(Arg::new("idempotency-key").long("idempotency-key").value_name("UUID")
+                .help("Set request_id in the JSON body. Use a fresh UUID v4 for a new operation."))
+            } else {
+                cmd
+            };
+        let help =
+            if self.profile == Profile::Diagnostic && self.method == Method::POST && !self.binary {
+                "Redeem the one-time ticket and save the ZIP to a new private file."
+            } else if matches!(
+                self.route.as_str(),
+                "performance/snapshot" | "performance/timeline" | "performance/export"
+            ) {
+                "Save the diagnostic to a new private file."
+            } else {
+                "Save a binary response to a new private file."
+            };
+        let cmd = cmd.arg(
+            Arg::new("output")
+                .long("output")
+                .value_parser(clap::value_parser!(PathBuf))
+                .help(help),
+        );
+        if self.secret && !self.binary {
             cmd.arg(
                 Arg::new("to-file")
+                    .conflicts_with("output")
                     .long("to-file")
                     .value_parser(clap::value_parser!(PathBuf))
                     .help("Save secret JSON to a new private file."),
             )
         } else {
             cmd
+        }
+    }
+
+    fn apply_timeout(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match crate::timeout(self.timeout_hint_secs) {
+            Some(duration) => request.timeout(duration),
+            None => request,
         }
     }
 
@@ -300,6 +376,12 @@ impl Operation {
         let report = !self.write && (self.profile.stats() || self.profile == Profile::Status);
         let observation = self.profile == Profile::Observation;
         let diagnostic = self.profile == Profile::Diagnostic;
+        let binary_path = matches.get_one::<PathBuf>("output");
+        if binary_path.is_some() && !self.binary && !diagnostic && self.secret {
+            return Err(Error::Usage(
+                "Use --to-file PATH instead of --output for secret JSON.",
+            ));
+        }
         let changes = observation && self.route == "observations/interactions/changes";
         let mut path = Vec::new();
         let mut target = None;
@@ -406,13 +488,14 @@ impl Operation {
         let (mut request, url) =
             ctx.api
                 .admin_request(self.method.clone(), &path, query.iter().copied())?;
+        request = self.apply_timeout(request);
         let mut may_write = self.write;
         let mut body = None;
         let input = matches.try_get_one::<PathBuf>("input").ok().flatten();
+        let inline = matches.try_get_one::<String>("body").ok().flatten();
         if plugin_upload(&self.route) {
             let bytes = Input {
                 input: input.ok_or(INVALID)?,
-                yes: true,
             }
             .bytes(64 * 1024 * 1024)?;
             let mime = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
@@ -424,17 +507,28 @@ impl Operation {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, mime)
                 .body(bytes);
-        } else if let Some(input) = input {
-            let source = Input {
-                input,
-                yes: yes || dry || self.guard != Guard::Confirm,
-            };
-            let mut value = if self.method == Method::PUT && self.route == "account/preferences" {
-                serde_json::from_slice(&source.bytes(account::IMAGE_LIMIT as u64)?)
-                    .map_err(|_| Error::Usage("Expected JSON in --input."))?
+        } else if input.is_some() || inline.is_some() {
+            let mut value = if let Some(raw) = inline {
+                if raw.len() > 2 * 1024 * 1024 {
+                    return Err(Error::Usage("Management input exceeds 2 MiB."));
+                }
+                serde_json::from_str(raw).map_err(|_| Error::Usage("Expected JSON in --body."))?
             } else {
-                source.read()?
+                let source = Input {
+                    input: input.ok_or(INVALID)?,
+                };
+                if self.method == Method::PUT && self.route == "account/preferences" {
+                    serde_json::from_slice(&source.bytes(account::IMAGE_LIMIT as u64)?)
+                        .map_err(|_| Error::Usage("Expected JSON in --input."))?
+                } else {
+                    source.read()?
+                }
             };
+            if self.request_key
+                && let Some(key) = matches.get_one::<String>("idempotency-key")
+            {
+                set_request_key(&mut value, key)?;
+            }
             if changes {
                 let filters = value
                     .get_mut("filters")
@@ -457,7 +551,9 @@ impl Operation {
                 may_write = false;
             }
             request = request.json(&value);
-            if self.profile.account() {
+            if self.secret {
+                value = secret_preview(&self.method, &self.route, &value);
+            } else if self.profile.account() {
                 account::preview(&self.route, &mut value);
             } else if plugin {
                 // 正文未经服务端校验，只打印布尔开关，保留数据丢弃等确认语义。
@@ -528,13 +624,32 @@ impl Operation {
                 yes,
             )?;
         }
+        let bundle = diagnostic && self.method == Method::POST && binary_path.is_some();
+        let output = if bundle { binary_path } else { output };
+        let binary_file = if !diagnostic || self.binary {
+            binary_path
+                .map(|path| Destination::prepare(path))
+                .transpose()
+                .map_err(|_| {
+                    Error::Failed("Choose a new writable --output path without symlinks.")
+                })?
+        } else {
+            None
+        };
         if diagnostic && self.secret && output.is_none() {
             return Err(Error::Usage(
-                "Save the one-time ticket with --to-file PATH.",
+                "Save the one-time ticket with --to-file PATH or download the ZIP with --output PATH.",
             ));
         }
+        // 两个只读入口默认返回安全摘要；显式 --to-file 仍使用原有私有文件交付。
+        let summary_only = self.secret
+            && output.is_none()
+            && matches!(
+                self.route.as_str(),
+                "oauth/sessions/{session_id}/status" | "connect-clients/preview"
+            );
         let file = destination(
-            self.secret,
+            self.secret && !summary_only && !self.binary,
             output.map(PathBuf::as_path),
             !media && io::stdout().is_terminal(),
         )?;
@@ -583,12 +698,42 @@ impl Operation {
                 attempt.bearer_auth(&ctx.credentials.access_token)
             };
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
+            if response.status().is_success()
+                && (self.binary || (!diagnostic && binary_content(&response)))
+            {
+                let summary = binary_response(response, binary_file, may_write).await?;
+                if crate::output::quiet() {
+                    return Ok(());
+                }
+                if ctx.json {
+                    return print_json(&summary);
+                }
+                return writeln!(stdout, "{summary:#}")
+                    .map_err(|_| Error::Failed("Cannot write command output."));
+            }
             if diagnostic {
-                break diagnostic_response(response, &self.route, may_write, wait.is_some())
-                    .await?;
+                let output = matches
+                    .try_get_one::<PathBuf>("output")
+                    .ok()
+                    .flatten()
+                    .filter(|_| !bundle);
+                break diagnostic_response(
+                    response,
+                    &self.route,
+                    may_write,
+                    wait.is_some(),
+                    output.map(PathBuf::as_path),
+                )
+                .await?;
             }
             let status = response.status();
             if status.is_success() {
+                if binary_file.is_some() {
+                    return Err(delivery_error(
+                        may_write,
+                        "Expected a binary response for --output. No file was saved.",
+                    ));
+                }
                 if let Profile::System(_, receipt) = self.profile {
                     if event_stream(&response) {
                         return receipt_stream(
@@ -687,11 +832,10 @@ impl Operation {
                     result_data(result, may_write)?
                 };
             }
-            if report {
-                // 不输出远端诊断或未经验证的错误字段。
+            if report && !status.is_client_error() {
                 return Err(failure(status, Value::Null, false));
             }
-            if observation {
+            if observation && !status.is_client_error() {
                 return Err(match status {
                     StatusCode::UNAUTHORIZED => Error::LoginRequired,
                     StatusCode::FORBIDDEN => Error::Denied,
@@ -709,6 +853,16 @@ impl Operation {
                 approve = true;
                 continue;
             }
+            // 项目子资源（例如规则）自身也可能不存在；只有项目是唯一目标时才把无业务码的 404 归为项目拒绝。
+            if let Some(tail) = self.route.strip_prefix("projects/{project_id}")
+                && let Some(rejection) = project_rejection(
+                    status,
+                    &error,
+                    status == StatusCode::FORBIDDEN || !tail.contains('{'),
+                )
+            {
+                return Err(rejection);
+            }
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
             if plugin {
                 sanitize_plugin_failure(&mut error);
@@ -720,8 +874,7 @@ impl Operation {
                 return Err(media_http_failure(status, &error, may_write));
             }
             if web && let Some(fields) = error.as_object_mut() {
-                fields.remove("field");
-                fields.remove("blockers");
+                retain_error_status(fields);
                 fields.insert(
                     "message".into(),
                     json!(if fields.get("code").and_then(Value::as_str)
@@ -757,8 +910,7 @@ impl Operation {
             if (self.secret || hub_credentials || worker_response)
                 && let Some(fields) = error.as_object_mut()
             {
-                fields.remove("blockers");
-                fields.remove("field");
+                retain_error_status(fields);
                 if let Some(message) = fields.get_mut("message") {
                     *message = if worker_response {
                         json!("Worker operation failed.")
@@ -774,7 +926,7 @@ impl Operation {
                     *code = json!("SECRET_OPERATION_FAILED");
                 }
             }
-            return Err(failure(status, error, may_write));
+            return Err(http_error(status, error, may_write));
         };
         if plugin {
             if data.is_null() && self.method != Method::DELETE {
@@ -800,6 +952,9 @@ impl Operation {
             {
                 return Err(unknown(may_write));
             }
+        }
+        if summary_only {
+            scrub_status(&mut data);
         }
         if web {
             web_output::scrub(&mut data, |_| "//[redacted]".into());
@@ -830,10 +985,20 @@ impl Operation {
             data: &data,
         };
         if let Some(file) = file {
+            if bundle {
+                return download_bundle(ctx.api, &data, file).await;
+            }
             return file.publish(&output, self.write || approve);
+        }
+        if crate::output::quiet() {
+            return Ok(());
         }
         if ctx.json {
             return print_json(&output);
+        }
+        if crate::output::no_headers() {
+            return writeln!(stdout, "{data:#}")
+                .map_err(|_| Error::Failed("Cannot write command output."));
         }
         writeln!(
             stdout,
@@ -845,13 +1010,26 @@ impl Operation {
         .map_err(|_| Error::Failed("Cannot write command output."))
     }
 }
+// RequestKey 操作的服务端去重依据是 JSON request_id，而非 HTTP 头。
+fn set_request_key(body: &mut Value, key: &str) -> Result<()> {
+    let fields = body.as_object_mut().ok_or(Error::Usage(
+        "Expected a JSON object for --idempotency-key.",
+    ))?;
+    if key.trim().is_empty() || fields.get("request_id").is_some_and(|v| v != key) {
+        return Err(Error::Usage(
+            "Provide a non-empty --idempotency-key matching request_id.",
+        ));
+    }
+    fields.insert("request_id".into(), json!(key));
+    Ok(())
+}
+
 fn placeholder(segment: &str) -> Option<&str> {
     segment.strip_prefix('{')?.strip_suffix('}')
 }
 
 struct Input<'a> {
     input: &'a Path,
-    yes: bool,
 }
 
 impl Input<'_> {
@@ -864,9 +1042,6 @@ impl Input<'_> {
         let failed = |_| Error::Failed("Cannot read management input.");
         let mut bytes = Vec::new();
         if self.input.as_os_str() == "-" {
-            if !self.yes {
-                return Err(Error::Usage("--input - requires --yes."));
-            }
             io::stdin().lock().take(max + 1).read_to_end(&mut bytes)
         } else {
             crate::open_regular_file(self.input)
@@ -892,7 +1067,7 @@ impl Input<'_> {
 }
 
 // 预检只打开父目录，审批和远端执行期间不产生任何文件。
-struct Destination<'a> {
+pub(super) struct Destination<'a> {
     #[cfg(unix)]
     dir: std::os::fd::OwnedFd,
     path: &'a Path,
@@ -919,8 +1094,17 @@ fn destination(secret: bool, path: Option<&Path>, tty: bool) -> Result<Option<De
 }
 
 impl<'a> Destination<'a> {
+    pub(super) fn publish_file(self, mut file: std::fs::File) -> io::Result<()> {
+        use std::io::Seek;
+        self.write(|out| {
+            file.rewind()?;
+            io::copy(&mut file, out)?;
+            out.sync_all()
+        })
+    }
+
     #[cfg(unix)]
-    fn prepare(path: &'a Path) -> io::Result<Self> {
+    pub(super) fn prepare(path: &'a Path) -> io::Result<Self> {
         use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, statat};
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut dir = openat(CWD, ".", flags, Mode::empty())?;
@@ -940,7 +1124,7 @@ impl<'a> Destination<'a> {
     }
 
     #[cfg(windows)]
-    fn prepare(path: &'a Path) -> io::Result<Self> {
+    pub(super) fn prepare(path: &'a Path) -> io::Result<Self> {
         use std::os::windows::fs::MetadataExt;
         for parent in path
             .ancestors()
@@ -999,7 +1183,10 @@ impl<'a> Destination<'a> {
     fn write(self, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
         Self::prepare(self.path)?;
         let mut temp = tempfile::NamedTempFile::new_in(
-            self.path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+            self.path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
         )?;
         crate::credentials::restrict(None, temp.path())
             .map_err(|_| io::ErrorKind::PermissionDenied)?;
@@ -1153,6 +1340,14 @@ fn report_data(mut result: Value, route: &str) -> Result<Value> {
     if !valid || failed(&data) {
         return Err(unknown(false));
     }
+    // 空集合的总和为零；存在请求时，缺失计量不等于零。
+    if route == "stats/overview"
+        && data["total_requests"] == 0
+        && data["total_input_tokens"].is_null()
+        && data["total_output_tokens"].is_null()
+    {
+        data["total_tokens"] = json!(0);
+    }
     redact_metadata(
         &mut data,
         plugin_output::scrub_report,
@@ -1161,10 +1356,18 @@ fn report_data(mut result: Value, route: &str) -> Result<Value> {
     Ok(data)
 }
 
+fn retain_error_status(fields: &mut serde_json::Map<String, Value>) {
+    fields.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "code" | "message" | "retryable" | "commit_state"
+        )
+    });
+}
+
 fn sanitize_plugin_failure(error: &mut Value) {
     if let Some(fields) = error.as_object_mut() {
-        fields.remove("field");
-        fields.remove("blockers");
+        retain_error_status(fields);
         fields.insert("message".into(), json!("Plugin operation failed."));
         if let Some(code) = fields.get_mut("code")
             && !code.as_str().is_some_and(|s| {
@@ -1246,6 +1449,60 @@ fn content_type(response: &reqwest::Response) -> Option<mime::Mime> {
         .ok()?
         .parse()
         .ok()
+}
+
+fn binary_content(response: &reqwest::Response) -> bool {
+    content_type(response).is_some_and(|m| {
+        m.type_() == mime::IMAGE
+            || matches!(
+                m.essence_str(),
+                "application/octet-stream" | "application/zip"
+            )
+    })
+}
+
+fn delivery_error(write: bool, message: &'static str) -> Error {
+    if write {
+        Error::Management(
+            6,
+            format!("commit_state=committed. {message} Do not retry blindly."),
+        )
+    } else {
+        Error::Failed(message)
+    }
+}
+
+async fn binary_response(
+    response: reqwest::Response,
+    destination: Option<Destination<'_>>,
+    write: bool,
+) -> Result<Value> {
+    if content_type(&response).is_some_and(|m| {
+        matches!(
+            m.essence_str(),
+            "application/json" | "text/html" | "text/event-stream"
+        ) || m.suffix() == Some(mime::JSON)
+    }) {
+        return Err(delivery_error(
+            write,
+            "Expected binary content. No file was saved.",
+        ));
+    }
+    let failed = |_| delivery_error(write, "Cannot save binary response to --output.");
+    let mut file = destination
+        .as_ref()
+        .map(|_| tempfile::tempfile())
+        .transpose()
+        .map_err(failed)?;
+    let (bytes, _) = copy_response(response, file.as_mut(), 0, write).await?;
+    if let (Some(destination), Some(file)) = (destination, file) {
+        destination.publish_file(file).map_err(failed)?;
+        Ok(json!({"bytes":bytes,"saved":true}))
+    } else {
+        Ok(
+            json!({"bytes":bytes,"saved":false,"hint":"Binary response not displayed. Use --output PATH to save it to a new private file."}),
+        )
+    }
 }
 
 fn event_stream(response: &reqwest::Response) -> bool {
@@ -1826,6 +2083,68 @@ fn rejection_exit(status: StatusCode) -> u8 {
     }
 }
 
+pub(super) fn project_rejection(
+    status: StatusCode,
+    payload: &Value,
+    project_target: bool,
+) -> Option<Error> {
+    if !matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+        || payload
+            .get("commit_state")
+            .is_some_and(|state| state != "none")
+    {
+        return None;
+    }
+    match payload["code"].as_str() {
+        Some("project_required") => Some(Error::ProjectRequired),
+        Some("project_key_mismatch") => Some(Error::Remote(
+            4,
+            json!({"code":"project_key_mismatch","message":"Project unavailable for this identity.","commit_state":"none"}),
+        )),
+        Some(
+            "project_access_denied"
+            | "project_not_found"
+            | "PROJECT_NOT_FOUND"
+            | "project_forbidden",
+        ) => Some(Error::ProjectDenied),
+        _ if project_target => Some(Error::ProjectDenied),
+        _ => None,
+    }
+}
+
+pub(super) fn http_error(status: StatusCode, mut payload: Value, write: bool) -> Error {
+    if let Some(error) = project_rejection(status, &payload, false) {
+        return error;
+    }
+    if !payload["code"].is_string() || !payload["message"].is_string() {
+        return failure(status, payload, write);
+    }
+    if status.is_client_error() && payload.get("commit_state").is_none() {
+        payload["commit_state"] = json!("none");
+    }
+    if payload.get("retryable").is_none() {
+        payload["retryable"] = json!(false);
+    }
+    let Error::Management(exit, _) = failure(status, payload.clone(), write) else {
+        return unknown(write);
+    };
+    payload.as_object_mut().unwrap().retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "code"
+                | "message"
+                | "field"
+                | "params"
+                | "blockers"
+                | "retryable"
+                | "hint"
+                | "commit_state"
+        )
+    });
+    redact_fields(&mut payload, false, true);
+    Error::Remote(exit, payload)
+}
+
 fn failure(status: StatusCode, mut payload: Value, write: bool) -> Error {
     if let Some(blockers) = payload.get_mut("blockers") {
         redact(blockers);
@@ -2124,10 +2443,7 @@ fn diagnostic_data(mut result: Value, route: &str, write: bool) -> Result<Value>
         | "observations/rejections/{id}/debug-bundle-tickets"
         | "observations/platform-errors/{id}/debug-bundle-tickets" => {
             data.as_object().is_some_and(|o| o.len() == 3)
-                && data["download_url"]
-                    .as_str()
-                    .and_then(|v| v.strip_prefix("/api/v1/observations/debug-bundles/"))
-                    .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                && bundle_ticket(&data).is_some()
                 && counts(&["expires_at", "through_sequence"])
         }
         _ => false,
@@ -2141,7 +2457,13 @@ fn diagnostic_data(mut result: Value, route: &str, write: bool) -> Result<Value>
                 fields.retain(|k, _| {
                     matches!(
                         k.as_str(),
-                        "id" | "occurred_at" | "http_status" | "bytes_written"
+                        "id" | "occurred_at"
+                            | "http_status"
+                            | "bytes_written"
+                            | "trace_id"
+                            | "error_code"
+                            | "domain"
+                            | "message"
                     )
                 });
             }
@@ -2154,33 +2476,65 @@ fn diagnostic_data(mut result: Value, route: &str, write: bool) -> Result<Value>
             items.iter_mut().for_each(project);
             data.as_object_mut()
                 .unwrap()
-                .retain(|k, _| matches!(k.as_str(), "items" | "total"));
+                .retain(|k, _| matches!(k.as_str(), "items" | "total" | "next_cursor"));
         } else {
-            data = data["summary"].take();
-            project(&mut data);
+            project(&mut data["summary"]);
+            data.as_object_mut()
+                .unwrap()
+                .retain(|k, _| matches!(k.as_str(), "summary" | "error_chain" | "trace"));
+            for cause in data["error_chain"].as_array_mut().unwrap() {
+                if let Some(fields) = cause.as_object_mut() {
+                    fields.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "code" | "layer" | "component" | "kind" | "message" | "retryable"
+                        )
+                    });
+                } else {
+                    *cause = Value::Null;
+                }
+            }
+            data["trace"].as_object_mut().unwrap().retain(|k, v| {
+                !v.is_object()
+                    && !v.is_array()
+                    && (k.ends_with("_id")
+                        || k.ends_with("_ms")
+                        || k.ends_with("_at")
+                        || matches!(k.as_str(), "status" | "domain" | "kind" | "name"))
+            });
         }
+        redact_result(&mut data, false);
     }
     Ok(data)
 }
 
 // 时间线不是普通管理回执。阻塞解析器从 HTTP 分块按需读取，逐事件检查并计数，不缓存整条轨迹。
-async fn timeline_summary(response: reqwest::Response) -> Result<Value> {
+async fn timeline_summary(
+    response: reqwest::Response,
+    file: Option<std::fs::File>,
+) -> Result<Value> {
     let reader = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
     let body = SyncIoBridge::new(reader);
+    #[derive(Default)]
+    struct EventsSummary {
+        count: u64,
+        failure: Option<DiagnosticFailure>,
+        names: Vec<String>,
+    }
     #[derive(serde::Deserialize)]
     struct Timeline {
         // 大数组仍按事件消费；其余根字段先按错误信封处理，再校验成功结构。
         #[serde(rename = "traceEvents", default, deserialize_with = "count_events")]
-        trace_events: Option<(u64, Option<DiagnosticFailure>)>,
+        trace_events: Option<EventsSummary>,
         #[serde(flatten)]
         root: Value,
     }
     fn count_events<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> std::result::Result<Option<(u64, Option<DiagnosticFailure>)>, D::Error> {
+    ) -> std::result::Result<Option<EventsSummary>, D::Error> {
         struct Count;
         impl<'de> serde::de::Visitor<'de> for Count {
-            type Value = (u64, Option<DiagnosticFailure>);
+            type Value = EventsSummary;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("trace event array")
             }
@@ -2188,43 +2542,184 @@ async fn timeline_summary(response: reqwest::Response) -> Result<Value> {
                 self,
                 mut events: S,
             ) -> std::result::Result<Self::Value, S::Error> {
-                let mut count = 0;
-                let mut failure = None;
+                let mut summary = EventsSummary::default();
                 while let Some(event) = events.next_element::<Value>()? {
-                    failure = failure.max(DiagnosticFailure::scan(&event));
-                    count += 1;
+                    summary.failure = summary.failure.max(DiagnosticFailure::scan(&event));
+                    summary.count += 1;
+                    if summary.names.len() < 5
+                        && let Some(name) = event["name"].as_str().filter(|s| diagnostic_name(s))
+                        && !summary.names.iter().any(|v| v == name)
+                    {
+                        summary.names.push(name.to_owned());
+                    }
                 }
-                Ok((count, failure))
+                Ok(summary)
             }
         }
         deserializer.deserialize_seq(Count).map(Some)
     }
-    let timeline: Timeline =
-        tokio::task::spawn_blocking(move || serde_json::from_reader(io::BufReader::new(body)))
-            .await
-            .map_err(|_| unknown(false))?
-            .map_err(|_| unknown(false))?;
-    let failure = timeline.trace_events.and_then(|(_, failure)| failure);
+    let timeline: Timeline = tokio::task::spawn_blocking(move || {
+        if let Some(mut file) = file {
+            use std::io::Seek;
+            io::copy(&mut { body }, &mut file).map_err(serde_json::Error::io)?;
+            file.rewind().map_err(serde_json::Error::io)?;
+            serde_json::from_reader(io::BufReader::new(file))
+        } else {
+            serde_json::from_reader(io::BufReader::new(body))
+        }
+    })
+    .await
+    .map_err(|_| unknown(false))?
+    .map_err(|_| unknown(false))?;
+    let failure = timeline.trace_events.as_ref().and_then(|v| v.failure);
     if let Some(state) = failure.max(DiagnosticFailure::scan(&timeline.root)) {
         return Err(state.error(StatusCode::OK, false));
     }
-    let (events, _) = timeline.trace_events.ok_or_else(|| unknown(false))?;
+    let events = timeline.trace_events.ok_or_else(|| unknown(false))?;
     if timeline.root["displayTimeUnit"] != "ms"
         || !timeline.root["metadata"].is_object()
         || !timeline.root.as_object().is_some_and(|o| o.len() == 2)
     {
         return Err(unknown(false));
     }
-    Ok(json!({"events":events}))
+    Ok(json!({"events":events.count,"event_names":events.names}))
+}
+
+fn diagnostic_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !sensitive_text(s)
+}
+
+// 仅采样完整行中的指标名与数值，不输出任意标签、注释或原始文本。
+fn metric_samples(prefix: &[u8]) -> Vec<Value> {
+    prefix
+        .split_inclusive(|b| *b == b'\n')
+        .filter_map(|line| {
+            let line = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?;
+            let (series, value) = line.rsplit_once(' ')?;
+            let name = series.split('{').next()?;
+            let value = value.parse::<f64>().ok()?;
+            (name.starts_with("stravia_") && diagnostic_name(name) && value.is_finite())
+                .then(|| json!({"name":name,"value":value}))
+        })
+        .take(5)
+        .collect()
+}
+
+fn bundle_ticket(data: &Value) -> Option<&str> {
+    data["download_url"]
+        .as_str()?
+        .strip_prefix("/api/v1/observations/debug-bundles/")
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+async fn download_bundle(api: &Api, data: &Value, destination: Destination<'_>) -> Result<()> {
+    // 票据本身即凭据。只访问当前实例固定路径，不附加管理 Bearer，不跟随重定向。
+    let ticket = bundle_ticket(data).ok_or(INVALID)?;
+    let (request, _) = api.admin_request(
+        Method::GET,
+        &["observations", "debug-bundles", ticket],
+        std::iter::empty(),
+    )?;
+    let failed = || {
+        Error::Management(
+            6,
+            "Ticket issued but archive delivery failed. Request a new ticket.".into(),
+        )
+    };
+    let response = request.send().await.map_err(|_| failed())?;
+    if response.status() != StatusCode::OK
+        || !content_type(&response).is_some_and(|m| m.essence_str() == "application/zip")
+    {
+        return Err(failed());
+    }
+    let mut file = tempfile::tempfile().map_err(|_| failed())?;
+    diagnostic_bytes(response, Some(&mut file), true)
+        .await
+        .map_err(|_| failed())?;
+    destination.publish_file(file).map_err(|_| failed())
+}
+
+async fn copy_response(
+    mut response: reqwest::Response,
+    mut file: Option<&mut std::fs::File>,
+    prefix_len: usize,
+    write: bool,
+) -> Result<(u64, Vec<u8>)> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let mut prefix = vec![0; prefix_len];
+    let mut filled = 0;
+    let mut size = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? {
+        if chunk.len() as u64 > MAX_BYTES - size {
+            return Err(delivery_error(
+                write,
+                "Download exceeds 64 MiB. No file was saved.",
+            ));
+        }
+        if let Some(file) = &mut file {
+            file.write_all(&chunk).map_err(|_| {
+                delivery_error(
+                    write,
+                    "Cannot save response. Choose a new writable --output path.",
+                )
+            })?;
+        }
+        size += chunk.len() as u64;
+        let n = chunk.len().min(prefix.len() - filled);
+        prefix[filled..filled + n].copy_from_slice(&chunk[..n]);
+        filled += n;
+    }
+    prefix.truncate(filled);
+    Ok((size, prefix))
+}
+
+async fn diagnostic_bytes(
+    response: reqwest::Response,
+    file: Option<&mut std::fs::File>,
+    zip: bool,
+) -> Result<(u64, Vec<u8>)> {
+    let (size, prefix) = copy_response(response, file, if zip { 9 } else { 16384 }, false).await?;
+    if !(if zip {
+        prefix.starts_with(b"PK\x03\x04") && size >= 22
+    } else {
+        prefix.starts_with(b"# ") || prefix.starts_with(b"stravia_")
+    }) {
+        return Err(unknown(false));
+    }
+    Ok((size, prefix))
 }
 
 async fn diagnostic_response(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     route: &str,
     write: bool,
     wait: bool,
+    output: Option<&Path>,
 ) -> Result<Value> {
     let status = response.status();
+    let save_error =
+        |_| Error::Failed("Cannot save diagnostic. Choose a new writable --output path.");
+    let destination = output
+        .map(Destination::prepare)
+        .transpose()
+        .map_err(save_error)?;
+    let mut file = output
+        .map(|_| tempfile::tempfile())
+        .transpose()
+        .map_err(save_error)?;
+    let finish = |file: Option<std::fs::File>, mut summary: Value| -> Result<Value> {
+        if let (Some(file), Some(path), Some(destination)) = (file, output, destination) {
+            destination.publish_file(file).map_err(save_error)?;
+            summary["output"] = json!(path);
+        } else {
+            summary["hint"] = json!("Pass --output PATH to save the full diagnostic privately.");
+        }
+        Ok(summary)
+    };
     let content_type = content_type(&response);
     let mime = content_type
         .as_ref()
@@ -2235,6 +2730,9 @@ async fn diagnostic_response(
             && matches!(route, "performance/snapshot" | "performance/export"))
     {
         let value = Api::decode::<Value>(response).await.unwrap_or_default();
+        if status.is_client_error() && !write {
+            return Err(http_error(status, value, false));
+        }
         return Err(diagnostic_failure(status, &value, write));
     }
     if matches!(route, "performance/snapshot" | "performance/export") {
@@ -2242,29 +2740,40 @@ async fn diagnostic_response(
         if mime != if zip { "application/zip" } else { "text/plain" } {
             return Err(unknown(false));
         }
-        let mut prefix = [0; 9];
-        let mut filled = 0;
-        let mut size = 0u64;
-        while let Some(chunk) = response.chunk().await.map_err(|_| unknown(false))? {
-            size += chunk.len() as u64;
-            let n = chunk.len().min(prefix.len() - filled);
-            prefix[filled..filled + n].copy_from_slice(&chunk[..n]);
-            filled += n;
+        let mut summary = json!({});
+        if zip
+            && let Some(entries) = response
+                .headers()
+                .get("x-stravia-archive-entries")
+                .and_then(|h| h.to_str().ok())
+        {
+            summary["files"] = json!(
+                entries
+                    .split(',')
+                    .filter(|s| diagnostic_name(s))
+                    .take(16)
+                    .collect::<Vec<_>>()
+            );
         }
-        if !(if zip {
-            prefix.starts_with(b"PK\x03\x04") && size >= 22
-        } else {
-            prefix.starts_with(b"# ") || prefix.starts_with(b"stravia_")
-        }) {
-            return Err(unknown(false));
+        let (size, prefix) = diagnostic_bytes(response, file.as_mut(), zip).await?;
+        summary["bytes"] = json!(size);
+        if !zip {
+            summary["samples"] = json!(metric_samples(&prefix));
         }
-        return Ok(json!({"bytes":size}));
+        return finish(file, summary);
     }
     if !matches!(mime, "application/json" | "text/event-stream") {
         return Err(unknown(write));
     }
     if route == "performance/timeline" && mime == "application/json" {
-        return timeline_summary(response).await;
+        let summary = timeline_summary(
+            response,
+            file.as_ref()
+                .map(|f| f.try_clone().map_err(save_error))
+                .transpose()?,
+        )
+        .await?;
+        return finish(file, summary);
     }
     let result = if mime == "text/event-stream" {
         Events::diagnostic(route)
@@ -2273,6 +2782,13 @@ async fn diagnostic_response(
     } else {
         Api::decode(response).await.map_err(|_| unknown(write))?
     };
+    if route == "performance/timeline" {
+        if let Some(f) = &mut file {
+            serde_json::to_writer(f, &result)
+                .map_err(|_| Error::Failed("Cannot write timeline."))?;
+        }
+        return finish(file, diagnostic_data(result, route, write)?);
+    }
     diagnostic_data(result, route, write)
 }
 
@@ -2287,7 +2803,7 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
     if !write
         && result["data"]
             .get("commit_state")
-            .is_some_and(|s| s != "none")
+            .is_some_and(|s| s != "none" && s != "committed")
     {
         return Err(unknown(false));
     }
@@ -2301,7 +2817,7 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
             ),
         ));
     }
-    if result.get("error").is_some() || is_task_error_node(&result) {
+    if !result["error"].is_null() || is_task_error_node(&result) {
         return Err(task_failure(&result, write));
     }
     Ok(result.get_mut("data").map(Value::take).unwrap_or(result))
@@ -2558,6 +3074,9 @@ fn confirm(
     change: Option<&Value>,
     yes: bool,
 ) -> Result<()> {
+    if yes && crate::output::structured() {
+        return Ok(());
+    }
     let failed = |_| Error::Failed("Cannot display management change.");
     let mut err = io::stderr().lock();
     writeln!(
@@ -2605,6 +3124,17 @@ fn worker_credential_metadata(value: &mut Value) {
         *value = Value::String("[redacted]".into());
     }
 }
+fn secret_preview(method: &Method, route: &str, body: &Value) -> Value {
+    // 只展示创建密钥时明确指定的归属，不复制未经校验的字段名或内容。
+    if method == Method::POST
+        && route == "api-keys"
+        && let Some(ownership @ ("personal" | "shared")) = body["ownership"].as_str()
+    {
+        return json!({"ownership": ownership, "other_fields": "[redacted]"});
+    }
+    json!("[redacted]")
+}
+
 fn redact(value: &mut Value) {
     redact_fields(value, false, true);
 }
@@ -2629,6 +3159,7 @@ fn sensitive_key(name: &str) -> bool {
         "authorization",
         "clientsecret",
         "secret",
+        "secrets",
         "password",
         "token",
         "cookie",
@@ -2728,6 +3259,26 @@ fn safe_worker_mirror_url(text: &str) -> bool {
     let bytes = text.as_bytes();
     !(0..bytes.len()).any(|i| credential_text::credential_at(bytes, i, true))
 }
+fn scrub_status(data: &mut Value) {
+    // 生成的配置片段混有凭据，不能按 JSON 字段规则处理任意格式的配置文本。
+    if let Some(fields) = data.as_object_mut() {
+        for field in ["auth_url", "user_code", "preview"] {
+            if let Some(value) = fields.get_mut(field)
+                && !value.is_null()
+            {
+                *value = json!("[redacted]");
+            }
+        }
+        if let Some(downloads) = fields.get_mut("downloads").and_then(Value::as_array_mut) {
+            for item in downloads {
+                if let Some(content) = item.get_mut("content") {
+                    *content = json!("[redacted]");
+                }
+            }
+        }
+    }
+    redact_result(data, false);
+}
 fn redact_result(value: &mut Value, worker: bool) {
     redact_fields(value, worker, false);
 }
@@ -2745,11 +3296,14 @@ fn redact_fields(value: &mut Value, worker: bool, preview: bool) {
             fields.retain(|name, v| {
                 !(credential_text::sensitive(name) || v.is_null() && sensitive_key(name))
             });
+            let credential = fields.contains_key("key_preview")
+                || fields.contains_key("key_id") && fields.contains_key("project_id");
             for (name, value) in fields {
                 if value.is_null() {
                     continue;
                 }
-                if (sensitive_key(name) || credential_text::secret_name(name))
+                if !value.is_boolean()
+                    && (sensitive_key(name) || credential_text::secret_name(name))
                     && !(worker && matches!(name.as_str(), "credential" | "credentials"))
                 {
                     *value = json!("[redacted]");
@@ -2788,6 +3342,14 @@ fn redact_fields(value: &mut Value, worker: bool, preview: bool) {
                     }
                     "hf_mirrors" => redact_fields(value, worker, true),
                     "vendor_options" | "models_source" if preview => *value = json!("[redacted]"),
+                    "key"
+                        if name == "key"
+                            && !preview
+                            && !credential
+                            && value.as_str().is_some_and(|s| segment(s) && s.len() < 32) =>
+                    {
+                        redact_fields(value, worker, preview)
+                    }
                     "key" | "callback_url" | "authorization_code" | "headers" | "base_url"
                     | "proxy_url" | "base_url_override" => *value = json!("[redacted]"),
                     _ => redact_fields(value, worker, preview),
@@ -2802,6 +3364,43 @@ fn redact_fields(value: &mut Value, worker: bool, preview: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_status_accepts_success_not_errors() {
+        let value = json!({"data":{"commit_state":"committed"},"error":null});
+        assert_eq!(result_data(value.clone(), false).unwrap(), value["data"]);
+        assert!(result_data(json!({"data":{},"error":{"message":"failed"}}), false).is_err());
+    }
+    #[test]
+    fn public_status_omits_embedded_credentials() {
+        let mut data = json!({"status":"pending","auth_url":"fixture","user_code":"fixture","preview":"fixture","downloads":[{"path":"config","content":"fixture"}],"nested":{"key_preview":"masked","key":"fixture"}});
+        scrub_status(&mut data);
+        assert_eq!(data["status"], "pending");
+        assert_eq!(data["downloads"][0]["path"], "config");
+        assert!(!data.to_string().contains("fixture"));
+    }
+    #[test]
+    fn errors_never_expose_nested_keys() {
+        let Error::Remote(_, payload) = http_error(
+            StatusCode::BAD_REQUEST,
+            json!({"code":"invalid_input","message":"Invalid input.","params":{"key":"opaque"}}),
+            false,
+        ) else {
+            panic!()
+        };
+        assert_eq!(payload["params"]["key"], "[redacted]");
+        let mut result = json!({"key":"a".repeat(48)});
+        redact_result(&mut result, false);
+        assert_eq!(result["key"], "[redacted]");
+    }
+    #[test]
+    fn metadata_is_not_a_credential() {
+        let mut data = json!({"key":"budget","has_refresh_token":true,"config_fields":[{"key":"model"}],"token":"fixture","refresh_token":"fixture","api_key":"fixture","Authorization":"fixture","Cookie":"fixture","client_secret":"fixture","password":"fixture","private_key":"fixture"});
+        redact_result(&mut data, false);
+        assert_eq!(data["key"], "budget");
+        assert_eq!(data["config_fields"][0]["key"], "model");
+        assert_eq!(data["has_refresh_token"], true);
+        assert!(!data.to_string().contains("fixture"));
+    }
     #[tokio::test]
     async fn operation_projects_each_domain_once_and_checks_field_names() {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -2812,12 +3411,16 @@ mod tests {
         let api = Api::new(&instance).unwrap();
         assert_target_includes_encoded_model_query(&api);
         let credentials = Credentials {
+            project_key: false,
             instance,
             access_token: "placeholder".into(),
             refresh_token: String::new(),
             device_id: String::new(),
         };
-        let router = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        let router = axum::Router::new().route("/api/v1/observations/debug-bundles/{ticket}", axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            assert!(!headers.contains_key("authorization"));
+            ([("content-type", "application/zip")], b"PK\x03\x04fixture diagnostic archive".as_slice())
+        })).fallback(|uri: axum::http::Uri| async move {
             use axum::response::IntoResponse;
             let mut data = json!({
                 "name":"Basic Models", "Headers":{"X-Custom":"PLACEHOLDER"},
@@ -2826,6 +3429,12 @@ mod tests {
                 "Details":"PLACEHOLDER", "Error_Message":"PLACEHOLDER",
                 "hf_mirrors":["https://mirror.example.test"]
             });
+            if uri.path().ends_with("/rejected") {
+                return (StatusCode::BAD_REQUEST, axum::Json(json!({
+                    "code":"HTTP_400", "message":"private detail", "params":{"name":"private detail"},
+                    "hint":"private detail", "field":"name", "blockers":["blocked"]
+                }))).into_response();
+            }
             if uri.path() == "/api/v1/platform-llm" {
                 data["revision"] = json!(1);
                 data["status"] = json!("unset");
@@ -2846,11 +3455,27 @@ mod tests {
             axum::Json(json!({"data":data})).into_response()
         });
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.zip");
+        let data = json!({"download_url": format!("/api/v1/observations/debug-bundles/{}", "a".repeat(64))});
+        download_bundle(&api, &data, Destination::prepare(&path).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"PK\x03\x04fixture diagnostic archive"
+        );
+        assert!(Destination::prepare(&path).is_err());
+        assert!(bundle_ticket(&json!({"download_url":format!("https://example.invalid{}", data["download_url"].as_str().unwrap())})).is_none());
         for route in [
             "vendor-plugins",
             "web-providers",
             "platform-llm",
             "workers/events",
+            "reversible-redaction/rejected",
+            "vendor-plugins/rejected",
+            "web-providers/rejected",
+            "projects/rejected",
         ] {
             let op = Operation {
                 method: Method::GET,
@@ -2858,6 +3483,9 @@ mod tests {
                 profile: Profile::resolve("GET", route, "host"),
                 scope: Scope::Global,
                 guard: Guard::Direct,
+                request_key: false,
+                binary: false,
+                timeout_hint_secs: None,
                 secret: false,
                 write: false,
             };
@@ -2868,21 +3496,38 @@ mod tests {
             };
             let matches = op.decorate(Command::new("test")).get_matches_from(args);
             let mut out = Vec::new();
-            op.execute(
-                Context {
-                    api: &api,
-                    credentials: &credentials,
-                    project: None,
-                    json: false,
-                    global: false,
-                    read_only: true,
-                },
-                &[],
-                &matches,
-                &mut out,
-            )
-            .await
-            .unwrap();
+            let result = op
+                .execute(
+                    Context {
+                        api: &api,
+                        credentials: &credentials,
+                        project: None,
+                        json: false,
+                        global: false,
+                        read_only: true,
+                    },
+                    &[],
+                    &matches,
+                    &mut out,
+                )
+                .await;
+            if route.ends_with("/rejected") {
+                let Err(Error::Remote(_, payload)) = result else {
+                    panic!("{route}")
+                };
+                if route == "projects/rejected" {
+                    assert_eq!(payload["field"], "name");
+                    assert_eq!(payload["blockers"], json!(["blocked"]));
+                    assert_eq!(payload["params"]["name"], "private detail");
+                } else {
+                    assert!(!payload.to_string().contains("private detail"), "{route}");
+                    for field in ["params", "field", "blockers", "hint"] {
+                        assert!(payload.get(field).is_none(), "{route}: {field}");
+                    }
+                }
+                continue;
+            }
+            result.unwrap();
             let output = String::from_utf8(out).unwrap();
             assert!(output.contains("Basic Models"), "{route}");
             assert!(!output.contains("PLACEHOLDER"), "{route}");
@@ -3322,6 +3967,34 @@ mod tests {
     }
 
     #[test]
+    fn secret_preview_only_discloses_explicit_key_ownership() {
+        for ownership in ["shared", "personal"] {
+            let body = json!({"ownership": ownership, "key": "private", "token": "private",
+                "secret": "private", "secrets": {"nested": "private"}, "unknown": "private"});
+            assert_eq!(
+                secret_preview(&Method::POST, "api-keys", &body),
+                json!({"ownership": ownership, "other_fields": "[redacted]"})
+            );
+            assert_eq!(
+                secret_preview(&Method::PATCH, "api-keys", &body),
+                "[redacted]"
+            );
+            assert_eq!(secret_preview(&Method::POST, "grant", &body), "[redacted]");
+        }
+        for body in [
+            json!("shared"),
+            json!({}),
+            json!({"ownership":"shared extra"}),
+            json!({"ownership": ["shared"]}),
+        ] {
+            assert_eq!(
+                secret_preview(&Method::POST, "api-keys", &body),
+                "[redacted]"
+            );
+        }
+    }
+
+    #[test]
     fn worker_preview_and_output_protect_proxy_and_preserve_key_ids() {
         let mut body = json!({"node_policy":{"proxy_override":{"mode":"explicit","url":"http://test:fixture-password@example.invalid"}}});
         let mut data = json!({"credential":{"key_id":"new","secret":"private"},"credentials":[{"key_id":"old","raw_key":"private"}],"token":"private","entitlement_summary":body.clone()});
@@ -3539,7 +4212,7 @@ mod tests {
                 .header("content-type", "application/json; charset=utf-8")
                 .body(reqwest::Body::from(body.to_string()))
                 .unwrap();
-            let error = diagnostic_response(response.into(), route, false, false)
+            let error = diagnostic_response(response.into(), route, false, false, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -3602,6 +4275,117 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn diagnostic_summaries_are_useful_without_file_access() {
+        let response = |mime, body: &'static str| {
+            axum::http::Response::builder()
+                .header("content-type", mime)
+                .header("x-stravia-archive-entries", "metrics.prom,trace.json")
+                .body(reqwest::Body::from(body))
+                .unwrap()
+                .into()
+        };
+        let snapshot = diagnostic_response(
+            response(
+                "text/plain",
+                "# metrics\nstravia_requests{label=\"private\"} 42\n",
+            ),
+            "performance/snapshot",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            snapshot["samples"],
+            json!([{"name":"stravia_requests","value":42.0}])
+        );
+        let timeline = diagnostic_response(
+            response(
+                "application/json",
+                r#"{"traceEvents":[{"name":"proxy.run"}],"metadata":{},"displayTimeUnit":"ms"}"#,
+            ),
+            "performance/timeline",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timeline["event_names"], json!(["proxy.run"]));
+        let zip = diagnostic_response(
+            response("application/zip", "PK\x03\x04abcdefghijklmnopqr"),
+            "performance/export",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zip["files"], json!(["metrics.prom", "trace.json"]));
+        assert!(Destination::prepare(Path::new("out.zip")).is_ok());
+    }
+
+    #[test]
+    fn empty_stats_are_not_unknown_usage() {
+        for count in [0, 1] {
+            let stats = report_data(json!({"data":{"total_requests":count,"total_input_tokens":null,"total_output_tokens":null,"upstream_error_count":0,"billing":{},"actual_cost":{},"currency":{}}}),"stats/overview").unwrap();
+            assert_eq!(
+                stats["total_tokens"],
+                if count == 0 { json!(0) } else { Value::Null }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostic_private_output_is_complete_and_never_clobbers() {
+        let dir = tempfile::tempdir().unwrap();
+        for (route, mime, body) in [
+            (
+                "performance/snapshot",
+                "text/plain",
+                "# metrics\nstravia_requests 42\n",
+            ),
+            (
+                "performance/timeline",
+                "application/json",
+                r#"{"traceEvents":[],"metadata":{},"displayTimeUnit":"ms"}"#,
+            ),
+            (
+                "performance/export",
+                "application/zip",
+                "PK\x03\x04abcdefghijklmnopqr",
+            ),
+        ] {
+            let path = dir.path().join(route.rsplit('/').next().unwrap());
+            let response = || {
+                axum::http::Response::builder()
+                    .header("content-type", mime)
+                    .body(reqwest::Body::from(body))
+                    .unwrap()
+                    .into()
+            };
+            let summary = diagnostic_response(response(), route, false, false, Some(&path))
+                .await
+                .unwrap();
+            assert_eq!(summary["output"], json!(path));
+            assert!(
+                diagnostic_response(response(), route, false, false, Some(&path))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), body.as_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+    #[tokio::test]
     async fn diagnostic_large_timeline_and_bare_task_error() {
         for fail in [false, true] {
             let last = if fail {
@@ -3615,16 +4399,94 @@ mod tests {
                 .body(reqwest::Body::from(body))
                 .unwrap();
             let result =
-                diagnostic_response(response.into(), "performance/timeline", false, false).await;
+                diagnostic_response(response.into(), "performance/timeline", false, false, None)
+                    .await;
             if fail {
                 assert!(
                     matches!(result,Err(Error::Failed(msg)) if msg.contains("commit_state=unknown"))
                 )
             } else {
-                assert_eq!(result.unwrap(), json!({"events":2}))
+                let summary = result.unwrap();
+                assert_eq!(summary["events"], 2);
+                assert!(summary["hint"].as_str().unwrap().contains("--output"));
             }
         }
     }
+    #[tokio::test]
+    async fn binary_delivery_rejects_error_documents_and_oversized_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("download");
+        for mime in [
+            "application/json",
+            "application/problem+json",
+            "text/html; charset=utf-8",
+            "text/event-stream",
+        ] {
+            let response = axum::http::Response::builder()
+                .header("content-type", mime)
+                .body(reqwest::Body::from("unexpected"))
+                .unwrap()
+                .into();
+            assert!(
+                binary_response(response, Some(Destination::prepare(&path).unwrap()), false)
+                    .await
+                    .is_err(),
+                "{mime}"
+            );
+            assert!(!path.exists());
+        }
+        let block = axum::body::Bytes::from(vec![0u8; 1024 * 1024]);
+        let chunks = futures::stream::iter((0..65).map(move |_| Ok::<_, io::Error>(block.clone())));
+        let response = axum::http::Response::builder()
+            .header("content-type", "application/octet-stream")
+            .body(reqwest::Body::wrap_stream(chunks))
+            .unwrap()
+            .into();
+        assert!(
+            matches!(binary_response(response, Some(Destination::prepare(&path).unwrap()), false).await, Err(Error::Failed(message)) if message.contains("64 MiB"))
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn management_timeout_uses_catalog_hint_on_the_request() {
+        let mut meta = json!({"command_path":["example"],"cli_auth_supported":true,"operation_id":"example","method":"GET","path_template":"/example","params":[],"guard":"direct","secret_output":false,"permissions":[{"action":"read"}]});
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for seconds in [None, Some(60), Some(130)] {
+            meta["timeout_hint_secs"] = json!(seconds);
+            let (op, _) = Operation::parse(&CommandMeta::deserialize(&meta).unwrap()).unwrap();
+            let request = op
+                .apply_timeout(client.get("http://127.0.0.1/"))
+                .build()
+                .unwrap();
+            assert_eq!(request.timeout().copied(), seconds.map(Duration::from_secs));
+        }
+    }
+
+    #[test]
+    fn request_key_only_decorates_declared_writes_and_preserves_request_id() {
+        let mut meta = json!({"command_path":["example"],"cli_auth_supported":true,"operation_id":"example","method":"POST","path_template":"/example","params":[],"guard":"confirm","secret_output":false,"permissions":[{"action":"write"}], "request_schema":{}, "idempotency":"request_key"});
+        let parse = |v: &Value| {
+            let (op, _) = Operation::parse(&CommandMeta::deserialize(v).unwrap()).unwrap();
+            op.decorate(Command::new("example")).try_get_matches_from([
+                "example",
+                "--idempotency-key",
+                "first",
+            ])
+        };
+        let args = parse(&meta).unwrap();
+        let mut body = json!({});
+        set_request_key(
+            &mut body,
+            args.get_one::<String>("idempotency-key").unwrap(),
+        )
+        .unwrap();
+        assert!(set_request_key(&mut body, "other").is_err());
+        assert_eq!(body["request_id"], "first");
+        meta["idempotency"] = json!("none");
+        assert!(parse(&meta).is_err());
+    }
+
     #[test]
     fn diagnostic_ticket_cannot_be_downgraded_by_catalog() {
         for (resource, kind) in [
@@ -3635,6 +4497,22 @@ mod tests {
             let meta = json!({"command_path":["bundle"],"cli_auth_supported":true,"operation_id":format!("observation_{kind}_bundle"),"method":"POST","path_template":format!("/observations/{resource}/{{id}}/debug-bundle-tickets"),"params":[],"guard":"confirm","secret_output":false,"permissions":[{"action":"manage_security"}]});
             let (op, _) = Operation::parse(&CommandMeta::deserialize(&meta).unwrap()).unwrap();
             assert!(op.secret && op.write);
+            let cmd = op.decorate(Command::new("bundle"));
+            assert!(
+                cmd.clone()
+                    .try_get_matches_from(["bundle", "--output", "out.zip"])
+                    .is_ok()
+            );
+            assert!(
+                cmd.try_get_matches_from([
+                    "bundle",
+                    "--output",
+                    "out.zip",
+                    "--to-file",
+                    "out.json"
+                ])
+                .is_err()
+            );
         }
     }
 

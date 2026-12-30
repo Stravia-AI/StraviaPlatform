@@ -19,6 +19,38 @@ use stravia_runtime_contract::protocol::ir::ContentBlock;
 use stravia_runtime_contract::protocol::ir::DocumentSource;
 use stravia_runtime_contract::protocol::ir::MediaSource;
 
+/// Only project a locally classified error; never echo upstream messages or raw JSON.
+fn stream_parse_error(
+    error: &stravia_runtime_contract::protocol::ir::AiError,
+    protocol: stravia_runtime_contract::protocol::ids::Protocol,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    use stravia_runtime_contract::protocol::{
+        STREAM_PARSE_ERROR, ids::Protocol, is_platform_stream_parse_error,
+    };
+    if !is_platform_stream_parse_error(error) {
+        return None;
+    }
+    let message = "Invalid upstream response";
+    Some(match protocol {
+        Protocol::GoogleGemini => {
+            json!({"code":502,"status":"UNAVAILABLE","message":message,"details":[{"reason":STREAM_PARSE_ERROR}],"retryable":false})
+        }
+        Protocol::OpenResponses => {
+            json!({"type":"invalid_upstream_response","code":"invalid_upstream_response","message":message,"param":null,"retryable":false})
+        }
+        Protocol::OpenAICompatible | Protocol::AnthropicMessages => {
+            let kind = if protocol == Protocol::AnthropicMessages {
+                "api_error"
+            } else {
+                "server_error"
+            };
+            json!({"type":kind,"code":STREAM_PARSE_ERROR,"message":message,"retryable":false})
+        }
+        _ => return None,
+    })
+}
+
 /// 编码器消费原有条目；只暂存需要降级的正文，避免克隆整段历史。
 /// 返回前导指令数；保留原角色供出口区分普通用户消息和降级指令。
 fn project_inline_text(

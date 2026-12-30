@@ -782,7 +782,8 @@ fn adapter(endpoint: ProtocolEndpoint) -> Result<&'static dyn ProtocolAdapter, T
         .ok_or(TransformError::Unsupported { endpoint })
 }
 
-fn upstream_decode_error(
+/// Apply the same wire/protocol distinction to adapters decoding a complete stream.
+pub fn upstream_decode_error(
     endpoint: ProtocolEndpoint,
     direction: TransformDirection,
     source: anyhow::Error,

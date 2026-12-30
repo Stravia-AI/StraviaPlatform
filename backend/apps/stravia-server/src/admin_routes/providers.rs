@@ -113,6 +113,8 @@ pub(super) fn operations() -> OperationRegistry {
                 guard,
                 idempotency,
                 secret_output,
+                timeout_hint_secs: None,
+                response_mode: None,
                 dry_run: false,
             }
         };
@@ -565,7 +567,7 @@ pub(super) fn operations() -> OperationRegistry {
             &[],
             Guard::Direct,
             Idempotency::Idempotent,
-            true,
+            false,
         ),
         operation(
             "oauth_cancel",
@@ -1771,11 +1773,67 @@ pub(super) async fn refresh_token_oauth_session_handler(
     }
 }
 
+// CLI 轮询只返回状态。完整授权链接可能嵌入设备码，原始上游错误也可能回显凭据。
+fn cli_oauth_status(mut status: AuthSessionStatusData) -> serde_json::Value {
+    use super::cli::public_url;
+    match &mut status {
+        AuthSessionStatusData::Pending {
+            redirect_uri,
+            last_error,
+            ..
+        } => {
+            if last_error
+                .as_deref()
+                .is_some_and(observation_output::sensitive)
+            {
+                *last_error = None;
+            }
+            *redirect_uri = public_url(redirect_uri).unwrap_or_default();
+        }
+        AuthSessionStatusData::Ready { resource_url, .. } => {
+            *resource_url = resource_url.as_deref().and_then(public_url);
+        }
+        AuthSessionStatusData::Error { message, .. } => {
+            if observation_output::sensitive(message) {
+                "OAuth session failed.".clone_into(message);
+            }
+        }
+        AuthSessionStatusData::Exchanging { .. } => {}
+    }
+    let mut data = serde_json::json!(status);
+    if let Some(fields) = data.as_object_mut() {
+        fields.remove("user_code");
+        fields.remove("auth_url");
+    }
+    data
+}
+
+#[test]
+fn cli_oauth_status_does_not_repeat_grant_or_credentials() {
+    let pending = serde_json::from_value(serde_json::json!({
+        "status":"pending", "vendor_id":"test", "channel":"oauth", "flow":"device_code",
+        "auth_url":"https://example.invalid/device?user_code=sentinel", "user_code":"sentinel",
+        "callback_mode":"manual", "listener_state":"pending", "redirect_uri":"http://localhost/callback",
+        "last_error":"refresh_token=sentinel", "expires_in":123, "interval":5
+    })).unwrap();
+    let data = cli_oauth_status(pending);
+    assert_eq!(data["expires_in"], 123);
+    assert_eq!(data["redirect_uri"], "http://localhost/callback");
+    assert!(data.get("user_code").is_none() && data.get("auth_url").is_none());
+    assert!(!data.to_string().contains("sentinel"));
+    let ready = cli_oauth_status(AuthSessionStatusData::Ready {
+        expires_in: 123,
+        resource_url: Some("https://example.invalid/base?access_token=sentinel".into()),
+    });
+    assert_eq!(ready["resource_url"], "https://example.invalid/base");
+}
+
 #[utoipa::path(get,path="/oauth/sessions/{session_id}/status",operation_id="oauth_status",tag="oauth",
 params(("session_id"=String, Path)),
 responses((status=200,description="OAuth status",body=OAuthStatusResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn get_oauth_session_status_handler(
     access: Access,
+    cli: Option<Extension<cli::CliRequest>>,
     State(gw): State<Gateway>,
     Extension(callbacks): Extension<OAuthCallbackManager>,
     Path(id): Path<String>,
@@ -1791,7 +1849,12 @@ pub(super) async fn get_oauth_session_status_handler(
             ) {
                 callbacks.release_if_terminal(&id).await;
             }
-            Json(serde_json::json!({ "data": v })).into_response()
+            let data = if cli.is_some() {
+                cli_oauth_status(v)
+            } else {
+                serde_json::json!(v)
+            };
+            Json(serde_json::json!({ "data": data })).into_response()
         }
         Err(e) => err(e),
     }

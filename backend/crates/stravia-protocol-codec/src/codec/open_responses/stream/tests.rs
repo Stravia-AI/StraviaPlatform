@@ -659,6 +659,31 @@ fn stream_formatter_classifies_failures_without_leaking_diagnostics() {
 }
 
 #[test]
+fn stream_formatter_exposes_protocol_failure_without_untrusted_details() {
+    let mut error = stravia_runtime_contract::protocol::platform_stream_parse_error();
+    error.message = "private diagnostic".into();
+    let mut formatter = ResponsesStreamFormatter::new();
+    let events = formatter.format_deltas(&[
+        AiStreamDelta::MessageStart {
+            id: "resp-protocol".into(),
+            model: "model".into(),
+        },
+        AiStreamDelta::StreamError { error },
+    ]);
+    let bodies = event_bodies(&events);
+    let failed = bodies
+        .iter()
+        .find(|body| body["type"] == "response.failed")
+        .unwrap();
+    assert_eq!(
+        failed["response"]["error"]["code"],
+        "invalid_upstream_response"
+    );
+    assert_eq!(failed["response"]["error"]["retryable"], false);
+    assert!(!failed.to_string().contains("private diagnostic"));
+}
+
+#[test]
 fn stream_formatter_preserves_platform_redaction_error_codes_and_non_retryable() {
     use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
     use stravia_runtime_contract::redaction::{

@@ -1,4 +1,8 @@
-use crate::{Error, Identity, Result, api::Api};
+use crate::{
+    Error, Identity, Result,
+    api::Api,
+    profiles::{self, Index, Profile},
+};
 use std::{
     fs,
     io::{ErrorKind, Read, Write},
@@ -10,6 +14,8 @@ const UNSAFE: Error =
 
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(super) struct Credentials {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) project_key: bool,
     pub(super) instance: String,
     pub(super) access_token: String,
     // 旧版只保存访问凭据；到期后只能重新批准。
@@ -33,7 +39,7 @@ pub(super) fn directory() -> Result<PathBuf> {
     Ok(home()?.join(".stravia-cli"))
 }
 
-fn check(path: &std::path::Path, directory: bool) -> Result<()> {
+pub(super) fn check(path: &std::path::Path, directory: bool) -> Result<()> {
     let meta = fs::symlink_metadata(path).map_err(|e| match e.kind() {
         ErrorKind::NotFound => Error::LoginRequired,
         _ => UNSAFE,
@@ -100,13 +106,13 @@ pub(super) fn restrict(dir: Option<&std::path::Path>, file: &std::path::Path) ->
 }
 
 // 不能锁住会被原子替换的 credentials.json。所有修改都使用同一个稳定的锁文件。
-struct Locked {
+pub(super) struct Locked {
     file: fs::File,
     dir: PathBuf,
 }
 
 impl Locked {
-    fn acquire() -> Result<Self> {
+    pub(super) fn acquire() -> Result<Self> {
         let dir = directory()?;
         let builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -142,19 +148,24 @@ impl Locked {
     }
 
     fn save(&self, credentials: &Credentials) -> Result<()> {
+        profiles::save(self, profiles::name(), credentials, Profile::default())
+    }
+    pub(super) fn write(&self, name: &str, value: &impl serde::Serialize) -> Result<()> {
         // 在同一私有目录内原子替换；失败不得破坏之前的登录。
         let file = tempfile::NamedTempFile::new_in(&self.dir).map_err(|_| UNSAFE)?;
         #[cfg(windows)]
         restrict(Some(&self.dir), file.path())?;
-        serde_json::to_writer(&file, credentials).map_err(|_| UNSAFE)?;
+        serde_json::to_writer(&file, value).map_err(|_| UNSAFE)?;
         file.as_file().sync_all().map_err(|_| UNSAFE)?;
-        file.persist(self.dir.join("credentials.json"))
-            .map_err(|_| UNSAFE)?;
+        file.persist(self.dir.join(name)).map_err(|_| UNSAFE)?;
         Ok(())
     }
 
     fn remove(&self) -> Result<()> {
-        fs::remove_file(self.dir.join("credentials.json"))
+        profiles::remove(self)
+    }
+    pub(super) fn remove_file(&self) -> Result<()> {
+        fs::remove_file(self.dir.join(profiles::filename(profiles::name())))
             .map_err(|_| Error::Failed("Login revoked, but could not delete local credentials."))
     }
 
@@ -237,16 +248,107 @@ impl Credentials {
     fn load() -> Result<Self> {
         let dir = directory()?;
         check(&dir, true)?;
-        let path = dir.join("credentials.json");
+        if Index::current()?.keyring {
+            return profiles::lookup();
+        }
+        let path = dir.join(profiles::filename(profiles::name()));
         check(&path, false)?;
         let bytes = fs::read(path).map_err(|_| UNSAFE)?;
         serde_json::from_slice(&bytes)
             .map_err(|_| Error::Failed("Invalid credentials. Run `stravia login`."))
     }
 
-    /// 先做只读身份查询。仅在访问凭据失效后串行换发；工具、写入和人工确认不持锁。
-    pub(super) async fn resume() -> Result<(Api, Self, Identity)> {
+    pub(super) fn key(instance: String, access_token: String) -> Self {
+        Self {
+            project_key: true,
+            instance,
+            access_token,
+            device_id: String::new(),
+            refresh_token: String::new(),
+        }
+    }
+    pub(super) fn is_key(&self) -> bool {
+        self.project_key
+    }
+    pub(super) async fn resume(
+        explicit: Option<&str>,
+        workspace: bool,
+    ) -> Result<(Api, Self, Identity)> {
+        let profile = Index::current()?;
+        let env = std::env::var_os("STRAVIA_API_KEY")
+            .map(|s| {
+                s.into_string()
+                    .map_err(|_| Error::Usage("Invalid STRAVIA_API_KEY."))
+            })
+            .transpose()?;
+        let config = crate::project::DirectoryConfig::nearest()?;
+        let binding = config
+            .binding
+            .as_ref()
+            .filter(|b| b.profile == profiles::name());
+        let check_instance = |instance: &str| {
+            if workspace && explicit.is_none() && binding.is_some_and(|b| b.instance != instance) {
+                return Err(Error::Usage(
+                    "The workspace profile changed instance. Rebind with stravia init.",
+                ));
+            }
+            Ok(())
+        };
+        if env.is_some() || profile.project_id.is_some() {
+            let project = explicit
+                .or_else(|| binding.map(|b| b.project_id.as_str()))
+                .or(profile.project_id.as_deref())
+                .ok_or(Error::ProjectRequired)?;
+            let saved = if let Some(key) = env {
+                if key.is_empty() || key.chars().any(char::is_whitespace) {
+                    return Err(Error::Usage("Invalid STRAVIA_API_KEY."));
+                }
+                let instance = std::env::var("STRAVIA_INSTANCE").unwrap_or_else(|_| {
+                    if profile.instance.is_empty() {
+                        crate::browser::DEFAULT_INSTANCE.into()
+                    } else {
+                        profile.instance.clone()
+                    }
+                });
+                if explicit.is_none()
+                    && !profile.instance.is_empty()
+                    && profile.instance != instance
+                {
+                    return Err(Error::Usage(
+                        "Different STRAVIA_INSTANCE. Specify --project ID explicitly.",
+                    ));
+                }
+                Self::key(instance, key)
+            } else {
+                if profile.project_id.as_deref() != Some(project) {
+                    return Err(Error::ProjectDenied);
+                }
+                let saved = Self::load()?;
+                if !saved.project_key || saved.instance != profile.instance {
+                    return Err(UNSAFE);
+                }
+                saved
+            };
+            check_instance(&saved.instance)?;
+            let api = Api::new(&saved.instance)?;
+            let me = Identity {
+                user: crate::User {
+                    id: profiles::name().into(),
+                    username: None,
+                },
+                default_project_id: project.into(),
+                projects: vec![crate::Project {
+                    id: project.into(),
+                    name: project.into(),
+                }],
+            };
+            return Ok((api, saved, me));
+        }
         let saved = Self::load()?;
+        if saved.project_key {
+            return Err(UNSAFE);
+        }
+        check_instance(&saved.instance)?;
         let api = Api::new(&saved.instance)?;
         let (current, me) = saved.identify(&api).await?;
         Ok((api, current, me))
@@ -275,6 +377,9 @@ impl Credentials {
         user: &str,
         project: &str,
     ) -> Result<String> {
+        if self.is_key() {
+            return Ok(self.access_token.clone());
+        }
         let current = Locked::acquire()?.current(self)?;
         let (current, me) = current.identify(api).await?;
         if me.user.id != user {
@@ -301,6 +406,10 @@ impl Credentials {
         let lock = Locked::acquire()?;
         lock.file.set_len(0).map_err(|_| UNSAFE)?;
         let current = Self::load()?;
+        if Index::current()?.project_id.is_some() {
+            lock.remove()?;
+            return Ok(current.instance);
+        }
         let api = Api::new(&current.instance)?;
         let current = lock.validate(&api, current).await?;
         api.logout(&current.access_token).await?;

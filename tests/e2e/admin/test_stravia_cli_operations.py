@@ -65,8 +65,7 @@ def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, a
     authorize(cli, env)
     call(env, key, route)
     admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
-    config = tmp_path / "repo/.stravia.toml"
-    config.write_text(f'project_id = "{project}"')
+    assert cli("init", "--project", project, "--no-key").returncode == 0
     logs = "observations/interactions"
     row = _wait_for("completed project log", lambda: next((
         item for root in admin(env, "GET", logs + "?project_id=" + project)["roots"]
@@ -103,8 +102,6 @@ def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, a
     assert cli(*detail, "--project", "default").returncode == 1
     assert cli(*detail, "--project", "unknown").returncode == 4
     assert cli(*detail, "--project", project, "--global").returncode == 2
-    config.write_text("[invalid")
-    assert cli(*detail).returncode == 1
     assert _data(cli, *detail, "--global")["interaction"]["id"] == row["id"]
     status, runtime = http_request("GET", env["admin"] + "/api/v1/status", headers=env["auth"])
     assert status == 200 and runtime["status"] == "running"
@@ -128,7 +125,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
     _, route, key = priced_route(env, "personal-limit", billing={"mode": "per_call", "amount": "0.02", "currency": "usd"})
     project = key["project_id"]
     authorize(cli, env, project)
-    config = tmp_path / "repo/.stravia.toml"
+    config = tmp_path / "home/.stravia-cli/config.toml"
     config.write_text("[invalid")
     spend, rpm = "user-quota/spend", "user-quota/rpm"
     policy = {"type": "interval_days", "days": 7, "first_reset_date": "2099-01-01",

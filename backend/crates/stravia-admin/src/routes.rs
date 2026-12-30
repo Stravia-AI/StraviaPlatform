@@ -175,7 +175,11 @@ pub(crate) struct RouteModule<'a> {
 fn route_write_error(error: anyhow::Error, id: &str) -> anyhow::Error {
     let message = error.to_string();
     if message == format!("Route ID already exists: {id}") {
-        error.context(AdminErrorKind::Conflict.plain(message))
+        AdminErrorKind::Conflict.error(
+            "ROUTE_ID_CONFLICT",
+            &message,
+            serde_json::json!({ "route_id": id }),
+        )
     } else if message == format!("Route not found: {id}") || message == "Route not found for update"
     {
         error.context(AdminErrorKind::NotFound.plain(message))

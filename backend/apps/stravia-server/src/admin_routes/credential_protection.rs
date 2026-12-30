@@ -68,7 +68,7 @@ pub(super) fn operations() -> OperationRegistry {
  let mut route=utoipa_axum::routes!($handler);
  route.2=route.2.layer(middleware::from_fn_with_state((AdminAction::$action,$id.starts_with("redaction_discovery_")),authorize_resource));
  registry=registry.routes(route).expect($id);
- registry.operations.push(OperationMeta{operation_id:$id,command:&["redaction",$($cmd),+],permissions:&[Permission{resource:RESOURCE,action:Action::$action}],guard:Guard::$guard,secret_output:false,idempotency:Idempotency::None,dry_run:false,sources:&[]});
+ registry.operations.push(OperationMeta{operation_id:$id,command:&["redaction",$($cmd),+],permissions:&[Permission{resource:RESOURCE,action:Action::$action}],guard:Guard::$guard,secret_output:false,idempotency:Idempotency::None,timeout_hint_secs:None,response_mode:None,dry_run:false,sources:&[]});
  }};}
     register!(credential_rules, "redaction_rules", ["rules"], Read, Direct);
     register!(

@@ -1009,6 +1009,9 @@ fn history_content_block_value(block: &ContentBlock) -> serde_json::Value {
         ContentBlock::AgentMessage(_) => {
             serde_json::to_value(block).expect("agent message contains only strings")
         }
+        ContentBlock::ToolSearchCall { raw } | ContentBlock::ToolSearchOutput { raw } => {
+            raw.clone()
+        }
         ContentBlock::ConfigurationUpdate(update) => {
             let mut obj = serde_json::Map::new();
             obj.insert("type".into(), "configuration_update".into());

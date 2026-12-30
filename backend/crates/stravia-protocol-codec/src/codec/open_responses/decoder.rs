@@ -753,6 +753,30 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
     item.as_object()
         .ok_or_else(|| anyhow::anyhow!("input item must be an object"))?;
 
+    use crate::ir_semantics::AiItemKind;
+    if let Some(kind @ (AiItemKind::ToolSearchCall | AiItemKind::ToolSearchOutput)) =
+        super::native_output_kind(item_type)
+    {
+        for key in ["id", "call_id", "execution", "status"] {
+            anyhow::ensure!(
+                item[key].is_null() || item[key].is_string(),
+                "{item_type} {key} must be a string or null"
+            );
+        }
+        let raw = item.clone();
+        let block = if kind == AiItemKind::ToolSearchCall {
+            ContentBlock::ToolSearchCall { raw }
+        } else {
+            ContentBlock::ToolSearchOutput { raw }
+        };
+        return Ok(Some(AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![block]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }));
+    }
     match item_type {
         "agent_message" => {
             use stravia_runtime_contract::protocol::ir::{AgentMessageBlock, AgentMessagePart};

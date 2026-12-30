@@ -138,6 +138,29 @@ struct DatedResponseResource {
     _user: Option<String>,
 }
 
+fn validate_output_type(item_type: &str) -> Result<bool> {
+    let native = super::native_output_kind(item_type).is_some();
+    if !native
+        && !matches!(
+            item_type,
+            "message"
+                | "function_call"
+                | "function_call_output"
+                | "custom_tool_call"
+                | "custom_tool_call_output"
+                | "reasoning"
+        )
+        && !super::is_registered_extension_item(item_type)
+        && !super::is_hosted_image_generation_item(item_type)
+    {
+        if super::is_namespaced_extension(item_type) {
+            anyhow::bail!("unregistered Open Responses output extension: {item_type}");
+        }
+        anyhow::bail!("unsupported Open Responses output item type: {item_type}");
+    }
+    Ok(native)
+}
+
 fn validate_core_output_item(item: &Value) -> Result<()> {
     let object = item
         .as_object()
@@ -146,6 +169,7 @@ fn validate_core_output_item(item: &Value) -> Result<()> {
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("output item type is missing"))?;
+    validate_output_type(item_type)?;
     if !matches!(
         item_type,
         "message" | "function_call" | "custom_tool_call" | "reasoning"
@@ -562,12 +586,9 @@ impl ResponsesResponseParser {
                             AiItem::function_call(ToolCall::plain_text(call_id, name, input));
                         items.push(with_wire_metadata(canonical, item));
                     }
-                    "agent_message"
-                    | "compaction"
-                    | "compaction_trigger"
-                    | "configuration_update"
-                    | "function_call_output"
-                    | "custom_tool_call_output" => {
+                    kind if super::native_output_kind(kind).is_some()
+                        || matches!(kind, "function_call_output" | "custom_tool_call_output") =>
+                    {
                         let canonical =
                             crate::codec::open_responses::decoder::decode_input_item(item)?
                                 .ok_or_else(|| {
@@ -593,11 +614,6 @@ impl ResponsesResponseParser {
                     extension_type if super::is_registered_extension_item(extension_type) => {
                         super::validate_extension_item(item, true)?;
                         items.push(with_wire_metadata(AiItem::unknown(item.clone()), item));
-                    }
-                    extension_type if super::is_namespaced_extension(extension_type) => {
-                        anyhow::bail!(
-                            "unregistered Open Responses output extension: {extension_type}"
-                        );
                     }
                     other => anyhow::bail!("unsupported Open Responses output item type: {other}"),
                 }
@@ -703,7 +719,7 @@ pub struct ResponsesStreamParser {
     streamed_tool_call_argument_indexes: HashSet<usize>,
     streamed_unknown_item_indexes: HashSet<usize>,
     completed_native_items: HashMap<usize, Value>,
-    open_items: HashMap<usize, (String, String)>,
+    open_items: HashMap<usize, (String, String, Option<String>)>,
     open_content_parts: HashMap<(usize, usize), String>,
     streamed_text: HashMap<(usize, usize), String>,
     streamed_refusal: HashMap<(usize, usize), String>,
@@ -848,7 +864,7 @@ impl ResponsesStreamParser {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow::anyhow!("stream item event missing item_id"))?;
-        let Some((open_id, item_type)) = self.open_items.get(&output_index) else {
+        let Some((open_id, item_type, _)) = self.open_items.get(&output_index) else {
             anyhow::bail!("stream event references no open output item");
         };
         if open_id != item_id {
@@ -1302,45 +1318,31 @@ impl ResponsesStreamParser {
                 {
                     anyhow::bail!("custom_tool_call input is missing");
                 }
-                if !matches!(
-                    item_type,
-                    "message"
-                        | "function_call"
-                        | "function_call_output"
-                        | "custom_tool_call"
-                        | "custom_tool_call_output"
-                        | "reasoning"
-                        | "agent_message"
-                        | "compaction"
-                        | "compaction_trigger"
-                        | "configuration_update"
-                ) && !super::is_registered_extension_item(item_type)
-                    && !super::is_hosted_image_generation_item(item_type)
-                {
-                    anyhow::bail!("unsupported Open Responses output item type: {item_type}");
-                }
+                let native = validate_output_type(item_type)?;
                 let item_id = item
                     .get("id")
+                    .filter(|value| !value.is_null())
                     .or_else(|| item.get("call_id"))
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
-                    .or_else(|| {
-                        matches!(
-                            item_type,
-                            "agent_message"
-                                | "compaction"
-                                | "compaction_trigger"
-                                | "configuration_update"
-                        )
-                        .then_some("")
-                    })
+                    .or(native.then_some(""))
                     .ok_or_else(|| anyhow::anyhow!("output item id is missing"))?
                     .to_owned();
 
                 if event == "response.output_item.added" {
                     if self
                         .open_items
-                        .insert(index, (item_id.clone(), item_type.to_owned()))
+                        .insert(
+                            index,
+                            (
+                                item_id.clone(),
+                                item_type.to_owned(),
+                                item["call_id"]
+                                    .as_str()
+                                    .filter(|_| native)
+                                    .map(str::to_owned),
+                            ),
+                        )
                         .is_some()
                     {
                         anyhow::bail!("output item index {index} was added more than once");
@@ -1363,10 +1365,15 @@ impl ResponsesStreamParser {
                             "output item index {index} completed before its content parts"
                         );
                     }
-                    let Some((open_id, open_type)) = self.open_items.remove(&index) else {
+                    let Some((open_id, open_type, call_id)) = self.open_items.remove(&index) else {
                         anyhow::bail!("output item index {index} completed before it was added");
                     };
-                    if open_id != item_id || open_type != item_type {
+                    if open_id != item_id
+                        || open_type != item_type
+                        || call_id
+                            .as_deref()
+                            .is_some_and(|id| Some(id) != item["call_id"].as_str())
+                    {
                         anyhow::bail!("output item {index} completion does not match its addition");
                     }
                 }
@@ -1481,20 +1488,17 @@ impl ResponsesStreamParser {
                     // 已完成的条目仍有效；显式重复的条目则必须保持一致。
                     if output.get(*index).is_some_and(|item| item != previous) {
                         anyhow::bail!(
-                            "terminal native compaction state differs from the completed item"
+                            "terminal native item differs from the completed item at index {index}"
                         );
                     }
                 }
                 for (index, wire) in output.iter().enumerate() {
-                    if matches!(
-                        wire.get("type").and_then(Value::as_str),
-                        Some(
-                            "agent_message"
-                                | "compaction"
-                                | "compaction_trigger"
-                                | "configuration_update"
-                        )
-                    ) && !self.completed_native_items.contains_key(&index)
+                    if wire
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .and_then(super::native_output_kind)
+                        .is_some()
+                        && !self.completed_native_items.contains_key(&index)
                     {
                         let mut item = super::decoder::decode_input_item(wire)?
                             .ok_or_else(|| anyhow::anyhow!("terminal native item is empty"))?;

@@ -108,6 +108,7 @@ impl ToolCatalogProvider for Catalog {
         };
         for entry in self.visible(context, scope).await? {
             tools.push(ResolvedTool {
+                timeout_hint_secs: None,
                 exposed_name: entry.name,
                 description: None,
                 input_schema: json!({

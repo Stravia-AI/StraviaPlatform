@@ -7,6 +7,20 @@ mod agent;
 mod generate;
 mod read;
 
+/// 提示描述默认交付方式；带 wait 的任务查询仍按用户指定的等待时间延长。
+pub(super) fn delivery(entry: &mut Value, tool: Option<&ResolvedTool>) {
+    let asynchronous = tool.is_some_and(|t| {
+        t.exposed_name == "StraviaGenerate" || t.exposed_name.starts_with("agent_")
+    });
+    let default = if tool.is_none() && entry["action"]["kind"] != "call" {
+        15
+    } else {
+        75
+    };
+    entry["timeout_hint_secs"] = json!(tool.and_then(|t| t.timeout_hint_secs).unwrap_or(default));
+    entry["response_mode"] = json!(if asynchronous { "async_task" } else { "json" });
+}
+
 fn call(path: &str, about: &str, tool: Option<&str>, args: Vec<Value>) -> Value {
     json!({"path":path,"about":about,"action":{"kind":"call","tool":tool},"args":args})
 }
@@ -146,6 +160,20 @@ pub(super) fn catalog(project: &str, tools: Vec<ResolvedTool>) -> Value {
                 ],
             ));
         }
+    }
+    for entry in &mut entries {
+        let tool = entry["action"]["tool"]
+            .as_str()
+            .and_then(|name| tools.iter().find(|t| t.exposed_name == name));
+        // 通用 tools call 的目标在解析位置参数时才确定，只下发显式覆盖值。
+        if entry["action"]["kind"] == "call" && entry["action"]["tool"].is_null() {
+            for t in &tools {
+                if let Some(seconds) = t.timeout_hint_secs {
+                    entry["action"]["tool_timeouts"][&t.exposed_name] = json!(seconds);
+                }
+            }
+        }
+        delivery(entry, tool);
     }
     json!({"version":2,"project_id":project,"commands":entries})
 }

@@ -42,6 +42,7 @@ pub(super) enum Action {
     },
     Request,
     Vendor,
+    Protocol,
     Upstream {
         kind: Option<AiErrorKind>,
         retry_same: bool,
@@ -200,7 +201,10 @@ impl ProviderRoute<'_> {
                     | "target_purpose_mismatch"
                     | "native_image_generation_unsupported" => {
                         if !last.as_ref().is_some_and(|f| {
-                            matches!(f.action, Action::Upstream { .. } | Action::Vendor)
+                            matches!(
+                                f.action,
+                                Action::Upstream { .. } | Action::Vendor | Action::Protocol
+                            )
                         }) {
                             last = Some(failure);
                         }
@@ -212,7 +216,13 @@ impl ProviderRoute<'_> {
                     Action::Local { reroute: true } if !failure.terminal => {
                         AttemptFailureDisposition::TryNextTarget
                     }
-                    Action::Local { .. } | Action::Request => AttemptFailureDisposition::Stop,
+                    // Deterministic decode failures can fail over, but are not a health signal.
+                    Action::Protocol if !failure.terminal => {
+                        AttemptFailureDisposition::TryNextTarget
+                    }
+                    Action::Local { .. } | Action::Request | Action::Protocol => {
+                        AttemptFailureDisposition::Stop
+                    }
                     Action::Vendor => {
                         if failure.terminal {
                             return Err(operation.finish(Some(failure.error)));

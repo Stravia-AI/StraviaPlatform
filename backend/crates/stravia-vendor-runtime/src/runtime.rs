@@ -2635,6 +2635,40 @@ mod profile_admission_tests {
     }
 
     #[test]
+    fn tool_search_projection_requires_channel_support() {
+        use stravia_protocol_contract::protocol::ir::{AiItem, ContentBlock, MessageContent, Role};
+        let mut descriptor = descriptor();
+        let provider = snapshot("alpha");
+        let request = AiRequest::new(
+            "model",
+            vec![AiItem {
+                role: Role::Assistant,
+                content: MessageContent::Blocks(vec![ContentBlock::ToolSearchCall {
+                    raw: serde_json::json!({"type":"tool_search_call"}),
+                }]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        );
+        assert!(
+            crate::project_guest_request(&descriptor, &provider, &request)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        descriptor.providers[0].channels[0]
+            .inference_caps
+            .features
+            .insert(stravia_vendor_sdk::ChannelFeature::ToolSearch);
+        let projected = crate::project_guest_request(&descriptor, &provider, &request).unwrap();
+        assert_eq!(
+            projected.items[0].tool_search_payload(),
+            Some(&serde_json::json!({"type":"tool_search_call"}))
+        );
+    }
+
+    #[test]
     fn agent_message_projection_defaults_to_user_for_old_guest() {
         use stravia_protocol_contract::protocol::ir::{
             AgentMessageBlock, AgentMessagePart, AiItem, ContentBlock, MessageContent, Role,

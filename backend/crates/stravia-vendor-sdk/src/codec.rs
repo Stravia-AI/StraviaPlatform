@@ -127,6 +127,8 @@ impl std::fmt::Display for CodecError {
 impl std::error::Error for CodecError {}
 
 impl CodecError {
+    /// Stable model-error classification carried by the existing WIT Other variant.
+    pub const PROTOCOL_VIOLATION: &'static str = "protocol-violation";
     pub fn invalid(message: impl Into<String>) -> Self {
         Self {
             code: "invalid".into(),
@@ -178,6 +180,11 @@ impl CodecError {
             message: self.message,
             upstream_status: None,
         }
+    }
+
+    pub fn is_protocol_violation(&self) -> bool {
+        self.code == "model-error"
+            && self.model_error_kind.as_deref() == Some(Self::PROTOCOL_VIOLATION)
     }
 
     /// Reconstruct a typed [`AiError`] when the codec reported an upstream model error.
@@ -880,10 +887,12 @@ mod tests {
         let protocol_err = CodecError {
             code: "model-error".into(),
             message: "protocol violation".into(),
-            model_error_kind: Some("unknown".into()),
+            model_error_kind: Some(CodecError::PROTOCOL_VIOLATION.into()),
             raw_error: None,
         }
         .into_response_plugin_error();
+        assert!(protocol_err.kind.is_protocol_violation());
+        assert!(!ErrorKind::upstream(Some(AiErrorKind::Unknown), None).is_protocol_violation());
         assert_eq!(
             protocol_err.kind.model_error_kind(),
             Some(AiErrorKind::Unknown)

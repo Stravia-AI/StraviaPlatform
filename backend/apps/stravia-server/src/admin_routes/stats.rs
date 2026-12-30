@@ -24,6 +24,8 @@ pub(super) fn operations() -> OperationRegistry {
                 guard: Guard::Direct,
                 secret_output: false,
                 idempotency: Idempotency::Idempotent,
+                timeout_hint_secs: None,
+                response_mode: None,
                 dry_run: false,
                 sources: &[],
             });
@@ -285,7 +287,7 @@ async fn stats_overview(
     };
     match gw.admin().get_stats_overview(window, filter).await {
         Ok(v) => Json(StatsData { data: v }).into_response(),
-        Err(e) => stats_error(e),
+        Err(e) => stats_window_error(e, window),
     }
 }
 
@@ -327,7 +329,22 @@ async fn stats_series(
         .await
     {
         Ok(v) => Json(StatsData { data: v }).into_response(),
-        Err(e) => stats_error(e),
+        Err(e) => {
+            if params.bucket.is_some()
+                && window.validate().is_ok()
+                && let Some(reason) = e.downcast_ref::<StatsQueryError>()
+            {
+                return crate::operations::reject_with(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_stats_query",
+                    &reason.to_string(),
+                    serde_json::json!({
+                        "hint": super::STATS_BUCKET, "suggested": {"bucket":StatsWindow::BASE_BUCKET_MS / 1000}
+                    }),
+                );
+            }
+            stats_window_error(e, window)
+        }
     }
 }
 
@@ -390,7 +407,7 @@ async fn stats_by_model(
             }
             Json(StatsData { data }).into_response()
         }
-        Err(e) => stats_error(e),
+        Err(e) => stats_window_error(e, window),
     }
 }
 
@@ -410,7 +427,7 @@ async fn stats_by_provider(
             }
             Json(StatsData { data }).into_response()
         }
-        Err(e) => stats_error(e),
+        Err(e) => stats_window_error(e, window),
     }
 }
 
@@ -430,7 +447,7 @@ async fn stats_by_worker(
             }
             Json(StatsData { data }).into_response()
         }
-        Err(e) => stats_error(e),
+        Err(e) => stats_window_error(e, window),
     }
 }
 
@@ -464,7 +481,7 @@ async fn stats_by_api_key(
             }
             Json(StatsData { data }).into_response()
         }
-        Err(e) => stats_error(e),
+        Err(e) => stats_window_error(e, window),
     }
 }
 
@@ -504,7 +521,7 @@ async fn stats_by_source(
             }
             Json(StatsData { data }).into_response()
         }
-        Err(e) => stats_error(e),
+        Err(e) => stats_window_error(e, window),
     }
 }
 
@@ -522,8 +539,35 @@ async fn stats_by_project(
             }
             Json(StatsData { data }).into_response()
         }
-        Err(e) => stats_error(e),
+        Err(e) => stats_window_error(e, window),
     }
+}
+
+fn stats_window_error(error: anyhow::Error, window: StatsWindow) -> axum::response::Response {
+    if let Err(reason) = window.validate()
+        && error.is::<StatsQueryError>()
+    {
+        const STEP: i64 = StatsWindow::BASE_BUCKET_MS;
+        // 在桶编号上取最近边界，给缺失或逆序的另一端至少留一个完整桶。
+        let nearest = |t: i64| t.saturating_add(STEP / 2) / STEP;
+        let end = window.end_at.map(nearest);
+        let start = window
+            .start_at
+            .map(nearest)
+            .unwrap_or_else(|| end.unwrap_or(2) - 1)
+            .clamp(1, i64::MAX / STEP - 1);
+        let end = end.unwrap_or(start + 1).max(start + 1);
+        return crate::operations::reject_with(
+            StatusCode::BAD_REQUEST,
+            "invalid_stats_query",
+            &reason.to_string(),
+            serde_json::json!({
+                "hint": super::STATS_WINDOW, "alignment_ms": STEP,
+                "suggested": {"start_at": start * STEP, "end_at": end * STEP}
+            }),
+        );
+    }
+    stats_error(error)
 }
 
 fn stats_error(error: anyhow::Error) -> axum::response::Response {

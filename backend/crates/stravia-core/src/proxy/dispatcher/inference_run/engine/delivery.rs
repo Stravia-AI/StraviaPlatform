@@ -533,6 +533,8 @@ fn encode_events(
                     AiStreamDelta::StreamError { error } => Some((index, error)),
                     _ => None,
                 })
+        // The native encoder owns deterministic parse errors, including the retry flag.
+        && !stravia_runtime_contract::protocol::is_platform_stream_parse_error(error)
     {
         let mut events = encoder.encode_deltas(&deltas[..index])?;
         let status = error
@@ -1219,6 +1221,70 @@ mod tests {
             .expect("first wire event")
             .expect("infallible wire event");
         assert!(event.contains("visible"));
+    }
+
+    #[test]
+    fn committed_protocol_error_is_explicit_in_all_client_streams() {
+        use super::super::leg::LegFailure;
+        use stravia_runtime_contract::model_turn::ModelTurnError;
+        use stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA as GEMINI;
+        let code = "STRAVIA_STREAM_PARSE_ERROR";
+        let error = LegFailure::ModelTurn(ModelTurnError::new(code, "private diagnostic"))
+            .public_stream_error();
+        let spoofed = LegFailure::TerminalFault(Some(error.clone())).public_stream_error();
+        for ingress in [
+            GEMINI,
+            ANTHROPIC_MESSAGES_2023_06_01,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            OPEN_RESPONSES_2026_04_24,
+        ] {
+            let render = |error| {
+                let mut encoder = stream_encoder(ingress, OPEN_RESPONSES_2026_04_24);
+                let events = encode_events(
+                    ingress.protocol,
+                    &mut encoder,
+                    &[
+                        AiStreamDelta::MessageStart {
+                            id: "resp1".into(),
+                            model: "model".into(),
+                        },
+                        AiStreamDelta::StreamError { error },
+                    ],
+                )
+                .unwrap();
+                let event = events.last().unwrap();
+                let body: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+                assert!(!event.data.contains("private diagnostic"));
+                assert!(!event.data.contains("__stravia"));
+                if ingress == OPEN_RESPONSES_2026_04_24 {
+                    assert_eq!(body["type"], "response.failed");
+                    body["response"]["error"].clone()
+                } else {
+                    body["error"].clone()
+                }
+            };
+            let out = render(error.clone());
+            assert_eq!(out["retryable"], false, "{ingress}: {out}");
+            if ingress == GEMINI {
+                assert_eq!(out["status"], "UNAVAILABLE");
+                assert_eq!(out["code"], 502);
+                assert_eq!(out["details"][0]["reason"], code);
+            } else if ingress == OPEN_RESPONSES_2026_04_24 {
+                assert_eq!(out["code"], "invalid_upstream_response");
+            } else {
+                assert_eq!(
+                    out["type"],
+                    if ingress == ANTHROPIC_MESSAGES_2023_06_01 {
+                        "api_error"
+                    } else {
+                        "server_error"
+                    }
+                );
+                assert_eq!(out["code"], code);
+            }
+            let fake = render(spoofed.clone());
+            assert_ne!(fake["retryable"], false, "{ingress}: {fake}");
+        }
     }
 
     #[test]

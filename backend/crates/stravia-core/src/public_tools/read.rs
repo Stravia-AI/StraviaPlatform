@@ -2239,6 +2239,7 @@ impl PublicTool for ReadTool {
             return self.cli_metadata(context).await;
         }
         Ok(super::ResolvedTool {
+            timeout_hint_secs: None,
             exposed_name: TOOL_NAME.into(),
             description: self.description_for(context).await,
             input_schema: input_schema(),

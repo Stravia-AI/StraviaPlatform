@@ -23,17 +23,17 @@ def test_agent_shortcut_follows_project_access_and_wait(cli, usage_env, stravia_
     _, route, key = priced_route(env, "cli-agent")
     project = key["project_id"]
     unbound = create_scoped_project(env["admin"], env["auth"], [])
-    config = tmp_path / "repo/.stravia.toml"
+    config = tmp_path / "home/.stravia-cli/config.toml"
     with catalog_host(env, stravia_binary, "--test-cli-accounting", route["id"]):
         authorize(cli, env, project)
-        assert "agent accounting" in success(cli("commands"))["commands"]
+        assert "agent accounting" in success(cli("commands", "--all"))["commands"]
         assert "accounting" in cli("agent", "--help").stdout
         names = [t["name"] for t in success(cli("tools", "list"))["tools"]]
         assert [name for name in names if name.startswith("agent_")] == ["agent_accounting"]
         shortcut = ("agent", "accounting")
         help_text = cli(*shortcut, "--help").stdout
         assert "prompt" in help_text and "--wait" in help_text
-        assert "agent accounting" not in success(cli("commands", "--project", unbound))["commands"]
+        assert "agent accounting" not in success(cli("commands", "--all", "--project", unbound))["commands"]
         rejected(cli(*shortcut, "--help", "--project", unbound), 4)
         rejected(cli(*shortcut, "not allowed", "--project", unbound), 4)
         for private in ("media_understanding", "audio_understanding"):
@@ -44,7 +44,7 @@ def test_agent_shortcut_follows_project_access_and_wait(cli, usage_env, stravia_
             assert "--wait" not in cli(*shortcut, "--help").stdout
             rejected(cli(*shortcut, "do not submit", "--wait"), 4)
         config.write_text("[tools]\nagent_accounting = false\n")
-        assert "agent accounting" not in success(cli("commands"))["commands"]
+        assert "agent accounting" not in success(cli("commands", "--all"))["commands"]
         rejected(cli(*shortcut, "disabled"), 4)
         rejected(cli("tools", "call", "agent_accounting", "--args", '{"prompt":"disabled","artifacts":[]}'), 4)
         config.unlink()
@@ -52,7 +52,7 @@ def test_agent_shortcut_follows_project_access_and_wait(cli, usage_env, stravia_
         answer = success(cli(*shortcut, "first request", "--wait"))
         assert answer["name"] == "agent_accounting" and answer["structured_content"]["output"] == "ok"
         admin(env, "PATCH", f"projects/{project}", {"allow_all_models": False, "model_ids": []})
-        assert "agent accounting" not in success(cli("commands"))["commands"]
+        assert "agent accounting" not in success(cli("commands", "--all"))["commands"]
         rejected(cli(*shortcut, "revoked"), 4)
         rejected(cli("tools", "call", "agent_accounting", "--args", '{"prompt":"revoked","artifacts":[]}'), 4)
         assert sum(env["attempts"].values()) == 1
@@ -122,7 +122,7 @@ def test_live_extension_changes_and_local_preferences(cli, usage_env, stravia_bi
         entry = {"name": name, "user_id": success(cli("status"))["user"]["id"], "project_id": "default", "parameter": "text"}
         assert not visible()
         publish(catalog, entry)
-        assert visible() and name not in success(cli("commands"))["commands"]
+        assert visible() and name not in success(cli("commands", "--all"))["commands"]
         listed = {t["name"]: t for t in success(cli("tools", "list"))["tools"]}
         assert "StraviaRead" in listed and listed[name]["description"] is None
         assert success(cli("tools", "describe", name))["tool"] == listed[name]
@@ -140,13 +140,15 @@ def test_live_extension_changes_and_local_preferences(cli, usage_env, stravia_bi
         assert not visible()
         rejected(cli("tools", "describe", name), 4)
         rejected(count(sentence="disabled"), 4)
-        (repo / ".stravia.toml").write_text('[tools]\n"extension.count" = true\n')
+        config = tmp_path / "home/.stravia-cli/config.toml"
+        config.write_text('[tools]\n"extension.count" = true\n')
         assert visible() and success(count(sentence="on"))["structured_content"] == {"characters": 2}
-        (child / ".stravia.toml").write_text("[tools]\n")
-        assert not visible() and visible(repo)
+        config.write_text(disabled)
+        assert not visible() and not visible(repo)
         rejected(count(sentence="nearest"), 4)
-        (child / ".stravia.toml").write_text('[tools]\n"extension.count" = true\n')
-        assert visible()
+        rejected(count(cwd=repo, sentence="parent"), 4)
+        config.write_text('[tools]\n"extension.count" = true\n')
+        assert visible() and visible(repo)
 
         for change in ({"scope": "group/reports"}, {"user_id": "another-user"}, {"project_id": "another-project"}):
             publish(catalog, {**entry, **change})
@@ -171,8 +173,8 @@ def test_scope_selects_commands_and_same_named_tools_without_fallback(cli, usage
         common = {"name": name, "user_id": success(cli("status"))["user"]["id"], "project_id": "default", "parameter": "text"}
         report = {**common, "scope": "group/reports", "parameter": "title"}
         publish(catalog, common, report)
-        assert "read" in success(cli("commands"))["commands"]
-        assert "read" not in success(cli("commands", *scope))["commands"]
+        assert "read" in success(cli("commands", "--all"))["commands"]
+        assert "read" not in success(cli("commands", "--all", *scope))["commands"]
         assert "--scope" in cli("tools", "list", "--help").stdout
         help_text = cli(*scope, "tools", "call", "--help").stdout
         assert "--args" in help_text and "--wait" not in help_text
@@ -187,10 +189,10 @@ def test_scope_selects_commands_and_same_named_tools_without_fallback(cli, usage
         rejected(cli(*call, '{"title":"abc"}', *scope), 2)
         assert success(cli(*scope, *call, '{"heading":"test"}'))["structured_content"] == {"characters": 4}
         rejected(cli(*call, '{"heading":"test"}', *scope, "--wait"), 4)
-        (tmp_path / "repo/.stravia.toml").write_text('[tools]\n"extension.count" = false\n')
+        (tmp_path / "home/.stravia-cli/config.toml").write_text('[tools]\n"extension.count" = false\n')
         assert not success(cli("tools", "list", *scope))["tools"]
         rejected(cli(*call, '{"heading":"test"}', *scope), 4)
-        (tmp_path / "repo/.stravia.toml").unlink()
+        (tmp_path / "home/.stravia-cli/config.toml").unlink()
         publish(catalog, common, {**report, "user_id": "another-user"})
         for command in (("commands",), ("tools", "list"), ("tools", "describe", name), (*call, '{"text":"abc"}')):
             rejected(cli(*command, *scope), 4)

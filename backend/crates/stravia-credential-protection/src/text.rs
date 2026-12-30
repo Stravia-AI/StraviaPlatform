@@ -1229,6 +1229,7 @@ pub(super) fn blocks(blocks: & $($qualifier)* [ContentBlock], reject_ambiguous: 
                     }
                 }
             }
+            ContentBlock::ToolSearchCall { raw } | ContentBlock::ToolSearchOutput { raw } => json_values(raw, None, location, visit)?,
             ContentBlock::Unknown { raw } => wire_text(raw, location, visit)?,
             ContentBlock::Image { .. } | ContentBlock::Audio { .. } | ContentBlock::File { .. } | ContentBlock::Video { .. } | ContentBlock::RedactedThinking { .. } | ContentBlock::Compaction { .. } | ContentBlock::CompactionTrigger {} | ContentBlock::ConfigurationUpdate(_) | ContentBlock::ContainerUpload { .. } => {}
         }
@@ -2499,6 +2500,24 @@ mod tests {
             let mut request = make_request(author, recipient);
             redact_all(&mut request, std::slice::from_ref(&mapping)).unwrap();
         }
+    }
+
+    #[test]
+    fn tool_search_payloads_protect_nested_extensions() {
+        let mapping = mapping_of("synthetic-sensitive-value", 'a');
+        let mut request = AiRequest::new("model", [
+            ContentBlock::ToolSearchCall { raw: serde_json::json!({"type":"tool_search_call","arguments":{"query":mapping.secret}}) },
+            ContentBlock::ToolSearchOutput { raw: serde_json::json!({"type":"tool_search_output","tools":[{"future":mapping.secret}]}) },
+        ].into_iter().map(|block| AiItem { role: stravia_runtime_contract::protocol::ir::Role::Assistant, content:MessageContent::Blocks(vec![block]), tool_calls:None,tool_call_id:None,meta:None }).collect());
+        redact_all(&mut request, std::slice::from_ref(&mapping)).unwrap();
+        assert_eq!(
+            request.items[0].tool_search_payload().unwrap()["arguments"]["query"],
+            mapping.reference
+        );
+        assert_eq!(
+            request.items[1].tool_search_payload().unwrap()["tools"][0]["future"],
+            mapping.reference
+        );
     }
 
     #[test]
