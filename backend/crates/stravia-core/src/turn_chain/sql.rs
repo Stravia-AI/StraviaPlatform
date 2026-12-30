@@ -140,26 +140,39 @@ async fn pg_ancestors(
     principal: &str,
     kind: TurnNodeKind,
     id: &TurnNodeId,
-    known: Option<&str>,
+    known: Option<&[String]>,
 ) -> Result<Vec<StoredAncestorRow>, TurnUnavailable> {
+    let known = known.unwrap_or_default();
     let rows = sqlx::query_as::<_,PgAncestor>(concat!(
         "WITH RECURSIVE ancestors AS (\
          SELECT n.node_pk,n.parent_pk,n.scope_id,n.kind,n.is_checkpoint FROM turn_nodes n \
          JOIN content_scopes s ON s.id=n.scope_id WHERE n.id=$1 AND s.principal=$2 AND n.kind=$3 AND NOT n.deleting \
          UNION SELECT n.node_pk,n.parent_pk,n.scope_id,n.kind,n.is_checkpoint FROM ancestors a \
          JOIN turn_nodes n ON n.node_pk=a.parent_pk AND n.scope_id=a.scope_id AND n.kind=a.kind \
-         WHERE NOT a.is_checkpoint AND NOT n.deleting AND n.id NOT IN (SELECT jsonb_array_elements_text($4::jsonb))) \
+         WHERE NOT a.is_checkpoint AND NOT n.deleting AND NOT (n.id=ANY($4::text[]))) \
          SELECT n.node_pk,n.scope_id,n.parent_pk,n.id,p.id AS parent_id,n.payload_version,n.payload,\
          (extract(epoch FROM n.created_at)*1000)::bigint AS created_at,n.is_checkpoint,",content::reference_projection!(pg18),
         " FROM ancestors a JOIN turn_nodes n USING(node_pk) LEFT JOIN turn_nodes p ON p.node_pk=n.parent_pk"
-    )).bind(id.as_str()).bind(principal).bind(kind.as_str()).bind(known.unwrap_or("[]"))
+    )).bind(id.as_str()).bind(principal).bind(kind.as_str()).bind(known)
         .fetch_all(connection).await.map_err(read_sql("turn_chain.select_ancestors"))?;
     tracing::Span::current().record("node_count", rows.len() as u64);
-    let mut expanded = Vec::with_capacity(rows.len());
+    let rows_read = rows.len();
+    let mut expanded = Vec::with_capacity(rows_read);
     for row in rows {
         row.expand(&mut expanded).map_err(restore_error)?;
     }
-    order_ancestors(expanded, id)
+    let mut ordered = order_ancestors(expanded, id)?;
+    // CTE 看不到检查点中封装的逻辑祖先，展开后仍须遵守请求内已验证前缀。
+    if !known.is_empty() && ordered.len() > rows_read {
+        let cached: std::collections::HashSet<_> = known.iter().collect();
+        if let Some(index) = ordered[..ordered.len() - 1]
+            .iter()
+            .rposition(|row| cached.contains(&row.id))
+        {
+            ordered.drain(..=index);
+        }
+    }
+    Ok(ordered)
 }
 
 /// 统一保留期由存储持有；读写不按节点到期时间过滤，缓存有效期按头节点
@@ -597,7 +610,7 @@ impl SqlTurnChainStore {
         principal: &Principal,
         kind: TurnNodeKind,
         id: &TurnNodeId,
-        known: Option<&str>,
+        known: Option<&[String]>,
     ) -> Result<Vec<StoredAncestorRow>, TurnUnavailable> {
         let principal = principal.continuation_key();
         macro_rules! select {
@@ -616,7 +629,7 @@ impl SqlTurnChainStore {
                            WHERE n.node_pk=a.parent_pk AND n.scope_id=a.scope_id AND n.kind=a.kind \
                            AND ").push(live_node!($backend));
                 if let Some(known) = known {
-                    query.push($known_start).push_bind(known).push($known_end);
+                    query.push($known_start).push_bind(serde_json::to_string(known).map_err(storage)?).push($known_end);
                 }
                 query.push(") SELECT n.node_pk,n.scope_id,n.parent_pk,n.id,parent.id AS parent_id,n.payload_version,")
                     .push($payload).push(content::reference_projection!($backend))
@@ -885,7 +898,7 @@ impl SqlTurnChainStore {
         if let Some(chain) = context.get(id) {
             return Ok((chain, None));
         }
-        let known = serde_json::to_string(&context.validated_ids()).map_err(storage)?;
+        let known = context.validated_ids();
         let mut rows = self
             .select_ancestors(principal, kind, id, Some(&known))
             .await?;
@@ -1490,23 +1503,24 @@ impl PreparedTurn {
                 let scope = crate::content_store::postgres::resolve_scope(transaction,principal).await.map_err(commit_storage)?;
                 let mut checkpoint = commit.parent_id.is_none() || $replace;
                 let parent_pk = if let Some(parent) = &commit.parent_id {
-                    // 同父首次并发续接需要在新快照中区分首个孩子与 Fork。仅锁直接父行，
-                    // 不修改其载荷；递归 UNION 同时防止损坏的环导致无限回溯。
-                    let state: Option<(i64,i64)> = sqlx::query_as(
+                    // KEY SHARE 防止 GC 删除直接父行，但不阻塞兄弟删除后的父行补标。
+                    // 同父在途提交竞争非阻塞事务锁，竞争者保守按 Fork 处理；获锁者
+                    // 再用新快照查已提交的兄弟，避免两个首子同时走增量写。
+                    let state: Option<(i64,i64,bool)> = sqlx::query_as(
                         "WITH RECURSIVE seed AS (SELECT node_pk,parent_pk,is_checkpoint FROM turn_nodes \
-                         WHERE id=$1 AND scope_id=$2 AND kind=$3 AND NOT deleting FOR NO KEY UPDATE), \
+                         WHERE id=$1 AND scope_id=$2 AND kind=$3 AND NOT deleting FOR KEY SHARE), \
                          chain AS (SELECT * FROM seed UNION SELECT n.node_pk,n.parent_pk,n.is_checkpoint \
                          FROM chain a JOIN turn_nodes n ON n.node_pk=a.parent_pk \
                          WHERE NOT a.is_checkpoint AND n.scope_id=$2 AND n.kind=$3 AND NOT n.deleting) \
-                         SELECT node_pk,(SELECT count(*) FROM chain) FROM seed WHERE EXISTS \
+                         SELECT node_pk,(SELECT count(*) FROM chain),pg_try_advisory_xact_lock(hashtext('stravia:turn-child'),hashtext($1)) FROM seed WHERE EXISTS \
                          (SELECT FROM chain WHERE parent_pk IS NULL OR is_checkpoint)")
                         .bind(parent.as_str()).bind(scope).bind(commit.kind.as_str()).fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
-                    let Some((pk,depth)) = state else {
+                    let Some((pk,depth,exclusive)) = state else {
                         let duplicate: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM turn_nodes WHERE id=$1)")
                             .bind(commit.id.as_str()).fetch_one(&mut *transaction).await.map_err(commit_storage)?;
                         return Err(if duplicate { TurnCommitError::AlreadyExists } else { TurnCommitError::ParentUnavailable });
                     };
-                    checkpoint = checkpoint || depth >= CHECKPOINT_INTERVAL || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM turn_nodes WHERE parent_pk=$1)").bind(pk).fetch_one(&mut *transaction).await.map_err(commit_storage)?;
+                    checkpoint = checkpoint || !exclusive || depth >= CHECKPOINT_INTERVAL || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM turn_nodes WHERE parent_pk=$1)").bind(pk).fetch_one(&mut *transaction).await.map_err(commit_storage)?;
                     Some(pk)
                 } else { None };
                 let mut ids = content::put_postgres(transaction,scope,&mut self.encoded.contents).await.map_err(commit_storage)?;
@@ -1929,7 +1943,7 @@ impl TurnChainStore for SqlTurnChainStore {
         if let Some(chain) = context.get(id) {
             return Ok(chain);
         }
-        let known = serde_json::to_string(&context.validated_ids()).map_err(storage)?;
+        let known = context.validated_ids();
         let rows = self
             .select_ancestors(principal, kind, id, Some(&known))
             .await?;

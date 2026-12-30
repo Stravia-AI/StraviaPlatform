@@ -3894,7 +3894,7 @@ async fn assert_request_context_contract(store: &SqlTurnChainStore) {
             writer.commit().await.unwrap();
         }
         Backend::Postgres(pool) => {
-            sqlx::query(delete_references)
+            sqlx::query("UPDATE turn_nodes SET content_ids='{}' WHERE scope_id = (SELECT id FROM content_scopes WHERE principal = $1)")
                 .bind(owner.continuation_key())
                 .execute(pool)
                 .await

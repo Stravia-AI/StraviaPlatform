@@ -1,5 +1,5 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0016
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0017
 -- (backend/migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
@@ -1787,19 +1787,6 @@ CREATE TABLE public.turn_node_compactions (
 
 
 --
--- Name: turn_node_contents; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.turn_node_contents (
-    node_pk bigint NOT NULL,
-    scope_id bigint NOT NULL,
-    ordinal bigint NOT NULL,
-    content_id bigint NOT NULL,
-    CONSTRAINT turn_node_contents_ordinal_check CHECK ((ordinal >= 0))
-);
-
-
---
 -- Name: turn_node_markers; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2701,14 +2688,6 @@ ALTER TABLE ONLY public.contents
 
 
 --
--- Name: contents contents_scope_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.contents
-    ADD CONSTRAINT contents_scope_id_id_key UNIQUE (scope_id, id);
-
-
---
 -- Name: credential_custom_rules credential_custom_rules_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3245,22 +3224,6 @@ ALTER TABLE ONLY public.turn_node_compactions
 
 
 --
--- Name: turn_node_contents turn_node_contents_node_pk_content_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_node_contents
-    ADD CONSTRAINT turn_node_contents_node_pk_content_id_key UNIQUE (node_pk, content_id);
-
-
---
--- Name: turn_node_contents turn_node_contents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_node_contents
-    ADD CONSTRAINT turn_node_contents_pkey PRIMARY KEY (node_pk, ordinal);
-
-
---
 -- Name: turn_node_markers turn_node_markers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3282,14 +3245,6 @@ ALTER TABLE ONLY public.turn_node_redaction_mappings
 
 ALTER TABLE ONLY public.turn_nodes
     ADD CONSTRAINT turn_nodes_id_key UNIQUE (id);
-
-
---
--- Name: turn_nodes turn_nodes_node_pk_scope_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_nodes
-    ADD CONSTRAINT turn_nodes_node_pk_scope_id_key UNIQUE (node_pk, scope_id);
 
 
 --
@@ -4448,13 +4403,6 @@ CREATE INDEX idx_turn_node_compactions_record ON public.turn_node_compactions US
 
 
 --
--- Name: idx_turn_node_contents_content; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_turn_node_contents_content ON public.turn_node_contents USING btree (content_id);
-
-
---
 -- Name: idx_turn_node_markers_reference; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5149,22 +5097,6 @@ ALTER TABLE ONLY public.turn_node_compactions
 
 ALTER TABLE ONLY public.turn_node_compactions
     ADD CONSTRAINT turn_node_compactions_record_id_fkey FOREIGN KEY (record_id) REFERENCES public.native_compactions(id) ON DELETE RESTRICT;
-
-
---
--- Name: turn_node_contents turn_node_contents_node_pk_scope_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_node_contents
-    ADD CONSTRAINT turn_node_contents_node_pk_scope_id_fkey FOREIGN KEY (node_pk, scope_id) REFERENCES public.turn_nodes(node_pk, scope_id) ON DELETE CASCADE;
-
-
---
--- Name: turn_node_contents turn_node_contents_scope_id_content_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_node_contents
-    ADD CONSTRAINT turn_node_contents_scope_id_content_id_fkey FOREIGN KEY (scope_id, content_id) REFERENCES public.contents(scope_id, id) ON DELETE RESTRICT;
 
 
 --

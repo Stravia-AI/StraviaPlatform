@@ -132,6 +132,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         sql: TURN_ARRAYS_SQL,
         sha256: "",
     },
+    SchemaMigration {
+        version: 17,
+        description: "0017_drop_turn_node_contents",
+        sql: include_str!("../../../migrations/postgres-v2/0017_drop_turn_node_contents.sql"),
+        sha256: "",
+    },
 ];
 
 /// 社区版迁移账本表名。
@@ -680,7 +686,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(counts().await.unwrap(), (16, 0, leaves));
+        assert_eq!(counts().await.unwrap(), (17, 0, leaves));
     }
 
     #[cfg(feature = "test-harness")]
@@ -725,7 +731,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(state().await.unwrap(), (16, 0, leaves));
+        assert_eq!(state().await.unwrap(), (17, 0, leaves));
         assert!(pool.check_ce_migrations_applied().await.unwrap());
     }
 
@@ -799,7 +805,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=16)
+                .eq(1..=17)
         );
     }
 
