@@ -263,20 +263,20 @@ impl ManagementCatalog<'_> {
     }
 }
 
-fn describe_parameter(path: &str, mut param: Value) -> Value {
+fn describe_parameter(path: &str, param: &mut Value, report: bool) {
     if param["description"].as_str().is_some_and(|s| !s.is_empty()) {
-        return param;
+        return;
     }
     let description = match param["name"].as_str().unwrap_or_default() {
         "group_by" if path == "/stats/models" => "Group by route (default) or upstream.",
         "limit" => "Maximum number of items to return.",
         "offset" => "Number of items to skip.",
         "cursor" => "Opaque cursor from the previous page. Omit for the first page.",
+        "project_id" if report && param["in"] == "query" => "Current project; --global = all.",
         "project_id" => "Project ID, not the display name.",
-        _ => return param,
+        _ => return,
     };
     param["description"] = description.into();
-    param
 }
 
 // 在装配期计算每个命令的引用闭包，按名称去重也允许自引用 schema。
@@ -754,7 +754,7 @@ impl Catalog {
             {
                 collect_schemas(value, &document["components"]["schemas"], &mut schemas)?;
             }
-            commands.push(Registered {
+            let mut command = Registered {
                 target: Target::bind(meta, path),
                 meta,
                 method: method.to_ascii_uppercase().parse()?,
@@ -775,10 +775,7 @@ impl Catalog {
                     })
                     .map(str::to_owned)
                     .unwrap_or_else(|| meta.operation_id.replace('_', " ")),
-                params: params
-                    .into_iter()
-                    .map(|(_, v)| describe_parameter(path, v.clone()))
-                    .collect(),
+                params: params.into_iter().map(|(_, v)| v.clone()).collect(),
                 request_body_required: body
                     .get("required")
                     .map(bool::deserialize)
@@ -793,7 +790,12 @@ impl Catalog {
                     .flatten()
                     .any(|mode| mode.get("cliOAuth").is_some()),
                 error_codes: serde_json::from_value(op["x-stravia-error-codes"].clone())?,
-            });
+            };
+            let report = command.global_report() || command.observation_report();
+            for param in &mut command.params {
+                describe_parameter(path, param, report);
+            }
+            commands.push(command);
         }
         Ok(Self {
             commands,
@@ -1580,6 +1582,38 @@ mod tests {
             let bytes = paths.to_string().len() + op.to_string().len();
             println!("{path}: {bytes} B");
             assert!(bytes <= 5000);
+        }
+        for (path, global) in [
+            ("stats overview", true),
+            ("logs interactions", true),
+            ("logs client-error-groups", false),
+        ] {
+            let skeleton = catalog
+                .selected_view(
+                    &user,
+                    &SingleAdminAuthorizer,
+                    Some("default"),
+                    &admin,
+                    Some(path),
+                    true,
+                )
+                .await?
+                .description("skeleton", None)
+                .unwrap();
+            let project = skeleton["params"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == "project_id")
+                .unwrap();
+            assert_eq!(
+                project["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--global"),
+                global,
+                "{path}"
+            );
         }
         let mut checked = 0;
         for command in view().await?.commands {

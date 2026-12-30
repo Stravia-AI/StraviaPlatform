@@ -853,6 +853,16 @@ impl Operation {
                 approve = true;
                 continue;
             }
+            // 项目子资源（例如规则）自身也可能不存在；只有项目是唯一目标时才把无业务码的 404 归为项目拒绝。
+            if let Some(tail) = self.route.strip_prefix("projects/{project_id}")
+                && let Some(rejection) = project_rejection(
+                    status,
+                    &error,
+                    status == StatusCode::FORBIDDEN || !tail.contains('{'),
+                )
+            {
+                return Err(rejection);
+            }
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
             if plugin {
                 sanitize_plugin_failure(&mut error);
@@ -915,17 +925,6 @@ impl Operation {
                 {
                     *code = json!("SECRET_OPERATION_FAILED");
                 }
-            }
-            if (self.route == "projects/{project_id}"
-                || (status == StatusCode::FORBIDDEN && self.route.starts_with("projects/")))
-                && matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN)
-                && error["code"]
-                    .as_str()
-                    .and_then(crate::output::project_recovery)
-                    .is_none()
-                && matches!(error["commit_state"].as_str(), None | Some("none"))
-            {
-                return Err(Error::ProjectDenied);
             }
             return Err(http_error(status, error, may_write));
         };
@@ -2084,16 +2083,38 @@ fn rejection_exit(status: StatusCode) -> u8 {
     }
 }
 
-pub(super) fn http_error(status: StatusCode, mut payload: Value, write: bool) -> Error {
-    if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
-        && matches!(payload["commit_state"].as_str(), None | Some("none"))
-        && let Some(code) = payload["code"].as_str()
-        && crate::output::project_recovery(code).is_some()
+pub(super) fn project_rejection(
+    status: StatusCode,
+    payload: &Value,
+    project_target: bool,
+) -> Option<Error> {
+    if !matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+        || payload
+            .get("commit_state")
+            .is_some_and(|state| state != "none")
     {
-        return Error::Remote(
+        return None;
+    }
+    match payload["code"].as_str() {
+        Some("project_required") => Some(Error::ProjectRequired),
+        Some("project_key_mismatch") => Some(Error::Remote(
             4,
-            json!({"code":code,"message":"Project unavailable for this identity.","commit_state":"none"}),
-        );
+            json!({"code":"project_key_mismatch","message":"Project unavailable for this identity.","commit_state":"none"}),
+        )),
+        Some(
+            "project_access_denied"
+            | "project_not_found"
+            | "PROJECT_NOT_FOUND"
+            | "project_forbidden",
+        ) => Some(Error::ProjectDenied),
+        _ if project_target => Some(Error::ProjectDenied),
+        _ => None,
+    }
+}
+
+pub(super) fn http_error(status: StatusCode, mut payload: Value, write: bool) -> Error {
+    if let Some(error) = project_rejection(status, &payload, false) {
+        return error;
     }
     if !payload["code"].is_string() || !payload["message"].is_string() {
         return failure(status, payload, write);

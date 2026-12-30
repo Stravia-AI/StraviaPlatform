@@ -57,8 +57,58 @@ def test_cold_management_execution_and_recovery(cli, admin_env):
             result = cli("project", "update", "missing", "--body", '{"name":"example"}', "--yes")
             rejected(result, 4)
             assert json.loads(result.stderr)["suggested_cmd"] == "stravia project list"
+            assert json.loads(result.stderr)["code"] == "project_access_denied"
             assert "private-project" not in result.stderr
         assert not any("schemas=none" in path or "missing" in path for path, _ in catalogs)
+
+
+def test_project_selection_recovery_and_group_help(cli, admin_env):
+    catalogs = []
+    denied = None
+
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            if self.path == "/api/v1/projects/default/capabilities":
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b'{"code":"HTTP_404","message":"private-project"}')
+                return
+            if self.path.startswith("/api/v1/cli/v2/catalog"):
+                catalogs.append(self.path)
+                if denied:
+                    self.send_response(denied)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"forbidden","project_id":"private-project"}')
+                    return
+            super().do_GET()
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        for project, denied in [("missing", None), ("default", 403), ("default", 404)]:
+            for args in [("stats", "overview"), ("commands",), ("describe", "stats", "overview")]:
+                catalogs.clear()
+                result = cli(*args, "--project", project)
+                rejected(result, 4)
+                error = json.loads(result.stderr)
+                assert error["code"] == "project_access_denied"
+                assert error["suggested_cmd"] == "stravia project list" and error["hint"]
+                assert "private-project" not in result.stderr
+                assert len(catalogs) == (1 if denied else 0)
+        denied = None
+        child = cli("project", "capabilities", "get")
+        rejected(child, 4)
+        assert json.loads(child.stderr)["suggested_cmd"] == "stravia project list"
+        assert "private-project" not in child.stderr
+        for args, expected in [(("stats", "help"), ["overview", "series", "models"]),
+                               (("stats", "help", "overview"), ["--start-at", "--end-at"]),
+                               (("project", "help", "create"), ["--input", "--body"]),
+                               (("project", "capabilities", "help"), ["get", "set-web-fetch"])]:
+            help_text = cli(*args)
+            assert help_text.returncode == 0, help_text.stderr
+            assert all(word in help_text.stdout for word in expected)
+        assert not any("schemas=none" in path or "+help" in path for path in catalogs)
 
 
 def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env, tmp_path):

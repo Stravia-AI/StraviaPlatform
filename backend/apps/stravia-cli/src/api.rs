@@ -243,6 +243,8 @@ impl Api {
                 None
             };
         let project_tools = url.path().starts_with("/api/v1/cli/projects/");
+        let project_catalog =
+            !project_tools && url.query_pairs().any(|(key, _)| key == "project_id");
         let mut request = self.client.get(url).bearer_auth(token);
         for cap in disabled {
             request = request.header("X-Stravia-Disabled-Capabilities", *cap);
@@ -282,6 +284,11 @@ impl Api {
                     2,
                     serde_json::json!({"code":body["code"],"message":"Unknown operation or schema. Run stravia commands --search WORD.","did_you_mean":suggestion}),
                 ));
+            }
+            if project_catalog
+                && let Some(error) = crate::admin::project_rejection(status, &body, true)
+            {
+                return Err(error);
             }
             return Err(crate::admin::http_error(status, body, false));
         }

@@ -446,7 +446,8 @@ impl Management {
         let words = command_words(args).skip_while(|word| *word != root);
         let mut prefix = String::new();
         for word in words {
-            if !identifier(word) {
+            if !identifier(word) || word == "help" {
+                // Clap 的组内 help 需要完整的当前子树，也可能带后续子命令。
                 break;
             }
             if !prefix.is_empty() {
@@ -523,13 +524,14 @@ pub(super) async fn describe(
     let project = if global {
         None
     } else {
-        DirectoryConfig::nearest()?
-            .select(me, explicit)
-            .ok()
-            .map(|(p, _)| p.id.as_str())
+        let selected = DirectoryConfig::nearest()?.select(me, explicit);
+        if explicit.is_some() {
+            Some(selected?.0.id.as_str())
+        } else {
+            selected.ok().map(|(p, _)| p.id.as_str())
+        }
     };
-    let global = global || project.is_none() && explicit.is_none();
-    let project = explicit.or(project);
+    let global = global || project.is_none();
     let target = path.join(" ");
     let (section, name) = match requested {
         None => ("skeleton", None),
@@ -962,7 +964,11 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         .map_err(Clone::clone)
         .and_then(|c| c.select(&me, project_arg))
         .map(|(p, _)| p.id.as_str());
-    let selected_id = project_result.as_ref().ok().copied();
+    let selected_id = if project_arg.is_some() {
+        Some(project_result.clone()?)
+    } else {
+        project_result.as_ref().ok().copied()
+    };
     let builtin = matches!(
         root,
         "tools" | "read" | "search" | "history" | "download" | "tasks" | "generate" | "agent"
@@ -972,15 +978,9 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
     let (mut entries, capabilities) = if tool {
         (vec![], vec![])
     } else {
-        let discovery = Management::execution(
-            &api,
-            &credentials,
-            project_arg.or(selected_id),
-            explicit_global,
-            root,
-            args,
-        )
-        .await?;
+        let discovery =
+            Management::execution(&api, &credentials, selected_id, explicit_global, root, args)
+                .await?;
         roots.extend(discovery.groups.into_keys());
         discovery.catalog.entries()?
     };

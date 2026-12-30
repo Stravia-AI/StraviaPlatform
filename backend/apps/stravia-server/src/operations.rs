@@ -407,6 +407,7 @@ fn sanitize(mut envelope: ErrorEnvelope) -> ErrorEnvelope {
         "component_preflight_failed" => &["passed", "available_disk_bytes"],
         "worker_quota_exceeded" => &["max_online_workers", "current_online_worker"],
         "PROVIDER_NAME_CONFLICT" => &["name"],
+        "ROUTE_ID_CONFLICT" => &["route_id"],
         "BATCH_BIND_INVALID_SIZE" => &["min", "max"],
 
         "ROUTE_BIND_FAILED"
@@ -675,6 +676,9 @@ fn error_codes<'a>(id: &str, non_get: bool, write: bool, domain: &'a [String]) -
                 "worker_in_reconnect_grace",
             ]);
         }
+    }
+    if id == "route_create" {
+        codes.push("ROUTE_ID_CONFLICT");
     }
     if id.starts_with("route_") {
         codes.push("ROUTE_NOT_FOUND");
@@ -1203,6 +1207,17 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn route_conflict_only_exposes_the_public_id() {
+        assert!(error_codes("route_create", true, true, &[]).contains(&"ROUTE_ID_CONFLICT"));
+        let mut envelope = ErrorEnvelope::new("ROUTE_ID_CONFLICT", "Conflict");
+        envelope.params = Some(serde_json::json!({"route_id":"public-model", "internal":"hidden"}));
+        assert_eq!(
+            sanitize(envelope).params,
+            Some(serde_json::json!({"route_id":"public-model"}))
+        );
     }
 
     #[test]

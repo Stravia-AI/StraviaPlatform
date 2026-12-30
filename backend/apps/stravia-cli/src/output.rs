@@ -106,7 +106,7 @@ pub fn clap_error(error: &clap::Error) -> Error {
     )
 }
 
-pub(super) fn project_recovery(code: &str) -> Option<(&'static str, &'static str)> {
+fn project_recovery(code: &str) -> Option<(&'static str, &'static str)> {
     match code {
         "project_required" => Some((
             "Specify --project ID or bind an existing project with OAuth.",
@@ -116,10 +116,7 @@ pub(super) fn project_recovery(code: &str) -> Option<(&'static str, &'static str
             "Check the active profile and use the key's own project.",
             "stravia status",
         )),
-        "project_access_denied"
-        | "project_not_found"
-        | "PROJECT_NOT_FOUND"
-        | "project_forbidden" => Some((
+        "project_access_denied" => Some((
             "Check the profile and list visible projects with OAuth before retrying.",
             "stravia project list",
         )),
@@ -179,6 +176,7 @@ pub fn envelope(error: &Error) -> (u8, Value) {
     }
     if matches!(error, Error::ProjectRequired) {
         value["code"] = json!("project_required");
+        value["commit_state"] = json!("none");
     }
     if matches!(error, Error::ProjectDenied) {
         value["code"] = json!("project_access_denied");
@@ -261,6 +259,41 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn project_visibility_and_absence_are_indistinguishable() {
+        const FORBIDDEN: reqwest::StatusCode = reqwest::StatusCode::FORBIDDEN;
+        const NOT_FOUND: reqwest::StatusCode = reqwest::StatusCode::NOT_FOUND;
+        let expected = envelope(&Error::ProjectDenied);
+        for (status, body, scoped) in [
+            (FORBIDDEN, json!({"error":"forbidden"}), true),
+            (NOT_FOUND, json!({"code":"HTTP_404"}), true),
+            (FORBIDDEN, json!({"code":"project_forbidden"}), false),
+            (
+                NOT_FOUND,
+                json!({"code":"PROJECT_NOT_FOUND","params":{"project_id":"private"}}),
+                false,
+            ),
+            (NOT_FOUND, json!({"code":"project_not_found"}), false),
+        ] {
+            let error = crate::admin::project_rejection(status, &body, scoped).unwrap();
+            assert_eq!(envelope(&error), expected);
+        }
+        for state in ["committed", "unknown", "partial"] {
+            assert!(
+                crate::admin::project_rejection(FORBIDDEN, &json!({"commit_state":state}), true)
+                    .is_none()
+            );
+        }
+        assert!(
+            crate::admin::project_rejection(
+                NOT_FOUND,
+                &json!({"code":"custom_credential_rule_not_found"}),
+                false
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn preserves_details() {
         let e = crate::admin::http_error(

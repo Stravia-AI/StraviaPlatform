@@ -82,6 +82,11 @@ def test_global_provider_and_route_serve_a_real_client_with_a_broken_binding(cli
         "model_id": "cli-route", "purpose": "inference",
         "targets": [{"backend_kind": "provider", "provider_id": pid, "model": "gpt-4o-mini"}],
     })
+    duplicate = cli("route", "create", "--input", tmp_path / "request.json", "--yes")
+    assert duplicate.returncode == 1
+    conflict = json.loads(duplicate.stderr)
+    assert conflict["code"] == "ROUTE_ID_CONFLICT"
+    assert conflict["params"]["route_id"] == "cli-route" and conflict["commit_state"] == "none"
     run("route", "update", "cli-route", payload={"display_name": "Renamed route"})
     assert run("route", "get", "cli-route")["display_name"] == console(admin_env, "/models/cli-route")["display_name"] == "Renamed route"
     assert route["id"] in {item["id"] for item in run("route", "list")["items"]}

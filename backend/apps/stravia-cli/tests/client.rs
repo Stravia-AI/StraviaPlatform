@@ -114,6 +114,25 @@ async fn discovery_and_binding() {
             serde_json::from_slice(&out.stderr).unwrap()
         }
     };
+    let unbound = tokio::process::Command::new(env!("CARGO_BIN_EXE_stravia"))
+        .env_remove("STRAVIA_PROFILE")
+        .env(
+            "STRAVIA_API_KEY",
+            format!("{:032x}", rand::random::<u128>()),
+        )
+        .env("STRAVIA_INSTANCE", &instance)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .current_dir(home.path())
+        .args(["tools", "list"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(unbound.status.code(), Some(4));
+    let error: Value = serde_json::from_slice(&unbound.stderr).unwrap();
+    assert_eq!(error["code"], "project_required");
+    assert_eq!(error["suggested_cmd"], "stravia init");
+    assert!(requests.lock().unwrap().is_empty());
     cli(&["init"], 2).await;
     let unconfirmed = cli(&["init", "--project", "demo", "--create-key"], 2).await;
     assert!(unconfirmed["message"].as_str().unwrap().contains("--yes"));
@@ -148,6 +167,21 @@ async fn discovery_and_binding() {
             .unwrap()
             .iter()
             .any(|(url, cached)| url.ends_with("/commands") && *cached)
+    );
+    let before = requests.lock().unwrap().len();
+    for args in [
+        vec!["commands", "--project", "missing"],
+        vec!["describe", "project", "create", "--project", "missing"],
+        vec!["stats", "overview", "--project", "missing"],
+    ] {
+        let rejected = cli(&args, 4).await;
+        assert_eq!(rejected["code"], "project_access_denied");
+        assert_eq!(rejected["suggested_cmd"], "stravia project list");
+    }
+    assert!(
+        !requests.lock().unwrap()[before..]
+            .iter()
+            .any(|(path, _)| path.contains("/catalog"))
     );
     let groups = cli(&["commands"], 0).await;
     assert_eq!(groups["groups"]["project"]["count"], 1);

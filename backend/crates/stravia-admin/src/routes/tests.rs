@@ -9,6 +9,17 @@ use stravia_core::provider_models::{
 };
 use stravia_core::thinking::mapping_control;
 
+#[test]
+fn route_conflict_requires_the_exact_requested_id() {
+    let conflict = || anyhow::anyhow!("Route ID already exists: route-a");
+    let error = route_write_error(conflict(), "route-a");
+    let public = error.downcast_ref::<crate::AdminError>().unwrap();
+    assert_eq!(public.kind, AdminErrorKind::Conflict);
+    assert_eq!(public.code, Some("ROUTE_ID_CONFLICT"));
+    assert_eq!(public.params, json!({"route_id":"route-a"}));
+    assert!(!route_write_error(conflict(), "route-b").is::<crate::AdminError>());
+}
+
 async fn route_fixture_with_protocol(
     protocol: &str,
 ) -> anyhow::Result<(tempfile::TempDir, Gateway, Provider)> {

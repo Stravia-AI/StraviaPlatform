@@ -63,7 +63,7 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 执行管理命令时，先用 `?command=stats&view=paths` 读取该组可见的命令路径，再用 `?command=stats+overview` 获取匹配的执行元数据。这样可以区分多级子命令和位置参数，资源 ID 不会被当作命令名发到目录。两个请求分别按身份和范围校验 ETag。组帮助可请求整个前缀；只有显式列举或旧实例拒绝新查询参数时才需要无筛选索引。
 
-项目访问被拒绝时，先看错误中的 `hint` 和 `suggested_cmd`，用 `stravia status` 核对档案，再用 OAuth 执行 `stravia project list` 核对可见项目。403 不能证明项目不存在。
+项目访问被拒绝或项目不可见时，CLI 统一返回 `project_access_denied`（退出码 `4`）。用 `stravia status` 核对档案，再用 OAuth 执行 `stravia project list` 核对可见项目。403 不能证明项目不存在。若使用 `STRAVIA_API_KEY` 而没有指定或绑定项目，CLI 返回 `project_required`（退出码 `4`，`suggested_cmd` 为 `stravia init`）。可用 `--project ID` 指定 Key 所属项目，或切回 OAuth 档案绑定已有项目。
 
 `cli_auth_supported` 表示该静态 HTTP 路径是否接受 CLI OAuth，不代表旧版桥接命令的可用性。`request_body_required` 区分可省略正文与必填正文；`error_codes` 列出已声明的错误码。`shared_key_allowed` 为 `false` 时，个人密钥操作仍可用，但不能操作共享密钥。实际执行仍会检查目标资源和当前权限。
 
