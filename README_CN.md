@@ -96,7 +96,7 @@ docker run --rm \
 1. 在 [Releases](https://github.com/Stravia-AI/StraviaPlatform/releases) 中按 x64（`x86_64`）或 ARM64（`aarch64`）选择 `stravia-cli-v<版本>-<平台>`：Linux（glibc）为 `linux-<架构>-gnu.tar.gz`，macOS 为 `darwin-<架构>.tar.gz`，Windows 为 `windows-<架构>.zip`。对照同版 `SHA256SUMS` 校验，解压后将 `stravia`（Windows 为 `stravia.exe`）放到 `PATH` 中，执行 `stravia --version` 和 `stravia --help`。
 2. **只在可信环境中授权。** 能运行已登录 CLI 的 Agent 可行使你已有的管理员权限，包括跨项目权限。远程 HTTP 可能让他人读取或篡改授权和请求，请使用 HTTPS。不要将管理员密码或 Cookie 交给 Agent 或 CLI。
 3. 将示例地址换成服务端实际地址，执行 `stravia login --instance https://stravia.example`，在本机浏览器中批准。无头终端加上 `--device`，在另一台设备输入短码。Desktop 用户保持应用运行，执行 `stravia login`（自定义地址用 `--instance` 指定），核对八位核对码后在应用内批准。批准时选择登录默认项目。
-4. 在工作目录运行 `stravia status`，核对实例、账号、当前项目和选择来源。最近的 `.stravia.toml` 可自动选择另一个付费项目，单次命令可用 `--project <ID>` 覆盖。连接实例时用 `stravia commands` 和 `stravia tools --help` 查看业务命令与用法；`stravia --help` 只列出本地命令和发现指引。执行 `stravia tools list --json`，若列表中有 StraviaRead，再执行 `stravia tools describe StraviaRead`。从项目接入页复制 Agent 指引。
+4. 在工作目录运行 `stravia status`，核对实例、账号、当前项目和选择来源。`stravia init` 设置的本机绑定（默认由全部 Git 工作树共享） 可自动选择另一个付费项目，单次命令可用 `--project <ID>` 覆盖。连接实例时用 `stravia commands` 和 `stravia tools --help` 查看业务命令与用法；`stravia --help` 只列出本地命令和发现指引。执行 `stravia tools list --json`，若列表中有 StraviaRead，再执行 `stravia tools describe StraviaRead`。从项目接入页复制 Agent 指引。
 
 如需用 API Key 测试**模型调用**：
 

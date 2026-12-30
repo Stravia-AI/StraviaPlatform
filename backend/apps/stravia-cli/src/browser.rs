@@ -16,10 +16,10 @@ use std::{
 use tokio::{net::TcpListener, process::Command, sync::watch};
 use url::Url;
 
-mod paste;
+pub(super) mod paste;
 
 pub(super) const CLIENT: &str = "stravia-cli";
-const DEFAULT_INSTANCE: &str = "http://127.0.0.1:23471";
+pub(super) const DEFAULT_INSTANCE: &str = "http://127.0.0.1:23471";
 
 #[derive(clap::Args)]
 pub(super) struct Login {
@@ -32,9 +32,9 @@ pub(super) struct Login {
     /// Sign in to Server on another device with a one-time code instead of a callback URL.
     #[arg(long, conflicts_with = "no_browser")]
     pub(super) device: bool,
-    /// Seconds to wait for approval.
-    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u32).range(1..))]
-    pub(super) timeout: u32,
+    /// Read an existing project API key from stdin or a hidden prompt.
+    #[arg(long,alias="api-key-stdin",conflicts_with_all=["no_browser","device"])]
+    pub(super) with_key: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -158,7 +158,7 @@ impl Login {
                 &challenge[..8]
             );
             let callback = api
-                .desktop_approval(serde_json::Value::from_iter(params), self.timeout)
+                .desktop_approval(serde_json::Value::from_iter(params), crate::login_timeout())
                 .await?;
             parse_callback(&callback, &redirect_uri, &state)
                 .ok_or(Error::Failed("Invalid Stravia Desktop callback."))??
@@ -260,7 +260,7 @@ impl Login {
             }
             server.await
         };
-        tokio::time::timeout(Duration::from_secs(self.timeout.into()), wait)
+        tokio::time::timeout(Duration::from_secs(crate::login_timeout().into()), wait)
             .await
             .map_err(|_| {
                 Error::Failed("Browser authorization timed out. Run `stravia login` again.")

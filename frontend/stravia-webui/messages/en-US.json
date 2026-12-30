@@ -992,7 +992,7 @@
   "connect_stravia_before_login": "Before you approve",
   "connect_stravia_permissions": "An Agent that can run the signed-in CLI can use your existing tool and administrator permissions, including in other projects. In Community Edition this is the sole administrator account. Only allow trusted Agents.",
   "connect_stravia_http": "Use HTTPS for remote instances. On remote HTTP, others can read or alter the authorization and requests. The CLI warns but does not block the connection.",
-  "connect_stravia_directory": "The nearest .stravia.toml can automatically select a different paid project without asking. An explicit --project takes priority for one command. Otherwise, if that file selects no project, the login default applies.",
+  "connect_stravia_directory": "A local stravia init binding can automatically select a different paid project without asking. An explicit --project takes priority for one command. Without a binding or override, the login default applies.",
   "connect_stravia_migration": "Migrating from inbound MCP",
   "connect_stravia_mcp": "Inbound MCP is no longer available. Existing configurations no longer work. Private results stay with the original API Key and won’t transfer to the CLI. Retrieve needed private results before upgrading. Update clients manually; Stravia won’t rewrite their settings.",
   "connect_stravia_upload": "Even if upload instructions were off, upgrading can turn them on and issue temporary upload grants automatically when a Key has transparent injection enabled and a working upload URL is configured. Review both settings before upgrading.",

@@ -35,7 +35,7 @@ def test_search_and_source_pages_follow_live_capabilities_without_reinstall(cli,
     help_text = cli("search", "--help").stdout
     assert "--domain" in help_text and "--wait" in help_text
     global_config = tmp_path / "home/.stravia-cli/config.toml"
-    local = tmp_path / "repo/.stravia.toml"
+    local = global_config
     global_config.write_text("[tools]\nsearch = false\n")
     # 历史检索仍使用 question，不能把此参数的可见性当作发起搜索的授权。
     assert "--question" in cli("read", "--help").stdout
@@ -129,7 +129,7 @@ def test_history_discovers_only_current_project_conversations_not_private_files(
     message = "zebranote in the archive\n" + artifact["path"]
     assert _proxy(env, key, model, [{"role": "user", "content": message}])[0] == 200
     authorize(cli, env, project)
-    local = tmp_path / "repo/.stravia.toml"
+    local = tmp_path / "home/.stravia-cli/config.toml"
     local.write_text("[tools]\nsearch = false\nweb_fetch = false\n")
     assert "history" in success(cli("commands"))["commands"]
     help_text = cli("history", "--help").stdout

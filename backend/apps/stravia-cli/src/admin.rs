@@ -45,6 +45,7 @@ pub(super) struct CommandMeta<'a> {
     permissions: Vec<Permission<'a>>,
     params: Vec<Param<'a>>,
     request_schema: Option<serde::de::IgnoredAny>,
+    timeout_hint_secs: Option<u64>,
     #[serde(default)]
     request_body_required: bool,
 }
@@ -63,6 +64,7 @@ struct Param<'a> {
     #[serde(default)]
     required: bool,
     description: Option<&'a str>,
+    schema: Option<Value>,
 }
 
 pub(super) struct Operation {
@@ -72,6 +74,7 @@ pub(super) struct Operation {
     scope: Scope,
     guard: Guard,
     secret: bool,
+    timeout_hint_secs: Option<u64>,
     write: bool,
 }
 
@@ -158,6 +161,7 @@ impl Operation {
             route,
             guard,
             secret,
+            timeout_hint_secs: meta.timeout_hint_secs,
             write,
         };
         let mut args = Vec::new();
@@ -188,6 +192,21 @@ impl Operation {
             }
             let mut param =
                 Parameter::management(field, kind, kind == Kind::Positional || p.required);
+            if kind == Kind::Option
+                && let Some(schema) = &p.schema
+            {
+                if schema["type"] == "boolean" {
+                    param.choices = vec!["true".into(), "false".into()];
+                } else if let Some(values) = schema["enum"].as_array()
+                    && values.iter().all(|v| v.as_str().is_some_and(segment))
+                {
+                    param.choices = values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
             if let Some(description) = p.description.filter(|s| !s.trim().is_empty()) {
                 param.help = description.into();
             }
@@ -262,11 +281,41 @@ impl Operation {
                 Arg::new("wait")
                     .long("wait")
                     .num_args(0..=1)
-                    .require_equals(true)
                     .default_missing_value("120")
                     .value_parser(clap::value_parser!(u32).range(1..=900))
                     .help("Wait for a server event stream (seconds)."),
             );
+        let cmd =
+            if !plugin_upload(&self.route) && cmd.get_arguments().any(|a| a.get_id() == "input") {
+                cmd.mut_arg("input", |a| {
+                    if a.is_required_set() {
+                        a.required(false).required_unless_present("body")
+                    } else {
+                        a
+                    }
+                })
+                .arg(
+                    Arg::new("body")
+                        .long("body")
+                        .conflicts_with("input")
+                        .help("Inline JSON (use --input - for sensitive data)."),
+                )
+            } else {
+                cmd
+            };
+        let cmd = if matches!(
+            self.route.as_str(),
+            "performance/snapshot" | "performance/timeline" | "performance/export"
+        ) {
+            cmd.arg(
+                Arg::new("output")
+                    .long("output")
+                    .value_parser(clap::value_parser!(PathBuf))
+                    .help("Save the diagnostic to a new private file."),
+            )
+        } else {
+            cmd
+        };
         if self.secret {
             cmd.arg(
                 Arg::new("to-file")
@@ -406,13 +455,16 @@ impl Operation {
         let (mut request, url) =
             ctx.api
                 .admin_request(self.method.clone(), &path, query.iter().copied())?;
+        if let Some(duration) = crate::timeout(self.timeout_hint_secs) {
+            request = request.timeout(duration);
+        }
         let mut may_write = self.write;
         let mut body = None;
         let input = matches.try_get_one::<PathBuf>("input").ok().flatten();
+        let inline = matches.try_get_one::<String>("body").ok().flatten();
         if plugin_upload(&self.route) {
             let bytes = Input {
                 input: input.ok_or(INVALID)?,
-                yes: true,
             }
             .bytes(64 * 1024 * 1024)?;
             let mime = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
@@ -424,16 +476,22 @@ impl Operation {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, mime)
                 .body(bytes);
-        } else if let Some(input) = input {
-            let source = Input {
-                input,
-                yes: yes || dry || self.guard != Guard::Confirm,
-            };
-            let mut value = if self.method == Method::PUT && self.route == "account/preferences" {
-                serde_json::from_slice(&source.bytes(account::IMAGE_LIMIT as u64)?)
-                    .map_err(|_| Error::Usage("Expected JSON in --input."))?
+        } else if input.is_some() || inline.is_some() {
+            let mut value = if let Some(raw) = inline {
+                if raw.len() > 2 * 1024 * 1024 {
+                    return Err(Error::Usage("Management input exceeds 2 MiB."));
+                }
+                serde_json::from_str(raw).map_err(|_| Error::Usage("Expected JSON in --body."))?
             } else {
-                source.read()?
+                let source = Input {
+                    input: input.ok_or(INVALID)?,
+                };
+                if self.method == Method::PUT && self.route == "account/preferences" {
+                    serde_json::from_slice(&source.bytes(account::IMAGE_LIMIT as u64)?)
+                        .map_err(|_| Error::Usage("Expected JSON in --input."))?
+                } else {
+                    source.read()?
+                }
             };
             if changes {
                 let filters = value
@@ -533,8 +591,14 @@ impl Operation {
                 "Save the one-time ticket with --to-file PATH.",
             ));
         }
+        // 两个只读入口默认返回安全摘要；显式 --to-file 仍使用原有私有文件交付。
+        let summary_only = output.is_none()
+            && matches!(
+                self.route.as_str(),
+                "oauth/sessions/{session_id}/status" | "connect-clients/preview"
+            );
         let file = destination(
-            self.secret,
+            self.secret && !summary_only,
             output.map(PathBuf::as_path),
             !media && io::stdout().is_terminal(),
         )?;
@@ -584,8 +648,15 @@ impl Operation {
             };
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
             if diagnostic {
-                break diagnostic_response(response, &self.route, may_write, wait.is_some())
-                    .await?;
+                let output = matches.try_get_one::<PathBuf>("output").ok().flatten();
+                break diagnostic_response(
+                    response,
+                    &self.route,
+                    may_write,
+                    wait.is_some(),
+                    output.map(PathBuf::as_path),
+                )
+                .await?;
             }
             let status = response.status();
             if status.is_success() {
@@ -687,11 +758,10 @@ impl Operation {
                     result_data(result, may_write)?
                 };
             }
-            if report {
-                // 不输出远端诊断或未经验证的错误字段。
+            if report && !status.is_client_error() {
                 return Err(failure(status, Value::Null, false));
             }
-            if observation {
+            if observation && !status.is_client_error() {
                 return Err(match status {
                     StatusCode::UNAUTHORIZED => Error::LoginRequired,
                     StatusCode::FORBIDDEN => Error::Denied,
@@ -708,6 +778,9 @@ impl Operation {
             {
                 approve = true;
                 continue;
+            }
+            if status.is_client_error() && (!self.secret || summary_only) {
+                return Err(http_error(status, error, may_write));
             }
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
             if plugin {
@@ -774,7 +847,7 @@ impl Operation {
                     *code = json!("SECRET_OPERATION_FAILED");
                 }
             }
-            return Err(failure(status, error, may_write));
+            return Err(http_error(status, error, may_write));
         };
         if plugin {
             if data.is_null() && self.method != Method::DELETE {
@@ -800,6 +873,9 @@ impl Operation {
             {
                 return Err(unknown(may_write));
             }
+        }
+        if summary_only {
+            scrub_status(&mut data);
         }
         if web {
             web_output::scrub(&mut data, |_| "//[redacted]".into());
@@ -832,8 +908,15 @@ impl Operation {
         if let Some(file) = file {
             return file.publish(&output, self.write || approve);
         }
+        if crate::output::quiet() {
+            return Ok(());
+        }
         if ctx.json {
             return print_json(&output);
+        }
+        if crate::output::no_headers() {
+            return writeln!(stdout, "{data:#}")
+                .map_err(|_| Error::Failed("Cannot write command output."));
         }
         writeln!(
             stdout,
@@ -851,7 +934,6 @@ fn placeholder(segment: &str) -> Option<&str> {
 
 struct Input<'a> {
     input: &'a Path,
-    yes: bool,
 }
 
 impl Input<'_> {
@@ -864,9 +946,6 @@ impl Input<'_> {
         let failed = |_| Error::Failed("Cannot read management input.");
         let mut bytes = Vec::new();
         if self.input.as_os_str() == "-" {
-            if !self.yes {
-                return Err(Error::Usage("--input - requires --yes."));
-            }
             io::stdin().lock().take(max + 1).read_to_end(&mut bytes)
         } else {
             crate::open_regular_file(self.input)
@@ -1826,6 +1905,36 @@ fn rejection_exit(status: StatusCode) -> u8 {
     }
 }
 
+pub(super) fn http_error(status: StatusCode, mut payload: Value, write: bool) -> Error {
+    if !payload["code"].is_string() || !payload["message"].is_string() {
+        return failure(status, payload, write);
+    }
+    if status.is_client_error() && payload.get("commit_state").is_none() {
+        payload["commit_state"] = json!("none");
+    }
+    if payload.get("retryable").is_none() {
+        payload["retryable"] = json!(false);
+    }
+    let Error::Management(exit, _) = failure(status, payload.clone(), write) else {
+        return unknown(write);
+    };
+    payload.as_object_mut().unwrap().retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "code"
+                | "message"
+                | "field"
+                | "params"
+                | "blockers"
+                | "retryable"
+                | "hint"
+                | "commit_state"
+        )
+    });
+    redact_result(&mut payload, false);
+    Error::Remote(exit, payload)
+}
+
 fn failure(status: StatusCode, mut payload: Value, write: bool) -> Error {
     if let Some(blockers) = payload.get_mut("blockers") {
         redact(blockers);
@@ -2141,7 +2250,13 @@ fn diagnostic_data(mut result: Value, route: &str, write: bool) -> Result<Value>
                 fields.retain(|k, _| {
                     matches!(
                         k.as_str(),
-                        "id" | "occurred_at" | "http_status" | "bytes_written"
+                        "id" | "occurred_at"
+                            | "http_status"
+                            | "bytes_written"
+                            | "trace_id"
+                            | "error_code"
+                            | "domain"
+                            | "message"
                     )
                 });
             }
@@ -2154,17 +2269,43 @@ fn diagnostic_data(mut result: Value, route: &str, write: bool) -> Result<Value>
             items.iter_mut().for_each(project);
             data.as_object_mut()
                 .unwrap()
-                .retain(|k, _| matches!(k.as_str(), "items" | "total"));
+                .retain(|k, _| matches!(k.as_str(), "items" | "total" | "next_cursor"));
         } else {
-            data = data["summary"].take();
-            project(&mut data);
+            project(&mut data["summary"]);
+            data.as_object_mut()
+                .unwrap()
+                .retain(|k, _| matches!(k.as_str(), "summary" | "error_chain" | "trace"));
+            for cause in data["error_chain"].as_array_mut().unwrap() {
+                if let Some(fields) = cause.as_object_mut() {
+                    fields.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "code" | "layer" | "component" | "kind" | "message" | "retryable"
+                        )
+                    });
+                } else {
+                    *cause = Value::Null;
+                }
+            }
+            data["trace"].as_object_mut().unwrap().retain(|k, v| {
+                !v.is_object()
+                    && !v.is_array()
+                    && (k.ends_with("_id")
+                        || k.ends_with("_ms")
+                        || k.ends_with("_at")
+                        || matches!(k.as_str(), "status" | "domain" | "kind" | "name"))
+            });
         }
+        redact_result(&mut data, false);
     }
     Ok(data)
 }
 
 // 时间线不是普通管理回执。阻塞解析器从 HTTP 分块按需读取，逐事件检查并计数，不缓存整条轨迹。
-async fn timeline_summary(response: reqwest::Response) -> Result<Value> {
+async fn timeline_summary(
+    response: reqwest::Response,
+    file: Option<std::fs::File>,
+) -> Result<Value> {
     let reader = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
     let body = SyncIoBridge::new(reader);
     #[derive(serde::Deserialize)]
@@ -2199,11 +2340,19 @@ async fn timeline_summary(response: reqwest::Response) -> Result<Value> {
         }
         deserializer.deserialize_seq(Count).map(Some)
     }
-    let timeline: Timeline =
-        tokio::task::spawn_blocking(move || serde_json::from_reader(io::BufReader::new(body)))
-            .await
-            .map_err(|_| unknown(false))?
-            .map_err(|_| unknown(false))?;
+    let timeline: Timeline = tokio::task::spawn_blocking(move || {
+        if let Some(mut file) = file {
+            use std::io::Seek;
+            io::copy(&mut { body }, &mut file).map_err(serde_json::Error::io)?;
+            file.rewind().map_err(serde_json::Error::io)?;
+            serde_json::from_reader(io::BufReader::new(file))
+        } else {
+            serde_json::from_reader(io::BufReader::new(body))
+        }
+    })
+    .await
+    .map_err(|_| unknown(false))?
+    .map_err(|_| unknown(false))?;
     let failure = timeline.trace_events.and_then(|(_, failure)| failure);
     if let Some(state) = failure.max(DiagnosticFailure::scan(&timeline.root)) {
         return Err(state.error(StatusCode::OK, false));
@@ -2223,8 +2372,32 @@ async fn diagnostic_response(
     route: &str,
     write: bool,
     wait: bool,
+    output: Option<&Path>,
 ) -> Result<Value> {
     let status = response.status();
+    let save_error =
+        |_| Error::Failed("Cannot save diagnostic. Choose a new writable --output path.");
+    let mut file = output
+        .map(|path| {
+            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+                .map_err(save_error)
+        })
+        .transpose()?;
+    #[cfg(windows)]
+    if let Some(f) = &file {
+        crate::credentials::restrict(None, f.path())?;
+    }
+    let finish = |file: Option<tempfile::NamedTempFile>, mut summary: Value| -> Result<Value> {
+        if let (Some(file), Some(path)) = (file, output) {
+            file.persist_noclobber(path).map_err(|_| {
+                Error::Failed("Cannot save diagnostic. Choose a new --output path.")
+            })?;
+            summary["output"] = json!(path);
+        } else {
+            summary["hint"] = json!("Pass --output PATH to save the full diagnostic privately.");
+        }
+        Ok(summary)
+    };
     let content_type = content_type(&response);
     let mime = content_type
         .as_ref()
@@ -2235,6 +2408,9 @@ async fn diagnostic_response(
             && matches!(route, "performance/snapshot" | "performance/export"))
     {
         let value = Api::decode::<Value>(response).await.unwrap_or_default();
+        if status.is_client_error() && !write {
+            return Err(http_error(status, value, false));
+        }
         return Err(diagnostic_failure(status, &value, write));
     }
     if matches!(route, "performance/snapshot" | "performance/export") {
@@ -2246,6 +2422,9 @@ async fn diagnostic_response(
         let mut filled = 0;
         let mut size = 0u64;
         while let Some(chunk) = response.chunk().await.map_err(|_| unknown(false))? {
+            if let Some(file) = &mut file {
+                file.write_all(&chunk).map_err(save_error)?;
+            }
             size += chunk.len() as u64;
             let n = chunk.len().min(prefix.len() - filled);
             prefix[filled..filled + n].copy_from_slice(&chunk[..n]);
@@ -2258,13 +2437,20 @@ async fn diagnostic_response(
         }) {
             return Err(unknown(false));
         }
-        return Ok(json!({"bytes":size}));
+        return finish(file, json!({"bytes":size}));
     }
     if !matches!(mime, "application/json" | "text/event-stream") {
         return Err(unknown(write));
     }
     if route == "performance/timeline" && mime == "application/json" {
-        return timeline_summary(response).await;
+        let summary = timeline_summary(
+            response,
+            file.as_ref()
+                .map(|f| f.reopen().map_err(save_error))
+                .transpose()?,
+        )
+        .await?;
+        return finish(file, summary);
     }
     let result = if mime == "text/event-stream" {
         Events::diagnostic(route)
@@ -2273,6 +2459,13 @@ async fn diagnostic_response(
     } else {
         Api::decode(response).await.map_err(|_| unknown(write))?
     };
+    if route == "performance/timeline" {
+        if let Some(f) = &mut file {
+            serde_json::to_writer(f, &result)
+                .map_err(|_| Error::Failed("Cannot write timeline."))?;
+        }
+        return finish(file, diagnostic_data(result, route, write)?);
+    }
     diagnostic_data(result, route, write)
 }
 
@@ -2287,7 +2480,7 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
     if !write
         && result["data"]
             .get("commit_state")
-            .is_some_and(|s| s != "none")
+            .is_some_and(|s| s != "none" && s != "committed")
     {
         return Err(unknown(false));
     }
@@ -2301,7 +2494,7 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
             ),
         ));
     }
-    if result.get("error").is_some() || is_task_error_node(&result) {
+    if !result["error"].is_null() || is_task_error_node(&result) {
         return Err(task_failure(&result, write));
     }
     Ok(result.get_mut("data").map(Value::take).unwrap_or(result))
@@ -2558,6 +2751,9 @@ fn confirm(
     change: Option<&Value>,
     yes: bool,
 ) -> Result<()> {
+    if yes && crate::output::structured() {
+        return Ok(());
+    }
     let failed = |_| Error::Failed("Cannot display management change.");
     let mut err = io::stderr().lock();
     writeln!(
@@ -2728,6 +2924,26 @@ fn safe_worker_mirror_url(text: &str) -> bool {
     let bytes = text.as_bytes();
     !(0..bytes.len()).any(|i| credential_text::credential_at(bytes, i, true))
 }
+fn scrub_status(data: &mut Value) {
+    // 生成的配置片段混有凭据，不能按 JSON 字段规则处理任意格式的配置文本。
+    if let Some(fields) = data.as_object_mut() {
+        for field in ["auth_url", "user_code", "preview"] {
+            if let Some(value) = fields.get_mut(field)
+                && !value.is_null()
+            {
+                *value = json!("[redacted]");
+            }
+        }
+        if let Some(downloads) = fields.get_mut("downloads").and_then(Value::as_array_mut) {
+            for item in downloads {
+                if let Some(content) = item.get_mut("content") {
+                    *content = json!("[redacted]");
+                }
+            }
+        }
+    }
+    redact_result(data, false);
+}
 fn redact_result(value: &mut Value, worker: bool) {
     redact_fields(value, worker, false);
 }
@@ -2745,11 +2961,14 @@ fn redact_fields(value: &mut Value, worker: bool, preview: bool) {
             fields.retain(|name, v| {
                 !(credential_text::sensitive(name) || v.is_null() && sensitive_key(name))
             });
+            let credential = fields.contains_key("key_preview")
+                || fields.contains_key("key_id") && fields.contains_key("project_id");
             for (name, value) in fields {
                 if value.is_null() {
                     continue;
                 }
-                if (sensitive_key(name) || credential_text::secret_name(name))
+                if !value.is_boolean()
+                    && (sensitive_key(name) || credential_text::secret_name(name))
                     && !(worker && matches!(name.as_str(), "credential" | "credentials"))
                 {
                     *value = json!("[redacted]");
@@ -2788,6 +3007,9 @@ fn redact_fields(value: &mut Value, worker: bool, preview: bool) {
                     }
                     "hf_mirrors" => redact_fields(value, worker, true),
                     "vendor_options" | "models_source" if preview => *value = json!("[redacted]"),
+                    "key" if name == "key" && !preview && !credential => {
+                        redact_fields(value, worker, preview)
+                    }
                     "key" | "callback_url" | "authorization_code" | "headers" | "base_url"
                     | "proxy_url" | "base_url_override" => *value = json!("[redacted]"),
                     _ => redact_fields(value, worker, preview),
@@ -2802,6 +3024,29 @@ fn redact_fields(value: &mut Value, worker: bool, preview: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_status_accepts_success_not_errors() {
+        let value = json!({"data":{"commit_state":"committed"},"error":null});
+        assert_eq!(result_data(value.clone(), false).unwrap(), value["data"]);
+        assert!(result_data(json!({"data":{},"error":{"message":"failed"}}), false).is_err());
+    }
+    #[test]
+    fn public_status_omits_embedded_credentials() {
+        let mut data = json!({"status":"pending","auth_url":"fixture","user_code":"fixture","preview":"fixture","downloads":[{"path":"config","content":"fixture"}],"nested":{"key_preview":"masked","key":"fixture"}});
+        scrub_status(&mut data);
+        assert_eq!(data["status"], "pending");
+        assert_eq!(data["downloads"][0]["path"], "config");
+        assert!(!data.to_string().contains("fixture"));
+    }
+    #[test]
+    fn metadata_is_not_a_credential() {
+        let mut data = json!({"key":"budget","has_refresh_token":true,"config_fields":[{"key":"model"}],"token":"fixture","refresh_token":"fixture","api_key":"fixture","Authorization":"fixture","Cookie":"fixture","client_secret":"fixture","password":"fixture","private_key":"fixture"});
+        redact_result(&mut data, false);
+        assert_eq!(data["key"], "budget");
+        assert_eq!(data["config_fields"][0]["key"], "model");
+        assert_eq!(data["has_refresh_token"], true);
+        assert!(!data.to_string().contains("fixture"));
+    }
     #[tokio::test]
     async fn operation_projects_each_domain_once_and_checks_field_names() {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -2812,6 +3057,7 @@ mod tests {
         let api = Api::new(&instance).unwrap();
         assert_target_includes_encoded_model_query(&api);
         let credentials = Credentials {
+            project_key: false,
             instance,
             access_token: "placeholder".into(),
             refresh_token: String::new(),
@@ -2858,6 +3104,7 @@ mod tests {
                 profile: Profile::resolve("GET", route, "host"),
                 scope: Scope::Global,
                 guard: Guard::Direct,
+                timeout_hint_secs: None,
                 secret: false,
                 write: false,
             };
@@ -3539,7 +3786,7 @@ mod tests {
                 .header("content-type", "application/json; charset=utf-8")
                 .body(reqwest::Body::from(body.to_string()))
                 .unwrap();
-            let error = diagnostic_response(response.into(), route, false, false)
+            let error = diagnostic_response(response.into(), route, false, false, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -3602,6 +3849,54 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn diagnostic_private_output_is_complete_and_never_clobbers() {
+        let dir = tempfile::tempdir().unwrap();
+        for (route, mime, body) in [
+            (
+                "performance/snapshot",
+                "text/plain",
+                "# metrics\nstravia_requests 42\n",
+            ),
+            (
+                "performance/timeline",
+                "application/json",
+                r#"{"traceEvents":[],"metadata":{},"displayTimeUnit":"ms"}"#,
+            ),
+            (
+                "performance/export",
+                "application/zip",
+                "PK\x03\x04abcdefghijklmnopqr",
+            ),
+        ] {
+            let path = dir.path().join(route.rsplit('/').next().unwrap());
+            let response = || {
+                axum::http::Response::builder()
+                    .header("content-type", mime)
+                    .body(reqwest::Body::from(body))
+                    .unwrap()
+                    .into()
+            };
+            let summary = diagnostic_response(response(), route, false, false, Some(&path))
+                .await
+                .unwrap();
+            assert_eq!(summary["output"], json!(path));
+            assert!(
+                diagnostic_response(response(), route, false, false, Some(&path))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), body.as_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+    #[tokio::test]
     async fn diagnostic_large_timeline_and_bare_task_error() {
         for fail in [false, true] {
             let last = if fail {
@@ -3615,13 +3910,16 @@ mod tests {
                 .body(reqwest::Body::from(body))
                 .unwrap();
             let result =
-                diagnostic_response(response.into(), "performance/timeline", false, false).await;
+                diagnostic_response(response.into(), "performance/timeline", false, false, None)
+                    .await;
             if fail {
                 assert!(
                     matches!(result,Err(Error::Failed(msg)) if msg.contains("commit_state=unknown"))
                 )
             } else {
-                assert_eq!(result.unwrap(), json!({"events":2}))
+                let summary = result.unwrap();
+                assert_eq!(summary["events"], 2);
+                assert!(summary["hint"].as_str().unwrap().contains("--output"));
             }
         }
     }

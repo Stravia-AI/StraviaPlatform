@@ -45,7 +45,7 @@ def loopback(handler):
 
 def test_global_provider_and_route_serve_a_real_client_with_a_broken_binding(cli, admin_env, tmp_path):
     authorize(cli, admin_env)
-    (tmp_path / "repo/.stravia.toml").write_text("[broken")
+    (tmp_path / "home/.stravia-cli/config.toml").write_text("[broken")
     secret = "fixture-only-upstream-credential"
 
     def run(*args, payload=None):
@@ -654,8 +654,7 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
     base = admin_env["admin"]
     project = create_scoped_project(base, admin_env["auth"], [])
     authorize(cli, admin_env)
-    binding = tmp_path / "repo/.stravia.toml"
-    binding.write_text(f'project_id = "{project}"')
+    assert cli("init", "--project", project, "--no-key").returncode == 0
     default = console(admin_env, "/projects/default/capabilities")
     assert json.loads(cli("project", "models").stdout)["data"] == []
     source = tmp_path / "feature.json"
@@ -713,6 +712,5 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
     assert cli("project", "capabilities", "../web-fetch", "--input", source, "--yes").returncode == 2
     assert cli("project", "capabilities", "set-web-fetch", "--input", source).returncode != 0
     assert console(admin_env, f"/projects/{project}/capabilities")["web_fetch"]["mode"] == "inherit"
-    binding.write_text('project_id = "inaccessible"')
-    assert cli("project", "capabilities", "set-web-fetch", "--input", source, "--yes").returncode == 4
+    assert cli("project", "capabilities", "set-web-fetch", "--project", "inaccessible", "--input", source, "--yes").returncode == 4
     assert console(admin_env, "/projects/default/capabilities") == default

@@ -992,7 +992,7 @@
   "connect_stravia_before_login": "批准前请确认",
   "connect_stravia_permissions": "能运行已登录 CLI 的 Agent 可使用你已有的工具和管理员权限，包括其他项目的权限。社区版使用唯一的管理员账号，请只允许可信的 Agent 运行 CLI。",
   "connect_stravia_http": "远程实例请使用 HTTPS。远程 HTTP 明文连接可能让他人读取或篡改授权和请求。CLI 仅警告，不阻断连接。",
-  "connect_stravia_directory": "最近的 .stravia.toml 可不经确认自动选中另一个付费项目。单次命令显式指定的 --project 优先；两者均未指定项目时，使用登录默认项目。",
+  "connect_stravia_directory": "stravia init 设置的本机绑定可不经确认自动选中另一个付费项目。单次命令显式指定的 --project 优先；两者均未指定项目时，使用登录默认项目。",
   "connect_stravia_migration": "从入站 MCP 迁移",
   "connect_stravia_mcp": "入站 MCP 已停用，旧配置不再生效。私有结果仍归原 API Key，不会自动迁入 CLI。升级前请先用原密钥取回需要保留的结果。请手动更新客户端，Stravia 不会自动改写第三方配置。",
   "connect_stravia_upload": "若 API Key 已开启透明注入且配置了可用上传地址，即使之前关闭了上传指引，升级后也可能自动开启指引并签发临时上传授权。请在升级前核对这两项设置。",
