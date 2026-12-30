@@ -34,7 +34,7 @@ def test_global_project_change_needs_confirmation_and_matches_console(cli, admin
     assert "confirmed-project" not in cli("project", "list").stdout
     created = cli(*args, "--yes")
     assert created.returncode == 0, created.stderr
-    assert "confirmed-project" in created.stderr and base in created.stderr
+    assert not created.stderr  # 管道 --yes 不重复输出上面已核对的确认摘要。
     project = json.loads(created.stdout)["data"]
     assert project["rpm_limit"] == 11
     status, body = http_request("GET", base + "/api/v1/projects/" + project["id"], headers=admin_env["auth"])
@@ -134,9 +134,10 @@ def test_personal_and_shared_keys_require_explicit_scope_and_disclosure(cli, adm
         shared_args = ("api-key", "create", "--input", "-", "--to-file", tmp_path / "team.json")
         rejected = cli(*shared_args, stdin=body)
         assert rejected.returncode and not rejected.stdout and "--yes" in rejected.stderr
+        assert "shared" in rejected.stderr
         body.seek(0)
         created = cli(*shared_args, "--yes", stdin=body)
-    assert created.returncode == 0 and "shared" in created.stderr
+    assert created.returncode == 0 and not created.stderr
     shared = json.loads((tmp_path / "team.json").read_text())["data"]
     assert shared["ownership"] == "shared" and shared["owner_user_id"] is None
     path = base + "/api/v1/api-keys/" + shared["id"]
@@ -185,15 +186,19 @@ def test_key_update_rotate_rebind_and_delete_preserve_owner(cli, admin_env, tmp_
     assert blocked.returncode and not blocked.stdout and replacement not in blocked.stderr
     assert reveal() == secret
     rotated = cli("api-key", "rotate", key, *rotate, "--yes", "--to-file", tmp_path / "rotated.json")
-    assert rotated.returncode == 0 and key in rotated.stderr and first in rotated.stderr
+    assert key in blocked.stderr and first in blocked.stderr
+    assert rotated.returncode == 0 and not rotated.stderr
     assert all(s not in rotated.stdout + rotated.stderr for s in (secret, replacement))
     assert reveal() == replacement
     rebind = ("api-key", "rebind", key, "--input")
     for dest, args in (("missing", ("--yes",)), (second, ()), (second, ("--project", first, "--yes"))):
-        assert cli(*rebind, _input(tmp_path, {"project_id": dest}), *args).returncode != 0
+        attempt = cli(*rebind, _input(tmp_path, {"project_id": dest}), *args)
+        assert attempt.returncode != 0
+        if not args:
+            assert key in attempt.stderr and second in attempt.stderr and replacement not in attempt.stderr
         assert current()["project_id"] == first and current()["history_recall_enabled"]
     moved = cli(*rebind, _input(tmp_path, {"project_id": second}), "--yes")
-    assert moved.returncode == 0 and key in moved.stderr and second in moved.stderr
+    assert moved.returncode == 0 and not moved.stderr
     assert replacement not in moved.stdout + moved.stderr
     for item in (current(), json.loads(moved.stdout)["data"]):
         assert item["project_id"] == second and not item["history_recall_enabled"]
