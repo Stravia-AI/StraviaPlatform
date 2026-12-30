@@ -79,11 +79,13 @@ impl Workspace {
                     || (!b.local && Some(&b.anchor) == self.common.as_ref())
             })
             .max_by_key(|b| {
-                (
-                    b.local,
-                    Some(&b.anchor) == self.common.as_ref(),
-                    b.anchor.components().count(),
-                )
+                let shared = Some(&b.anchor) == self.common.as_ref();
+                let anchor = if shared {
+                    self.root.as_ref().unwrap_or(&self.cwd)
+                } else {
+                    &b.anchor
+                };
+                (anchor.components().count(), b.local, shared)
             })
             .cloned();
         DirectoryConfig { binding }
@@ -161,7 +163,7 @@ pub struct Bind {
     /// Only this worktree or directory.
     #[arg(long)]
     local: bool,
-    /// Issue a regular project API key (not restricted to tools).
+    /// Issue a regular project API key (not restricted to tools). Requires --yes without a TTY.
     #[arg(long, group = "key_mode")]
     create_key: bool,
     /// Read an existing key from stdin or a hidden prompt.
@@ -187,6 +189,11 @@ const EXAMPLE: Error = Error::Usage(
 );
 impl Bind {
     pub fn check(&self, project: Option<&str>) -> Result<()> {
+        if self.create_key && !self.yes && !io::stdin().is_terminal() {
+            return Err(Error::Usage(
+                "Pass --yes to issue a regular project API key (not restricted to tools).",
+            ));
+        }
         if self.id.is_some() && project.is_some()
             || !io::stdin().is_terminal()
                 && (self.id.is_none() && project.is_none()
@@ -293,12 +300,7 @@ impl Bind {
                         .0
                         .json(&json!({"name":"Stravia CLI workspace","project_id":project.id}));
                     let token = credentials.confirmed_token(api, tty).await?;
-                    let response = api.control(request, &token).await.map_err(|_| {
-                        Error::Management(
-                            5,
-                            "Key issuance not confirmed. Inspect project API keys.".into(),
-                        )
-                    })?;
+                    let response = api.issue_key(request, &token).await?;
                     let data = &response["data"];
                     let invalid = Error::Management(
                         6,
@@ -452,7 +454,8 @@ mod tests {
         assert_eq!(main.lookup(&rows).binding.unwrap().project_id, "main");
         let child = d.path().join("a/b");
         std::fs::create_dir_all(&child).unwrap();
-        rows.push(bind(d.path().canonicalize().unwrap(), false, "outer"));
+        rows.push(bind(d.path().canonicalize().unwrap(), true, "outer"));
+        assert_eq!(main.lookup(&rows).binding.unwrap().project_id, "main");
         rows.push(bind(
             child.parent().unwrap().canonicalize().unwrap(),
             false,

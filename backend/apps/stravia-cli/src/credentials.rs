@@ -278,16 +278,22 @@ impl Credentials {
                     .map_err(|_| Error::Usage("Invalid STRAVIA_API_KEY."))
             })
             .transpose()?;
+        let config = crate::project::DirectoryConfig::nearest()?;
+        let binding = config
+            .binding
+            .as_ref()
+            .filter(|b| b.profile == profiles::name());
+        let check_instance = |instance: &str| {
+            if explicit.is_none() && binding.is_some_and(|b| b.instance != instance) {
+                return Err(Error::Usage(
+                    "The workspace profile changed instance. Rebind with stravia init.",
+                ));
+            }
+            Ok(())
+        };
         if env.is_some() || profile.project_id.is_some() {
-            let config = crate::project::DirectoryConfig::nearest()?;
             let project = explicit
-                .or_else(|| {
-                    config
-                        .binding
-                        .as_ref()
-                        .filter(|b| b.profile == profiles::name())
-                        .map(|b| b.project_id.as_str())
-                })
+                .or_else(|| binding.map(|b| b.project_id.as_str()))
                 .or(profile.project_id.as_deref())
                 .ok_or(Error::Usage(
                     "A project API key requires --project ID or a local binding.",
@@ -303,6 +309,14 @@ impl Credentials {
                         profile.instance.clone()
                     }
                 });
+                if explicit.is_none()
+                    && !profile.instance.is_empty()
+                    && profile.instance != instance
+                {
+                    return Err(Error::Usage(
+                        "Different STRAVIA_INSTANCE. Specify --project ID explicitly.",
+                    ));
+                }
                 Self::key(instance, key)
             } else {
                 if profile.project_id.as_deref() != Some(project) {
@@ -314,6 +328,7 @@ impl Credentials {
                 }
                 saved
             };
+            check_instance(&saved.instance)?;
             let api = Api::new(&saved.instance)?;
             let me = Identity {
                 user: crate::User {
@@ -332,6 +347,7 @@ impl Credentials {
         if saved.project_key {
             return Err(UNSAFE);
         }
+        check_instance(&saved.instance)?;
         let api = Api::new(&saved.instance)?;
         let (current, me) = saved.identify(&api).await?;
         Ok((api, current, me))

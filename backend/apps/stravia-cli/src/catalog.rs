@@ -759,10 +759,11 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         .and_then(|c| c.select(&me, project_arg))
         .map(|(p, _)| p.id.as_str());
     let selected_id = project_result.as_ref().ok().copied();
-    let tool = matches!(
+    let builtin = matches!(
         root,
         "tools" | "read" | "search" | "history" | "download" | "tasks" | "generate" | "agent"
-    ) || credentials.is_key();
+    );
+    let tool = builtin || credentials.is_key();
     let (mut entries, capabilities) = if tool {
         (vec![], vec![])
     } else {
@@ -799,6 +800,25 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
             return Err(e);
         }
         if !entries.iter().any(|cmd| cmd.root() == root) {
+            if builtin {
+                let enabled = match root {
+                    "read" | "download" => preferences.enabled("StraviaRead"),
+                    "tasks" => preferences.task_queries_enabled(),
+                    "generate" => {
+                        preferences.enabled("image_generation")
+                            || preferences.enabled("speech_generation")
+                    }
+                    _ => preferences.enabled(root),
+                };
+                return Err(if enabled {
+                    Error::Denied
+                } else {
+                    Error::ToolDisabled
+                });
+            }
+            if credentials.is_key() {
+                return Err(Error::Usage("Management requires an OAuth profile."));
+            }
             return Err(unknown_command(
                 root,
                 entries.iter().map(|e| e.root().to_owned()).collect(),
@@ -934,6 +954,14 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn best_root_suggestion_wins() {
+        let error = unknown_command("projet", vec!["project".into(), "provider".into()]);
+        let (exit, payload) = crate::output::envelope(&error);
+        assert_eq!(exit, 2);
+        assert_eq!(payload["did_you_mean"], "project");
+    }
+
     #[test]
     fn global_preserves_business_root_and_local_commands() {
         for words in [

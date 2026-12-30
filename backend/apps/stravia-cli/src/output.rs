@@ -84,7 +84,7 @@ pub fn clap_error(error: &clap::Error) -> Error {
         .into_iter()
         .find_map(|k| match error.get(k) {
             Some(V::String(s)) => Some(s.clone()),
-            Some(V::Strings(s)) => s.first().cloned(),
+            Some(V::Strings(s)) => s.last().cloned(),
             _ => None,
         });
     let field = match error.get(K::InvalidArg) {

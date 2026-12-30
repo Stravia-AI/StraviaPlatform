@@ -20,7 +20,9 @@ async fn discovery_and_binding() {
         let log = log.clone();
         async move {
             let cached = headers.contains_key("if-none-match");
-            log.lock().unwrap().push((uri.to_string(), cached));
+            let mut requests = log.lock().unwrap();
+            if uri.path() == "/api/v1/api-keys" && requests.iter().any(|(url,_): &(String,bool)| url.starts_with("/api/v1/api-keys")) { return StatusCode::CONFLICT.into_response(); }
+            requests.push((uri.to_string(), cached));
             if cached { return StatusCode::NOT_MODIFIED.into_response(); }
             let body = match uri.path() {
                 "/api/v1/cli/me" => json!({"user":{"id":"user"},"default_project_id":"demo","projects":[{"id":"demo","name":"Demo"}]}),
@@ -89,6 +91,9 @@ async fn discovery_and_binding() {
         }
     };
     cli(&["init"], 2).await;
+    let unconfirmed = cli(&["init", "--project", "demo", "--create-key"], 2).await;
+    assert!(unconfirmed["message"].as_str().unwrap().contains("--yes"));
+    cli(&["read", "disabled"], 4).await;
     cli(&["init", "--project", "demo", "--no-key"], 0).await;
     cli(&["tools", "list"], 0).await;
     assert_eq!(cli(&["search"], 0).await["structured_content"]["ok"], true);
@@ -141,6 +146,40 @@ async fn discovery_and_binding() {
     assert_eq!(dry, json!({"body":{"name":"test"}}));
     let bound = cli(&["init", "--project", "demo", "--create-key", "--yes"], 0).await;
     assert_eq!(bound["key_id"], "id");
+    assert!(
+        bound["key_scope"]
+            .as_str()
+            .unwrap()
+            .contains("not restricted to tools")
+    );
+    let conflict = cli(
+        &[
+            "init",
+            "--profile",
+            "default",
+            "--project",
+            "demo",
+            "--create-key",
+            "--yes",
+        ],
+        5,
+    )
+    .await;
+    assert!(conflict["message"].as_str().unwrap().contains("--with-key"));
+    let mismatch = tokio::process::Command::new(env!("CARGO_BIN_EXE_stravia"))
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env(
+            "STRAVIA_API_KEY",
+            format!("{:032x}", rand::random::<u128>()),
+        )
+        .env("STRAVIA_INSTANCE", "http://127.0.0.1:1")
+        .arg("status")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(2));
     let status = cli(&["auth", "status"], 0).await;
     assert_eq!(status["identity"], "project_api_key");
     assert_eq!(status["key_id"], "id");
@@ -163,5 +202,25 @@ async fn discovery_and_binding() {
             0o600
         );
     }
+    let restricted = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(restricted.path().join(".stravia-cli/session.lock")).unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_stravia"))
+        .current_dir(restricted.path())
+        .env("HOME", restricted.path())
+        .env("USERPROFILE", restricted.path())
+        .env(
+            "STRAVIA_API_KEY",
+            format!("{:032x}", rand::random::<u128>()),
+        )
+        .env("STRAVIA_INSTANCE", &instance)
+        .args(["tools", "list", "--project", "demo"])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["tools"],
+        json!([])
+    );
     server.abort();
 }

@@ -153,6 +153,28 @@ impl Api {
         Self::json(request.bearer_auth(token)).await
     }
 
+    pub(super) async fn issue_key(
+        &self,
+        request: RequestBuilder,
+        token: &str,
+    ) -> Result<serde_json::Value> {
+        let incomplete = || {
+            Error::Management(
+                5,
+                "Key issuance not confirmed. Inspect project API keys.".into(),
+            )
+        };
+        let response = Self::request(request.bearer_auth(token))
+            .await
+            .map_err(|_| incomplete())?;
+        if response.status() == StatusCode::CONFLICT {
+            return Err(Error::Management(5, "Key issuance conflict. Check for an existing 'Stravia CLI workspace' key. Use --with-key via stdin or --no-key to keep OAuth; no key was replaced.".into()));
+        }
+        Self::decode(Self::checked(response).map_err(|_| incomplete())?)
+            .await
+            .map_err(|_| incomplete())
+    }
+
     fn endpoint(&self, path: &str) -> Url {
         let mut url = self.origin.clone();
         url.set_path(path);
@@ -243,8 +265,12 @@ impl Api {
             .map(str::to_owned);
         let doc = Self::decode::<serde_json::Value>(response).await?;
         let result = serde_json::from_value(doc.clone()).map_err(|_| crate::catalog::INVALID)?;
-        if let Some(etag) = etag {
-            Locked::acquire()?.write(&name, &Cache { etag, doc })?;
+        if let Some(etag) = etag
+            && Locked::acquire()
+                .and_then(|lock| lock.write(&name, &Cache { etag, doc }))
+                .is_err()
+        {
+            eprintln!("Warning: cannot save the optional CLI catalog cache.");
         }
         Ok(result)
     }

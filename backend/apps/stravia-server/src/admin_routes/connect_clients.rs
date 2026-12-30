@@ -230,6 +230,7 @@ async fn preview_connect_client_handler(
             Json(serde_json::json!({
                 "code": error.code,
                 "error": "Invalid client configuration.",
+                "message": "Invalid client configuration.",
             })),
         )
             .into_response(),

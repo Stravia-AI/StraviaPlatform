@@ -42,9 +42,11 @@ pub fn validate(s: &str) -> Result<()> {
 }
 pub fn select(explicit: Option<&str>, workspace: bool) -> Result<()> {
     let index = Index::load()?;
-    let requested = explicit
-        .map(str::to_owned)
-        .or_else(|| std::env::var("STRAVIA_PROFILE").ok());
+    let requested = explicit.map(str::to_owned).or_else(|| {
+        std::env::var("STRAVIA_PROFILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
     let bound = if workspace && requested.is_none() {
         let binding = crate::project::DirectoryConfig::nearest()?.binding;
         if let Some(b) = &binding
@@ -154,6 +156,7 @@ pub fn remove(lock: &Locked) -> Result<()> {
     } else {
         lock.remove_file()?;
     }
+    index.bindings.retain(|b| b.profile != name());
     if index.active == name() {
         index.active.clear();
     }

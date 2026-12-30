@@ -592,7 +592,8 @@ impl Operation {
             ));
         }
         // 两个只读入口默认返回安全摘要；显式 --to-file 仍使用原有私有文件交付。
-        let summary_only = output.is_none()
+        let summary_only = self.secret
+            && output.is_none()
             && matches!(
                 self.route.as_str(),
                 "oauth/sessions/{session_id}/status" | "connect-clients/preview"
@@ -779,7 +780,7 @@ impl Operation {
                 approve = true;
                 continue;
             }
-            if status.is_client_error() && (!self.secret || summary_only) {
+            if status.is_client_error() && !(self.secret || hub_credentials || worker_response) {
                 return Err(http_error(status, error, may_write));
             }
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
@@ -830,8 +831,12 @@ impl Operation {
             if (self.secret || hub_credentials || worker_response)
                 && let Some(fields) = error.as_object_mut()
             {
-                fields.remove("blockers");
-                fields.remove("field");
+                fields.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "code" | "message" | "retryable" | "commit_state"
+                    )
+                });
                 if let Some(message) = fields.get_mut("message") {
                     *message = if worker_response {
                         json!("Worker operation failed.")
@@ -1078,7 +1083,10 @@ impl<'a> Destination<'a> {
     fn write(self, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
         Self::prepare(self.path)?;
         let mut temp = tempfile::NamedTempFile::new_in(
-            self.path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+            self.path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
         )?;
         crate::credentials::restrict(None, temp.path())
             .map_err(|_| io::ErrorKind::PermissionDenied)?;
@@ -1231,6 +1239,14 @@ fn report_data(mut result: Value, route: &str) -> Result<Value> {
     };
     if !valid || failed(&data) {
         return Err(unknown(false));
+    }
+    // 空集合的总和为零；存在请求时，缺失计量不等于零。
+    if route == "stats/overview"
+        && data["total_requests"] == 0
+        && data["total_input_tokens"].is_null()
+        && data["total_output_tokens"].is_null()
+    {
+        data["total_tokens"] = json!(0);
     }
     redact_metadata(
         &mut data,
@@ -1931,7 +1947,7 @@ pub(super) fn http_error(status: StatusCode, mut payload: Value, write: bool) ->
                 | "commit_state"
         )
     });
-    redact_result(&mut payload, false);
+    redact_fields(&mut payload, false, true);
     Error::Remote(exit, payload)
 }
 
@@ -2308,20 +2324,26 @@ async fn timeline_summary(
 ) -> Result<Value> {
     let reader = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
     let body = SyncIoBridge::new(reader);
+    #[derive(Default)]
+    struct EventsSummary {
+        count: u64,
+        failure: Option<DiagnosticFailure>,
+        names: Vec<String>,
+    }
     #[derive(serde::Deserialize)]
     struct Timeline {
         // 大数组仍按事件消费；其余根字段先按错误信封处理，再校验成功结构。
         #[serde(rename = "traceEvents", default, deserialize_with = "count_events")]
-        trace_events: Option<(u64, Option<DiagnosticFailure>)>,
+        trace_events: Option<EventsSummary>,
         #[serde(flatten)]
         root: Value,
     }
     fn count_events<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> std::result::Result<Option<(u64, Option<DiagnosticFailure>)>, D::Error> {
+    ) -> std::result::Result<Option<EventsSummary>, D::Error> {
         struct Count;
         impl<'de> serde::de::Visitor<'de> for Count {
-            type Value = (u64, Option<DiagnosticFailure>);
+            type Value = EventsSummary;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("trace event array")
             }
@@ -2329,13 +2351,18 @@ async fn timeline_summary(
                 self,
                 mut events: S,
             ) -> std::result::Result<Self::Value, S::Error> {
-                let mut count = 0;
-                let mut failure = None;
+                let mut summary = EventsSummary::default();
                 while let Some(event) = events.next_element::<Value>()? {
-                    failure = failure.max(DiagnosticFailure::scan(&event));
-                    count += 1;
+                    summary.failure = summary.failure.max(DiagnosticFailure::scan(&event));
+                    summary.count += 1;
+                    if summary.names.len() < 5
+                        && let Some(name) = event["name"].as_str().filter(|s| diagnostic_name(s))
+                        && !summary.names.iter().any(|v| v == name)
+                    {
+                        summary.names.push(name.to_owned());
+                    }
                 }
-                Ok((count, failure))
+                Ok(summary)
             }
         }
         deserializer.deserialize_seq(Count).map(Some)
@@ -2353,18 +2380,42 @@ async fn timeline_summary(
     .await
     .map_err(|_| unknown(false))?
     .map_err(|_| unknown(false))?;
-    let failure = timeline.trace_events.and_then(|(_, failure)| failure);
+    let failure = timeline.trace_events.as_ref().and_then(|v| v.failure);
     if let Some(state) = failure.max(DiagnosticFailure::scan(&timeline.root)) {
         return Err(state.error(StatusCode::OK, false));
     }
-    let (events, _) = timeline.trace_events.ok_or_else(|| unknown(false))?;
+    let events = timeline.trace_events.ok_or_else(|| unknown(false))?;
     if timeline.root["displayTimeUnit"] != "ms"
         || !timeline.root["metadata"].is_object()
         || !timeline.root.as_object().is_some_and(|o| o.len() == 2)
     {
         return Err(unknown(false));
     }
-    Ok(json!({"events":events}))
+    Ok(json!({"events":events.count,"event_names":events.names}))
+}
+
+fn diagnostic_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !sensitive_text(s)
+}
+
+// 仅采样完整行中的指标名与数值，不输出任意标签、注释或原始文本。
+fn metric_samples(prefix: &[u8]) -> Vec<Value> {
+    prefix
+        .split_inclusive(|b| *b == b'\n')
+        .filter_map(|line| {
+            let line = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?;
+            let (series, value) = line.rsplit_once(' ')?;
+            let name = series.split('{').next()?;
+            let value = value.parse::<f64>().ok()?;
+            (name.starts_with("stravia_") && diagnostic_name(name) && value.is_finite())
+                .then(|| json!({"name":name,"value":value}))
+        })
+        .take(5)
+        .collect()
 }
 
 async fn diagnostic_response(
@@ -2377,21 +2428,24 @@ async fn diagnostic_response(
     let status = response.status();
     let save_error =
         |_| Error::Failed("Cannot save diagnostic. Choose a new writable --output path.");
+    use std::io::Seek;
+    let destination = output
+        .map(Destination::prepare)
+        .transpose()
+        .map_err(save_error)?;
     let mut file = output
-        .map(|path| {
-            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-                .map_err(save_error)
-        })
-        .transpose()?;
-    #[cfg(windows)]
-    if let Some(f) = &file {
-        crate::credentials::restrict(None, f.path())?;
-    }
-    let finish = |file: Option<tempfile::NamedTempFile>, mut summary: Value| -> Result<Value> {
-        if let (Some(file), Some(path)) = (file, output) {
-            file.persist_noclobber(path).map_err(|_| {
-                Error::Failed("Cannot save diagnostic. Choose a new --output path.")
-            })?;
+        .map(|_| tempfile::tempfile())
+        .transpose()
+        .map_err(save_error)?;
+    let finish = |file: Option<std::fs::File>, mut summary: Value| -> Result<Value> {
+        if let (Some(mut file), Some(path), Some(destination)) = (file, output, destination) {
+            destination
+                .write(|out| {
+                    file.rewind()?;
+                    io::copy(&mut file, out)?;
+                    out.sync_all()
+                })
+                .map_err(save_error)?;
             summary["output"] = json!(path);
         } else {
             summary["hint"] = json!("Pass --output PATH to save the full diagnostic privately.");
@@ -2418,7 +2472,22 @@ async fn diagnostic_response(
         if mime != if zip { "application/zip" } else { "text/plain" } {
             return Err(unknown(false));
         }
-        let mut prefix = [0; 9];
+        let mut summary = json!({});
+        if zip
+            && let Some(entries) = response
+                .headers()
+                .get("x-stravia-archive-entries")
+                .and_then(|h| h.to_str().ok())
+        {
+            summary["files"] = json!(
+                entries
+                    .split(',')
+                    .filter(|s| diagnostic_name(s))
+                    .take(16)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut prefix = vec![0; if zip { 9 } else { 16384 }];
         let mut filled = 0;
         let mut size = 0u64;
         while let Some(chunk) = response.chunk().await.map_err(|_| unknown(false))? {
@@ -2437,7 +2506,11 @@ async fn diagnostic_response(
         }) {
             return Err(unknown(false));
         }
-        return finish(file, json!({"bytes":size}));
+        summary["bytes"] = json!(size);
+        if !zip {
+            summary["samples"] = json!(metric_samples(&prefix[..filled]));
+        }
+        return finish(file, summary);
     }
     if !matches!(mime, "application/json" | "text/event-stream") {
         return Err(unknown(write));
@@ -2446,7 +2519,7 @@ async fn diagnostic_response(
         let summary = timeline_summary(
             response,
             file.as_ref()
-                .map(|f| f.reopen().map_err(save_error))
+                .map(|f| f.try_clone().map_err(save_error))
                 .transpose()?,
         )
         .await?;
@@ -3007,7 +3080,12 @@ fn redact_fields(value: &mut Value, worker: bool, preview: bool) {
                     }
                     "hf_mirrors" => redact_fields(value, worker, true),
                     "vendor_options" | "models_source" if preview => *value = json!("[redacted]"),
-                    "key" if name == "key" && !preview && !credential => {
+                    "key"
+                        if name == "key"
+                            && !preview
+                            && !credential
+                            && value.as_str().is_some_and(|s| segment(s) && s.len() < 32) =>
+                    {
                         redact_fields(value, worker, preview)
                     }
                     "key" | "callback_url" | "authorization_code" | "headers" | "base_url"
@@ -3037,6 +3115,20 @@ mod tests {
         assert_eq!(data["status"], "pending");
         assert_eq!(data["downloads"][0]["path"], "config");
         assert!(!data.to_string().contains("fixture"));
+    }
+    #[test]
+    fn errors_never_expose_nested_keys() {
+        let Error::Remote(_, payload) = http_error(
+            StatusCode::BAD_REQUEST,
+            json!({"code":"invalid_input","message":"Invalid input.","params":{"key":"opaque"}}),
+            false,
+        ) else {
+            panic!()
+        };
+        assert_eq!(payload["params"]["key"], "[redacted]");
+        let mut result = json!({"key":"a".repeat(48)});
+        redact_result(&mut result, false);
+        assert_eq!(result["key"], "[redacted]");
     }
     #[test]
     fn metadata_is_not_a_credential() {
@@ -3848,6 +3940,69 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn diagnostic_summaries_are_useful_without_file_access() {
+        let response = |mime, body: &'static str| {
+            axum::http::Response::builder()
+                .header("content-type", mime)
+                .header("x-stravia-archive-entries", "metrics.prom,trace.json")
+                .body(reqwest::Body::from(body))
+                .unwrap()
+                .into()
+        };
+        let snapshot = diagnostic_response(
+            response(
+                "text/plain",
+                "# metrics\nstravia_requests{label=\"private\"} 42\n",
+            ),
+            "performance/snapshot",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            snapshot["samples"],
+            json!([{"name":"stravia_requests","value":42.0}])
+        );
+        let timeline = diagnostic_response(
+            response(
+                "application/json",
+                r#"{"traceEvents":[{"name":"proxy.run"}],"metadata":{},"displayTimeUnit":"ms"}"#,
+            ),
+            "performance/timeline",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timeline["event_names"], json!(["proxy.run"]));
+        let zip = diagnostic_response(
+            response("application/zip", "PK\x03\x04abcdefghijklmnopqr"),
+            "performance/export",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zip["files"], json!(["metrics.prom", "trace.json"]));
+        assert!(Destination::prepare(Path::new("out.zip")).is_ok());
+    }
+
+    #[test]
+    fn empty_stats_are_not_unknown_usage() {
+        for count in [0, 1] {
+            let stats = report_data(json!({"data":{"total_requests":count,"total_input_tokens":null,"total_output_tokens":null,"upstream_error_count":0,"billing":{},"actual_cost":{},"currency":{}}}),"stats/overview").unwrap();
+            assert_eq!(
+                stats["total_tokens"],
+                if count == 0 { json!(0) } else { Value::Null }
+            );
+        }
+    }
+
     #[tokio::test]
     async fn diagnostic_private_output_is_complete_and_never_clobbers() {
         let dir = tempfile::tempdir().unwrap();

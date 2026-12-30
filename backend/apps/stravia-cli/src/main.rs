@@ -175,6 +175,8 @@ struct Status<'a> {
     projects: &'a [Project],
     profile: String,
     identity: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_scope: Option<&'static str>,
     credential_storage: String,
     workspace: Option<std::path::PathBuf>,
     key_id: Option<String>,
@@ -439,6 +441,8 @@ fn print_status(
         } else {
             "oauth"
         },
+        key_scope: (bound && metadata.project_id.is_some())
+            .then_some("Regular project API key (not restricted to tools)"),
         key_id: if env { None } else { metadata.key_id },
         workspace: binding.map(|b| b.anchor),
         profile,
@@ -451,6 +455,10 @@ fn print_status(
     };
     if json {
         return print_json(&status);
+    }
+    if let Some(scope) = status.key_scope {
+        writeln!(io::stdout(), "{scope}")
+            .map_err(|_| Error::Failed("Cannot write command output."))?;
     }
     writeln!(
         io::stdout(),

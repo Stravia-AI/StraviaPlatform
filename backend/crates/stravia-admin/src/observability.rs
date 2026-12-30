@@ -11,6 +11,10 @@ use stravia_core::pricing::{
 
 use super::*;
 
+pub const PERFORMANCE_ARCHIVE_ENTRIES: [&str; 2] = [
+    PERFORMANCE_ARCHIVE_METRICS_ENTRY,
+    PERFORMANCE_ARCHIVE_TIMELINE_ENTRY,
+];
 const PERFORMANCE_ARCHIVE_METRICS_ENTRY: &str = "stravia-performance-metrics.prom";
 const PERFORMANCE_ARCHIVE_TIMELINE_ENTRY: &str = "stravia-performance-trace.json";
 
