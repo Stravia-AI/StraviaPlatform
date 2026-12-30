@@ -1352,7 +1352,7 @@ fn continuation_to(id: &str, items: Vec<AiItem>) -> AiRequest {
 }
 
 #[tokio::test]
-async fn optimization_plain_parent_reads_chain_once_cold_and_not_at_all_warm() {
+async fn optimization_plain_parent_chain_read_once_cold_and_not_at_all_warm() {
     let backend = Arc::new(CountingParentTurnChainStore {
         inner: crate::turn_chain::test_store().await,
         materializations: std::sync::atomic::AtomicUsize::new(0),
