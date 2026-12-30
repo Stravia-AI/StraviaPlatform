@@ -2,8 +2,8 @@
 //! `{"data": <正文位置为 null 的载荷>, "slots": [...]}`；PG18 的 `turn_nodes.content_ids`
 //! （旧库为 `turn_node_contents`）持有权威的 `ordinal -> content_id` 映射。
 //!
-//! 正文单元由 IR 的 [`item_content_units`] 唯一确定：历史条目先整体作为 JSON
-//! 信封单元，再把它内部的文本/JSON 正文取成嵌套槽。数组元素按原字节保存，
+//! 正文单元由 IR 的 [`item_content_units`] 唯一确定。带调用 ID 的薄工具信封
+//! 留在 descriptor，其余条目仍用 JSON 信封槽，正文使用嵌套槽。
 //! 类型化解析只用于确定位置；解析失败时整条保持不透明 JSON 单元，绝不重排或
 //! 改写原字节。文本单元保存原始 UTF-8，跨协议投影文本因此可以逐字节往返。
 //!
@@ -25,7 +25,7 @@ use crate::content_store::{self, Content, ContentDigest, Slot};
 pub(super) use crate::content_store::LookupScope;
 pub(super) use crate::content_store::prepare_missing;
 
-/// 数组元素是原始历史条目。元素整体是信封单元，内部正文由 IR 定义。
+/// 数组元素是原始历史条目，内部正文由 IR 定义。
 const ITEM_ARRAY_KEYS: &[&str] = &[
     "items",
     "input",
@@ -222,8 +222,36 @@ enum Pending {
     },
 }
 
-/// 一个历史条目：正文位置置空后的条目信封是一个 JSON 单元，正文单元按 IR 正文
-/// 规则逐个外置。类型化解析失败时整条保持不透明 JSON 单元，原字节原样保留。
+/// 仅判定已抽取正文后的信封是否值得单独存储，不在此推断正文位置。
+/// 大参数、扩展字段仍走共享 JSON 单元，避免在每份 descriptor 中复制。
+fn inline_tool_envelope(item: &Value, bytes: usize) -> bool {
+    const MAX_ENVELOPE_BYTES: usize = 1024;
+    if bytes > MAX_ENVELOPE_BYTES {
+        return false;
+    }
+    let has_call_id = |value: &Value| {
+        ["call_id", "tool_call_id", "tool_use_id"]
+            .iter()
+            .any(|key| value.get(key).is_some_and(Value::is_string))
+    };
+    has_call_id(item)
+        || item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    has_call_id(block)
+                        || (block.get("type").and_then(Value::as_str) == Some("tool_use")
+                            && block.get("id").is_some_and(Value::is_string))
+                })
+            })
+        || item
+            .pointer("/tool_calls/0/id")
+            .is_some_and(Value::is_string)
+}
+
+/// 正文单元按 IR 正文规则逐个外置。类型化解析失败或没有可拆正文时，
+/// 整条保持不透明 JSON 单元，原字节原样保留。
 fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> anyhow::Result<()> {
     let mut pending = Vec::new();
     // 只有本进程刚序列化的强类型数组允许走纯文本路径。其他任意 JSON
@@ -297,12 +325,15 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
         }
     }
     let raw = serde_json::to_vec(&*target)?;
-    let envelope = state.intern(
-        content_store::content_digest(ContentFormat::Json, &raw),
-        ContentFormat::Json,
-        raw,
-    );
-    state.slots.push(Slot::json(path.to_owned(), envelope));
+    if pending.is_empty() || !inline_tool_envelope(target, raw.len()) {
+        let envelope = state.intern(
+            content_store::content_digest(ContentFormat::Json, &raw),
+            ContentFormat::Json,
+            raw,
+        );
+        state.slots.push(Slot::json(path.to_owned(), envelope));
+        *target = Value::Null;
+    }
     for unit in pending {
         match unit {
             Pending::Text {
@@ -332,7 +363,6 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
             }
         }
     }
-    *target = Value::Null;
     Ok(())
 }
 
@@ -1103,6 +1133,88 @@ restore_upgrade_backend!(
     postgres,
     sqlx::PgConnection<'_>
 );
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+    use crate::history_marker::syntax;
+    use crate::turn_chain::{Principal, SqlTurnChainStore, TurnChainStore, TurnCommit};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn pg18_thin_tool_envelopes_share_bodies_and_round_trip() -> anyhow::Result<()> {
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let store = SqlTurnChainStore::postgres(
+            pool.clone(),
+            crate::history_retention::HistoryRetention::for_tests(),
+        );
+        let text: Vec<_> = (0..1000)
+            .map(|i| json!({"role":"user","content":format!("text-{i}")}))
+            .collect();
+        let mut tools = Vec::new();
+        for i in 0..500 {
+            let id = format!("call-{i}");
+            tools.push(json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"lookup","input":{"i":i}}]}));
+            tools.push(if i % 2 == 0 {
+                json!({"role":"tool","tool_call_id":id,"content":format!("result-{i}")})
+            } else {
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":{"result":i}}]})
+            });
+        }
+        let projected = syntax::render_text_projection_span(&syntax::new_reference(), 0, "shared");
+        let mixed = vec![
+            json!({"role":"tool","tool_call_id":"a","content":projected}),
+            json!({"role":"tool","tool_call_id":"b","content":"shared"}),
+            json!({"role":"tool","call_id":"c","content":"shared"}),
+            json!({"role":"assistant","tool_calls":[{"id":"d","name":"lookup","arguments":"{}"}],"content":"shared"}),
+            json!({"role":"assistant","content":[{"type":"tool_use","id":"e","name":"lookup","input":{}},{"type":"text","text":"shared"}]}),
+            json!({"role":"invalid","tool_call_id":"bad","content":"shared","unknown":[null,42]}),
+            json!({"role":"tool","tool_call_id":"large","content":"shared","extra":"x".repeat(2048)}),
+        ];
+        for (name, items, expected) in [
+            ("text", text, 1001),
+            ("tools", tools, 1000),
+            // 投影与普通正文共享一行；损坏条目和大信封各占一行。
+            ("mixed", mixed, 3),
+        ] {
+            let principal = Principal::new(name);
+            let id = TurnNodeId::agent();
+            let payload = json!({"messages":items});
+            store
+                .commit(TurnCommit {
+                    atomic_checkpoint_id: None,
+                    id: id.clone(),
+                    kind: TurnNodeKind::Agent,
+                    parent_id: None,
+                    principal: principal.clone(),
+                    payload_version: 1,
+                    payload: payload.clone(),
+                    marker_references: Vec::new(),
+                    redaction_references: Vec::new(),
+                    compaction_record_ids: Vec::new(),
+                    reusable_prefix: None,
+                })
+                .await?;
+            let restored = store
+                .materialize(&principal, TurnNodeKind::Agent, &id)
+                .await?;
+            assert_eq!(
+                serde_json::to_vec(&restored[0].payload)?,
+                serde_json::to_vec(&payload)?
+            );
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM contents c JOIN content_scopes s ON s.id=c.scope_id WHERE s.principal=$1",
+            )
+            .bind(principal.continuation_key())
+            .fetch_one(&pool)
+            .await?;
+            eprintln!("{name}: {count} contents");
+            assert_eq!(count, expected, "{name}");
+        }
+        db.cleanup().await
+    }
+}
 
 #[cfg(test)]
 mod upgrade_tests {
