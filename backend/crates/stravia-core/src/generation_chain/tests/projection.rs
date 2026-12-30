@@ -640,7 +640,7 @@ async fn chat_reasoning_prefix_restores_encrypted_effective_history() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -765,7 +765,7 @@ async fn native_responses_replay_uses_whitelisted_provider_context_for_continuat
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -926,7 +926,7 @@ async fn encrypted_reasoning_replay_omits_gateway_projected_item_id() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -998,7 +998,7 @@ async fn automatic_parent_matches_anthropic_opaque_reasoning_replay() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -1498,7 +1498,7 @@ async fn automatic_parent_matches_gemini_reasoning_and_tool_id_replay() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -1679,7 +1679,7 @@ async fn automatic_parent_matches_anthropic_output_replayed_as_responses_items()
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");

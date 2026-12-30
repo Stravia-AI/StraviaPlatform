@@ -1228,7 +1228,7 @@ mod tests {
         let chain = crate::generation_chain::GenerationChain::from_turn_chain(
             backend.clone(),
             None,
-            crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+            crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
             crate::history_retention::HistoryRetention::for_tests(),
         )
         .with_history_markers(markers.clone());
@@ -1349,7 +1349,7 @@ mod tests {
         let cold = crate::generation_chain::GenerationChain::from_turn_chain(
             backend,
             None,
-            crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+            crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
             crate::history_retention::HistoryRetention::for_tests(),
         )
         .with_history_markers(markers.clone());
@@ -1722,7 +1722,7 @@ mod tests {
         let chain = crate::generation_chain::GenerationChain::from_turn_chain(
             backend,
             None,
-            crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+            crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
             crate::history_retention::HistoryRetention::for_tests(),
         )
         .with_history_markers(markers.clone());

@@ -105,7 +105,6 @@ zstd = { workspace = true }
 tempfile = { workspace = true }
 parking_lot = { workspace = true }
 arc-swap = { workspace = true }
-tinyufo = { workspace = true }
 redis = { workspace = true }
 image = { workspace = true }
 # 对齐 server/desktop/test 共享第三方特性，避免在 build、test -p stravia-core、nextest、clippy 间切换时重编外部依赖。

@@ -28,38 +28,39 @@ Server 的数据库连接只归应用可写的 `server.toml`；默认在所选�
 ## 统一派生缓存与 Server 配置
 
 [`RuntimeCache`](../../backend/crates/stravia-core/src/runtime_cache.rs) 只保存可丢弃的派生数据。
-SQLite / Desktop 使用进程本地 TinyUFO；PostgreSQL 启动时必须能连接 Redis。不支持用内存缓存或另一个数据库代替 PostgreSQL 的 Redis 启动配置。
+PostgreSQL 默认使用进程内 `LocalCache`。服务端可按需配置 Valkey / Redis-compatible 外部缓存；使用外部缓存时不再叠加本地缓存。
 
 ```toml
 [cache]
 capacity_mb = 16
-redis_url = "redis://127.0.0.1:6379/0"
+# redis_url = "redis://127.0.0.1:6379/0"
 ```
 
-`cache.capacity_mb` 是共享逻辑预算，默认 16 MiB；SQLite 不读取 Redis URL。首次设置保存数据库连接时保留已有 `[cache]`。
+`cache.capacity_mb` 是共享逻辑预算，服务端默认 16 MiB。首次设置保存数据库连接时保留已有 `[cache]`。
 预算不等于进程 RSS、Redis `maxmemory` 或磁盘配额：对象仍可被活跃调用方持有，目录与容器也占实际空间。
 
 | 缓存内容 | 约束 |
 | --- | --- |
 | Generation 精确物化及引用目录 | 共享预算；历史权威仍是数据库 |
-| Target 定价、Cache Affinity、Provider Allowance | 各自有生效期；丢失只影响派生读与选路偏好，不创建执行事实 |
-| 凭据映射快照与存在性 | 按 Principal 隔离；有效期与失效见[凭据保护](credential-protection.md) |
+| Cache Affinity 与 Vendor 拒绝记录 | 仅影响选路偏好，不创建执行事实 |
+| 凭据映射快照 | 按 Principal 隔离；有效期与失效见[凭据保护](credential-protection.md) |
 
-不同类别有固定优先级和保护份额；未用份额可借，受保护空间不会因别类扩大借用被任意挤出。
+定价、凭据映射存在标志、远端压缩能力和 Provider Allowance 使用独立快照，不占动态预算。
+凭据映射、Generation 物化、引用目录和亲和类的保护权重分别为 6、16、2、4。未用份额可借，受保护空间不会因别类扩大借用被任意挤出。
 入缓存不需要序列化整条历史做估重；超预算条目、未命中或过期仍正常读权威存储。
 配置、授权、RPM、锁、连接、执行进度及历史保留不依赖派生缓存。
 
-PostgreSQL 所需 Redis 至少 6.2，推荐按实例隔离配置 ACL、TLS 与 `noeviction`，为容器、索引和连接预留实际空间。
+启用外部缓存时要求 Redis 6.2 或兼容版本，推荐按实例隔离配置 ACL、TLS 与 `noeviction`，为容器、索引和连接预留实际空间。
 缓存可能含请求上下文和凭据明文，不能暴露到非受信网络，也不能用作备份。每个 Gateway 以随机 namespace 隔离，正常关闭只清自己，异常退出由 TTL 回收；不跨进程复用、不支持 Redis Cluster。
-启动缺失、无效或连接失败时明确失败；运行中读失败视为 miss，写失败可丢弃，不伪造数据库结果或改写已保存历史。
+已配置的外部缓存地址无效或启动时连接失败会阻止启动；运行中读失败视为 miss，写失败可丢弃，不伪造数据库结果或改写已保存历史。
 
 ### 缓存准入与隔离
 
-本地 TinyUFO 命中可克隆不可变 `Arc` 句柄，不需要序列化整段历史；Redis 边界仍需要编码与解码。
+本地 `LocalCache` 命中可克隆不可变 `Arc` 句柄，不需要序列化整段历史；Redis 边界仍需要编码与解码。
 缓存估重包含身份和索引、唯一 item 分配、完整请求控制及深层 metadata；不将序列化字节数等同于容器占用。访问借用正文，不构造第二棵 JSON 树。
 
 过期优先回收，其次从超额占用的低优先级类别腾挪空间。整条对象不可拆，准入无法在总额度内完成时不缓存；仍有效的同键旧值可保留。
-本地缓存使用统一的逻辑记账与 TinyUFO 准入，Redis 在实例 namespace 内用 Lua 原子更新预算、过期与类内淘汰。策略只影响缓存命中，不改变 SQL 可见性。
+本地缓存按共享预算准入，类内由[侵入式 S3-FIFO](../../backend/crates/stravia-core/src/runtime_cache/s3_fifo.rs) 选择淘汰对象。队列只持有元数据，业务对象在写锁外同步释放。Redis 在实例 namespace 内用 Lua 原子更新预算、过期与类内淘汰。策略只影响缓存命中，不改变 SQL 可见性。
 配置变更的失效代次不允许在途旧读取回填过期值。Redis 不承担配置广播、进程锁或持久的跨实例协调。
 
 ### Wasmtime 编译产物
@@ -274,4 +275,4 @@ FTS5 只遍历一次词位游标，不重新分词。自动升级将词位在快
 | --- | --- |
 | `sonic-rs` | `serde_json` 任意精度和 `RawValue` 互操作不能保持所需语义；共享子树还可能钉住整块 arena，难以可靠计量。 |
 | `EcoString` | 已拥有的 `String` 到平台文本的边界反而多次复制；现行 `Arc<String>` 可接管旧缓冲并在需要时共享。 |
-| `Foyer` | 磁盘层增加恢复、解码、校验和写入开销；减少正文 SQL 不等于改善端到端延迟，保持 TinyUFO / Redis。 |
+| `Foyer` | 磁盘层增加恢复、解码、校验和写入开销；减少正文 SQL 不等于改善端到端延迟，保持 LocalCache / Redis。 |

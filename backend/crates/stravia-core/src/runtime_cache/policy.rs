@@ -2,41 +2,36 @@
 
 use std::cmp::Reverse;
 
-pub(super) const CLASS_COUNT: usize = 7;
-pub(super) const TOTAL_WEIGHT: usize = 32;
+pub(super) const CLASS_COUNT: usize = 4;
+pub(super) const TOTAL_WEIGHT: usize = 28;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub(super) enum CacheClass {
-    Metadata,
-    Allowance,
     CredentialMappings,
     Materialized,
     Catalog,
     Affinity,
-    Opportunistic,
 }
 
 impl CacheClass {
     pub(super) const ALL: [Self; CLASS_COUNT] = [
-        Self::Metadata,
-        Self::Allowance,
         Self::CredentialMappings,
         Self::Materialized,
         Self::Catalog,
         Self::Affinity,
-        Self::Opportunistic,
     ];
 
     pub(super) fn for_domain(domain: &str) -> Self {
         match domain {
-            "pricing" | "credential_mapping_presence" => Self::Metadata,
-            "provider_allowance" => Self::Allowance,
             "credential_mappings" => Self::CredentialMappings,
             "generation.materialized" => Self::Materialized,
             "generation.catalog" => Self::Catalog,
             "affinity" | "vendor_rejection" => Self::Affinity,
-            _ => Self::Opportunistic,
+            _ => {
+                debug_assert!(false, "unregistered runtime cache domain");
+                Self::Catalog
+            }
         }
     }
 
@@ -46,22 +41,17 @@ impl CacheClass {
 
     pub(super) const fn priority(self) -> u8 {
         match self {
-            Self::Metadata | Self::Allowance => 0,
             Self::CredentialMappings | Self::Materialized => 1,
             Self::Catalog | Self::Affinity => 2,
-            Self::Opportunistic => 3,
         }
     }
 
     pub(super) const fn weight(self) -> usize {
         match self {
-            Self::Metadata => 1,
-            Self::Allowance => 3,
             Self::CredentialMappings => 6,
             Self::Materialized => 16,
             Self::Catalog => 2,
             Self::Affinity => 4,
-            Self::Opportunistic => 0,
         }
     }
 

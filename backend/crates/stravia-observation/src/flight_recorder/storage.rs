@@ -445,6 +445,8 @@ enum WorkerMsg {
 /// 跨线程可读的共享只读索引快照（供 Admin API 与 Bundle 导出零等待查询）。
 #[derive(Default)]
 struct SharedIndex {
+    #[cfg(test)]
+    next_pin: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     rolling_traces: HashMap<String, RollingTraceMeta>,
     rolling_by_run: HashMap<String, String>,
     rolling_by_rejection: HashMap<String, String>,
@@ -1225,7 +1227,23 @@ impl FlightRecorderEngine {
         rx.await.map_err(|_| writer_unavailable())?
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_next_pin(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (start, started) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        self.inner.index.write().next_pin = Some((start, wait));
+        (started, release)
+    }
+
     pub async fn pin_trace(&self, request: PinRequest) -> io::Result<PinnedManifest> {
+        #[cfg(test)]
+        {
+            let gate = self.inner.index.write().next_pin.take();
+            if let Some((start, wait)) = gate {
+                start.send(()).expect("pin observer");
+                wait.await.map_err(|_| writer_unavailable())?;
+            }
+        }
         if !self.inner.available {
             return Err(writer_unavailable());
         }

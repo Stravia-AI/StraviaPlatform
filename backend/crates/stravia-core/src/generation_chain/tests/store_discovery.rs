@@ -279,7 +279,7 @@ async fn native_preparation_reuses_owned_workspace_for_diagnostic_source() {
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut root_request = responses_request(vec![user_message("exact question")]);
@@ -333,7 +333,7 @@ async fn discovery_workspace_recovers_transient_errors_and_does_not_adopt_a_part
     ));
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     commit_observation_node(
@@ -416,7 +416,7 @@ async fn discovery_workspace_budget_overflow_keeps_prior_evidence_without_partia
     ));
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     commit_observation_node(
@@ -477,7 +477,7 @@ async fn discovery_workspace_rejects_structurally_large_response_metadata() {
     ));
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut payload = observation_payload(vec![user_message("root")], None, None, "answer");
@@ -519,7 +519,7 @@ async fn discovery_workspace_preserves_each_overlapping_heads_exact_expiry() {
     ));
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     commit_observation_node(
@@ -602,7 +602,7 @@ async fn discovery_workspace_preserves_candidate_order_and_distinct_complete_win
         let owner = principal("workspace-owner");
         let store = GenerationChainStore::from_turn_chain(
             Arc::new(crate::turn_chain::test_store().await),
-            crate::runtime_cache::RuntimeCache::tinyufo(1),
+            crate::runtime_cache::RuntimeCache::local(1),
             crate::history_retention::HistoryRetention::for_tests(),
         );
         let mut root = responses_request(vec![user_message("exact question")]);
@@ -702,7 +702,7 @@ async fn discovery_workspace_replays_shared_ancestry_across_multiple_candidates(
     let owner = principal("workspace-shared-owner");
     let store = GenerationChainStore::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut root_request = responses_request(vec![user_message("root question")]);
@@ -787,7 +787,7 @@ async fn discovery_workspace_rechecks_candidate_priority_after_a_previous_match(
     let durable = Arc::new(crate::turn_chain::test_store().await);
     let store = GenerationChainStore::from_turn_chain(
         durable.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut root = responses_request(vec![user_message("question")]);
@@ -878,7 +878,7 @@ async fn discovery_projection_skips_only_proven_incompatible_corrupt_candidates(
         let durable = Arc::new(crate::turn_chain::test_store().await);
         let store = GenerationChainStore::from_turn_chain(
             durable.clone(),
-            crate::runtime_cache::RuntimeCache::tinyufo(1),
+            crate::runtime_cache::RuntimeCache::local(1),
             crate::history_retention::HistoryRetention::for_tests(),
         );
         let mut root = responses_request(vec![user_message("question")]);
@@ -1001,7 +1001,7 @@ async fn discovery_workspace_does_not_retain_expired_or_invalid_ancestor_evidenc
     let durable = Arc::new(crate::turn_chain::test_store().await);
     let store = GenerationChainStore::from_turn_chain(
         durable.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     commit_observation_node(
@@ -1390,7 +1390,7 @@ async fn optimization_plain_parent_reads_chain_once_cold_and_not_at_all_warm() {
     .await;
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     for (iteration, expected_reads) in [(0, 1), (1, 1)] {
@@ -1479,7 +1479,7 @@ async fn optimization_references_resolve_old_ancestor_after_replace_with_one_col
     .await;
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     // 首次冷读后 materialized 与引用目录同键缓存，后续命中不再触发存储读。
@@ -1550,7 +1550,7 @@ async fn optimization_reference_conflicts_across_ancestors_remain_ambiguous() {
     .await;
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut request = continuation_to(
@@ -1584,7 +1584,7 @@ async fn blocked_generation_commit(
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("commit-fence-owner");
@@ -1807,7 +1807,7 @@ async fn prefix_rebuild_preserves_branch_mutations_and_unindexed_ancestor_contex
     let seed_backend = Arc::new(crate::turn_chain::test_store().await);
     let seed = GenerationChainStore::from_turn_chain(
         seed_backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let root_input = responses_request(vec![user_message("root question")]);
@@ -1920,7 +1920,7 @@ async fn prefix_rebuild_preserves_branch_mutations_and_unindexed_ancestor_contex
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     chain.rebuild_prefixes().await.unwrap();
@@ -1978,7 +1978,7 @@ async fn sql_batched_prefix_rebuild_matches_full_restore_reports_history_index_a
     let seed_backend = Arc::new(crate::turn_chain::test_store().await);
     let seed = GenerationChainStore::from_turn_chain(
         seed_backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut root_input = responses_request(vec![user_message("root prompt")]);
@@ -2084,7 +2084,7 @@ async fn sql_batched_prefix_rebuild_matches_full_restore_reports_history_index_a
     let full_chain = GenerationChain::from_turn_chain(
         full_store.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     full_chain.rebuild_prefixes().await.unwrap();
@@ -2092,7 +2092,7 @@ async fn sql_batched_prefix_rebuild_matches_full_restore_reports_history_index_a
     let batched_chain = GenerationChain::from_sql_turn_chain(
         batched_store.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2168,7 +2168,7 @@ async fn reasoning_tracking_metadata_does_not_fork_generation_history() {
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -2228,7 +2228,7 @@ async fn reasoning_tracking_metadata_does_not_fork_generation_history() {
     let restarted = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut replay = history_a;
@@ -2369,7 +2369,7 @@ async fn observation_tool_result_evidence_requires_a_pending_parent_call() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -2423,7 +2423,7 @@ async fn edited_tool_history_does_not_merge_a_later_user_into_tool_continuation(
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -2493,7 +2493,7 @@ async fn materialization_cache_never_serves_an_expired_durable_chain() {
     });
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -2540,7 +2540,7 @@ async fn shared_materialization_cache_preserves_arcs_deadlines_and_rebuilds_on_m
         inner: crate::turn_chain::test_store().await,
         materializations: std::sync::atomic::AtomicUsize::new(0),
     });
-    let cache = crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024);
+    let cache = crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024);
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
         cache.clone(),
@@ -2567,11 +2567,19 @@ async fn shared_materialization_cache_preserves_arcs_deadlines_and_rebuilds_on_m
         .await
         .expect("save response");
 
-    let first = store.materialize_generation(&owner, &id).await.unwrap();
+    let burst =
+        futures::future::join_all((0..16).map(|_| store.materialize_generation(&owner, &id))).await;
+    assert_eq!(backend.reads(), 1, "concurrent cold reads must coalesce");
+    let first = burst[0].as_ref().unwrap().clone();
+    assert!(
+        burst
+            .iter()
+            .all(|v| Arc::ptr_eq(&first, v.as_ref().unwrap()))
+    );
     let warm = store.materialize_generation(&owner, &id).await.unwrap();
     assert!(
         Arc::ptr_eq(&first, &warm),
-        "TinyUFO hits must not clone history"
+        "LocalCache hits must not clone history"
     );
     assert_eq!(backend.reads(), 1);
     let encoded = serde_json::to_vec(first.as_ref()).unwrap();
@@ -2588,8 +2596,34 @@ async fn shared_materialization_cache_preserves_arcs_deadlines_and_rebuilds_on_m
             &super::super::store::generation_cache_key(&owner.continuation_key(), &id, None),
         )
         .await;
-    let rebuilt = store.materialize_generation(&owner, &id).await.unwrap();
-    assert_eq!(backend.reads(), 2, "a shared-cache miss must re-read SQL");
+    let mut leader = Box::pin(store.materialize_generation(&owner, &id));
+    assert!(futures::poll!(&mut leader).is_pending());
+    let mut waiter = Box::pin(store.materialize_generation(&owner, &id));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert_eq!(backend.reads(), 2);
+    let other = principal("other-cache-owner");
+    let mut independent = Box::pin(store.materialize_generation(&other, &id));
+    assert!(futures::poll!(&mut independent).is_pending());
+    assert_eq!(
+        backend.reads(),
+        3,
+        "a different principal must not wait on this flight"
+    );
+    drop(independent);
+    drop(leader);
+    let rebuilt = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        backend.reads(),
+        4,
+        "a cancelled leader must release the waiter"
+    );
+    for _ in 0..2 {
+        assert!(store.materialize_generation(&other, &id).await.is_err());
+    }
+    assert_eq!(backend.reads(), 6, "errors must not populate the cache");
     assert!(!Arc::ptr_eq(&first, &rebuilt));
     assert_eq!(
         serde_json::to_value(&rebuilt.effective_items).unwrap(),
@@ -2629,7 +2663,7 @@ async fn materialization_cache_admits_small_effective_request_controls() {
         inner: crate::turn_chain::test_store().await,
         materializations: std::sync::atomic::AtomicUsize::new(0),
     });
-    let cache = crate::runtime_cache::RuntimeCache::tinyufo(256 * 1024);
+    let cache = crate::runtime_cache::RuntimeCache::local(256 * 1024);
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
         cache.clone(),
@@ -2692,7 +2726,7 @@ async fn materialization_cache_rejects_oversized_effective_request_controls() {
         inner: crate::turn_chain::test_store().await,
         materializations: std::sync::atomic::AtomicUsize::new(0),
     });
-    let cache = crate::runtime_cache::RuntimeCache::tinyufo(256 * 1024);
+    let cache = crate::runtime_cache::RuntimeCache::local(256 * 1024);
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
         cache.clone(),
@@ -2766,7 +2800,7 @@ async fn materialization_cache_rejects_oversized_effective_request_controls() {
                 .get::<MaterializedGeneration>("generation.materialized", &key)
                 .await
                 .is_none(),
-            "{case}: oversized effective request controls must not enter TinyUFO"
+            "{case}: oversized effective request controls must not enter LocalCache"
         );
         let warm = store.materialize_generation(&owner, &id).await.unwrap();
         assert_eq!(
@@ -2784,7 +2818,7 @@ async fn materialization_cache_rejects_structurally_large_item_metadata() {
         inner: crate::turn_chain::test_store().await,
         materializations: std::sync::atomic::AtomicUsize::new(0),
     });
-    let cache = crate::runtime_cache::RuntimeCache::tinyufo(256 * 1024);
+    let cache = crate::runtime_cache::RuntimeCache::local(256 * 1024);
     let store = GenerationChainStore::from_turn_chain(
         backend.clone(),
         cache.clone(),
@@ -2830,7 +2864,7 @@ async fn materialization_cache_does_not_outlive_the_retention_window() {
     let pool = crate::test_support::migrated_sqlite_pool()
         .await
         .expect("SQLite database");
-    let cache = crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024);
+    let cache = crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024);
     let backend = Arc::new(ControlledDiscoveryTurnChainStore::new(
         crate::turn_chain::SqlTurnChainStore::sqlite(
             pool,
@@ -3011,7 +3045,7 @@ async fn artifact_identity_participates_in_reusable_prefix_semantics() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         Some(artifact_store),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let first_write = chain
@@ -3103,7 +3137,7 @@ async fn reuploaded_identical_media_continues_the_persisted_generation() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         Some(artifact_store),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
 
@@ -3372,7 +3406,7 @@ async fn automatic_parent_matches_a_combined_assistant_turn() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -3443,7 +3477,7 @@ async fn matching_prefix_prefers_ephemeral_upstream_continuation_when_transport_
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -3545,7 +3579,7 @@ async fn stable_session_does_not_link_semantically_changed_history() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -3605,7 +3639,7 @@ async fn controls_prefix_wins_when_same_session_candidate_does_not_match() {
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("owner");
@@ -3674,7 +3708,7 @@ async fn forked_session_discovers_prior_session_prefix_and_isolates_principals()
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::test_store().await),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("fork-owner");
@@ -3947,7 +3981,7 @@ async fn generation_history_restores_developer_instructions_without_duplication(
             let chain = GenerationChain::from_turn_chain(
                 Arc::new(crate::turn_chain::test_store().await),
                 None,
-                crate::runtime_cache::RuntimeCache::tinyufo(cache_bytes),
+                crate::runtime_cache::RuntimeCache::local(cache_bytes),
                 crate::history_retention::HistoryRetention::for_tests(),
             );
             let owner = principal("developer-instructions-owner");
@@ -4032,7 +4066,7 @@ async fn generation_history_preserves_instructions_across_standard_protocols_and
                 let chain = GenerationChain::from_turn_chain(
                     Arc::new(crate::turn_chain::test_store().await),
                     None,
-                    crate::runtime_cache::RuntimeCache::tinyufo(cache_bytes),
+                    crate::runtime_cache::RuntimeCache::local(cache_bytes),
                     crate::history_retention::HistoryRetention::for_tests(),
                 );
                 let owner = principal("standard-protocol-instructions-owner");
@@ -4420,7 +4454,7 @@ async fn response_history_survives_adapter_reconstruction() {
     let owner = principal("owner");
     let store = GenerationChainStore::from_turn_chain(
         Arc::clone(&turn_chain),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut response = AiResponse::new("upstream", "model");
@@ -4444,7 +4478,7 @@ async fn response_history_survives_adapter_reconstruction() {
 
     let reconstructed = GenerationChainStore::from_turn_chain(
         turn_chain,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut continuation = responses_request(vec![user_message("follow-up")]);
@@ -4489,7 +4523,7 @@ async fn persisted_tool_text_semantics_keep_plain_secrets_and_media_distinct() {
     );
     let store = GenerationChainStore::from_turn_chain(
         Arc::clone(&gateway.turn_chains),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     store
@@ -4511,7 +4545,7 @@ async fn persisted_tool_text_semantics_keep_plain_secrets_and_media_distinct() {
     drop(store);
     let reconstructed = GenerationChainStore::from_turn_chain(
         Arc::clone(&gateway.turn_chains),
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut request = responses_request(Vec::new());
@@ -5279,7 +5313,7 @@ async fn pg18_save_publishes_only_committed_heads_and_retires_the_parent() -> an
         sqlx::PgPool::from_native(db.pool().primary().clone()),
         crate::history_retention::HistoryRetention::for_tests(),
     ));
-    let cache = RuntimeCache::tinyufo(16 * 1024 * 1024);
+    let cache = RuntimeCache::local(16 * 1024 * 1024);
     let store = GenerationChainStore::from_sql_turn_chain(
         Arc::clone(&backend),
         cache.clone(),
@@ -5375,7 +5409,7 @@ async fn pg18_save_publishes_only_committed_heads_and_retires_the_parent() -> an
     );
     let cold = GenerationChainStore::from_sql_turn_chain(
         backend,
-        RuntimeCache::tinyufo(1),
+        RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let replay = cold
@@ -5410,7 +5444,7 @@ async fn pg18_save_publishes_only_committed_heads_and_retires_the_parent() -> an
 #[tokio::test]
 async fn sql_parent_replay_matches_cold_branches_and_rejects_expired_prefixes() {
     let backend = Arc::new(crate::turn_chain::test_store().await);
-    let cache = RuntimeCache::tinyufo(16 * 1024 * 1024);
+    let cache = RuntimeCache::local(16 * 1024 * 1024);
     let store = |cache| {
         GenerationChainStore::from_sql_turn_chain(
             Arc::clone(&backend),
@@ -5419,7 +5453,7 @@ async fn sql_parent_replay_matches_cold_branches_and_rejects_expired_prefixes() 
         )
     };
     let warm = store(cache.clone());
-    let cold = store(RuntimeCache::tinyufo(1));
+    let cold = store(RuntimeCache::local(1));
     let owner = principal("incremental");
     let root_id = TurnNodeId::new("prefix-root");
     let payload = |text: &str| {
@@ -5523,7 +5557,7 @@ async fn ancestor_client_item_visitor_yields_each_complete_root_to_head_history(
     let chain = GenerationChain::from_turn_chain(
         Arc::clone(&backend),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("observation-owner");
@@ -5629,7 +5663,7 @@ async fn ancestor_client_item_workspace_keeps_branches_and_principals_isolated()
     let chain = GenerationChain::from_turn_chain(
         Arc::clone(&backend),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("workspace-observation-owner");
@@ -5720,7 +5754,7 @@ async fn cached_visitor_rechecks_deleting_ancestors_before_yielding() {
     let backend = Arc::new(crate::turn_chain::test_store().await);
     let store = GenerationChainStore::from_sql_turn_chain(
         Arc::clone(&backend),
-        RuntimeCache::tinyufo(16 * 1024 * 1024),
+        RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("deleting-ancestor");
@@ -5767,7 +5801,7 @@ async fn ancestor_client_item_visitor_declines_unavailable_chains_without_partia
     let chain = GenerationChain::from_turn_chain(
         Arc::clone(&backend),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("unavailable-observation-owner");
@@ -5813,7 +5847,7 @@ async fn ancestor_client_item_visitor_rejects_invalid_tail_before_yielding_root(
     let chain = GenerationChain::from_turn_chain(
         Arc::clone(&backend),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("invalid-observation-owner");
@@ -5856,7 +5890,7 @@ async fn compaction_source_evaluates_linear_ancestry_once_including_edited_tail(
     let seed_chain = GenerationChain::from_sql_turn_chain(
         Arc::clone(&sql_store),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("compaction-single-pass-owner");
@@ -5897,7 +5931,7 @@ async fn compaction_source_evaluates_linear_ancestry_once_including_edited_tail(
     let cold = GenerationChain::from_turn_chain(
         Arc::clone(&backend) as Arc<dyn TurnChainStore>,
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let before = backend.reads();
@@ -5919,7 +5953,7 @@ async fn compaction_source_evaluates_linear_ancestry_once_including_edited_tail(
     let cold_edited = GenerationChain::from_turn_chain(
         Arc::clone(&backend) as Arc<dyn TurnChainStore>,
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let before_edited = backend.reads();
@@ -5941,7 +5975,7 @@ async fn sql_compaction_source_and_client_visitor_skip_effective_history_slots()
     let chain = GenerationChain::from_sql_turn_chain(
         Arc::clone(&sql_store),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("sql-slot-filter-owner");
@@ -5978,7 +6012,7 @@ async fn sql_compaction_source_and_client_visitor_skip_effective_history_slots()
     let cold = GenerationChain::from_sql_turn_chain(
         Arc::clone(&sql_store),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let source = cold
@@ -6012,7 +6046,7 @@ async fn pruned_sql_materialization_matches_full_replay_and_skips_obsolete_repla
     let writer = GenerationChain::from_sql_turn_chain(
         Arc::clone(&sql_store),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("pruned-replay-owner");
@@ -6086,13 +6120,13 @@ async fn pruned_sql_materialization_matches_full_replay_and_skips_obsolete_repla
     let pruned_chain = GenerationChain::from_sql_turn_chain(
         Arc::clone(&sql_store),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let full_chain = GenerationChain::from_turn_chain(
         Arc::clone(&sql_store) as Arc<dyn TurnChainStore>,
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let pruned = pruned_chain
@@ -6147,7 +6181,7 @@ async fn warm_runtime_cache_resolves_compaction_source_with_zero_backend_reads()
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("warm-cache-compaction-owner");
@@ -6224,7 +6258,7 @@ async fn compaction_source_after_begin_reuses_hash_cache_and_detects_branch_conf
     let chain = GenerationChain::from_sql_turn_chain(
         Arc::clone(&sql_store),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::runtime_cache::RuntimeCache::local(1),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let owner = principal("after-begin-owner");

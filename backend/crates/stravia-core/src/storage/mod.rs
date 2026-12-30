@@ -294,6 +294,21 @@ pub use sqlite::SqliteStorage;
 const ROUTE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
 const ROUTE_SNAPSHOT_MAX_STALE: std::time::Duration = std::time::Duration::from_secs(15);
+const ROUTE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+const ROUTE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn bounded_route_refresh<T>(
+    request: impl Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, sqlx::Error> {
+    tokio::time::timeout(ROUTE_QUERY_TIMEOUT, request)
+        .await
+        .map_err(|_| {
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "route snapshot refresh timed out",
+            ))
+        })?
+}
 
 struct CachedRouteSnapshot {
     consecutive_failures: u32,
@@ -308,11 +323,18 @@ struct CachedRouteSnapshot {
 pub(crate) struct RouteSnapshotCache {
     state: std::sync::Arc<parking_lot::RwLock<CachedRouteSnapshot>>,
     refresh_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    refreshed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl CachedRouteSnapshot {
+    fn fresh_or_backing_off(&self, now: std::time::Instant, ttl: std::time::Duration) -> bool {
+        self.fetched_at
+            .is_some_and(|at| now.saturating_duration_since(at) < ttl)
+            || self.retry_after.is_some_and(|at| now < at)
+    }
+
     fn usage(&self, now: std::time::Instant) -> RouteSchedulingUsage {
-        // stale 会触发 ObservationGap；正常单飞刷新期间仍是可信快照。
+        // 正常单飞刷新期间，未超过最大年龄的快照仍可信。
         RouteSchedulingUsage {
             targets: self.targets.clone(),
             stale: self.retry_after.is_some()
@@ -342,6 +364,7 @@ impl Drop for BackgroundRefresh {
         if !self.published {
             self.cache.record_failure(None);
         }
+        self.cache.refreshed.notify_waiters();
     }
 }
 
@@ -355,6 +378,7 @@ impl Default for RouteSnapshotCache {
                 targets: Vec::new(),
             })),
             refresh_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            refreshed: Default::default(),
         }
     }
 }
@@ -382,41 +406,50 @@ impl RouteSnapshotCache {
             + Send
             + 'static,
     {
-        let now = std::time::Instant::now();
         {
             let guard = self.state.read();
-            let expired = guard
-                .fetched_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= ttl);
-            if guard.fetched_at.is_some() || guard.retry_after.is_some_and(|at| now < at) {
-                let usage = guard.usage(now);
-                // 读锁下抢单飞令牌，避免在另一刷新刚发布后再次启动。
-                if expired
-                    && guard.retry_after.is_none_or(|at| now >= at)
-                    && let Ok(refresh) = self.refresh_lock.clone().try_lock_owned()
-                {
-                    drop(guard);
-                    let background = BackgroundRefresh {
-                        cache: self.clone(),
-                        published: false,
-                        _lock: refresh,
-                    };
-                    let request = fetch();
-                    tokio::spawn(async move { background.finish(request.await) });
-                }
-                return usage;
-            }
-        }
-        // 只有冷启动等待首个结果。
-        let _refresh = self.refresh_lock.lock().await;
-        let now = std::time::Instant::now();
-        {
-            let guard = self.state.read();
-            if guard.fetched_at.is_some() || guard.retry_after.is_some_and(|at| now < at) {
+            let now = std::time::Instant::now();
+            if guard.fresh_or_backing_off(now, ttl) {
                 return guard.usage(now);
             }
         }
-        self.publish(fetch().await)
+        // 仅慢路径注册等待者，再重检两次读锁之间可能发布的快照。
+        let refreshed = self.refreshed.notified();
+        tokio::pin!(refreshed);
+        refreshed.as_mut().enable();
+        {
+            let guard = self.state.read();
+            let now = std::time::Instant::now();
+            let usage = guard.usage(now);
+            if guard.fresh_or_backing_off(now, ttl) {
+                return usage;
+            }
+            let wait = guard.fetched_at.is_none() || (usage.stale && guard.retry_after.is_none());
+            // 读锁下抢单飞令牌，避免在另一刷新刚发布后再次启动。
+            if let Ok(refresh) = self.refresh_lock.clone().try_lock_owned() {
+                drop(guard);
+                let background = BackgroundRefresh {
+                    cache: self.clone(),
+                    published: false,
+                    _lock: refresh,
+                };
+                let request = fetch();
+                tokio::spawn(
+                    async move { background.finish(bounded_route_refresh(request).await) },
+                );
+            }
+            if !wait {
+                return usage;
+            }
+        }
+        // 冷启动和空闲超龄只限制调用方等待时长，不取消共用的后台查询。
+        if tokio::time::timeout(ROUTE_WAIT_TIMEOUT, refreshed)
+            .await
+            .is_err()
+        {
+            tracing::debug!("route snapshot refresh wait timed out");
+        }
+        self.state.read().usage(std::time::Instant::now())
     }
 
     fn record_failure(&self, error: Option<sqlx::Error>) {
@@ -444,26 +477,16 @@ impl RouteSnapshotCache {
         }
     }
 
-    fn publish(
-        &self,
-        result: Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>,
-    ) -> RouteSchedulingUsage {
+    fn publish(&self, result: Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>) {
         match result {
             Ok(targets) => {
                 let mut guard = self.state.write();
                 guard.consecutive_failures = 0;
                 guard.retry_after = None;
                 guard.fetched_at = Some(std::time::Instant::now());
-                guard.targets = targets.clone();
-                RouteSchedulingUsage {
-                    targets,
-                    stale: false,
-                }
+                guard.targets = targets;
             }
-            Err(error) => {
-                self.record_failure(Some(error));
-                self.state.read().usage(std::time::Instant::now())
-            }
+            Err(error) => self.record_failure(Some(error)),
         }
     }
 }
@@ -549,6 +572,99 @@ mod route_snapshot_cache_tests {
         let updated = cache.get_or_refresh(|| async { unreachable!() }).await;
         assert!(!updated.stale);
         assert_eq!(updated.targets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_broadcast_before_first_wait_poll_returns_immediately() {
+        use futures::FutureExt;
+
+        let cache = RouteSnapshotCache::default();
+        let usage = cache
+            .get_or_refresh(|| {
+                // 在读锁释放之后、首次轮询等待 Future 之前同步模拟发布和广播。
+                let targets = vec![crate::router::TargetSchedulingSnapshot::default()];
+                cache.publish(Ok(targets.clone()));
+                cache.refreshed.notify_waiters();
+                std::future::ready(Ok(targets))
+            })
+            .now_or_never()
+            .expect("an already published refresh must not wait for the timeout");
+        drop(cache.refresh_lock.lock().await);
+        assert!(!usage.stale);
+        assert_eq!(usage.targets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_snapshot_burst_waits_for_one_refresh() {
+        let cache = RouteSnapshotCache::default();
+        cache.get_or_refresh(|| async { Ok(vec![]) }).await;
+        cache.state.write().fetched_at =
+            Some(std::time::Instant::now() - ROUTE_SNAPSHOT_MAX_STALE - ROUTE_SNAPSHOT_TTL);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let burst = futures::future::join_all((0..128).map(|_| {
+            let calls = calls.clone();
+            cache.get_or_refresh(move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(vec![crate::router::TargetSchedulingSnapshot::default()])
+            })
+        }))
+        .await;
+        assert!(burst.iter().all(|u| !u.stale && u.targets.len() == 1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_healthy_refresh_outlives_cold_and_idle_waiters() {
+        use tokio::time::{Duration, Instant};
+        let cache = RouteSnapshotCache::default();
+        for expected in 1..=2 {
+            if expected == 2 {
+                cache.state.write().fetched_at =
+                    Some(std::time::Instant::now() - ROUTE_SNAPSHOT_MAX_STALE - ROUTE_SNAPSHOT_TTL);
+            }
+            let start = Instant::now();
+            let fallback = cache
+                .get_or_refresh(|| async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Ok(vec![
+                        crate::router::TargetSchedulingSnapshot::default();
+                        expected
+                    ])
+                })
+                .await;
+            assert_eq!(start.elapsed(), Duration::from_millis(200));
+            assert!(fallback.stale);
+            assert_eq!(fallback.targets.len(), expected - 1);
+            let fresh = cache
+                .get_or_refresh(|| async { unreachable!("already refreshing") })
+                .await;
+            assert!(!fresh.stale);
+            assert_eq!(fresh.targets.len(), expected);
+            assert_eq!(cache.state.read().consecutive_failures, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_refresh_timeout_keeps_snapshot_and_backs_off() {
+        let cache = RouteSnapshotCache::default();
+        cache
+            .get_or_refresh(|| async {
+                Ok(vec![crate::router::TargetSchedulingSnapshot::default()])
+            })
+            .await;
+        cache.state.write().fetched_at =
+            Some(std::time::Instant::now() - ROUTE_SNAPSHOT_MAX_STALE - ROUTE_SNAPSHOT_TTL);
+        let fallback = cache.get_or_refresh(std::future::pending).await;
+        assert!(fallback.stale && fallback.targets.len() == 1);
+        drop(cache.refresh_lock.lock().await);
+        assert_eq!(cache.state.read().consecutive_failures, 1);
+        assert!(
+            cache
+                .get_or_refresh(|| async { unreachable!() })
+                .await
+                .stale
+        );
     }
 
     #[tokio::test]

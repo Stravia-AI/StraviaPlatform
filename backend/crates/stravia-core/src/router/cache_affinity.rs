@@ -62,7 +62,7 @@ pub(crate) struct CacheAffinityMatch {
 #[cfg(test)]
 impl Default for RouteAffinityStore {
     fn default() -> Self {
-        Self::new(RuntimeCache::tinyufo(1024 * 1024))
+        Self::new(RuntimeCache::local(1024 * 1024))
     }
 }
 
@@ -221,7 +221,7 @@ impl RouteAffinityStore {
         }
     }
 
-    /// 异步读取托管在共享 `RuntimeCache` 中的会话亲和目标（兼容本地 TinyUFO 与远端 Redis，fail-open）。
+    /// 异步读取托管在共享 `RuntimeCache` 中的会话亲和目标（兼容本地 LocalCache 与远端 Redis，fail-open）。
     pub(crate) async fn conversation_target(
         &self,
         principal: &str,
@@ -737,7 +737,7 @@ mod tests {
 
     #[tokio::test]
     async fn clones_share_recent_success_and_runtime_cache_removal_is_a_miss() {
-        let runtime_cache = RuntimeCache::tinyufo(1024 * 1024);
+        let runtime_cache = RuntimeCache::local(1024 * 1024);
         let index = RouteAffinityStore::new(runtime_cache.clone());
         let cloned = index.clone();
         let owner = Principal::new("owner");
@@ -822,7 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn linear_turns_collapse_superseded_prefixes_to_single_entry() {
-        let runtime_cache = RuntimeCache::tinyufo(1024 * 1024);
+        let runtime_cache = RuntimeCache::local(1024 * 1024);
         let index = RouteAffinityStore::new(runtime_cache.clone());
         let owner = Principal::new("owner");
 
@@ -926,7 +926,7 @@ mod tests {
 
     #[tokio::test]
     async fn separate_instances_sharing_runtime_cache_hit_and_isolate_dimensions() {
-        let shared_cache = RuntimeCache::tinyufo(1024 * 1024);
+        let shared_cache = RuntimeCache::local(1024 * 1024);
         let writer = RouteAffinityStore::new(shared_cache.clone());
         let reader = RouteAffinityStore::new(shared_cache);
         let owner = Principal::new("owner");
@@ -968,7 +968,7 @@ mod tests {
 
     #[tokio::test]
     async fn conversation_affinity_uses_shared_affinity_domain_and_prefix() {
-        let runtime_cache = RuntimeCache::tinyufo(1024 * 1024);
+        let runtime_cache = RuntimeCache::local(1024 * 1024);
         let store = RouteAffinityStore::new(runtime_cache.clone());
         let identity = ConversationIdentity::PromptCacheKey("conv-1".into());
         store

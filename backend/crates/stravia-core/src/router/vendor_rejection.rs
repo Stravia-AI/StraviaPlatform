@@ -250,7 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn exact_request_fingerprint_matches_only_identical_requests() {
-        let cache = VendorRejectionCache::new(RuntimeCache::tinyufo(1024 * 1024));
+        let cache = VendorRejectionCache::new(RuntimeCache::local(1024 * 1024));
         let owner = Principal::new("owner");
         let other_owner = Principal::new("other");
         let req = text_request(&["hello", "bad payload"]);
@@ -313,7 +313,7 @@ mod tests {
 
     #[tokio::test]
     async fn content_filter_takes_precedence_over_vendor_exclusions_in_either_order() {
-        let cache = VendorRejectionCache::new(RuntimeCache::tinyufo(1024 * 1024));
+        let cache = VendorRejectionCache::new(RuntimeCache::local(1024 * 1024));
         let owner = Principal::new("owner");
         let request = prefix(&text_request(&["blocked"]));
         cache
@@ -334,7 +334,7 @@ mod tests {
     #[tokio::test]
     async fn merges_multiple_vendors_and_expires_after_ttl() {
         let cache = VendorRejectionCache::with_ttl(
-            RuntimeCache::tinyufo(1024 * 1024),
+            RuntimeCache::local(1024 * 1024),
             Duration::from_millis(40),
         );
         let owner = Principal::new("owner");
@@ -360,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn lookup_miss_keeps_prefix_view_lazy_and_hit_reuses_cached_hashes() {
-        let cache = VendorRejectionCache::new(RuntimeCache::tinyufo(1024 * 1024));
+        let cache = VendorRejectionCache::new(RuntimeCache::local(1024 * 1024));
         let owner = Principal::new("owner");
         let req = Arc::new(text_request(&["alpha", "beta"]));
         let view = CanonicalPrefixView::new(Arc::clone(&req));

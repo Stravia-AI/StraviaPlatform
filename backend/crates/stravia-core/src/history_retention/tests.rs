@@ -142,7 +142,7 @@ impl Fixture {
         let chain = GenerationChain::from_turn_chain(
             Arc::clone(&turns),
             None,
-            crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+            crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
             retention.clone(),
         )
         .with_history_markers(Arc::clone(&markers))
