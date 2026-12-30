@@ -73,6 +73,113 @@ async fn send_json(
 }
 
 #[tokio::test]
+async fn cli_project_key_scopes_discovery_and_charges_file_call_once() -> anyhow::Result<()> {
+    let (_dir, gw, app, native) = sqlite_app_fixture(None).await?;
+    let cli = tests::desktop_cli_token(&gw, &native).await?;
+    let (status, issued) = send_json(
+        &app,
+        &cli,
+        Method::POST,
+        "/api/v1/api-keys?project_id=default",
+        Some(json!({"name":"cli-files","rpm_limit":1})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let key = issued["data"]["key"].as_str().unwrap();
+    let (status, preview) = send_json(
+        &app,
+        &cli,
+        Method::POST,
+        "/api/v1/connect-clients/preview",
+        Some(json!({
+            "tool":"codex-cli", "host":"http://example:sentinel@localhost:7331", "apiKey":key,
+            "models":[{"modelId":"chat","displayName":"Chat"}]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!preview.to_string().contains(key));
+    assert!(!preview.to_string().contains("sentinel"));
+    assert!(
+        preview
+            .to_string()
+            .contains(stravia_core::connect_client_apply::AGENT_KEY_PLACEHOLDER)
+    );
+    for path in ["commands", "tools", "tools/StraviaRead"] {
+        let (status, body) = send_json(
+            &app,
+            key,
+            Method::GET,
+            &format!("/api/v1/cli/projects/default/{path}"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(body["project_id"], "default");
+        let entry = match path {
+            "commands" => &body["commands"][0],
+            "tools" => &body["tools"][0],
+            _ => &body["tool"],
+        };
+        assert!(entry["timeout_hint_secs"].as_u64().unwrap() > 0);
+        assert!(entry["response_mode"].is_string());
+        let (status, denied) = send_json(
+            &app,
+            key,
+            Method::GET,
+            &format!("/api/v1/cli/projects/another/{path}"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(denied["code"], "project_key_mismatch");
+        assert_eq!(denied["retryable"], false);
+        assert!(denied["hint"].is_string() && !denied.to_string().contains("default"));
+    }
+    let (status, denied) = send_json(
+        &app,
+        key,
+        Method::GET,
+        "/api/v1/cli/projects/default/tools?scope=missing",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(denied["code"], "scope_not_found");
+    let path = "/api/v1/cli/projects/default/tools/StraviaRead";
+    let header = serde_json::to_vec(
+        &json!({"arguments":{"path":null},"files":[{"pointer":"/path","size":5,"mime_type":"text/plain"}]}),
+    )?;
+    let mut bytes = (header.len() as u32).to_be_bytes().to_vec();
+    bytes.extend(header);
+    bytes.extend(b"hello");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/vnd.stravia.tool-files")
+                .body(Body::from(bytes))?,
+        )
+        .await?;
+    let status = response.status();
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(status, StatusCode::OK, "{}", body["code"]);
+    assert_eq!(body["files"][0]["size"], 5);
+    let (status, error) = send_json(
+        &app,
+        key,
+        Method::POST,
+        path,
+        Some(json!({"arguments":{"path":body["files"][0]["path"]}})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error["code"], "api_key_rpm_limit");
+    Ok(())
+}
+
+#[tokio::test]
 async fn connect_prompt_is_project_scoped_and_rechecks_the_original_key_on_every_claim()
 -> anyhow::Result<()> {
     let (_dir, gw, app, token) = sqlite_app_fixture(None).await?;
@@ -192,7 +299,7 @@ async fn postgres_cli_history_requires_current_observation_body_access() -> anyh
 async fn run_cli_history_body_access(backend: StorageBackendKind) -> anyhow::Result<()> {
     use futures::FutureExt;
     use std::panic::{AssertUnwindSafe, resume_unwind};
-    use stravia_core::test_support::IsolatedPostgresSchema;
+    use stravia_core_test_support::Pg18V2TestDb;
 
     stravia_core::test_support::enable_shared_test_cache();
     let dir = tempfile::tempdir()?;
@@ -204,17 +311,16 @@ async fn run_cli_history_body_access(backend: StorageBackendKind) -> anyhow::Res
     let mut isolated = None;
     let mut gateway = None;
     let mut server = None;
-    // 资源由检查外层持有，初始化后任意一步出错或断言失败都先关服务再删本例 schema。
+    // 资源由检查外层持有，初始化后任意一步出错或断言失败都先关服务再删本例数据库。
     let mut result = AssertUnwindSafe(async {
         if backend == StorageBackendKind::Postgres {
             config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
-            let schema = IsolatedPostgresSchema::connect_latest(
+            let database = Pg18V2TestDb::clone_from_admin_url(
                 &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
-                "cli_history_auth",
-                3,
+                &[],
             )
             .await?;
-            config.storage.postgres.url = Some(isolated.insert(schema).isolated_url()?);
+            config.storage.postgres.url = Some(isolated.insert(database).database_url().to_owned());
         }
         let gw = gateway.insert(Gateway::new(config).await?);
         let auth = AdminAuth::new(gw.storage.clone());
@@ -239,8 +345,8 @@ async fn run_cli_history_body_access(backend: StorageBackendKind) -> anyhow::Res
     if let Some(gw) = gateway {
         gw.shutdown().await;
     }
-    if let Some(schema) = isolated {
-        cleanup("PostgreSQL schema", schema.close().await);
+    if let Some(database) = isolated {
+        cleanup("PostgreSQL database", database.cleanup().await);
     }
     result.unwrap_or_else(|panic| resume_unwind(panic))
 }
@@ -466,7 +572,11 @@ async fn check_cli_history_body_access(
             );
         } else {
             assert_eq!(status, StatusCode::FORBIDDEN);
-            assert_eq!(body, json!({"error":"authorization_failed"}));
+            assert_eq!(body["error"], "authorization_failed");
+            assert_eq!(body["code"], "authorization_failed");
+            assert_eq!(body["retryable"], false);
+            assert!(!body.to_string().contains("body-on-next-page"));
+            assert!(!body.to_string().contains(link));
         }
         assert_eq!(cli_history_counts(gw).await?, before);
     }

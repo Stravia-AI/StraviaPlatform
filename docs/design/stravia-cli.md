@@ -39,7 +39,7 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 - `login` 指向一个 Stravia 实例。本机优先通过浏览器授权码回跳，支持无头终端的设备授权。Server 用户在实例登录并确认，Desktop 用户在原生应用内确认，不因请求来自回环地址而默认批准。确认时选择一个可访问的默认项目。CLI 不读取控制台 Cookie、管理员密码或上游 OAuth 凭据。
 - 一次授权用于工具和日常管理。只保留一个实例的登录，不提供目录切换账号、实例或凭据的能力。凭据使用独立的、仅当前系统用户可读写的文件，不写入项目配置、命令输出和日志。对非回环 HTTP 地址仅警告、不要求再次确认：明文连接可能使第三方读取或篡改具有管理权限的授权和请求。
 - 访问凭据短期有效，轮换续期，连续闲置 30 天失效。退出 CLI 或在控制台撤销该设备后服务端拒绝旧授权；改密、恢复管理员或账号停用也使旧授权失效。CLI 授权独立于发起批准的界面会话；Desktop 关闭期间服务不可达，不等于撤销授权。
-- 每次操作按登录用户的现有权限和目标资源判断。社区版仍为单管理员，能在该用户环境执行已登录 CLI 的 Agent 可以行使该管理员的权限。命令确认用于防误操作，不构成 Agent 沙箱。新的 HTTP 工具目录只接受用户 OAuth，不能用 API Key 登录；反过来，CLI 授权不能替代模型请求的 API Key。
+- 每次操作按登录用户的现有权限和目标资源判断。社区版仍为单管理员，能在该用户环境执行已登录 CLI 的 Agent 可以行使该管理员的权限。命令确认用于防误操作，不构成 Agent 沙箱。项目工具入口也接受本项目的有效 API Key，但它不能替代 CLI OAuth 访问管理目录；反过来，CLI 授权不能替代模型请求的 API Key。
 
 ### 本机命令契约
 
@@ -53,13 +53,13 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 ### 在线发现业务命令
 
-登录后执行 `stravia commands` 列出实例的管理命令和当前项目的工具命令，管道输出包含 `instance`、`project_id` 和 `commands`（命令路径数组）。用 `stravia project --help`、`stravia tools call --help` 或 `stravia read --help` 查看当前用法。业务帮助和调用都需要连接实例；命令、参数或权限变化在下次请求时生效。不缓存旧目录，不用旧语法兜底。发现和帮助不执行操作，也不提交文件、路径或调用正文。
+登录后执行 `stravia commands` 查看当前可用的命令组、数量和示例。用 `stravia commands --group project` 或 `stravia commands --search create` 查看匹配的操作摘要；`stravia commands --all` 的管道输出包含 `instance`、`project_id` 和 `commands`（命令路径数组）。用 `stravia project --help`、`stravia tools call --help` 或 `stravia read --help` 查看当前用法。业务帮助和调用都需要连接实例；目录缓存仅在实例重新校验权限并返回 304 后复用，无法写入缓存不影响调用。发现和帮助不执行操作，也不提交文件、路径或调用正文。
 
 管理目录与项目工具目录分开获取。`GET /api/v1/cli/projects/{project_id}/commands` 只返回该项目可见的工具命令；没有工具权限时仍可发现和执行管理命令。两个目录均使用版本 2，不协商旧协议。目录只提供声明，不能指定本地文件或替代权限校验。
 
 ### 管理目录 v2 与单次审批
 
-`GET /api/v1/cli/v2/catalog` 使用 CLI OAuth，按登录默认项目或显式 `project_id` 返回静态管理命令、任务和解析 schema 引用所需的 `components`。动态工具仍从项目工具目录发现。目录只用于发现，不授予执行权限。使用 `stravia describe project update --json` 查看完整操作定义。路径参数按顺序传入，项目范围由 `--project` 或当前项目确定；查询参数用连字符选项，例如 `--model-id`。
+`GET /api/v1/cli/v2/catalog` 使用 CLI OAuth，按登录默认项目或显式 `project_id` 返回静态管理命令、任务和解析 schema 引用所需的 `components`。动态工具仍从项目工具目录发现。目录只用于发现，不授予执行权限。`stravia describe project update` 默认只列出操作骨架和参数。追加 `--schema request` 或 `--schema response` 查看单侧定义，`--schema <SchemaName>` 查看该操作引用的指定类型，`--full` 或 `--schema all` 查看完整定义。操作名或类型不存在时不下载完整目录。路径参数按顺序传入，项目范围由 `--project` 或当前项目确定；查询参数用连字符选项，例如 `--model-id`。
 
 `cli_auth_supported` 表示该静态 HTTP 路径是否接受 CLI OAuth，不代表旧版桥接命令的可用性。`request_body_required` 区分可省略正文与必填正文；`error_codes` 列出已声明的错误码。`shared_key_allowed` 为 `false` 时，个人密钥操作仍可用，但不能操作共享密钥。实际执行仍会检查目标资源和当前权限。
 
@@ -110,22 +110,11 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 每次执行项目命令重新解析工作目录，不改写其他终端的当前项目。`status` 和项目操作结果明确目标实例、当前项目或其标识；`status` 另显示用户和选择来源。
 
-1. `stravia status --project <ID>` 只在本次显式选择项目。否则使用从当前目录向上找到的最近一份 `.stravia.toml` 中的 `project_id`；检查到 Git 仓库根（包括 worktree）、用户主目录或文件系统根即止，包含边界目录。只读这一份目录配置，不合并父目录。`project_source` 分别为 `explicit`（命令行）、`directory`（目录）或 `login`（登录默认）。
-2. 最近的文件没指定项目或没有文件时，使用登录时选择的项目。例如仓库根指定 A，子目录仅设工具偏好，登录默认项目为 B，则在该子目录执行时选 **B** 而非 A。目录无需首次信任确认。配置损坏、目标不存在或未授权时明确失败，不切换到别的项目。全局操作不受目录项目是否有效影响。
-3. 未设置本地偏好的能力以服务端授权为准。最近一份目录配置中的偏好按能力覆盖用户全局偏好，可重新开启全局关闭的能力。关闭搜索后，快捷命令和 `tools call` 的搜索路径都不能执行，普通网页读取仍可用。目录与参数说明应体现实际可用的能力；动态工具按工具名控制。配置不改变服务器授权或模型透明注入。
+1. `stravia status --project <ID>` 只在本次显式选择项目。否则选择最近的工作区绑定，同一工作区的 `--local` 优先于 Git 共享绑定。没有匹配绑定时使用登录默认项目。档案切换实例后须重新绑定。绑定保存在本机 `~/.stravia-cli/profiles.json`，不在项目中写入配置。
+2. 运行 `stravia init` 或 `stravia project bind` 选择已有项目。Git 仓库默认按公共 Git 目录共享绑定，`--local` 仅绑定当前工作树。非 Git 目录的子目录继承绑定。脚本示例：`stravia init --project default --no-key`，替换已有绑定另加 `--yes`。
+3. `--no-key` 使用登录身份，`--with-key` 从隐藏输入或标准输入录入已有项目 Key，`--create-key` 创建常规项目 API Key（不只限工具权限），非交互使用必须显式传入 `--yes`。同名冲突时不会覆盖旧 Key。凭据优先使用 `STRAVIA_API_KEY`，再按 `--profile`、`STRAVIA_PROFILE`、工作区绑定和默认档案选择。`stravia status` 显示凭据存放位置。
 
-可手工编辑 `.stravia.toml`，或执行 `stravia project bind <ID>`。绑定前会在线检查项目是否可访问，只在**当前目录**写入项目 ID，不修改上层文件、工具偏好或登录默认值。已有文件即使只含偏好也须交互确认；脚本须传 `--yes` 才能覆盖。成功后输出与 `status` 相同的目标信息。
-
-```toml
-project_id = "default"
-
-[tools]
-search = false
-```
-
-目录配置只接受可选的非空字符串 `project_id` 和按名称设置布尔值的 `[tools]`，不接受实例、用户、凭据或其他字段。请使用不超过 64 KiB 的 UTF-8 普通文件，不使用符号链接。配置损坏须手动修复，`--project` 只覆盖项目选择，不跳过配置校验。`login` 和 `logout` 不读取目录配置。
-
-用户全局偏好写入 `~/.stravia-cli/config.toml`，文件限制与目录配置相同，但只允许 `[tools]`。例如全局关闭网页读取和一个动态工具：
+用户全局偏好写入 `~/.stravia-cli/config.toml`，只允许 `[tools]`。请使用不超过 64 KiB 的 UTF-8 普通文件，不使用符号链接。例如全局关闭网页读取和一个动态工具：
 
 ```toml
 [tools]
@@ -133,7 +122,7 @@ web_fetch = false
 "extension.example" = false
 ```
 
-最近的 `.stravia.toml` 可用 `[tools]` 下的 `web_fetch = true` 恢复网页读取和网页快照续读，未指定的 `"extension.example"` 仍关闭。按工具原名设置 `StraviaRead = false` 会关闭整个读取工具。偏好对列表、说明、通用调用和快捷命令同时生效。全局文件无效时工具命令失败，不影响 `status` 或退出登录。
+将 `[tools]` 下的 `web_fetch` 改为 `true` 可恢复网页读取和网页快照续读，`"extension.example"` 仍关闭。按工具原名设置 `StraviaRead = false` 会关闭整个读取工具。偏好对列表、说明、通用调用和快捷命令同时生效。全局文件无效时工具命令失败，不影响 `status` 或退出登录。
 
 `web_fetch = false` 不影响本地文件、管道文本、非网页文件引用和任务查询。此时 CLI 在目录、说明和调用请求中携带 `X-Stravia-Disabled-Capabilities: web_fetch`，使实例隐藏网页说明并按快照来源拒绝网页续读和下载。此请求头只能收窄本次请求的能力，不保存偏好或授予项目权限。
 
@@ -173,9 +162,9 @@ stravia read "$next_path" --project "$project_id"
 
 以上命令的 JSON 结果在下节 HTTP 响应基础上增加 `instance`，目标项目为 `project_id`，正文和续页路径在 `structured_content` 中。文本输出先显示实例和项目，再显示说明或正文及其引用。参数错误退出 `2`，本地关闭或项目不允许使用的工具退出 `4`，读取执行失败退出 `1`，失败时诊断只写入标准错误。
 
-### OAuth 工具 HTTP 契约（网页读取）
+### 项目工具 HTTP 契约（网页读取）
 
-Server 和 Desktop 使用同一个项目工具入口。每次请求携带 `Authorization: Bearer <用户 OAuth access_token>`，不接受模型 API Key 或控制台会话。以下路径相对于 `/api/v1/cli/projects/{project_id}/tools`，项目和工具名分别按单个路径段编码。响应均为 JSON，不使用管理 API 的 `data` 包装。
+Server 和 Desktop 使用同一个项目工具入口。每次请求通过 `Authorization: Bearer` 提交用户 OAuth 访问凭据或本项目有效的 API Key，不接受控制台会话。跨项目使用有效 Key 返回 `403 project_key_mismatch`，无效 Key 返回 `401`。同项目、同一用户的 Key 也不能续读其 OAuth 登录产生的私有快照。以下路径相对于 `/api/v1/cli/projects/{project_id}/tools`，项目和工具名分别按单个路径段编码。响应均为 JSON，不使用管理 API 的 `data` 包装。
 
 | 请求 | 响应 |
 | --- | --- |
@@ -185,7 +174,7 @@ Server 和 Desktop 使用同一个项目工具入口。每次请求携带 `Autho
 
 成功时 `structured_content` 包含文本 `content`、`representation`、`returned_ranges`、`read_path`、`has_more`、`source_truncated` 和 `limitations`，可能包含最终 `source_url`。支持 `:raw` 和 `:N`、`:N-M`、`:N+K`、`:-K` 行范围，多个范围用逗号分隔。`has_more` 为真时把 `next_path` 原样作为下一次的 `path`，无需再次抓取；也可对 `read_path` 重新指定范围。停用项目不接受新抓取，有权用户仍可读已有快照。
 
-未登录或授权失效返回 401，项目无权、已删除或能力被撤回时拒绝执行（403），工具不在目录中时说明返回 404，参数不合法返回 400。HTTP 200 仍须检查 `is_error`：抓取失败、快照过期或不属于当前主体时，`structured_content.error` 给出 `code` 和 `message`，不返回正文。
+未登录或授权失效返回 401，项目无权、已删除或能力被撤回时拒绝执行（403），工具不在目录中时说明返回 404，参数不合法返回 400。限额拒绝返回 429，`error` 和 `code` 保留相同的限额标识，并附带 `message`、`hint`、`params` 和 `retryable`。HTTP 200 仍须检查 `is_error`：抓取失败、快照过期或不属于当前主体时，`structured_content.error` 给出 `code` 和 `message`，不返回正文。
 
 项目「CLI 网页读取」默认跟随本项目有效的联网搜索开关。管理端 `PUT /api/v1/projects/{project_id}/features/web-fetch` 接受 `{"mode":"override","config":{"enabled":true}}`（设 `false` 单独关闭）或 `{"mode":"inherit"}`，与 `GET /api/v1/projects/{project_id}/effective-config` 一样返回 `data.web_fetch` 下的 `mode`、`override` 和 `effective.enabled`。单独开启只允许内置公网 HTTP 抓取和网页快照，不需要对话模型、API Key 或搜索路由，不启用搜索、付费抓取、媒体理解或模型注入，不改变现有 MCP 权限。
 
@@ -247,7 +236,7 @@ stravia tools describe extension.count --scope group/reports
 stravia tools call extension.count --scope group/reports --args '{"text":"notes.txt"}'
 ```
 
-- 只在项目公开了对应 Agent 时，`stravia commands` 才会列出 `agent <名称>`。快捷名称去掉 `agent_` 并把下划线换成连字符；无法写成命令段的名称使用 `tools call`。位置参数是提示文本，`--file` 可重复指定，`--file -` 读取管道文本作为附件。`--previous-path` 使用上一轮返回的 `structured_content.path`（后台完成时为 `structured_content.result.path`），不是任务引用。已有附件引用用通用调用传入。只有当前目录允许查询任务时，才能加 `--wait`。
+- 只在项目公开了对应 Agent 时，`stravia commands --group agent` 才会列出 `agent <名称>`。快捷名称去掉 `agent_` 并把下划线换成连字符；无法写成命令段的名称使用 `tools call`。位置参数是提示文本，`--file` 可重复指定，`--file -` 读取管道文本作为附件。`--previous-path` 使用上一轮返回的 `structured_content.path`（后台完成时为 `structured_content.result.path`），不是任务引用。已有附件引用用通用调用传入。只有当前目录允许查询任务时，才能加 `--wait`。
 - 宿主扩展通过 `tools` 使用原名，示例中的 `notes.txt` 是字符串，不读取文件。全局和最近目录的 `[tools]` 均按**原工具名**控制，例如 `agent_report_writer = false` 或 `"extension.count" = false`；对同名工具的各作用域和通用调用同样生效。
 - `--scope` 仅影响本次工具命令或 `commands` 的工具部分，不可用于管理操作。省略时不发送 `scope`。选择后，项目命令目录、工具列表、说明和调用使用同一个作用域；无权或未知不会改用默认作用域。若所选作用域没有 `StraviaRead`，拿到任务引用后可在原项目用默认作用域执行 `stravia tasks "$task_path"`，仍须通过原工具和原作用域的权限检查。
 - 工具发现和调用支持 `--scope`，未指定时使用统一目录。
@@ -287,7 +276,7 @@ stravia read "$read_path" --output extracted.txt
 
 ### 图片生成、编辑与语音合成
 
-先用 `stravia commands` 确认当前项目提供的生成类型，执行 `stravia generate image --help` 或 `stravia generate speech --help` 查看可用模型和参数。`--model` 必填，精确填写对应类型的公开 Route ID；以下 ID 仅作示例。模型下线、类型禁用或所选模型不支持本次输入时不会自动换模型。
+先用 `stravia commands --group generate` 确认当前项目提供的生成类型，执行 `stravia generate image --help` 或 `stravia generate speech --help` 查看可用模型和参数。`--model` 必填，精确填写对应类型的公开 Route ID；以下 ID 仅作示例。模型下线、类型禁用或所选模型不支持本次输入时不会自动换模型。
 
 ```sh
 stravia generate image '画一座雪山' --model Studio --aspect-ratio 16:9 --output mountain.png

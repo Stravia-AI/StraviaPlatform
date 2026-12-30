@@ -16,7 +16,7 @@ def _login(env, project_id="default"):
     return {"authorization": "Bearer " + response.json()["access_token"]}
 
 
-def test_command_discovery_requires_live_cli_oauth_and_project_access(admin_env):
+def test_command_discovery_checks_cli_oauth_and_project_access(admin_env):
     base = admin_env["admin"] + "/api/v1/cli"
     cli = _login(admin_env)
     for path, expected in (("/v2/catalog", "project list"), ("/projects/default/commands", "read")):
@@ -90,10 +90,19 @@ def test_cli_key_management_stays_in_scope_and_never_authenticates_with_a_key(ad
     assert http_request("GET", item + scope, headers=cli)[0] == 404
     current = item + "?project_id=default"
     assert http_request("GET", current, headers=cli)[1]["data"]["name"] == "edited"
-    for invalid in ({}, {"authorization": "Bearer " + key["key"]}):
+    project_key = {"authorization": "Bearer " + key["key"]}
+    commands = console + "/cli/projects/default/commands"
+    status, catalog = http_request("GET", commands, headers=project_key)
+    assert status == 200 and catalog["project_id"] == "default" and catalog["version"] == 2
+    status, denied = http_request("GET", console + f"/cli/projects/{project_id}/commands", headers=project_key)
+    assert status == 403 and denied["code"] == "project_key_mismatch"
+    assert denied["message"] and denied["hint"] and denied["retryable"] is False
+    assert key["key"] not in str(denied)
+    for invalid in ({}, {"authorization": "Bearer invalid"}):
+        assert http_request("GET", commands, headers=invalid)[0] == 401
+    for invalid in ({}, project_key):
         assert http_request("GET", current, headers=invalid)[0] == 401
-        for path in ("/cli/v2/catalog", "/cli/projects/default/commands"):
-            assert http_request("GET", console + path, headers=invalid)[0] == 401
+        assert http_request("GET", console + "/cli/v2/catalog", headers=invalid)[0] == 401
         assert http_request("DELETE", current, headers=invalid)[0] == (401 if invalid else 403)
     assert http_request("POST", console + "/cli/logout", headers=cli)[0] == 204
     assert http_request("GET", current, headers=cli)[0] == 401

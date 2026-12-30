@@ -56,11 +56,13 @@ impl Api {
                 "warning: Non-loopback HTTP is unencrypted. Others may read or modify your authorization and administrative requests. Use HTTPS on untrusted networks."
             );
         }
-        rustls::crypto::aws_lc_rs::default_provider()
-            .install_default()
+        rustls::crypto::CryptoProvider::get_default()
+            .is_none()
+            .then(|| rustls::crypto::aws_lc_rs::default_provider().install_default())
+            .transpose()
             .map_err(|_| Error::Failed("Cannot initialize TLS."))?;
         let mut builder = Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(crate::timeout(None).unwrap_or(Duration::from_secs(60)))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never());
         // hyper-util 0.1.22 只把 NO_PROXY=* 放入域名匹配器，会漏掉 127.0.0.1 等 IP 字面量。
@@ -151,6 +153,28 @@ impl Api {
         Self::json(request.bearer_auth(token)).await
     }
 
+    pub(super) async fn issue_key(
+        &self,
+        request: RequestBuilder,
+        token: &str,
+    ) -> Result<serde_json::Value> {
+        let incomplete = || {
+            Error::Management(
+                5,
+                "Key issuance not confirmed. Inspect project API keys.".into(),
+            )
+        };
+        let response = Self::request(request.bearer_auth(token))
+            .await
+            .map_err(|_| incomplete())?;
+        if response.status() == StatusCode::CONFLICT {
+            return Err(Error::Management(5, "Key issuance conflict. Check for an existing 'Stravia CLI workspace' key. Use --with-key via stdin or --no-key to keep OAuth; no key was replaced.".into()));
+        }
+        Self::decode(Self::checked(response).map_err(|_| incomplete())?)
+            .await
+            .map_err(|_| incomplete())
+    }
+
     fn endpoint(&self, path: &str) -> Url {
         let mut url = self.origin.clone();
         url.set_path(path);
@@ -185,11 +209,122 @@ impl Api {
         Ok(url)
     }
 
+    // URL 包含 origin、项目、scope、schema 选择；令牌摘要隔离同用户的不同授权和轮换。
+    async fn catalog<T: serde::de::DeserializeOwned>(
+        &self,
+        url: Url,
+        token: &str,
+        disabled: &[&str],
+    ) -> Result<T> {
+        use crate::credentials::{self, Locked};
+        use sha2::{Digest, Sha256};
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Cache {
+            fingerprint: String,
+            etag: String,
+            doc: serde_json::Value,
+        }
+        let bucket = serde_json::to_vec(&(url.as_str(), token, disabled, crate::profiles::name()))
+            .map_err(|_| crate::catalog::INVALID)?;
+        use base64::Engine;
+        // 固定槽位限制轮换授权和逐项查询产生的文件数。碰撞只淘汰旧项，不复用其 ETag。
+        let digest = Sha256::digest(bucket);
+        let name = format!("catalog-slot-{:02x}.json", digest[0]);
+        let fingerprint = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+        let dir = credentials::directory()?;
+        let path = dir.join(&name);
+        let cache =
+            if credentials::check(&dir, true).is_ok() && credentials::check(&path, false).is_ok() {
+                std::fs::File::open(&path)
+                    .ok()
+                    .and_then(|f| serde_json::from_reader::<_, Cache>(f).ok())
+                    .filter(|entry| entry.fingerprint == fingerprint)
+            } else {
+                None
+            };
+        let project_tools = url.path().starts_with("/api/v1/cli/projects/");
+        let mut request = self.client.get(url).bearer_auth(token);
+        for cap in disabled {
+            request = request.header("X-Stravia-Disabled-Capabilities", *cap);
+        }
+        if let Some(c) = &cache {
+            request = request.header(reqwest::header::IF_NONE_MATCH, &c.etag);
+        }
+        let response = Self::request(request).await?;
+        let status = response.status();
+        if status == StatusCode::NOT_MODIFIED {
+            return serde_json::from_value(cache.ok_or(crate::catalog::INVALID)?.doc)
+                .map_err(|_| crate::catalog::INVALID);
+        }
+        if status.is_client_error() {
+            let body = Self::decode::<serde_json::Value>(response)
+                .await
+                .unwrap_or_default();
+            if project_tools {
+                return Err(Self::tool_error(status, body));
+            }
+            if status == StatusCode::BAD_REQUEST && body.is_null() {
+                return Err(Error::Remote(
+                    2,
+                    serde_json::json!({"code":"unsupported_catalog_query","message":"Instance rejected catalog query."}),
+                ));
+            }
+            if status == StatusCode::NOT_FOUND
+                && matches!(
+                    body["code"].as_str(),
+                    Some("operation_not_found" | "schema_not_found")
+                )
+            {
+                let suggestion = body["params"]["did_you_mean"]
+                    .as_str()
+                    .filter(|s| crate::catalog::segment(s));
+                return Err(Error::Remote(
+                    2,
+                    serde_json::json!({"code":body["code"],"message":"Unknown operation or schema. Run stravia commands --search WORD.","did_you_mean":suggestion}),
+                ));
+            }
+            return Err(crate::admin::http_error(status, body, false));
+        }
+        let response = Self::checked(response)?;
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let doc = Self::decode::<serde_json::Value>(response).await?;
+        let result = serde_json::from_value(doc.clone()).map_err(|_| crate::catalog::INVALID)?;
+        if let Some(etag) = etag
+            && Locked::acquire()
+                .and_then(|lock| {
+                    lock.write(
+                        &name,
+                        &Cache {
+                            fingerprint,
+                            etag,
+                            doc,
+                        },
+                    )
+                })
+                .is_err()
+        {
+            eprintln!("Warning: cannot save the optional CLI catalog cache.");
+        }
+        Ok(result)
+    }
+    pub(super) async fn verify_key(&self, token: &str, project: &str) -> Result<()> {
+        let preferences = crate::tools::Preferences::new(Default::default(), vec![], None);
+        let doc: serde_json::Value = self.commands(token, project, &preferences).await?;
+        if doc["project_id"] != project || doc["version"] != 2 {
+            return Err(Error::ProjectDenied);
+        }
+        Ok(())
+    }
     pub(super) async fn management<T: serde::de::DeserializeOwned>(
         &self,
         token: &str,
         project: Option<&str>,
         global: bool,
+        query: &[(&str, &str)],
     ) -> Result<T> {
         let mut url = self.endpoint("/api/v1/cli/v2/catalog");
         if global {
@@ -197,7 +332,26 @@ impl Api {
         } else if let Some(id) = project {
             url.query_pairs_mut().append_pair("project_id", id);
         }
-        Self::json(self.client.get(url).bearer_auth(token)).await
+        if !query.iter().any(|(k, _)| *k == "operation") {
+            url.query_pairs_mut().append_pair("schemas", "none");
+        }
+        url.query_pairs_mut().extend_pairs(query);
+        self.catalog(url, token, &[]).await
+    }
+
+    fn tool_error(status: StatusCode, body: serde_json::Value) -> Error {
+        let error = crate::admin::http_error(status, body, false);
+        let exit = match status {
+            StatusCode::BAD_REQUEST => 2,
+            StatusCode::UNAUTHORIZED => 3,
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => 4,
+            _ => return error,
+        };
+        match error {
+            Error::Remote(_, fields) => Error::Remote(exit, fields),
+            _ if exit == 4 => Error::Denied,
+            _ => error,
+        }
     }
 
     pub(super) async fn commands<T: serde::de::DeserializeOwned>(
@@ -206,14 +360,13 @@ impl Api {
         id: &str,
         preferences: &crate::tools::Preferences,
     ) -> Result<T> {
-        let mut request = self
-            .client
-            .get(self.tool_url(id, "commands", None, preferences)?)
-            .bearer_auth(token);
-        for capability in preferences.disabled_capabilities() {
-            request = request.header("X-Stravia-Disabled-Capabilities", capability);
-        }
-        Self::json(request).await
+        let url = self.tool_url(id, "commands", None, preferences)?;
+        self.catalog(
+            url,
+            token,
+            &preferences.disabled_capabilities().collect::<Vec<_>>(),
+        )
+        .await
     }
 
     /// 在线查询项目目录或指定工具；有参数时提交一次 JSON 或附件调用，不重试或跟随重定向。
@@ -239,7 +392,8 @@ impl Api {
         });
         let interrupted = |error| transfer_failure.map(Error::Failed).unwrap_or(error);
         let mut request = if let Some(call) = call {
-            let timeout = call.timeout(name);
+            let timeout =
+                crate::timeout(preferences.timeout_hint_secs).unwrap_or_else(|| call.timeout(name));
             call.apply(self.client.post(url))?.timeout(timeout)
         } else {
             self.client.get(url)
@@ -250,14 +404,27 @@ impl Api {
         let response = Self::request(request.bearer_auth(token))
             .await
             .map_err(interrupted)?;
-        match response.status() {
-            StatusCode::BAD_REQUEST => Err(Error::Usage(
-                "Invalid tool arguments. Check `stravia tools describe`.",
-            )),
-            StatusCode::NOT_FOUND => Err(Error::Denied),
-            StatusCode::TOO_MANY_REQUESTS => {
-                Err(Error::Failed("Tool spending or rate limit reached."))
+        if response.status().is_client_error() {
+            let status = response.status();
+            let body = Self::decode::<serde_json::Value>(response)
+                .await
+                .unwrap_or_default();
+            if body["code"].is_string() && body["message"].is_string() {
+                return Err(Self::tool_error(status, body));
             }
+            return Err(match status {
+                StatusCode::BAD_REQUEST => {
+                    Error::Usage("Invalid tool arguments. Check `stravia tools describe`.")
+                }
+                StatusCode::UNAUTHORIZED => Error::LoginRequired,
+                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => Error::Denied,
+                StatusCode::TOO_MANY_REQUESTS => {
+                    Error::Failed("Tool spending or rate limit reached.")
+                }
+                _ => Error::Failed("Instance rejected the tool request."),
+            });
+        }
+        match response.status() {
             status if status.is_server_error() => {
                 Err(interrupted(Error::Failed("Tool service unavailable.")))
             }
@@ -273,7 +440,7 @@ impl Api {
             .client
             .get(url)
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
-            .timeout(Duration::from_secs(75))
+            .timeout(crate::timeout(None).unwrap_or(Duration::from_secs(75)))
             .send()
             .await
             .map_err(|_| Error::Failed("Cannot reach the download service."))?;
@@ -299,7 +466,7 @@ impl Api {
                     "Open Stravia Desktop and run `stravia login` without --device.",
                 ));
             }
-            self.device_token(login.timeout, ui).await?
+            self.device_token(crate::login_timeout(), ui).await?
         } else {
             let exchange = login
                 .authorize(self.origin.clone(), desktop.then_some(self), ui)
@@ -330,6 +497,7 @@ impl Api {
             return Err(Error::Failed("Instance returned invalid credentials."));
         }
         Ok(Credentials {
+            project_key: false,
             instance: self.origin.origin().ascii_serialization(),
             access_token: token.access_token,
             refresh_token: token.refresh_token,

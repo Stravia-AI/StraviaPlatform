@@ -288,11 +288,8 @@ impl<'a> Grant<'a> {
         const INCOMPLETE: Error = Error::Failed("Incomplete download or unexpected file size.");
         const WRITE: Error =
             Error::Failed("Cannot save output. Choose a new file in a writable directory.");
-        if path.try_exists().map_err(|_| WRITE)? {
-            return Err(WRITE);
-        }
-        let mut temp =
-            tempfile::NamedTempFile::new_in(path.parent().ok_or(WRITE)?).map_err(|_| WRITE)?;
+        let destination = crate::admin::Destination::prepare(path).map_err(|_| WRITE)?;
+        let mut temp = tempfile::tempfile().map_err(|_| WRITE)?;
         let mut response = api.download(self.url).await?;
         let mut remaining = self.size;
         while let Some(chunk) = response.chunk().await.map_err(|_| INCOMPLETE)? {
@@ -304,8 +301,7 @@ impl<'a> Grant<'a> {
         if remaining != 0 {
             return Err(INCOMPLETE);
         }
-        temp.as_file().sync_all().map_err(|_| WRITE)?;
-        temp.persist_noclobber(path).map_err(|_| WRITE)?;
+        destination.publish_file(temp).map_err(|_| WRITE)?;
         Ok(Saved {
             project_id,
             path: self.path,

@@ -123,6 +123,7 @@ pub(crate) struct Registered {
     project_scoped: bool,
     method: axum::http::Method,
     path: String,
+    summary: String,
     params: Vec<Value>,
     request_body_required: bool,
     request_schema: Value,
@@ -136,22 +137,26 @@ pub(crate) struct Registered {
 pub(super) struct ManagementCatalog<'a> {
     version: u8,
     capabilities: &'static [&'static str],
-    commands: Vec<ManagementCommand<'a>>,
+    pub(super) commands: Vec<ManagementCommand<'a>>,
+    #[serde(skip)]
+    pub(super) suggestion: Option<String>,
     tasks: Vec<&'a ExecutableTask>,
     components: CatalogComponents<'a>,
 }
 
 #[derive(Serialize, ToSchema)]
 struct CatalogComponents<'a> {
-    schemas: BTreeMap<&'a str, &'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schemas: Option<BTreeMap<&'a str, &'a Value>>,
 }
 
 #[derive(Serialize, ToSchema)]
-struct ManagementCommand<'a> {
+pub(super) struct ManagementCommand<'a> {
     operation_id: &'static str,
     command_path: &'static [&'static str],
     method: &'a str,
     path_template: &'a str,
+    summary: &'a str,
     params: &'a [Value],
     request_body_required: bool,
     request_schema: &'a Value,
@@ -169,6 +174,81 @@ struct ManagementCommand<'a> {
     /// Present only for operations with a separate shared-key permission.
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_key_allowed: Option<bool>,
+}
+
+impl ManagementCatalog<'_> {
+    pub(super) fn discovery(
+        &self,
+        groups_only: bool,
+        group: Option<&str>,
+        search: Option<&str>,
+    ) -> Value {
+        use stravia_api_contract::cli_schema::{Groups, add_group};
+        let mut groups = Groups::new();
+        let mut items = Vec::new();
+        let search = search.map(str::to_lowercase);
+        for command in &self.commands {
+            let Some(&root) = command.command_path.first() else {
+                continue;
+            };
+            if !command.cli_auth_supported
+                || command.guard == Guard::ChannelOnly
+                || group.is_some_and(|g| g != root)
+            {
+                continue;
+            }
+            if groups_only {
+                add_group(
+                    &mut groups,
+                    root,
+                    command
+                        .command_path
+                        .get(1)
+                        .copied()
+                        .unwrap_or(command.summary),
+                );
+                continue;
+            }
+            let path = command.command_path.join(" ");
+            if search.as_ref().is_some_and(|q| {
+                !format!("{path} {} {}", command.operation_id, command.summary)
+                    .to_lowercase()
+                    .contains(q)
+            }) {
+                continue;
+            }
+            items.push(serde_json::json!({"path":path,"operation_id":command.operation_id,"summary":command.summary.chars().take(128).collect::<String>(),"method":command.method,"guard":command.guard}));
+        }
+        serde_json::json!({"version":self.version,"capabilities":self.capabilities,"commands":[],"groups":groups,"items":items})
+    }
+
+    pub(super) fn description(&self, section: &str, name: Option<&str>) -> Option<Value> {
+        let mut op = serde_json::to_value(self.commands.first()?).ok()?;
+        op["components"] = serde_json::to_value(&self.components).ok()?;
+        stravia_api_contract::cli_schema::section(op, section, name)
+    }
+}
+
+fn describe_parameter(path: &str, mut param: Value) -> Value {
+    if param["description"].as_str().is_some_and(|s| !s.is_empty()) {
+        return param;
+    }
+    let description = match param["name"].as_str().unwrap_or_default() {
+        "start_at" | "end_at" if path.starts_with("/stats/") => {
+            "Unix time in milliseconds. Supply both bounds aligned to 15-minute boundaries (multiples of 900000 ms)."
+        }
+        "bucket" if path == "/stats/series" => {
+            "Bucket width in seconds, a positive multiple of 900."
+        }
+        "group_by" if path == "/stats/models" => "Group by route (default) or upstream.",
+        "limit" => "Maximum number of items to return.",
+        "offset" => "Number of items to skip.",
+        "cursor" => "Opaque cursor from the previous page. Omit for the first page.",
+        "project_id" => "Project ID, not the display name.",
+        _ => return param,
+    };
+    param["description"] = description.into();
+    param
 }
 
 // 在装配期计算每个命令的引用闭包，按名称去重也允许自引用 schema。
@@ -566,6 +646,22 @@ impl Catalog {
         tasks: Vec<ExecutableTask>,
     ) -> Result<Self> {
         let mut document = serde_json::to_value(doc)?;
+        // RunDetail 只投影前缀诊断。复用已经封闭的变体，避免引入平台错误的所有检查点。
+        let schemas = &mut document["components"]["schemas"];
+        if schemas["RunDetail"]["properties"]["prefix_diagnostics"]["items"]["$ref"]
+            == "#/components/schemas/DecisionCheckpoint"
+        {
+            let prefix = schemas["DecisionCheckpoint"]["oneOf"]
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .find(|v| v["properties"]["checkpoint"]["enum"][0] == "prefix_diagnostics")
+                })
+                .context("missing prefix diagnostics checkpoint")?
+                .clone();
+            schemas["RunDetail"]["properties"]["prefix_diagnostics"]["items"] = prefix;
+        }
         let resolve = |value: &Value| {
             value["$ref"]
                 .as_str()
@@ -640,7 +736,21 @@ impl Catalog {
                         p.name == "project_id"
                             && matches!(p.parameter_in, ParameterIn::Path | ParameterIn::Query)
                     }),
-                params: params.into_iter().map(|(_, v)| v.clone()).collect(),
+                summary: ["summary", "description"]
+                    .iter()
+                    .find_map(|field| {
+                        op[*field]
+                            .as_str()?
+                            .lines()
+                            .map(str::trim)
+                            .find(|s| !s.is_empty())
+                    })
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| meta.operation_id.replace('_', " ")),
+                params: params
+                    .into_iter()
+                    .map(|(_, v)| describe_parameter(path, v.clone()))
+                    .collect(),
                 request_body_required: body
                     .get("required")
                     .map(bool::deserialize)
@@ -906,12 +1016,26 @@ impl Catalog {
         Ok(visible)
     }
 
-    pub(super) async fn view(
+    #[cfg(test)]
+    async fn view(
         &self,
         user: &AdminPrincipal,
         authorizer: &dyn AdminAuthorizer,
         project: Option<&str>,
         admin: &AdminService,
+    ) -> Result<ManagementCatalog<'_>> {
+        self.selected_view(user, authorizer, project, admin, None, true)
+            .await
+    }
+
+    pub(super) async fn selected_view(
+        &self,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        project: Option<&str>,
+        admin: &AdminService,
+        operation: Option<&str>,
+        include_schemas: bool,
     ) -> Result<ManagementCatalog<'_>> {
         let discovery_grants = self.discovery_grants(user, authorizer, admin).await?;
         let observations = self
@@ -921,7 +1045,7 @@ impl Catalog {
         let mut targets = HashMap::new();
         let mut commands = Vec::new();
         let mut visible = HashSet::new();
-        let mut schemas = BTreeMap::new();
+        let mut schemas = include_schemas.then(BTreeMap::new);
         for command in &self.commands {
             let meta = command.meta;
             // 显式项目写入不能使用目录项目，也不能把创建项目的集合权限当作目标权限。
@@ -1152,10 +1276,18 @@ impl Catalog {
                 continue;
             };
             visible.insert(meta.operation_id);
-            for name in &command.schemas {
-                schemas.insert(name.as_str(), &self.schemas[name]);
+            if operation.is_some_and(|id| {
+                id != meta.operation_id && !meta.command.iter().copied().eq(id.split_whitespace())
+            }) {
+                continue;
+            }
+            if let Some(schemas) = &mut schemas {
+                for name in &command.schemas {
+                    schemas.insert(name.as_str(), &self.schemas[name]);
+                }
             }
             commands.push(ManagementCommand {
+                summary: &command.summary,
                 operation_id: meta.operation_id,
                 command_path: meta.command,
                 method: command.method.as_str(),
@@ -1184,9 +1316,25 @@ impl Catalog {
         let tasks = self
             .tasks
             .iter()
-            .filter(|t| t.operations.iter().all(|id| visible.contains(id)))
+            .filter(|t| operation.is_none() && t.operations.iter().all(|id| visible.contains(id)))
             .collect();
+        // 复用本次授权得到的可见 ID，不为纠错再生成或传输整份目录。
+        let suggestion = operation
+            .filter(|s| commands.is_empty() && s.len() <= 128)
+            .and_then(|input| {
+                use clap::error::{ContextKind, ContextValue};
+                let error = clap::Command::new("describe")
+                    .disable_help_subcommand(true)
+                    .subcommands(visible.into_iter().map(clap::Command::new))
+                    .try_get_matches_from(["describe", &input.replace([' ', '-'], "_")])
+                    .err()?;
+                match error.get(ContextKind::SuggestedSubcommand) {
+                    Some(ContextValue::Strings(names)) => names.last().cloned(),
+                    _ => None,
+                }
+            });
         Ok(ManagementCatalog {
+            suggestion,
             version: 2,
             capabilities: super::super::cli_tools::CAPABILITIES,
             commands,
@@ -1226,6 +1374,80 @@ mod tests {
     async fn fixture() -> Result<(tempfile::TempDir, AdminService, AdminPrincipal)> {
         let (dir, gw, user) = gateway_fixture().await?;
         Ok((dir, gw.admin(), user))
+    }
+
+    #[tokio::test]
+    async fn progressive_discovery_limits_catalog_and_schema_closure() -> Result<()> {
+        let (_dir, admin, user) = fixture().await?;
+        let catalog = crate::admin_routes::operations().into_registered()?.1;
+        let all = catalog
+            .view(&user, &SingleAdminAuthorizer, None, &admin)
+            .await?;
+        let groups = all.discovery(true, None, None);
+        assert!(groups["groups"]["project"]["count"].as_u64().unwrap() > 0);
+        assert!(groups.to_string().len() <= 3000);
+        let filtered = all.discovery(false, Some("project"), Some("create"));
+        assert!(
+            filtered["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["operation_id"] == "project_create")
+        );
+        assert!(filtered.get("components").is_none());
+        for (input, expected) in [
+            ("projet list", "project_list"),
+            ("project lsit", "project_list"),
+            ("project_creat", "project_create"),
+            ("project creat", "project_create"),
+        ] {
+            let miss = catalog
+                .selected_view(
+                    &user,
+                    &SingleAdminAuthorizer,
+                    None,
+                    &admin,
+                    Some(input),
+                    true,
+                )
+                .await?;
+            assert!(miss.commands.is_empty());
+            assert_eq!(miss.suggestion.as_deref(), Some(expected), "{input}");
+        }
+        let selected = catalog
+            .selected_view(
+                &user,
+                &SingleAdminAuthorizer,
+                None,
+                &admin,
+                Some("logs interaction"),
+                true,
+            )
+            .await?;
+        let skeleton = selected.description("skeleton", None).unwrap();
+        assert_eq!(skeleton["operation_id"], "observation_interaction_detail");
+        assert!(skeleton.to_string().len() < 2000 && skeleton.get("components").is_none());
+        for section in ["request", "response", "all"] {
+            let op = selected.description(section, None).unwrap();
+            assert!(op.to_string().len() < 15000);
+            assert!(
+                op["components"]["schemas"]
+                    .get("DecisionCheckpoint")
+                    .is_none()
+            );
+            if section == "request" {
+                assert!(op.get("response_schema").is_none());
+            } else {
+                assert!(op["components"]["schemas"].get("RunDetail").is_some());
+            }
+        }
+        assert!(
+            selected
+                .description("all", Some("DecisionCheckpoint"))
+                .is_none()
+        );
+        assert!(selected.description("all", Some("RunDetail")).is_some());
+        Ok(())
     }
 
     #[test]

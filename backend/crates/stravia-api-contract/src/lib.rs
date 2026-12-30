@@ -1,4 +1,5 @@
 //! 静态操作契约。动态工具只登记发现入口，具体工具由运行时目录提供。
+pub mod cli_schema;
 pub mod credential_text;
 mod diagnostic_operation;
 mod observation_operation;

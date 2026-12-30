@@ -36,6 +36,7 @@ mod platform_llm;
 mod projects;
 pub(crate) use oauth::runtime::OAuthRefreshRuntime;
 mod observability;
+pub use observability::PERFORMANCE_ARCHIVE_ENTRIES;
 mod observation_masking;
 pub mod provider_account_hold;
 pub mod provider_allowance;

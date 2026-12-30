@@ -48,7 +48,7 @@ def test_sqlite_image_shortcut_matches_generic_generation_and_ordered_edit(cli, 
 
 
 def compare_images(cli, project, upstream, tmp_path):
-    paths = success(cli("commands"))["commands"]
+    paths = success(cli("commands", "--all"))["commands"]
     assert "generate image" in paths and "generate speech" not in paths
     help_text = cli("generate", "image", "--help").stdout
     assert "Studio" in help_text and "Draw" not in help_text and "--voice" not in help_text
@@ -152,7 +152,7 @@ def test_sqlite_speech_shortcut_matches_generic_synthesis(cli, gateway, tools, s
 
 
 def compare_speech(cli, speech, tmp_path):
-    assert {"generate image", "generate speech"} <= set(success(cli("commands"))["commands"])
+    assert {"generate image", "generate speech"} <= set(success(cli("commands", "--all"))["commands"])
     help_text = cli("generate", "speech", "--help").stdout
     assert "Voice.1" in help_text and "Studio" not in help_text and "--file" not in help_text
     assert "Voice.1" not in cli("generate", "image", "--help").stdout
@@ -186,7 +186,7 @@ def compare_speech(cli, speech, tmp_path):
 def test_sqlite_generation_preferences_narrow_both_discovery_and_execution(cli, gateway, tools, speech, upstream, tmp_path):
     authorize(cli, gateway)
     prefs = tmp_path / "home/.stravia-cli/config.toml"
-    local = tmp_path / "repo/.stravia.toml"
+    local = prefs
     prefs.write_text("[tools]\nimage_generation = false\n")
     image = ("generate", "image", "prompt", "--model", "Studio")
     say = ("generate", "speech", "message", "--model", "Voice.1")
@@ -196,7 +196,7 @@ def test_sqlite_generation_preferences_narrow_both_discovery_and_execution(cli, 
     ):
         if kind == "image":
             local.write_text("[tools]\nimage_generation = true\nspeech_generation = false\ntasks = false\n")
-        paths = [p for p in success(cli("commands"))["commands"] if p.startswith("generate ")]
+        paths = [p for p in success(cli("commands", "--all"))["commands"] if p.startswith("generate ")]
         assert paths == ["generate " + kind]
         description = success(cli("tools", "describe", "StraviaGenerate"))["tool"]
         assert description in success(cli("tools", "list"))["tools"]
@@ -212,7 +212,7 @@ def test_sqlite_generation_preferences_narrow_both_discovery_and_execution(cli, 
     admin(gateway, "PUT", "projects/default/features/media-generation/image", {
         "mode": "override", "config": {"enabled": False},
     })
-    assert not any(p.startswith("generate ") for p in success(cli("commands"))["commands"])
+    assert not any(p.startswith("generate ") for p in success(cli("commands", "--all"))["commands"])
     rejected(cli(*image), 4)
     rejected(cli(*generate("image", "Studio", prompt="disabled")), 4)
     assert [request["prompt"] for request in upstream.images] == ["prompt"]
@@ -246,7 +246,7 @@ def test_sqlite_generation_rechecks_model_and_limits_without_fallback(cli, gatew
     rejected(cli("generate", "speech", "x" * 4097, "--model", "Voice.1"), 1)
     rejected(cli("generate", "speech", "audio", "--model", "Voice.1", "--format", "pcm"), 1)
     rejected(cli(*generate("speech", "Voice.1", text="audio", speed=4.1)), 1)
-    (tmp_path / "repo/.stravia.toml").write_text("[tools]\nStraviaRead = false\n")
+    (tmp_path / "home/.stravia-cli/config.toml").write_text("[tools]\nStraviaRead = false\n")
     for kind in ("speech", "image"):
         help_text = cli("generate", kind, "--help").stdout
         assert "--model" in help_text and "--output" not in help_text and "--wait" not in help_text

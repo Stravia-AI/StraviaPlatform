@@ -62,10 +62,15 @@ def test_cli_directory_requires_current_grant_project_and_fetch_permission(usage
     url = tools(env, project)
     cli = login(env)
     key = admin(env, "POST", "api-keys", {"name": "model", "project_id": "default"})
-    for denied in ({}, env["auth"], {"authorization": "Bearer " + key["key"]}):
+    for denied in ({}, env["auth"], {"authorization": "Bearer invalid-project-key"}):
         for path in (url, url + "/StraviaRead"):
             assert http_request("GET", path, headers=denied)[0] == 401
         assert call(url, denied, path="stravia://history/")[0] == 401
+    cross_project = {"authorization": "Bearer " + key["key"]}
+    for status, error in (http_request("GET", url, headers=cross_project),
+                          http_request("GET", url + "/StraviaRead", headers=cross_project),
+                          call(url, cross_project, path="stravia://history/")):
+        assert status == 403 and error["code"] == "project_key_mismatch"
     status, info = http_request("GET", url + "/StraviaRead", headers=cli)
     assert status == 200 and "stravia://history/" in info["tool"]["description"]
     assert "HTTP(S)" not in info["tool"]["description"]
@@ -98,6 +103,13 @@ def test_cli_directory_requires_current_grant_project_and_fetch_permission(usage
     assert call(tools(env, "default"), cli, path="http://127.0.0.1/")[0] == 401
 
 
+def assert_limit(result, code):
+    status, error = result
+    assert status == 429 and error["error"] == error["code"] == code
+    assert error["message"] and error["hint"] and error["params"] == {}
+    assert error["retryable"] is code.endswith("_rpm_limit")
+
+
 def test_cli_and_personal_key_share_root_admission_across_projects(usage_env):
     from tests.e2e.admin.test_observations import _create_route, _proxy
 
@@ -114,12 +126,12 @@ def test_cli_and_personal_key_share_root_admission_across_projects(usage_env):
     assert http_request("GET", url + "/StraviaRead", headers=cli)[0] == 200
     # 被内置抓取器拒绝的本地地址仍是一次新执行，不依赖外部网络。
     assert call(url, cli, path="http://127.0.0.1/")[0] == 200
-    assert call(url, cli, path="http://127.0.0.1/") == (429, {"error": "user_rpm_limit"})
+    assert_limit(call(url, cli, path="http://127.0.0.1/"), "user_rpm_limit")
     status, error = _proxy(env, first, "cli-rpm", [{"role": "user", "content": "personal"}])
     assert status == 429 and error["error"]["type"] == "STRAVIA_USER_RPM_LIMIT"
     assert _proxy(env, shared["key"], "cli-rpm", [{"role": "user", "content": "shared"}])[0] == 200
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 2})
-    assert call(url, cli, path="http://127.0.0.1/") == (429, {"error": "project_rpm_limit"})
+    assert_limit(call(url, cli, path="http://127.0.0.1/"), "project_rpm_limit")
     assert _proxy(env, first, "cli-rpm", [{"role": "user", "content": "personal"}])[0] == 200
     assert env["attempts"] == {"shared": 1, "personal": 1}
     user = admin(env, "GET", "user-quota/spend")["user_id"]
@@ -183,20 +195,20 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         assert result.returncode == 0 and not json.loads(result.stdout)["is_error"], result.stderr
         _wait_for("paid CLI attempt", lambda: spent(user) == "0.04")
         assert spent(project) == "0.02"
-        assert paid(first) == (429, {"error": "user_spend_limit"})
-        assert paid(second) == (429, {"error": "project_spend_limit"})
+        assert_limit(paid(first), "user_spend_limit")
+        assert_limit(paid(second), "project_spend_limit")
         assert http_request("GET", tools(env, second) + "/agent_accounting", headers=cli)[0] == 200
         key_call(env, shared, route)
         wait_spent(env, shared, "0.02")
         assert spent(user) == "0.04"
         admin(env, "POST", f"api-keys/{key['id']}/spend/reset")
         admin(env, "POST", project + "/spend/reset")
-        assert paid(second) == (429, {"error": "user_spend_limit"})
+        assert_limit(paid(second), "user_spend_limit")
         admin(env, "POST", user + "/reset")
         assert paid(second)[0] == 200
         _wait_for("project charged again", lambda: spent(project) == "0.02")
         admin(env, "POST", user + "/reset")
-        assert paid(second) == (429, {"error": "project_spend_limit"})
+        assert_limit(paid(second), "project_spend_limit")
         assert paid(first)[0] == 200
         _wait_for("CLI charged in first project", lambda: spent(user) == "0.02")
         assert sum(env["attempts"].values()) == 5
@@ -231,8 +243,7 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         assert native_cli("stats", "projects").returncode == 2
         assert native_cli("stats", "sources", "--global", "--project", first).returncode == 2
         assert native_cli("stats", "sources", "--project", "unknown").returncode == 4
-        (tmp_path / "repo/.stravia.toml").write_text("[invalid")
-        assert native_cli("stats", "sources").returncode == 1
+        assert native_cli("init", "--project", "unknown", "--no-key").returncode == 4
         for view in ("overview", "sources", "api-keys", "projects", "providers", "workers"):
             assert _data(native_cli, "stats", view, "--global") == stats(env, view)
         money(_data(native_cli, "stats", "overview", "--global")["billing"], "0.10", 5)
@@ -242,11 +253,10 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         restart()
         assert spent(user) == spent(project) == "0.02"
         assert stats(env, "sources") == sources
-        assert paid(second) == (429, {"error": "project_spend_limit"})
+        assert_limit(paid(second), "project_spend_limit")
         assert sum(env["attempts"].values()) == 5
 
         # 仅推进用户周期。首笔 CLI 入账后，个人 Key 和 CLI 必须同时被用户上限拦下。
-        (tmp_path / "repo/.stravia.toml").unlink()
         authorize(native_cli, env, first)
         policy = {"type": "monthly", "day": 1, "timezone": "UTC",
                   "time": f"{(time.gmtime().tm_hour + 12) % 24:02}:00"}
@@ -256,7 +266,7 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         assert result.returncode == 0 and not json.loads(result.stdout)["is_error"], result.stderr
         _wait_for("first charge after rollover", lambda: spent(f"projects/{first}") == "0.08")
         assert spent(user) == "0.02" and spent(f"api-keys/{shared['id']}") == "0.02"
-        assert paid(first) == (429, {"error": "user_spend_limit"})
+        assert_limit(paid(first), "user_spend_limit")
         status, error = _proxy(env, key["key"], route["model_id"], [{"role": "user", "content": "blocked"}])
         assert status == 429 and error["error"]["code"] == "user_spend_limit_reached"
         assert sum(env["attempts"].values()) == 6
@@ -348,10 +358,20 @@ def test_cli_web_pages_are_private_and_survive_login(usage_env):
     status, other = call(tools(env, "default"), cli, path=cursor)
     assert status == 200 and other["is_error"] and "content" not in other["structured_content"]
     key = admin(env, "POST", "api-keys", {"name": "same owner", "project_id": project})
-    assert call(url, {"authorization": "Bearer " + key["key"]}, path=cursor)[0] == 401
+    auth = {"authorization": "Bearer " + key["key"]}
+    assert call(url, {"authorization": "Bearer invalid-project-key"}, path=cursor)[0] == 401
+    status, denied = call(tools(env, "default"), auth, path=cursor)
+    assert status == 403 and denied["code"] == "project_key_mismatch"
     rejected = key_reader(env, key)(cursor)
     assert rejected == "Artifact is not available", rejected
-    assert call(url, cli, path=origin + "/lines")[0] == 429
+    assert_limit(call(url, cli, path=origin + "/lines"), "user_rpm_limit")
+    # 同一用户的个人 Key 调用也要过 RPM 准入，单独留出第六次调用验证游标隔离。
+    assert_limit(call(url, auth, path=cursor), "user_rpm_limit")
+    admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 6})
+    status, other = call(url, auth, path=cursor)
+    assert status == 200 and other["is_error"] is True
+    assert "content" not in other["structured_content"] and lines[210] not in str(other)
+    assert_limit(call(url, cli, path=origin + "/lines"), "user_rpm_limit")
 
     # 两次成功和两次失败的根请求异步落盘；单条已完成的观测不代表统计已齐。
     def settled_sources():

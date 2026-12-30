@@ -38,7 +38,7 @@ def test_offline_help_only_advertises_local_commands_and_online_discovery(cli):
 def test_live_catalog_selects_project_and_reflects_revocation(cli, admin_env, tmp_path):
     project = create_scoped_project(admin_env["admin"], admin_env["auth"], [])
     authorize(cli, admin_env)
-    (tmp_path / "repo/.stravia.toml").write_text(f'project_id = "{project}"')
+    assert cli("init", "--project", project, "--no-key").returncode == 0
     files, = success(cli("tools", "list"))["tools"]
     assert files["name"] == "StraviaRead" and ":download" in files["description"]
     assert "HTTP(S)" not in files["description"]
@@ -126,9 +126,8 @@ def test_read_ranges_and_continue_without_refetch_after_generic_call(cli, web, a
 def test_preferences_override_one_item_at_a_time_but_not_project_policy(cli, web, admin_env, tmp_path):
     project, requests = web
     global_config = tmp_path / "home/.stravia-cli/config.toml"
-    local = tmp_path / "repo/.stravia.toml"
-    global_config.write_text('[tools]\nweb_fetch = false\n"extension.example" = false\n')
-    local.write_text('[tools]\nsearch = false\n')
+    local = global_config
+    global_config.write_text('[tools]\nweb_fetch = false\n"extension.example" = false\nsearch = false\n')
     files, = success(cli("tools", "list"))["tools"]
     assert "HTTP(S)" not in files["description"] and ":download" in files["description"]
     assert "tool-executions" in files["description"] and "wait" in files["input_schema"]["properties"]["body"]["properties"]
@@ -146,7 +145,7 @@ def test_preferences_override_one_item_at_a_time_but_not_project_policy(cli, web
         rejected(result, 4)
         assert "locally" in result.stderr
     assert requests == []
-    local.write_text("[tools]\nweb_fetch = true\nsearch = false\n")
+    local.write_text('[tools]\nweb_fetch = true\nsearch = false\n"extension.example" = false\n')
     tool, = success(cli("tools", "list"))["tools"]
     assert success(cli("tools", "describe", "StraviaRead"))["tool"] == tool
     webpage = success(cli("read", ARTICLE + ":1+1"))["structured_content"]
@@ -220,9 +219,9 @@ def test_invalid_input_and_stale_project_do_not_fetch_fall_back_or_charge(cli, w
     rejected(error, 1)
     assert "read_failed" in error.stderr
     stale = create_scoped_project(admin_env["admin"], admin_env["auth"], [])
+    assert cli("init", "--project", stale, "--no-key").returncode == 0
     admin(admin_env, "DELETE", "projects/" + stale)
-    config = tmp_path / "repo/.stravia.toml"
-    config.write_text(f'project_id = "{stale}"')
+    config = tmp_path / "home/.stravia-cli/config.toml"
     for command in (("read", ARTICLE), call(ARTICLE)):
         rejected(cli(*command), 4)
         rejected(cli(*command, "--project", "missing"), 4)

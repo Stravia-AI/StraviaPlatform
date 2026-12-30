@@ -43,29 +43,33 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
         ref = success(piped(cli, "saved page", "read", "-"))["files"][0]["path"]
-        assert "notebook extract" not in success(cli("commands"))["commands"]
+        assert "notebook extract" not in success(cli("commands", "--all"))["commands"]
         assert "--scope" in cli("tools", "list", "--help").stdout
         for option in ("entry", "page"):
             requests.clear()
-            assert "notebook extract" in success(cli("commands"))["commands"]
+            assert "notebook extract" in success(cli("commands", "--all"))["commands"]
             help_text = cli("notebook", "extract", "--help").stdout
             assert "--" + option in help_text and "Reference to the selected page" in help_text
             assert "extract" in cli("help", "notebook").stdout
             if option == "page":
                 rejected(cli("notebook", "extract", "--entry", ref), 2)
-            assert all(method == "GET" and path in ("/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default",
-                                                    "/api/v1/cli/projects/default/commands") for method, path in requests)
+            assert all(method == "GET" and path in (
+                "/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default&schemas=none",
+                "/api/v1/cli/projects/default/commands",
+            ) for method, path in requests)
             result = success(cli("notebook", "extract", "--" + option, ref))
             assert result["structured_content"]["content"] == "saved page"
             assert [path for method, path in requests if method == "POST"] == ["/api/v1/cli/projects/default/tools/StraviaRead"]
         requests.clear()
         option = None
-        rejected(cli("notebook", "extract", "--page", ref), 4)
+        missing = cli("notebook", "extract", "--page", ref)
+        rejected(missing, 2)
+        assert json.loads(missing.stderr)["code"] == "usage_error"
         assert all(method == "GET" for method, _ in requests)
         requests.clear()
         assert success(cli("stats", "overview", "--global"))["project_id"] is None
-        assert ("GET", "/api/v1/cli/v2/catalog?global=true") in requests
-        (tmp_path / "repo/.stravia.toml").write_text("[broken")
+        assert ("GET", "/api/v1/cli/v2/catalog?global=true&schemas=none") in requests
+        (tmp_path / "home/.stravia-cli/config.toml").write_text("[broken")
         assert success(cli("system", "status"))["project_id"] is None
         rejected(cli("commands"), 1)
 
@@ -112,7 +116,7 @@ def test_runtime_management_settings_use_selected_project_or_current_user(cli, a
         assert not writes
         assert _data(cli, *command, "--yes")["web_fetch"]["effective"]["enabled"]
         assert admin(admin_env, "GET", f"projects/{project}/capabilities")["web_fetch"]["effective"]["enabled"]
-        (tmp_path / "repo/.stravia.toml").write_text("[broken")
+        (tmp_path / "home/.stravia-cli/config.toml").write_text("[broken")
         _input(tmp_path, {"rpm_limit": 7})
         _data(cli, "configure", "requests", "--input", source, "--yes")
         assert admin(admin_env, "GET", "user-quota/rpm")["rpm_limit"] == 7
@@ -132,7 +136,7 @@ def test_local_read_preference_disables_wait_before_calling_other_tools(cli, adm
 
     with loopback(Capture) as instance:
         authorize(cli, admin_env, instance=instance)
-        config = tmp_path / "repo/.stravia.toml"
+        config = tmp_path / "home/.stravia-cli/config.toml"
         config.write_text("[tools]\nStraviaRead = false\n")
         help_text = cli("help", "tools", "call")
         assert help_text.returncode == 0 and "--args" in help_text.stdout and "--wait" not in help_text.stdout
@@ -240,7 +244,7 @@ def test_untrusted_catalog_cannot_select_local_files_or_override_guards(cli, adm
             result = cli("project", "create", "--yes")
             rejected(result, 1)
             assert "not for discovery" not in result.stderr and not destination.exists()
-            assert requests == ["/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default"]
+            assert requests == ["/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default&schemas=none"]
 
 
 def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_path):
@@ -284,7 +288,7 @@ def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_pat
 
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
-        assert "fixture patch" in success(cli("commands"))["commands"]
+        assert "fixture patch" in success(cli("commands", "--all"))["commands"]
         source = tmp_path / "body.json"
         source.write_text('[1,2]')
         for method, expected in (("patch", 42), ("delete", None), ("post", None)):
@@ -295,6 +299,34 @@ def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_pat
         assert requests == ["tools", ("PATCH", [1, 2]), ("DELETE", [1, 2]), ("POST", [1, 2])]
 
 
+def test_private_error_routes_drop_untrusted_details(cli, admin_env):
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            if self.path.startswith("/api/v1/cli/v2/catalog"):
+                catalog = self.forward().json()
+                next(c for c in catalog["commands"] if c["operation_id"] == "oauth_status")["secret_output"] = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(catalog).encode())
+                return
+            if self.path.split("?")[0] not in ("/api/v1/workers/hub-credentials", "/api/v1/workers/events", "/api/v1/oauth/sessions/example/status"):
+                return super().do_GET()
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(json.dumps({"code": "invalid_input", "message": "private-detail", "params": {"key": "private-detail"},
+                                         "hint": "private-detail", "blockers": ["private-detail"], "field": "private-detail"}).encode())
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        for args in [("worker", "hub-credentials", "get"), ("worker", "events", "--wait"), ("oauth", "status", "example")]:
+            response = cli(*args)
+            assert response.returncode != 0 and not response.stdout
+            assert json.loads(response.stderr)["code"] == "invalid_input"
+            assert "private-detail" not in response.stderr
+
+
 def test_read_only_secret_delivery_race_is_not_a_commit(cli, admin_env, tmp_path):
     dest = tmp_path / "oauth.json"
 
@@ -302,15 +334,31 @@ def test_read_only_secret_delivery_race_is_not_a_commit(cli, admin_env, tmp_path
         base = admin_env["admin"]
 
         def do_GET(self):
+            if self.path.startswith("/api/v1/cli/v2/catalog"):
+                catalog = self.forward().json()
+                status = next(c for c in catalog["commands"] if c["operation_id"] == "oauth_status")
+                assert status["secret_output"] is False
+                # 另模拟声明为秘密输出的只读操作，保留文件发布竞争的覆盖。
+                if secret:
+                    status["secret_output"] = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(catalog).encode())
+                return
             if self.path != "/api/v1/oauth/sessions/example/status":
                 return super().do_GET()
-            dest.write_text("other writer")
+            if secret:
+                dest.write_text("other writer")
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b'{"data":{"status":"pending"}}')
 
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
+        secret = False
+        assert success(cli("oauth", "status", "example"))["data"] == {"status": "pending"}
+        assert not dest.exists()
+        secret = True
         result = cli("oauth", "status", "example", "--to-file", dest)
         rejected(result, 1)
         assert "--to-file" in result.stderr and "committed" not in result.stderr

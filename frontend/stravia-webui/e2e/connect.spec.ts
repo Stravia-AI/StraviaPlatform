@@ -1019,7 +1019,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     const guide = page.getByRole('tabpanel', { name: 'Stravia CLI' })
     await expect(guide).toContainText(english ? 'administrator permissions' : '管理员权限')
     await expect(guide).toContainText(english ? 'paid project' : '付费项目')
-    await expect(guide).toContainText('.stravia.toml')
+    await expect(guide).toContainText('stravia init')
     await expect(guide).toContainText(english ? 'this page: search' : '本页为 search')
     await expect(guide).toContainText(english ? 'read or alter' : '读取或篡改')
     await expect(guide).toContainText(english ? 'Inbound MCP is no longer available' : '入站 MCP 已停用')

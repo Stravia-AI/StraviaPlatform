@@ -169,7 +169,17 @@ responses((status=200,description="export",body=inline(super::BinaryBody),conten
 async fn export(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     let archive = tokio::task::spawn_blocking(move || gateway.admin().performance_archive()).await;
     let response = match archive {
-        Ok(Ok(Some(bytes))) => ([(header::CONTENT_TYPE, "application/zip")], bytes).into_response(),
+        Ok(Ok(Some(bytes))) => (
+            [
+                (header::CONTENT_TYPE.as_str(), "application/zip".to_owned()),
+                (
+                    "x-stravia-archive-entries",
+                    stravia_admin::PERFORMANCE_ARCHIVE_ENTRIES.join(","),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
         Ok(Ok(None)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "performance recorder unavailable",
