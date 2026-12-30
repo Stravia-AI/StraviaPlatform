@@ -1,3 +1,5 @@
+import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { getLocale, type Locale } from '#lib/paraglide/runtime.js'
 import { routePurposeLabels } from '#lib/logical-model.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { WorkerDetailView, WorkerModelCapabilityMetadata, WorkerModelInventoryItem } from '#lib/types/worker.js'
@@ -6,17 +8,50 @@ export const TEXT_ENGINE = 'llama.cpp'
 export const AUDIO_ENGINE = 'audio.cpp'
 
 /** 已知节点错误给出恢复动作，未知诊断保留原文。 */
-export function textErrorHint(code?: string | null): string | undefined {
+export function textErrorHint(code?: string | null, locale: Locale = getLocale()): string | undefined {
   switch (code) {
     case 'slot_busy':
     case 'queue_timeout':
-      return m.workers_text_slot_busy()
+      return m.workers_text_slot_busy({}, { locale })
     case 'model_unavailable':
-      return m.workers_text_model_unavailable()
+      return m.workers_text_model_unavailable({}, { locale })
     case 'oom':
-      return m.workers_text_oom()
+      return m.workers_text_oom({}, { locale })
     case 'engine_crashed':
-      return m.workers_text_engine_failed()
+      return m.workers_text_engine_failed({}, { locale })
+  }
+}
+
+export function localizeWorkerTaskErrorCode(
+  code?: string | null,
+  locale: Locale = getLocale(),
+  fallback: string = m.workers_tasks_error_fallback({}, { locale }),
+): string {
+  const options = { locale }
+  switch (code) {
+    case 'worker_draining':
+      return m.workers_tasks_error_worker_draining({}, options)
+    case 'execution_failed':
+      return m.workers_tasks_error_execution_failed({}, options)
+    case 'transfer_failed':
+      return m.workers_tasks_error_transfer_failed({}, options)
+    case 'invalid_input':
+    case 'unsupported_parameter':
+      return m.workers_tasks_error_invalid_input({}, options)
+    case 'payload_too_large':
+      return m.workers_tasks_error_payload_too_large({}, options)
+    case 'content_rejected':
+      return m.workers_tasks_error_content_rejected({}, options)
+    case 'entitlement_denied':
+    case 'capability_disabled':
+      return m.workers_tasks_error_capability_disabled({}, options)
+    case 'cancelled':
+      return m.workers_tasks_error_cancelled({}, options)
+    case 'internal_error':
+    case 'unknown':
+      return fallback
+    default:
+      return textErrorHint(code, locale) ?? (code ? localizeBackendErrorMessage({ code }, locale, fallback) : fallback)
   }
 }
 

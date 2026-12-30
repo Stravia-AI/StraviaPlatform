@@ -88,17 +88,17 @@ describe('platform tool diagnostics parsing and formatting', () => {
     })
     expect(parsed).not.toBeNull()
     expect(formatPlatformToolDiagnostics(parsed, undefined, 'en-US')).toEqual({
-      locationLabel: 'Platform local',
+      locationLabel: 'Main service',
       locationTone: 'local',
-      stageLabel: 'Stage 1 HTTP',
+      stageLabel: 'Direct fetch',
       reasonLabel: null,
       attemptsLabel: null,
       bytesLabel: '12 KiB',
     })
     expect(formatPlatformToolDiagnostics(parsed, undefined, 'zh-CN')).toEqual({
-      locationLabel: 'Platform 本地',
+      locationLabel: '主服务处理',
       locationTone: 'local',
-      stageLabel: 'Stage 1 内置 HTTP',
+      stageLabel: '直接抓取',
       reasonLabel: null,
       attemptsLabel: null,
       bytesLabel: '12 KiB',
@@ -117,17 +117,17 @@ describe('platform tool diagnostics parsing and formatting', () => {
       },
     })
     expect(formatPlatformToolDiagnostics(parsed, workers, 'en-US')).toEqual({
-      locationLabel: 'Worker offload · Local GPU',
+      locationLabel: 'Worker · Local GPU',
       locationTone: 'worker',
-      stageLabel: 'Stage 2 Web Provider',
+      stageLabel: 'Web fetch service',
       reasonLabel: 'HTTP 403 escalated',
       attemptsLabel: '2 attempts',
       bytesLabel: null,
     })
     expect(formatPlatformToolDiagnostics(parsed, workers, 'zh-CN')).toEqual({
-      locationLabel: 'Worker 卸载 · Local GPU',
+      locationLabel: '执行节点 · Local GPU',
       locationTone: 'worker',
-      stageLabel: 'Stage 2 网页抓取',
+      stageLabel: '网页抓取服务',
       reasonLabel: 'HTTP 403 升级抓取',
       attemptsLabel: '2 次尝试',
       bytesLabel: null,
@@ -146,10 +146,10 @@ describe('platform tool diagnostics parsing and formatting', () => {
         'en-US',
       ),
     ).toMatchObject({
-      locationLabel: 'Fell back to Platform',
+      locationLabel: 'Fell back to main service',
       locationTone: 'fallback',
-      stageLabel: 'Stage 2 Web Provider',
-      reasonLabel: 'WAF challenge escalated',
+      stageLabel: 'Web fetch service',
+      reasonLabel: 'Access verification triggered, switched to fetch service',
     })
 
     expect(
@@ -163,9 +163,9 @@ describe('platform tool diagnostics parsing and formatting', () => {
         'zh-CN',
       ),
     ).toMatchObject({
-      locationLabel: '已回退至 Platform',
+      locationLabel: '已回退至主服务',
       locationTone: 'fallback',
-      stageLabel: 'STT 桥接',
+      stageLabel: '语音转写桥接',
       reasonLabel: '节点不可用',
     })
   })

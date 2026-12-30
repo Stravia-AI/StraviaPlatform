@@ -815,6 +815,7 @@ async function executeUninstall(
                 {#if attentionChecks.length > 0}
                   <ul class="mt-2.5 divide-y divide-border/50">
                     {#each attentionChecks as check, checkIdx (check.id)}
+                      {@const guide = check.technicalCode === 'audio_runtime_deps' && check.remediationSteps.length > 0}
                       {@const cmdCopyKey = `cmd:${item.component_id}:${check.id}`}
                       <li class={checkIdx === 0 ? 'pb-2.5' : 'py-2.5'}>
                         <div class="flex flex-wrap items-center gap-2">
@@ -831,9 +832,11 @@ async function executeUninstall(
                               : m.workers_comp_preflight_sev_error()}
                           </span>
                         </div>
-                        <p class="mt-1 max-w-3xl text-xs leading-relaxed text-muted-foreground">
-                          {@render preflightText(check.summary)}
-                        </p>
+                        {#if !guide}
+                          <p class="mt-1 max-w-3xl text-xs leading-relaxed text-muted-foreground">
+                            {@render preflightText(check.summary)}
+                          </p>
+                        {/if}
                         {#if check.remediationSteps.length > 0}
                           <div class="mt-2 max-w-3xl space-y-1">
                             <div class="flex items-center gap-2">
@@ -842,7 +845,9 @@ async function executeUninstall(
                                   'text-[11px] font-medium',
                                   check.severity === 'error' ? 'text-destructive' : 'text-warning',
                                 ]}>
-                                {m.workers_comp_preflight_remediation()}
+                                {guide
+                                  ? m.workers_comp_preflight_install_guide_summary()
+                                  : m.workers_comp_preflight_remediation()}
                               </span>
                               {#if check.remediationCommand}
                                 <Button
@@ -865,17 +870,30 @@ async function executeUninstall(
                                 </Button>
                               {/if}
                             </div>
-                            {#if check.remediationSteps.length === 1}
-                              <p class="text-xs leading-6 text-foreground/90">
-                                {@render preflightText(check.remediationSteps[0])}
-                              </p>
+                            {#if guide}
+                              <details class="text-xs text-muted-foreground">
+                                <summary class="cursor-pointer">
+                                  {m.workers_comp_preflight_install_guide_toggle()}
+                                </summary>
+                                {@render preflightText(check.summary)}
+                                {@render steps()}
+                              </details>
                             {:else}
-                              <ul class="list-disc space-y-1 pl-4 text-xs leading-6 text-foreground/90">
-                                {#each check.remediationSteps as step (step)}
-                                  <li>{@render preflightText(step)}</li>
-                                {/each}
-                              </ul>
+                              {@render steps()}
                             {/if}
+                            {#snippet steps()}
+                              {#if check.remediationSteps.length === 1}
+                                <p class="text-xs leading-6 text-foreground/90">
+                                  {@render preflightText(check.remediationSteps[0])}
+                                </p>
+                              {:else}
+                                <ul class="list-disc space-y-1 pl-4 text-xs leading-6 text-foreground/90">
+                                  {#each check.remediationSteps as step (step)}
+                                    <li>{@render preflightText(step)}</li>
+                                  {/each}
+                                </ul>
+                              {/if}
+                            {/snippet}
                           </div>
                         {/if}
                       </li>

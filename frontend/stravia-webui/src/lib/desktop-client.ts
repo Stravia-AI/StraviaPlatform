@@ -1,3 +1,4 @@
+import { getLocale, type Locale } from '#lib/paraglide/runtime.js'
 import * as m from '#lib/paraglide/messages.js'
 
 import { invoke } from '@tauri-apps/api/core'
@@ -102,6 +103,48 @@ export function asDesktopPortOperationError(error: unknown): DesktopPortOperatio
     ownerLookup: candidate.ownerLookup ?? 'notApplicable',
     owners: Array.isArray(candidate.owners) ? candidate.owners : [],
   }
+}
+
+export function localizeDesktopSettingsError(
+  error: unknown,
+  context: 'port' | 'external' | 'startup' | 'portQuery' | 'clientQuery',
+  locale: Locale = getLocale(),
+) {
+  const operation = asDesktopPortOperationError(error)
+  const raw =
+    typeof error === 'string'
+      ? error
+      : error && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
+        ? error.message
+        : ''
+  const options = { locale }
+  const desktopOnly = m.desktop_client_error_desktop_only({}, options)
+  function localize(): string {
+    if (raw === desktopOnly || raw === 'desktop_client_error_desktop_only') return desktopOnly
+    if (context === 'startup')
+      return raw === 'autostart is unavailable'
+        ? m.desktop_client_autostart_unavailable({}, options)
+        : m.desktop_client_startup_save_failed({}, options)
+    if (context === 'portQuery') return m.desktop_client_unavailable({}, options)
+    if (context === 'clientQuery') return m.desktop_client_settings_unavailable({}, options)
+    if (context === 'external')
+      return operation?.code === 'bindFailed'
+        ? m.desktop_client_external_not_switched({}, options)
+        : m.desktop_client_settings_not_saved({}, options)
+    switch (operation?.code) {
+      case 'invalidPort':
+        return m.desktop_client_port_invalid({}, options)
+      case 'bindFailed':
+        return m.desktop_client_port_not_bound({}, options)
+      case 'storeWriteFailed':
+        return m.desktop_client_port_not_saved({}, options)
+      case 'noFixedPort':
+      default:
+        return m.desktop_client_port_operation_failed({}, options)
+    }
+  }
+  const summary = localize()
+  return { summary, rawDetail: raw && raw !== summary ? raw : undefined, operation }
 }
 
 export { isTauri }

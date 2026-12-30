@@ -1,4 +1,7 @@
 <script lang="ts">
+import TechnicalDetails from '#lib/components/technical-details.svelte'
+import { backendErrorDetail, localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { LocalizedTargetError } from './target-loader.js'
 import * as m from '#lib/paraglide/messages.js'
 import { DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
@@ -112,12 +115,20 @@ let replacement = $state<GroupModelChange>()
 let modelRequest = 0
 let pendingModel = $state('')
 const loadingModel = $derived(Boolean(pendingModel))
-let modelError = $state('')
+function groupError(error: unknown, fallback: string) {
+  const localized = error instanceof LocalizedTargetError
+  return {
+    summary: localized ? error.localizedMessage : localizeBackendErrorMessage(error, undefined, fallback),
+    rawDetail: backendErrorDetail(localized ? error.cause : error),
+  }
+}
+
+let modelError = $state<ReturnType<typeof groupError>>()
 const selectedModel = $derived(replacement?.model ?? model)
 const thinkingLevelMap = $derived(replacement?.config.thinkingLevelMap ?? originalMap)
 let overwriteCustom = $state(false)
 let busyThinkingAction = $state(false)
-let actionError = $state('')
+let actionError = $state<ReturnType<typeof groupError>>()
 let lastSessionId = -1
 const guard = new DraftGuard({
   dirty: () =>
@@ -139,10 +150,10 @@ $effect(() => {
     targetCooldownSeconds = initialConfig.targetCooldownSeconds
     replacement = undefined
     pendingModel = ''
-    modelError = ''
+    modelError = undefined
     originalMap = initialConfig.thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } }))
     overwriteCustom = false
-    actionError = ''
+    actionError = undefined
   }
 })
 
@@ -223,18 +234,18 @@ function changeThinkingControlKind(row: ThinkingLevelMapping, type: TargetThinki
     row.control = { type: 'hidden' }
   }
   row.source = 'overridden'
-  actionError = ''
+  actionError = undefined
 }
 
 function changeThinkingEffort(row: ThinkingLevelMapping, value: string): void {
   row.control = { type: 'effort', value }
   row.source = 'overridden'
-  actionError = ''
+  actionError = undefined
 }
 
 async function selectGroupModel(modelId: string): Promise<void> {
-  actionError = ''
-  modelError = ''
+  actionError = undefined
+  modelError = undefined
   const request = ++modelRequest
   pendingModel = ''
   if (modelId === selectedModel) return
@@ -250,7 +261,7 @@ async function selectGroupModel(modelId: string): Promise<void> {
     const change = await onPrepareModel(sharedMembers[0] ?? affectedMembers[0], modelId)
     if (current()) replacement = change
   } catch (error) {
-    if (current()) modelError = error instanceof Error ? error.message : String(error)
+    if (current()) modelError = groupError(error, m.model_editor_group_model_load_failed())
   } finally {
     if (current()) pendingModel = ''
   }
@@ -259,14 +270,14 @@ async function selectGroupModel(modelId: string): Promise<void> {
 async function handleRegenerateGroup(): Promise<void> {
   if (!canCallServerGroupThinking || busyThinkingAction) return
   busyThinkingAction = true
-  actionError = ''
+  actionError = undefined
   try {
     const nextMap = await onRegenerateGroup(overwriteCustom)
     if (nextMap) {
       originalMap = nextMap.map((row) => ({ ...row, control: { ...row.control } }))
     }
   } catch (error) {
-    actionError = error instanceof Error ? error.message : String(error)
+    actionError = groupError(error, m.model_editor_group_action_failed())
   } finally {
     busyThinkingAction = false
   }
@@ -275,12 +286,12 @@ async function handleRegenerateGroup(): Promise<void> {
 async function handleResetGroupRow(level: ThinkingLevel): Promise<void> {
   if (!canCallServerGroupThinking || busyThinkingAction) return
   busyThinkingAction = true
-  actionError = ''
+  actionError = undefined
   try {
     const nextMap = await onResetGroupRow(level, overwriteCustom)
     if (nextMap) originalMap = applyThinkingReset(originalMap, nextMap, level)
   } catch (error) {
-    actionError = error instanceof Error ? error.message : String(error)
+    actionError = groupError(error, m.model_editor_group_action_failed())
   } finally {
     busyThinkingAction = false
   }
@@ -420,7 +431,8 @@ function handleApply(): void {
             </Button>
           </div>
         {:else if modelError}
-          <Field.Error>{modelError}</Field.Error>
+          <Field.Error>{modelError.summary}</Field.Error>
+          <TechnicalDetails summary={modelError.summary} detail={modelError.rawDetail} />
         {:else if invalidSelection}
           <Field.Error>{m.model_editor_group_model_invalid()}</Field.Error>
         {:else if !purpose}
@@ -671,7 +683,8 @@ function handleApply(): void {
       {/if}
 
       {#if actionError}
-        <p class="text-sm text-destructive" role="alert">{actionError}</p>
+        <p class="text-sm text-destructive" role="alert">{actionError.summary}</p>
+        <TechnicalDetails summary={actionError.summary} detail={actionError.rawDetail} />
       {/if}
     </div>
 

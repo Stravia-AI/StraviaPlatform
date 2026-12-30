@@ -38,6 +38,7 @@ export interface RouteTargetForm {
   persisted: boolean
   loading: boolean
   loadError: string
+  loadErrorCause?: unknown
   validationError: string
   thinkingLevelMap: ThinkingLevelMapping[]
 }

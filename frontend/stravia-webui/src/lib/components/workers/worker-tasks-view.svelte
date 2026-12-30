@@ -8,7 +8,8 @@ import { onDestroy, untrack } from 'svelte'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { routePurposeLabels } from '#lib/logical-model.js'
-import { isTextPurpose, TEXT_ENGINE, textErrorHint } from '#lib/worker-text.js'
+import TechnicalDetails from '#lib/components/technical-details.svelte'
+import { isTextPurpose, localizeWorkerTaskErrorCode } from '#lib/worker-text.js'
 import { formatBytes, formatCompactCount, formatDuration, formatLogTime } from '#lib/format.js'
 import type { WorkerDetailView, WorkerTaskItem, WorkerTaskKind } from '#lib/types/worker.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -308,13 +309,9 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
               </div>
             {/if}
             {#if item.error_code || item.error_message}
-              <p class="text-xs text-destructive break-words">
-                {#if item.engine_id === TEXT_ENGINE || isTextPurpose(item.route_purpose)}
-                  {textErrorHint(item.error_code) ?? ''}
-                {/if}
-                {#if item.error_code}<span class="font-technical">{item.error_code}</span>{#if item.error_message}:
-                  {/if}{/if}{item.error_message ?? ''}
-              </p>
+              {@const summary = localizeWorkerTaskErrorCode(item.error_code)}
+              <p class="text-xs text-destructive break-words">{summary}</p>
+              <TechnicalDetails {summary} detail={[item.error_code, item.error_message].filter(Boolean).join(': ')} />
             {/if}
           </div>
 

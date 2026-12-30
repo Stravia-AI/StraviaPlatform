@@ -325,7 +325,9 @@ describe('media understanding audio helpers', () => {
     expect(localizeBackendErrorMessage(requiredErr, 'en-US')).toContain('audio transcription route')
     expect(localizeBackendErrorMessage(requiredErr, 'zh-CN')).toContain('语音转写路由')
 
-    expect(localizeBackendErrorMessage(unavailableErr, 'en-US')).toContain('audio_transcription')
-    expect(localizeBackendErrorMessage(unavailableErr, 'zh-CN')).toContain('audio_transcription')
+    expect(localizeBackendErrorMessage(unavailableErr, 'en-US')).toContain('Audio Transcription')
+    expect(localizeBackendErrorMessage(unavailableErr, 'zh-CN')).toContain('语音转写')
+    expect(localizeBackendErrorMessage(unavailableErr, 'en-US')).not.toContain('audio_transcription')
+    expect(localizeBackendErrorMessage(unavailableErr, 'zh-CN')).not.toContain('audio_transcription')
   })
 })

@@ -606,8 +606,50 @@ function localizeKnownBackendError(error: unknown, locale: Locale = getLocale())
   }
 }
 
-export function localizeBackendErrorMessage(error: unknown, locale: Locale = getLocale()): string {
-  return localizeKnownBackendError(error, locale) ?? m.observation_request_failed({}, { locale })
+export function localizeBackendErrorMessage(error: unknown, locale: Locale = getLocale(), fallback?: string): string {
+  return localizeKnownBackendError(error, locale) ?? fallback ?? m.observation_request_failed({}, { locale })
+}
+
+/** 技术详情也不展示 HTTP 响应正文或含敏感信息的诊断。 */
+export function backendErrorDetail(error: unknown): string | undefined {
+  if (error == null) return undefined
+  const { raw, payload } = resolveErrorPayload(error)
+  if (error instanceof Error && 'status' in error) {
+    return payload?.code ?? (typeof error.status === 'number' ? `HTTP ${error.status}` : undefined)
+  }
+  const message = payload?.message ?? payload?.error ?? raw
+  if (typeof message !== 'string' || !isSafeInferenceStreamMessage(message)) return payload?.code
+  return [payload?.code, message === '[object Object]' ? undefined : message].filter(Boolean).join(': ')
+}
+
+export function localizePlatformActivityError(
+  kind: 'web_search' | 'web_fetch',
+  code: string,
+  locale: Locale = getLocale(),
+): string {
+  const options = { locale }
+  switch (code) {
+    case 'timeout':
+      return m.console_platform_activity_error_timeout({}, options)
+    case 'too_many_requests':
+    case 'rate_limited':
+      return m.console_platform_activity_error_rate_limited({}, options)
+    case 'unavailable':
+    case 'upstream_error':
+      return m.console_platform_activity_error_unavailable({}, options)
+    case 'disabled':
+      return m.console_platform_activity_error_disabled({}, options)
+    case 'unsupported':
+      return m.console_platform_activity_error_unsupported({}, options)
+    case 'invalid_input':
+    case 'invalid_tool_input':
+    case 'invalid_arguments':
+      return m.console_platform_activity_error_invalid_input({}, options)
+    default:
+      return kind === 'web_search'
+        ? m.console_platform_activity_error_search_failed({}, options)
+        : m.console_platform_activity_error_fetch_failed({}, options)
+  }
 }
 
 function isSafeInferenceStreamMessage(message: string): boolean {

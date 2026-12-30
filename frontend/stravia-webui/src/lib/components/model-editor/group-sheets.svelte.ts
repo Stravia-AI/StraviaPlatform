@@ -2,7 +2,6 @@ import * as m from '#lib/paraglide/messages.js'
 import { SvelteSet } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import type {
   Provider,
   ProviderModelSummary,
@@ -36,7 +35,7 @@ import {
   type BatchAddSheetState,
   type GroupSheetState,
 } from './target-display.js'
-import type { TargetLoader } from './target-loader.js'
+import { LocalizedTargetError, type TargetLoader } from './target-loader.js'
 
 interface Options {
   targets: RouteTargetForm[]
@@ -211,7 +210,7 @@ export function createGroupSheets({
     const draft = createRouteTarget([], { key: member.key, providerId: member.providerId, model: modelId })
     const inherited = inheritGroupConfigForNewTarget(targets, draft, groupSheet.scope, providers())
     if (!inherited) await loader.load(draft, 'details')
-    if (draft.loadError) throw new Error(draft.loadError)
+    if (draft.loadError) throw new LocalizedTargetError(draft.loadError, draft.loadErrorCause)
     return { model: modelId, inherited, config: extractTargetGroupConfig(draft) }
   }
 
@@ -236,21 +235,17 @@ export function createGroupSheets({
       : activeGroupMembers.filter((member) => member.configMode === 'shared')
     const priority = resolveGroupServerPriority(groupSheet.scope, affected)
     if (priority === null) return null
-    try {
-      const updated = await writeThinkingMap(() =>
-        admin.models.regenerateGroupThinkingMap(routeId, {
-          enabled: groupSheet.scope.enabled,
-          priority,
-          model: groupSheet.model,
-          provider_type: groupSheet.providerType || undefined,
-          include_custom: overwriteCustom,
-        }),
-      )
-      const affectedIds = new SvelteSet(affected.map((member) => member.id).filter((id): id is string => Boolean(id)))
-      return applyServerGroupThinkingResponse(updated, affectedIds)
-    } catch (error) {
-      throw new Error(localizeBackendErrorMessage(error), { cause: error })
-    }
+    const updated = await writeThinkingMap(() =>
+      admin.models.regenerateGroupThinkingMap(routeId, {
+        enabled: groupSheet.scope.enabled,
+        priority,
+        model: groupSheet.model,
+        provider_type: groupSheet.providerType || undefined,
+        include_custom: overwriteCustom,
+      }),
+    )
+    const affectedIds = new SvelteSet(affected.map((member) => member.id).filter((id): id is string => Boolean(id)))
+    return applyServerGroupThinkingResponse(updated, affectedIds)
   }
 
   async function handleResetGroupThinkingRow(
@@ -264,22 +259,18 @@ export function createGroupSheets({
       : activeGroupMembers.filter((member) => member.configMode === 'shared')
     const priority = resolveGroupServerPriority(groupSheet.scope, affected)
     if (priority === null) return null
-    try {
-      const updated = await writeThinkingMap(() =>
-        admin.models.resetGroupThinkingMapping(routeId, {
-          enabled: groupSheet.scope.enabled,
-          priority,
-          model: groupSheet.model,
-          provider_type: groupSheet.providerType || undefined,
-          level,
-          include_custom: overwriteCustom,
-        }),
-      )
-      const affectedIds = new SvelteSet(affected.map((member) => member.id).filter((id): id is string => Boolean(id)))
-      return applyServerGroupThinkingResponse(updated, affectedIds, level)
-    } catch (error) {
-      throw new Error(localizeBackendErrorMessage(error), { cause: error })
-    }
+    const updated = await writeThinkingMap(() =>
+      admin.models.resetGroupThinkingMapping(routeId, {
+        enabled: groupSheet.scope.enabled,
+        priority,
+        model: groupSheet.model,
+        provider_type: groupSheet.providerType || undefined,
+        level,
+        include_custom: overwriteCustom,
+      }),
+    )
+    const affectedIds = new SvelteSet(affected.map((member) => member.id).filter((id): id is string => Boolean(id)))
+    return applyServerGroupThinkingResponse(updated, affectedIds, level)
   }
 
   function handleBatchAddSubmit(

@@ -238,8 +238,8 @@ describe('formatPrefixDiagnostics & i18n (en-US / zh-CN)', () => {
         affinity_source: 'conversation',
       })
       expect(exactMatch.layer1.find((item) => item.key === 'divergence_item_index')?.value).toBe('None (full match)')
-      expect(prefixAffinitySourceLabel('conversation')).toBe('Conversation')
-      expect(prefixAffinitySourceLabel('continuation')).toBe('Continuation')
+      expect(prefixAffinitySourceLabel('conversation')).toBe('Same conversation')
+      expect(prefixAffinitySourceLabel('continuation')).toBe('Resumed conversation')
       expect(prefixAffinitySourceLabel('last_selected')).toBe('Last selected')
       expect(prefixAffinitySourceLabel('continuation', true)).toBe('Resumed')
       expect(prefixAffinitySourceLabel(null, true)).toBe('No reuse source recorded')
@@ -263,10 +263,10 @@ describe('formatPrefixDiagnostics & i18n (en-US / zh-CN)', () => {
       const summary = observationEventSummary(makeEvent(4, 'checkpoint', fullCheckpoint))
       expect(summary.title).toBe('Prefix & cache diagnostics')
       expect(summary.tone).toBe('warning')
-      expect(summary.facts).toContainEqual({ label: 'Affinity source', value: 'Prefix cache' })
+      expect(summary.facts).toContainEqual({ label: 'Routing reuse source', value: 'Prefix cache' })
       expect(summary.facts).toContainEqual({ label: 'Matched prefix units', value: '6 / 12' })
       expect(summary.facts).toContainEqual({ label: 'Divergence item', value: 'Item #3' })
-      expect(summary.facts).toContainEqual({ label: 'Trajectory epoch', value: '#2' })
+      expect(summary.facts).toContainEqual({ label: 'Conversation stage', value: '#2' })
       expect(summary.facts).toContainEqual({ label: 'Provider switched', value: 'Switched' })
 
       const legacy = observationEventSummary(makeEvent(5, 'checkpoint', { stage: 'routing' }))
