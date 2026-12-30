@@ -299,7 +299,7 @@ async fn postgres_cli_history_requires_current_observation_body_access() -> anyh
 async fn run_cli_history_body_access(backend: StorageBackendKind) -> anyhow::Result<()> {
     use futures::FutureExt;
     use std::panic::{AssertUnwindSafe, resume_unwind};
-    use stravia_core::test_support::IsolatedPostgresSchema;
+    use stravia_core_test_support::Pg18V2TestDb;
 
     stravia_core::test_support::enable_shared_test_cache();
     let dir = tempfile::tempdir()?;
@@ -311,17 +311,16 @@ async fn run_cli_history_body_access(backend: StorageBackendKind) -> anyhow::Res
     let mut isolated = None;
     let mut gateway = None;
     let mut server = None;
-    // 资源由检查外层持有，初始化后任意一步出错或断言失败都先关服务再删本例 schema。
+    // 资源由检查外层持有，初始化后任意一步出错或断言失败都先关服务再删本例数据库。
     let mut result = AssertUnwindSafe(async {
         if backend == StorageBackendKind::Postgres {
             config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
-            let schema = IsolatedPostgresSchema::connect_latest(
+            let database = Pg18V2TestDb::clone_from_admin_url(
                 &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
-                "cli_history_auth",
-                3,
+                &[],
             )
             .await?;
-            config.storage.postgres.url = Some(isolated.insert(schema).isolated_url()?);
+            config.storage.postgres.url = Some(isolated.insert(database).database_url().to_owned());
         }
         let gw = gateway.insert(Gateway::new(config).await?);
         let auth = AdminAuth::new(gw.storage.clone());
@@ -346,8 +345,8 @@ async fn run_cli_history_body_access(backend: StorageBackendKind) -> anyhow::Res
     if let Some(gw) = gateway {
         gw.shutdown().await;
     }
-    if let Some(schema) = isolated {
-        cleanup("PostgreSQL schema", schema.close().await);
+    if let Some(database) = isolated {
+        cleanup("PostgreSQL database", database.cleanup().await);
     }
     result.unwrap_or_else(|panic| resume_unwind(panic))
 }
