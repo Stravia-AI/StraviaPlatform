@@ -37,7 +37,7 @@ async fn received_prefix_reconstructs_real_generation_input_without_output_or_gr
     let chain = GenerationChain::from_turn_chain(
         backend.clone(),
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let principal = Principal::new("owner");
@@ -75,7 +75,7 @@ async fn received_prefix_reconstructs_real_generation_input_without_output_or_gr
     let restarted = GenerationChain::from_turn_chain(
         backend,
         None,
-        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     let mut replay = incoming.clone();

@@ -42,7 +42,7 @@ async fn agent_message_generated_header_cannot_bypass_credential_protection() {
         HistoryRetention::new(7),
         store.clone(),
         custom,
-        RuntimeCache::tinyufo(1024 * 1024),
+        RuntimeCache::local(1024 * 1024),
     );
     let owner = Principal::new("agent-header-owner");
     store
@@ -149,7 +149,7 @@ async fn expiry_stops_cached_replacement_but_preserves_restoration_until_redetec
         retention.clone(),
         store.clone(),
         custom.clone(),
-        RuntimeCache::tinyufo(1024 * 1024),
+        RuntimeCache::local(1024 * 1024),
     );
     assert!(
         protect(&redaction, &owner)

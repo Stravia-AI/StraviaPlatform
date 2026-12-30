@@ -1797,7 +1797,7 @@ mod tests {
     }
 
     fn fixture(storage: DynStorage, continuation: Arc<dyn ContinuationLookup>) -> Fixture {
-        let runtime_cache = crate::runtime_cache::RuntimeCache::tinyufo(1024 * 1024);
+        let runtime_cache = crate::runtime_cache::RuntimeCache::local(1024 * 1024);
         let policy_state = RoutePolicyState::new(runtime_cache);
         let cache_affinity = policy_state.affinity().clone();
         Fixture {
@@ -2789,7 +2789,7 @@ mod tests {
         let chain = crate::generation_chain::GenerationChain::from_turn_chain(
             Arc::new(UnknownExpiryStore(crate::turn_chain::test_store().await)),
             None,
-            crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+            crate::runtime_cache::RuntimeCache::local(16 * 1024 * 1024),
             crate::history_retention::HistoryRetention::for_tests(),
         );
         let owner = principal();

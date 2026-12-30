@@ -6,7 +6,7 @@ members = ["backend/tests/vendor-acceptance", "backend/crates/stravia-host", "ba
 default-members = ["backend/apps/stravia-server"]
 
 [workspace.metadata.patch]
-crates = ["rustls@0.23.48", "rama-http-core@0.4.0", "rama-http-types@0.4.0", "TinyUFO@0.9.1", "tauri-plugin-updater@2.14.1"]
+crates = ["rustls@0.23.48", "rama-http-core@0.4.0", "rama-http-types@0.4.0", "tauri-plugin-updater@2.14.1"]
 
 [workspace.package]
 version = "0.8.5"
@@ -136,7 +136,6 @@ arc-swap = "1.9"
 memchr = "2"
 # 避免碎片化主机上的透明大页缺页触发同步内存整理，不改系统 THP 配置。
 mimalloc = { version = "0.1.52", features = ["no_thp"] }
-tinyufo = { package = "TinyUFO", version = "=0.9.1" }
 redis = { version = "=1.8.4", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "script"] }
 tempfile = "3"
 lmfpd = "0.4.0"
@@ -425,5 +424,4 @@ opt-level = 0
 rustls = { path = "target/patch/rustls-0.23.48" }
 rama-http-core = { path = "target/patch/rama-http-core-0.4.0" }
 rama-http-types = { path = "target/patch/rama-http-types-0.4.0" }
-TinyUFO = { path = "target/patch/TinyUFO-0.9.1" }
 tauri-plugin-updater = { path = "target/patch/tauri-plugin-updater-2.14.1" }

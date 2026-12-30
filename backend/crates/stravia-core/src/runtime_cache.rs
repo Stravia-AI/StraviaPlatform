@@ -7,6 +7,7 @@ use serde::{Serialize, de::DeserializeOwned};
 mod local;
 mod policy;
 mod redis;
+mod s3_fifo;
 
 const KIB: usize = 1024;
 const ENTRY_OVERHEAD: usize = 256;
@@ -27,7 +28,7 @@ enum Backend {
 }
 
 impl RuntimeCache {
-    pub fn tinyufo(capacity_bytes: usize) -> Self {
+    pub fn local(capacity_bytes: usize) -> Self {
         Self {
             backend: Backend::Local(Arc::new(local::LocalCache::new(capacity_bytes))),
         }

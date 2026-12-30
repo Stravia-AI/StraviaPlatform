@@ -206,7 +206,7 @@ fn assert_plaintexts(snapshot: &MappingSnapshot, expected: &[&str]) {
 #[tokio::test(start_paused = true)]
 async fn presence_refreshes_external_changes_after_sixty_seconds_without_dynamic_budget() {
     let inner = Arc::new(MemoryStore::default());
-    let cache = CachedMappingStore::new(inner.clone(), RuntimeCache::tinyufo(0));
+    let cache = CachedMappingStore::new(inner.clone(), RuntimeCache::local(0));
     assert!(!cache.any_active().await.unwrap());
     inner
         .intern(&Principal::new("external"), &["synthetic".into()])
@@ -229,7 +229,7 @@ async fn presence_refreshes_external_changes_after_sixty_seconds_without_dynamic
 #[tokio::test]
 async fn isolates_principals_and_updates_a_cached_empty_snapshot() {
     let inner = Arc::new(MemoryStore::default());
-    let cache = CachedMappingStore::new(inner, RuntimeCache::tinyufo(1024 * 1024));
+    let cache = CachedMappingStore::new(inner, RuntimeCache::local(1024 * 1024));
     let alice = Principal::new("cache-alice");
     let bob = Principal::new("cache-bob");
     assert!(!cache.any_active().await.unwrap());
@@ -267,7 +267,7 @@ async fn concurrent_cold_load_cannot_restore_pre_intern_snapshot() {
     let inner = Arc::new(MemoryStore::default());
     let cache = Arc::new(CachedMappingStore::new(
         inner.clone(),
-        RuntimeCache::tinyufo(1024 * 1024),
+        RuntimeCache::local(1024 * 1024),
     ));
     let principal = Principal::new("race-intern");
     inner
@@ -307,7 +307,7 @@ async fn concurrent_cold_load_cannot_restore_swept_data() {
     let inner = Arc::new(MemoryStore::default());
     let cache = Arc::new(CachedMappingStore::new(
         inner.clone(),
-        RuntimeCache::tinyufo(1024 * 1024),
+        RuntimeCache::local(1024 * 1024),
     ));
     let principal = Principal::new("race-sweep");
     inner
@@ -342,7 +342,7 @@ async fn concurrent_cold_load_cannot_restore_swept_data() {
 #[tokio::test]
 async fn sweep_and_partial_failures_invalidate_snapshots_and_existence() {
     let inner = Arc::new(MemoryStore::default());
-    let cache = CachedMappingStore::new(inner.clone(), RuntimeCache::tinyufo(1024 * 1024));
+    let cache = CachedMappingStore::new(inner.clone(), RuntimeCache::local(1024 * 1024));
     let principal = Principal::new("sweep-owner");
     cache
         .intern(&principal, &["synthetic-one".into()])
@@ -389,7 +389,7 @@ async fn failed_load_is_not_cached_as_empty() {
         .await
         .unwrap();
     inner.0.lock().unwrap().fail_load = true;
-    let cache = CachedMappingStore::new(inner, RuntimeCache::tinyufo(1024 * 1024));
+    let cache = CachedMappingStore::new(inner, RuntimeCache::local(1024 * 1024));
     assert!(cache.active(&principal).await.is_err());
     assert_plaintexts(
         &cache.active(&principal).await.unwrap(),
@@ -402,7 +402,7 @@ async fn cancelled_confirmation_after_commit_invalidates_cached_data() {
     let inner = Arc::new(MemoryStore::default());
     let cache = Arc::new(CachedMappingStore::new(
         inner.clone(),
-        RuntimeCache::tinyufo(1024 * 1024),
+        RuntimeCache::local(1024 * 1024),
     ));
     let principal = Principal::new("cancelled-commit");
     assert_plaintexts(&cache.active(&principal).await.unwrap(), &[]);
@@ -443,7 +443,7 @@ async fn cancelled_confirmation_after_commit_invalidates_cached_data() {
 #[tokio::test]
 async fn oversized_snapshot_falls_back_to_store() {
     let inner = Arc::new(MemoryStore::default());
-    let cache = CachedMappingStore::new(inner.clone(), RuntimeCache::tinyufo(1024));
+    let cache = CachedMappingStore::new(inner.clone(), RuntimeCache::local(1024));
     let principal = Principal::new("oversized-snapshot");
     let secret = "x".repeat(4096);
     cache

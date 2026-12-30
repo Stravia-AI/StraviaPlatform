@@ -481,7 +481,7 @@ impl RoutePolicyStateInner {
 #[cfg(test)]
 impl Default for RoutePolicyState {
     fn default() -> Self {
-        Self::new(RuntimeCache::tinyufo(1024 * 1024))
+        Self::new(RuntimeCache::local(1024 * 1024))
     }
 }
 
@@ -625,7 +625,7 @@ impl RoutePolicyState {
         }
     }
 
-    /// 异步读取托管在共享 `RuntimeCache` 中的会话亲和目标（兼容本地 TinyUFO 与远端 Redis，fail-open）。
+    /// 异步读取托管在共享 `RuntimeCache` 中的会话亲和目标（兼容本地 LocalCache 与远端 Redis，fail-open）。
     pub(super) async fn conversation_target(
         &self,
         principal: &str,
@@ -2313,7 +2313,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn conversation_affinity_expires_after_thirty_minutes_and_is_bounded_by_runtime_cache() {
-        let state = RoutePolicyState::new(RuntimeCache::tinyufo(64 * 1024));
+        let state = RoutePolicyState::new(RuntimeCache::local(64 * 1024));
         let identity = ConversationIdentity::GenerationParent("parent-ttl".into());
         let mut ctx = context(0);
         ctx.conversation = Some(identity.clone());
@@ -2364,7 +2364,7 @@ mod tests {
 
     #[tokio::test]
     async fn separate_route_policy_states_share_conversation_affinity_across_runtime_cache() {
-        let shared_cache = RuntimeCache::tinyufo(1024 * 1024);
+        let shared_cache = RuntimeCache::local(1024 * 1024);
         let writer = RoutePolicyState::new(shared_cache.clone());
         let reader = RoutePolicyState::new(shared_cache);
         let identity = ConversationIdentity::PromptCacheKey("shared-chat".into());

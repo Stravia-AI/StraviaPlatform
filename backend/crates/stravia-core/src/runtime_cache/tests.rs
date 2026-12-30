@@ -18,7 +18,7 @@ fn materialized_can_borrow_the_pool_but_keeps_sixteen_of_twenty_eight_units() {
 
 #[tokio::test]
 async fn a_lower_priority_class_recovers_its_reserved_share_from_a_hot_borrower() {
-    let cache = RuntimeCache::tinyufo(32 * KIB);
+    let cache = RuntimeCache::local(32 * KIB);
     let borrowed = Arc::new("x".repeat(30 * KIB));
     for _ in 0..8 {
         cache
@@ -52,7 +52,7 @@ async fn a_lower_priority_class_recovers_its_reserved_share_from_a_hot_borrower(
 
 #[tokio::test]
 async fn local_identity_type_and_remove() {
-    let cache = RuntimeCache::tinyufo(16 * KIB);
+    let cache = RuntimeCache::local(16 * KIB);
     let clone = cache.clone();
     cache
         .put(
@@ -103,19 +103,21 @@ fn local_preflight_respects_rounded_budget_and_weight_boundaries() {
     let domain = "generation.catalog";
     let key = "principal:item";
     let overhead = domain.len() + key.len() + ENTRY_OVERHEAD;
-    let partial = RuntimeCache::tinyufo(2 * KIB - 1);
+    let partial = RuntimeCache::local(2 * KIB - 1);
     assert!(partial.can_admit::<u8>(domain, key, KIB - overhead));
-    assert!(!partial.can_admit::<u8>(domain, key, KIB - overhead + 1));
-    assert!(!partial.can_admit::<[u8; KIB]>(domain, key, 0));
+    assert!(partial.can_admit::<u8>(domain, key, 2 * KIB - 1 - overhead));
+    assert!(!partial.can_admit::<u8>(domain, key, 2 * KIB - overhead));
+    assert!(!partial.can_admit::<[u8; 2 * KIB]>(domain, key, 0));
     assert!(!partial.can_admit::<u8>(domain, key, usize::MAX));
-    let large = RuntimeCache::tinyufo(65_536 * KIB);
+    let large = RuntimeCache::local(65_536 * KIB);
     assert!(large.can_admit::<u8>(domain, key, 65_535 * KIB - overhead));
-    assert!(!large.can_admit::<u8>(domain, key, 65_535 * KIB - overhead + 1));
+    assert!(large.can_admit::<u8>(domain, key, 65_536 * KIB - overhead));
+    assert!(!large.can_admit::<u8>(domain, key, 65_536 * KIB - overhead + 1));
 }
 
 #[tokio::test]
 async fn local_budget_zero_ttl_and_eviction() {
-    let cache = RuntimeCache::tinyufo(KIB);
+    let cache = RuntimeCache::local(KIB);
     cache
         .put(
             "generation.catalog",
@@ -154,7 +156,7 @@ async fn local_budget_zero_ttl_and_eviction() {
             .as_deref(),
         Some(&2)
     );
-    let large = RuntimeCache::tinyufo(128 * 1024 * KIB);
+    let large = RuntimeCache::local(128 * 1024 * KIB);
     large
         .put(
             "generation.catalog",
@@ -164,12 +166,57 @@ async fn local_budget_zero_ttl_and_eviction() {
             TTL,
         )
         .await;
-    assert!(
+    assert_eq!(
         large
             .get::<u64>("generation.catalog", "u16")
             .await
-            .is_none()
+            .as_deref(),
+        Some(&1)
     );
+}
+
+#[tokio::test]
+async fn local_materialized_accepts_large_entries_and_borrows_the_entire_pool() {
+    const MIB: usize = KIB * KIB;
+    let domain = "generation.materialized";
+    let cache = RuntimeCache::local(16 * MIB);
+    for i in 0..100u64 {
+        let key = i.to_string();
+        let bytes = (1 + i as usize % 4) * MIB;
+        let value = Arc::new(vec![0u8; bytes]);
+        cache.put(domain, &key, value.clone(), bytes, TTL).await;
+        assert!(Arc::ptr_eq(&value, &cache.get_local(domain, &key).unwrap()));
+    }
+    let cache = RuntimeCache::local(64 * MIB);
+    let key = "full";
+    let bytes = 64 * MIB - domain.len() - key.len() - ENTRY_OVERHEAD;
+    cache.put(domain, key, Arc::new(42u64), bytes, TTL).await;
+    assert_eq!(cache.get_local::<u64>(domain, key).as_deref(), Some(&42));
+}
+
+#[tokio::test]
+async fn peek_local_does_not_promote_a_borrowed_window() {
+    let domain = "generation.materialized";
+    for promote in [false, true] {
+        let cache = RuntimeCache::local(2 * KIB);
+        for key in ["first", "second"] {
+            cache.put(domain, key, Arc::new(1u64), 8, TTL).await;
+        }
+        for _ in 0..4 {
+            let hit = if promote {
+                cache.get_local::<u64>(domain, "first")
+            } else {
+                cache.peek_local::<u64>(domain, "first")
+            };
+            assert!(hit.is_some());
+        }
+        cache.put(domain, "third", Arc::new(3u64), 8, TTL).await;
+        assert_eq!(cache.peek_local::<u64>(domain, "first").is_some(), promote);
+        assert_eq!(
+            cache.peek_local::<u64>(domain, "second").is_some(),
+            !promote
+        );
+    }
 }
 
 // 两路后端可用预算均为 32 KiB；Redis 另扣固定开销，本地权重向上取整至 KiB。
@@ -428,17 +475,17 @@ async fn replacement_and_expiry(cache: &RuntimeCache) {
 
 #[tokio::test]
 async fn local_pressure_borrowing_and_protection() {
-    pressure_policy(&RuntimeCache::tinyufo(32 * KIB)).await;
+    pressure_policy(&RuntimeCache::local(32 * KIB)).await;
 }
 
 #[tokio::test]
 async fn local_replacement_and_expiry_release_space() {
-    replacement_and_expiry(&RuntimeCache::tinyufo(32 * KIB)).await;
+    replacement_and_expiry(&RuntimeCache::local(32 * KIB)).await;
 }
 
 #[tokio::test]
 async fn local_concurrent_writes_preserve_protected_entry_and_budget() {
-    concurrent_pressure(&RuntimeCache::tinyufo(32 * KIB)).await;
+    concurrent_pressure(&RuntimeCache::local(32 * KIB)).await;
 }
 
 async fn concurrent_pressure(cache: &RuntimeCache) {
@@ -525,13 +572,13 @@ async fn bulk_pressure(cache: &RuntimeCache) {
 
 #[tokio::test]
 async fn local_bulk_pressure_preserves_protected_and_recent_cold_values() {
-    bulk_pressure(&RuntimeCache::tinyufo(32 * KIB)).await;
+    bulk_pressure(&RuntimeCache::local(32 * KIB)).await;
 }
 
 #[tokio::test]
 async fn local_zero_and_sub_kib_budgets_never_cache_entries() {
     for capacity in [0, KIB - 1] {
-        let cache = RuntimeCache::tinyufo(capacity);
+        let cache = RuntimeCache::local(capacity);
         assert!(!cache.can_admit::<u64>("credential_mappings", "key", 8));
         cache
             .put("credential_mappings", "key", Arc::new(1u64), 8, TTL)

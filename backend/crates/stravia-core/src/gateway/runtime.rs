@@ -101,7 +101,7 @@ async fn open_runtime_cache(
     {
         return crate::runtime_cache::RuntimeCache::redis(url, config.cache.capacity_bytes).await;
     }
-    Ok(crate::runtime_cache::RuntimeCache::tinyufo(
+    Ok(crate::runtime_cache::RuntimeCache::local(
         config.cache.capacity_bytes,
     ))
 }

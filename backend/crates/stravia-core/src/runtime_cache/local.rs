@@ -12,20 +12,16 @@ use std::time::Instant;
 use tokio::time::Instant;
 
 use parking_lot::{Mutex, RwLock};
-use tinyufo::TinyUfo;
 
 use super::{
     ENTRY_OVERHEAD, KIB,
     policy::{self, CLASS_COUNT, CacheClass},
+    s3_fifo::{S3Fifo, Uses},
 };
 use crate::performance::{ResourceLease, ResourceUsage};
 
 pub(super) struct LocalCache {
-    // 类别队列只保存 64 位索引哈希与权重，负责 S3-FIFO 淘汰排序；
-    // 实际条目存放在分桶 HashMap 中，淘汰/覆盖/过期时在锁外立即同步释放，
-    // 避免大对象（如 MaterializedGeneration、CacheAffinity）滞留在
-    // TinyUFO/SkipMap 底层的 crossbeam-epoch 延迟回收袋中放大常驻内存。
-    entries: [TinyUfo<u64, u64>; CLASS_COUNT],
+    // 命中只读类别桶。淘汰、覆盖、过期的业务对象在 mutation 锁外同步释放。
     values: [RwLock<HashMap<u64, Arc<LocalEntry>>>; CLASS_COUNT],
     mutation: Mutex<Ledger>,
     capacity_bytes: usize,
@@ -37,18 +33,13 @@ struct LocalEntry {
     value: Arc<dyn Any + Send + Sync>,
     expires_at: Instant,
     _usage: ResourceLease,
-}
-
-struct EntryMeta {
-    expires_at: Instant,
+    uses: Arc<Uses>,
     weight: usize,
 }
 
 struct Ledger {
     usage: [usize; CLASS_COUNT],
-    counts: [usize; CLASS_COUNT],
-    stale: [usize; CLASS_COUNT],
-    entries: HashMap<(usize, u64), EntryMeta>,
+    queues: [S3Fifo; CLASS_COUNT],
     expiry: BTreeSet<(Instant, usize, u64)>,
     domains: HashMap<&'static str, ResourceUsage>,
 }
@@ -62,17 +53,11 @@ fn local_hash(domain: &str, key: &str) -> u64 {
 
 impl LocalCache {
     pub(super) fn new(capacity_bytes: usize) -> Self {
-        let units = capacity_bytes / KIB;
-        // 拆分既有整池估算，避免每个类别都分配一份整池 sketch 和桶表。
-        let estimate = units.clamp(1, 65_536).div_ceil(CLASS_COUNT);
         Self {
-            entries: std::array::from_fn(|_| TinyUfo::new_compact(units, estimate)),
             values: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             mutation: Mutex::new(Ledger {
                 usage: [0; CLASS_COUNT],
-                counts: [0; CLASS_COUNT],
-                stale: [0; CLASS_COUNT],
-                entries: HashMap::new(),
+                queues: std::array::from_fn(|_| S3Fifo::new(capacity_bytes)),
                 expiry: BTreeSet::new(),
                 domains: HashMap::new(),
             }),
@@ -117,7 +102,7 @@ impl LocalCache {
             return None;
         }
         if promote {
-            let _ = self.entries[class].get(&hash);
+            entry.uses.hit();
         }
         Arc::clone(&entry.value).downcast::<T>().ok()
     }
@@ -133,11 +118,16 @@ impl LocalCache {
             .checked_add(key.len())?
             .checked_add(domain.len())?
             .checked_add(ENTRY_OVERHEAD)?;
-        let units = bytes.div_ceil(KIB);
-        if bytes > self.capacity_bytes || units > self.capacity_bytes / KIB {
+        if self.capacity_bytes < KIB || bytes > self.capacity_bytes {
             return None;
         }
-        u16::try_from(units).ok().map(usize::from)
+        // 仍按 KiB 向上记账，最后不足一整 KiB 的预算也可由单条用满。
+        Some(
+            bytes
+                .div_ceil(KIB)
+                .saturating_mul(KIB)
+                .min(self.capacity_bytes),
+        )
     }
 
     pub(super) fn put<T: Send + Sync + 'static>(
@@ -151,7 +141,7 @@ impl LocalCache {
         if ttl.is_zero() {
             return;
         }
-        let Some(weight) = self.admission_weight::<T>(domain, key, estimated_bytes) else {
+        let Some(weight_bytes) = self.admission_weight::<T>(domain, key, estimated_bytes) else {
             return;
         };
         let Some(expires_at) = Instant::now().checked_add(ttl) else {
@@ -160,7 +150,10 @@ impl LocalCache {
         let class = CacheClass::for_domain(domain);
         let index = class.index();
         let hash = local_hash(domain, key);
+        // 保护份额仍按完整 KiB 分配；不足一条的份额不能阻止高优先级类回收。
+        // 仅独占整池的条目可能携带尾部零头，此时 weight 与 capacity 同步取整。
         let capacity = self.capacity_bytes / KIB;
+        let weight = weight_bytes / KIB;
         let mut dropped = Vec::new();
         {
             let mut ledger = self.mutation.lock();
@@ -178,22 +171,20 @@ impl LocalCache {
                 return;
             }
             let mut prospective = ledger.usage;
-            if old.is_some()
-                && let Some(meta) = ledger.entries.get(&(index, hash))
-            {
-                prospective[index] -= meta.weight;
+            if let Some(entry) = &old {
+                prospective[index] -= entry.weight;
             }
             if !policy::can_admit(capacity, &prospective, class, weight) {
                 return;
             }
 
-            // 无压力刷新保留原桶的热度，避免每次刷新都产生失效 FIFO 节点。
-            // 压力淘汰时须排除同键旧条目，以免拒绝的替换破坏旧值。
-            if old.is_some() {
+            // 无压力刷新保留队列位置和热度。压力淘汰时先排除同键旧值。
+            if let Some(entry) = &old {
                 if prospective.iter().sum::<usize>() > capacity - weight {
                     self.remove_indexed(&mut ledger, index, hash, &mut dropped);
                 } else {
-                    self.forget(&mut ledger, index, hash);
+                    ledger.usage = prospective;
+                    ledger.expiry.remove(&(entry.expires_at, index, hash));
                 }
             }
             while ledger.usage.iter().sum::<usize>() > capacity - weight {
@@ -202,15 +193,10 @@ impl LocalCache {
                     return;
                 };
                 let victim_index = victim.index();
-                let Some(evicted) = self.entries[victim_index].evict() else {
-                    return;
-                };
-                let victim_hash = evicted.data;
-                if let Some(prev) = self.values[victim_index].write().remove(&victim_hash) {
-                    dropped.push(prev);
-                }
-                self.forget(&mut ledger, victim_index, victim_hash);
-                self.compact_if_needed(&mut ledger, victim_index);
+                let victim_hash = ledger.queues[victim_index]
+                    .evict_one()
+                    .expect("nonempty victim class");
+                self.remove_value(&mut ledger, victim_index, victim_hash, &mut dropped);
             }
             let usage = ledger
                 .domains
@@ -221,38 +207,14 @@ impl LocalCache {
                 key: key.into(),
                 value,
                 expires_at,
-                _usage: usage.lease(1, (weight * KIB) as u64),
+                _usage: usage.lease(1, weight_bytes as u64),
+                weight,
+                uses: ledger.queues[index].put(hash, weight_bytes as u64),
             });
-            // 协调器已释放所需空间；优先级准入先于 TinyLFU，类内使用原生 S3-FIFO。
-            let evicted = self.entries[index].put(hash, hash, weight as u16);
-            let mut self_evicted = false;
-            if !evicted.is_empty() {
-                let mut values = self.values[index].write();
-                for item in evicted {
-                    let evicted_hash = item.data;
-                    if evicted_hash == hash {
-                        self_evicted = true;
-                    } else if let Some(prev) = values.remove(&evicted_hash) {
-                        dropped.push(prev);
-                    }
-                    self.forget(&mut ledger, index, evicted_hash);
-                }
-            }
-            if self_evicted {
-                if let Some(prev) = self.values[index].write().remove(&hash) {
-                    dropped.push(prev);
-                }
-                dropped.push(entry);
-                return;
-            }
             if let Some(prev) = self.values[index].write().insert(hash, entry) {
                 dropped.push(prev);
             }
             ledger.usage[index] += weight;
-            ledger.counts[index] += 1;
-            ledger
-                .entries
-                .insert((index, hash), EntryMeta { expires_at, weight });
             ledger.expiry.insert((expires_at, index, hash));
         }
         drop(dropped);
@@ -275,14 +237,6 @@ impl LocalCache {
         drop(dropped);
     }
 
-    fn forget(&self, ledger: &mut Ledger, index: usize, hash: u64) {
-        if let Some(meta) = ledger.entries.remove(&(index, hash)) {
-            ledger.usage[index] -= meta.weight;
-            ledger.counts[index] -= 1;
-            ledger.expiry.remove(&(meta.expires_at, index, hash));
-        }
-    }
-
     fn remove_indexed(
         &self,
         ledger: &mut Ledger,
@@ -290,23 +244,24 @@ impl LocalCache {
         hash: u64,
         dropped: &mut Vec<Arc<LocalEntry>>,
     ) {
-        if self.entries[index].remove(&hash).is_some() {
-            ledger.stale[index] = ledger.stale[index].saturating_add(1);
-        }
-        if let Some(prev) = self.values[index].write().remove(&hash) {
-            dropped.push(prev);
-        }
-        self.forget(ledger, index, hash);
-        self.compact_if_needed(ledger, index);
+        ledger.queues[index].remove(hash);
+        self.remove_value(ledger, index, hash, dropped);
     }
 
-    // 每次删除至多留下一个失效节点；摊还压缩把队列限制为活跃节点的倍数加常数。
-    // mutation 锁排除全部队列写入，不阻塞未过期值的读取。
-    fn compact_if_needed(&self, ledger: &mut Ledger, index: usize) {
-        if ledger.stale[index] > ledger.counts[index].saturating_add(64) {
-            self.entries[index].compact_queues();
-            ledger.stale[index] = 0;
-        }
+    fn remove_value(
+        &self,
+        ledger: &mut Ledger,
+        index: usize,
+        hash: u64,
+        dropped: &mut Vec<Arc<LocalEntry>>,
+    ) {
+        let prev = self.values[index]
+            .write()
+            .remove(&hash)
+            .expect("indexed cache value");
+        ledger.usage[index] -= prev.weight;
+        ledger.expiry.remove(&(prev.expires_at, index, hash));
+        dropped.push(prev);
     }
 
     fn purge_expired(&self, ledger: &mut Ledger, now: Instant, dropped: &mut Vec<Arc<LocalEntry>>) {
@@ -394,25 +349,18 @@ mod tests {
         assert_eq!(ledger.usage.iter().sum::<usize>(), 2);
     }
 
-    #[test]
-    fn local_expiry_and_hash_collision_are_misses() {
+    #[tokio::test(start_paused = true)]
+    async fn local_expiry_and_hash_collision_are_misses() {
         let cache = LocalCache::new(4 * KIB);
         let class = CacheClass::for_domain("generation.catalog").index();
         let hash = local_hash("generation.catalog", "requested");
-        let entry = |key: &str, expires_at| {
-            Arc::new(LocalEntry {
-                domain: "generation.catalog",
-                key: key.into(),
-                value: Arc::new(9u64),
-                expires_at,
-                _usage: ResourceUsage::new("runtime_cache_local_estimate", "generation.catalog")
-                    .lease(1, KIB as u64),
-            })
+        cache.put("generation.catalog", "requested", Arc::new(9u64), 8, TTL);
+        // 只篡改完整身份，保留真实写入建立的哈希索引、队列与过期记录。
+        let set_key = |key: &str| {
+            let mut values = cache.values[class].write();
+            Arc::get_mut(values.get_mut(&hash).unwrap()).unwrap().key = key.into();
         };
-        cache.entries[class].put(hash, hash, 1);
-        cache.values[class]
-            .write()
-            .insert(hash, entry("collision", Instant::now() + TTL));
+        set_key("collision");
         assert!(
             cache
                 .get::<u64>("generation.catalog", "requested")
@@ -423,10 +371,8 @@ mod tests {
             cache.values[class].read().get(&hash).unwrap().key.as_ref(),
             "collision"
         );
-        cache.entries[class].put(hash, hash, 1);
-        cache.values[class]
-            .write()
-            .insert(hash, entry("requested", Instant::now() - TTL));
+        set_key("requested");
+        tokio::time::advance(TTL).await;
         assert!(
             cache
                 .get::<u64>("generation.catalog", "requested")
