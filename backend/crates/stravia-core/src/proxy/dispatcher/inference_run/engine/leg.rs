@@ -64,6 +64,12 @@ impl LegFailure {
 
         match self {
             Self::ModelTurn(error) => {
+                // HTTP 状态已提交；通过错误事件交付结构化协议错误，不透传上游诊断。
+                if error.code == crate::proxy::error_envelope::CanonicalErrorCode::Parse.as_str() {
+                    return AiError::new(AiErrorKind::Unknown, "Invalid upstream response")
+                        .with_status(502)
+                        .with_raw(serde_json::json!({"code":error.code}));
+                }
                 let is_platform_redaction = error.upstream_error_kind.is_none()
                     && error.upstream_status.is_none()
                     && error.upstream_body.is_none()
@@ -1647,6 +1653,18 @@ mod tests {
         };
         reconcile_completed_usage(&mut explicit_zero, &Usage::default());
         assert!(explicit_zero.required_components_known);
+    }
+
+    #[test]
+    fn leg_failure_preserves_protocol_error_after_commit() {
+        let failure = LegFailure::ModelTurn(ModelTurnError::new(
+            "STRAVIA_STREAM_PARSE_ERROR",
+            "upstream diagnostic",
+        ));
+        let public = failure.public_stream_error();
+        assert_eq!(public.status_code, Some(502));
+        assert!(!public.is_retryable());
+        assert_eq!(public.raw.unwrap()["code"], "STRAVIA_STREAM_PARSE_ERROR");
     }
 
     #[test]

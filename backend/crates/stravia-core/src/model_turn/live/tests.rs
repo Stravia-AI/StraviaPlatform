@@ -1186,7 +1186,10 @@ fn vendor_invalid_request_preserves_upstream_429_diagnostic_and_maps_client_400(
         Some(429),
     );
     let failure = super::classify_vendor_error(runtime_error.into());
-    assert!(failure.vendor_invalid_request);
+    assert_eq!(
+        failure.rejection,
+        Some(super::UpstreamRejection::VendorRequest)
+    );
     assert!(failure.is_upstream());
     assert_eq!(failure.error.code, "upstream_invalid_request");
     assert_eq!(failure.error.upstream_status, Some(400));
@@ -1264,7 +1267,10 @@ fn vendor_invalid_request_preserves_upstream_200_prohibited_content_diagnostic_a
         Some(200),
     );
     let failure = super::classify_vendor_error(runtime_error.into());
-    assert!(failure.vendor_invalid_request);
+    assert_eq!(
+        failure.rejection,
+        Some(super::UpstreamRejection::VendorRequest)
+    );
     assert!(failure.is_upstream());
     assert_eq!(failure.error.code, "upstream_invalid_request");
     assert_eq!(failure.error.upstream_status, Some(400));
@@ -1726,13 +1732,13 @@ fn protocol_violation_fails_fast_without_same_target_retry_while_wire_faults_ret
     use stravia_vendor_runtime::RuntimeError;
     use stravia_vendor_sdk::codec::CodecError;
 
-    // 1. 确定性协议违约（宿主返回 model-error(unknown)）：SDK -> RuntimeError -> live 分类为不可重试，
+    // 1. 确定性协议违约：SDK -> RuntimeError -> live 分类为不可重试，
     //    保留上游诊断消息与 502 Bad Gateway 语义，不进入 RetrySame。
     let protocol_codec_err = CodecError {
         code: "model-error".into(),
         message: "protocol violation: Open Responses SSE event name does not match body type"
             .into(),
-        model_error_kind: Some("unknown".into()),
+        model_error_kind: Some(CodecError::PROTOCOL_VIOLATION.into()),
         raw_error: None,
     };
     let plugin_err = protocol_codec_err.into_response_plugin_error();
@@ -1743,7 +1749,12 @@ fn protocol_violation_fails_fast_without_same_target_retry_while_wire_faults_ret
     );
     let protocol_failure = super::classify_vendor_error(runtime_err.into());
     assert!(protocol_failure.is_upstream());
-    assert_eq!(protocol_failure.error.code, "upstream_error");
+    assert_eq!(
+        protocol_failure.rejection,
+        Some(super::UpstreamRejection::Protocol)
+    );
+    assert_eq!(protocol_failure.error.code, "STRAVIA_STREAM_PARSE_ERROR");
+    assert_eq!(protocol_failure.error.upstream_status, Some(502));
     assert_eq!(
         protocol_failure.error.upstream_error_kind,
         Some(AiErrorKind::Unknown)

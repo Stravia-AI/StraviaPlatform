@@ -9,6 +9,23 @@ use stravia_runtime_contract::protocol::ir::vendor_ext::OPEN_RESPONSES_PROVIDER_
 use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind, AiStreamDelta};
 
 fn public_stream_error(error: &AiError) -> serde_json::Value {
+    if error.kind == AiErrorKind::Unknown
+        && error.status_code == Some(502)
+        && error
+            .raw
+            .as_ref()
+            .and_then(|raw| raw.get("code"))
+            .and_then(serde_json::Value::as_str)
+            == Some("STRAVIA_STREAM_PARSE_ERROR")
+    {
+        return serde_json::json!({
+            "type": "invalid_upstream_response",
+            "code": "invalid_upstream_response",
+            "message": "Invalid upstream response",
+            "param": null,
+            "retryable": false,
+        });
+    }
     if let Some((code, message)) =
         stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
     {

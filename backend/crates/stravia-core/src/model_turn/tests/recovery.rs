@@ -3,6 +3,120 @@ use super::*;
 mod metadata;
 
 #[tokio::test]
+async fn protocol_violations_never_cool_the_target_before_or_after_commit() {
+    use serde_json::{Value, json};
+    use stravia_protocol_codec::codec::open_responses::formatter::response_resource_snapshot;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (_dir, gateway, key) =
+        gateway_with_protocol_url("protocol-test", true, None, "open-responses", url).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let server = tokio::spawn({
+        let calls = calls.clone();
+        let release = release.clone();
+        async move {
+            let resource = |status| {
+                response_resource_snapshot(
+                    "resp_test",
+                    "upstream-model",
+                    status,
+                    vec![],
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                )
+            };
+            let event = |name: &str, seq, mut payload: Value| {
+                payload["type"] = json!(name);
+                payload["sequence_number"] = json!(seq);
+                format!("event: {name}\ndata: {payload}\n\n")
+            };
+            for attempt in 0..=12 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                drain_test_http_request(&mut socket).await;
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut prefix = event(
+                    "response.created",
+                    0,
+                    json!({"response":resource("in_progress")}),
+                );
+                let committed = (6..12).contains(&attempt);
+                if committed {
+                    let data = json!({"output_index":0,"item":{"type":"configuration_update","reasoning":{"effort":"high"}}});
+                    prefix += &event("response.output_item.added", 1, data.clone());
+                    prefix += &event("response.output_item.done", 2, data);
+                }
+                let tail = if attempt == 12 {
+                    event(
+                        "response.completed",
+                        1,
+                        json!({"response":resource("completed")}),
+                    )
+                } else {
+                    event(
+                        "response.output_item.added",
+                        if committed { 3 } else { 1 },
+                        json!({"output_index":usize::from(committed),"item":{"type":"unknown_bare_call","id":"bad"}}),
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{prefix}",
+                    prefix.len() + tail.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                if committed {
+                    release.notified().await;
+                }
+                socket.write_all(tail.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let execute = || {
+        use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role};
+        let mut request = AiRequest::new(
+            "protocol-test",
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Text("hello".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        );
+        request.stream.enabled = true;
+        gateway
+            .model_turn
+            .execute(TurnInput::new(Principal::new(key.id.clone()), request))
+    };
+    for attempt in 1..=12 {
+        let result = execute().await;
+        let error = if attempt <= 6 {
+            result.err().expect("protocol violation before output")
+        } else {
+            let mut turn = result.expect("first item commits the stream");
+            release.notify_one();
+            turn.output
+                .by_ref()
+                .collect::<Vec<_>>()
+                .await
+                .pop()
+                .unwrap()
+                .unwrap_err()
+        };
+        assert_eq!(error.code, "STRAVIA_STREAM_PARSE_ERROR");
+        assert_eq!(error.upstream_status, Some(502));
+        assert_eq!(calls.load(Ordering::SeqCst), attempt);
+    }
+    let turn = execute().await.expect("Target remains eligible");
+    assert!(matches!(
+        turn.output.collect::<Vec<_>>().await.last(),
+        Some(Ok(CanonicalEvent::Completed(_)))
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn execute_fails_over_before_canonical_output_and_returns_the_locked_target() {
     let (failed_url, failed_calls) =
         serve_openai_status(500, serde_json::json!({"error": {"message": "retry"}})).await;

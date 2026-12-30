@@ -3122,6 +3122,34 @@ mod tests {
     }
 
     #[test]
+    fn repeated_server_errors_and_timeouts_still_cool_the_target() {
+        for kind in [AiErrorKind::ServerError, AiErrorKind::Timeout] {
+            let state = RoutePolicyState::default();
+            let targets = [target("flaky", 1), target("fallback", 0)];
+            let mut policy = policy_at(&state, &targets, 0);
+            let selected = policy.next_healthy().unwrap();
+            for _ in 0..DEFAULT_TARGET_RETRY_BUDGET {
+                assert!(matches!(
+                    policy.record_failure_at(&selected, failure(kind.clone()), 0, 0.0),
+                    AttemptFailureDisposition::RetrySame { .. }
+                ));
+            }
+            assert_eq!(
+                policy.record_failure_at(&selected, failure(kind), 0, 0.0),
+                AttemptFailureDisposition::TryNextTarget
+            );
+            assert_eq!(
+                state.target_status("flaky:model").state,
+                TargetRuntimeState::CoolingDown
+            );
+            assert_eq!(
+                next_provider(&mut policy_at(&state, &targets, 0)).as_deref(),
+                Some("fallback")
+            );
+        }
+    }
+
+    #[test]
     fn stream_and_internal_failures_share_the_target_threshold() {
         let state = RoutePolicyState::default();
         let targets = vec![target("recovering", 1), target("fallback", 0)];
