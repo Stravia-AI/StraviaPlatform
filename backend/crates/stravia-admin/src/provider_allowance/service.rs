@@ -3247,7 +3247,8 @@ mod tests {
         let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
         state.cache_snapshot("old", fresh.clone());
         state.cache_snapshot("failed", cached_snapshot(ProviderAllowanceStatus::Error));
-        Arc::get_mut(&mut state.inner).unwrap().started_at = Instant::now() - SNAPSHOT_RETENTION;
+        Arc::get_mut(&mut state.inner).unwrap().started_at =
+            Instant::now() - SNAPSHOT_RETENTION - Duration::from_secs(1);
         assert!(state.cached("failed").is_none());
         state.cache_snapshot("current", fresh.clone());
         assert_eq!(state.inner.cache.load().len(), 1);
