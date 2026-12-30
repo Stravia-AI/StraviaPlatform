@@ -136,6 +136,19 @@ pub struct MountedHttpRoutes {
 }
 
 impl MountedHttpRoutes {
+    /// 在挂载前校验扩展与内置操作的冲突，共用管理鉴权、CLI 目录和 OpenAPI。
+    pub fn with_extra_operations(
+        mut self,
+        extra: crate::operations::OperationRegistry,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.operations.is_none(),
+            "operations already registered; merge registries before mounting"
+        );
+        self.operations = Some(extra.register()?);
+        Ok(self)
+    }
+
     pub fn with_admin_auth_provider(mut self, provider: Arc<dyn AdminAuthProvider>) -> Self {
         self.admin_auth_provider = Some(provider);
         self

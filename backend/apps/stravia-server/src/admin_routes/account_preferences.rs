@@ -32,6 +32,8 @@ pub(super) fn operations() -> OperationRegistry {
         guard,
         sources: &[],
         secret_output: false,
+        timeout_hint_secs: None,
+        response_mode: None,
         dry_run: false,
         idempotency: if guard == Guard::Direct {
             Idempotency::Idempotent

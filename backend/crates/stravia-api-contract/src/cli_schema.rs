@@ -100,6 +100,8 @@ pub fn skeleton(op: &Value) -> Value {
         "guard",
         "secret_output",
         "cli_auth_supported",
+        "timeout_hint_secs",
+        "response_mode",
     ] {
         if let Some(v) = op.get(key) {
             result[key] = v.clone();

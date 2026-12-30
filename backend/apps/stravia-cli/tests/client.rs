@@ -34,6 +34,8 @@ async fn discovery_and_binding() {
                 "/api/v1/cli/projects/demo/tools/MockSearch" => json!({"project_id":"demo","name":"MockSearch","is_error":false,"structured_content":{"ok":true},"content":[]}),
                 "/api/v1/cli/v2/catalog" if uri.query().unwrap_or_default().contains("operation=project_create&section=response") => return StatusCode::BAD_REQUEST.into_response(),
                 "/api/v1/cli/v2/catalog" if uri.query().unwrap_or_default().contains("operation=project_creat&") => return (StatusCode::NOT_FOUND,Json(json!({"code":"operation_not_found","message":"Operation not found.","params":{"did_you_mean":"project_create"}}))).into_response(),
+                "/api/v1/example" => return ([("content-type", "application/x-example")], b"\xff\x00private".as_slice()).into_response(),
+                "/api/v1/image" => return ([("content-type", "image/png")], b"\xff\x00private".as_slice()).into_response(),
                 "/api/v1/cli/v2/catalog" => json!({
                     "version":2,"commands":[{
                         "command_path":["project","create"],"operation_id":"project_create",
@@ -41,6 +43,17 @@ async fn discovery_and_binding() {
                         "permissions":[{"resource":"project","action":"write"}],
                         "secret_output":false,"cli_auth_supported":true,"params":[],
                         "request_schema":{"$ref":"#/components/schemas/New"},"request_body_required":true
+                    },{
+                        "command_path":["example"],"operation_id":"example","method":"GET","path_template":"/example",
+                        "guard":"direct","permissions":[{"action":"read"}],"secret_output":false,"cli_auth_supported":true,
+                        "params":[],"response_mode":"binary","timeout_hint_secs":130
+                    },{
+                        "command_path":["image"],"operation_id":"image","method":"GET","path_template":"/image",
+                        "guard":"direct","permissions":[{"action":"read"}],"secret_output":false,"cli_auth_supported":true,"params":[]
+                    },{
+                        "command_path":["grant"],"operation_id":"grant","method":"POST","path_template":"/grant",
+                        "guard":"confirm","permissions":[{"action":"write"}],"secret_output":true,"cli_auth_supported":true,
+                        "params":[],"request_schema":{"type":"string"},"request_body_required":true
                     }],
                     "components":{"schemas":{"New":{"properties":{"name":{"type":"string"}}},"Extra":"x".repeat(20000)}}
                 }),
@@ -201,6 +214,57 @@ async fn discovery_and_binding() {
     )
     .await;
     assert_eq!(dry, json!({"body":{"name":"test"}}));
+    let preview = cli(
+        &[
+            "project",
+            "create",
+            "--body",
+            r#"{"secrets":{"CUSTOM_ENV":"sample"},"name":"visible"}"#,
+            "--dry-run",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        preview["body"],
+        json!({"secrets":"[redacted]","name":"visible"})
+    );
+    let preview = cli(&["grant", "--body", r#""sample string""#, "--dry-run"], 0).await;
+    assert_eq!(preview["body"], "[redacted]");
+    let err = cli(
+        &[
+            "grant",
+            "--body",
+            r#""sample string""#,
+            "--yes",
+            "--output",
+            "grant.json",
+        ],
+        2,
+    )
+    .await;
+    assert!(err["message"].as_str().unwrap().contains("--to-file"));
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(url, _)| url.starts_with("/api/v1/grant"))
+    );
+    assert!(!home.path().join("grant.json").exists());
+    for command in ["example", "image"] {
+        let summary = cli(&[command], 0).await;
+        assert_eq!(summary["bytes"], 9);
+        assert!(summary["hint"].as_str().unwrap().contains("--output"));
+        assert!(!summary.to_string().contains("private\""));
+        let name = format!("{command}.bin");
+        assert_eq!(cli(&[command, "--output", &name], 0).await["saved"], true);
+        cli(&[command, "--output", &name], 1).await;
+        assert_eq!(
+            std::fs::read(home.path().join(name)).unwrap(),
+            b"\xff\x00private"
+        );
+    }
     let bound = cli(&["init", "--project", "demo", "--create-key", "--yes"], 0).await;
     assert_eq!(bound["key_id"], "id");
     assert!(

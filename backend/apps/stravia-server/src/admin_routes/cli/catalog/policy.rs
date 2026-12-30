@@ -100,19 +100,28 @@ impl Registered {
         if self.target == Target::Discovery {
             return None;
         }
-        let object = if route.starts_with("/reversible-redaction/custom-rules/{id}") {
-            CustomRule
-        } else if self.target == Target::PlatformError && self.diagnostic() {
-            PlatformError
-        } else {
-            WebProvider
-        };
+        if route.contains("{id}") {
+            let object = if route.starts_with("/reversible-redaction/custom-rules/{id}") {
+                CustomRule
+            } else if self.target == Target::PlatformError && self.diagnostic() {
+                PlatformError
+            } else if self
+                .meta
+                .permissions
+                .iter()
+                .any(|p| p.resource == "web_provider")
+            {
+                WebProvider
+            } else {
+                return None;
+            };
+            return Some(("{id}", object));
+        }
         [
             ("{project_id}", Project),
             ("{provider_id}", Provider),
             ("{source_id}", Source),
             ("{vendor_id}", Vendor),
-            ("{id}", object),
             ("{route_id}", Route),
             ("{worker_id}", Worker),
             ("{api_key_id}", ApiKey),

@@ -96,6 +96,7 @@ macro_rules! media_operations {
                 operation_id: $id, command: &[$group, $cmd],
                 permissions: &[Permission { resource: $resource, action: Action::$action } $(, Permission {resource:$resource,action:Action::$extra})?],
                 guard: Guard::$guard, secret_output: $secret,
+                timeout_hint_secs: None, response_mode: None,
                 idempotency: Idempotency::None, dry_run: false, sources: &[],
             });)*
             registry.tasks.push(TaskSpec::Executable(ExecutableTask {
@@ -273,6 +274,7 @@ fn create_router_inner(
     extra_public_routes: Option<Router<Gateway>>,
 ) -> Router {
     let oauth_callbacks = OAuthCallbackManager::new(gateway.clone());
+    // OperationRegistry::register 已合并内置操作，不得再次合并或改挂到控制台专属路由。
     let crate::operations::RegisteredOperations(static_routes, catalog, admin_openapi_json) =
         registry.unwrap_or_else(|| {
             operations()

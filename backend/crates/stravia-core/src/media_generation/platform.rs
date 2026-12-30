@@ -426,6 +426,7 @@ impl PublicTool for GenerateTool {
             .await
             .map_err(|error| ToolError::new(error.code, error.message))?;
         Ok(crate::public_tools::ResolvedTool {
+            timeout_hint_secs: None,
             exposed_name: TOOL_NAME.to_owned(),
             description: Some(render_description(&models.image, &models.speech)),
             input_schema: input_schema_for(&models.image, &models.speech),

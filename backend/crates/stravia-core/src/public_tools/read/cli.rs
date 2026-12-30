@@ -309,6 +309,7 @@ impl ReadTool {
         schema["properties"]["body"] =
             json!({"type":["object", "null"], "properties":fields, "additionalProperties":false});
         Ok(crate::public_tools::ResolvedTool {
+            timeout_hint_secs: None,
             exposed_name: TOOL_NAME.into(),
             description: Some(description),
             input_schema: schema,

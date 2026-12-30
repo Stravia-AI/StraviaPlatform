@@ -78,6 +78,8 @@ pub(super) fn operations() -> OperationRegistry {
         .expect("invalid built-in project routes");
     registry.operations = vec![
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_list",
             command: &["project", "list"],
             permissions: &[Permission {
@@ -91,6 +93,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: &[],
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_create",
             command: &["project", "create"],
             permissions: &[Permission {
@@ -104,6 +108,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: &[],
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_get",
             command: &["project", "get"],
             permissions: &[Permission {
@@ -117,6 +123,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_update",
             command: &["project", "update"],
             permissions: &[Permission {
@@ -130,6 +138,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_delete",
             command: &["project", "delete"],
             permissions: &[Permission {
@@ -143,6 +153,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_reset_spend",
             command: &["project", "reset-spend"],
             permissions: &[Permission {
@@ -156,6 +168,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_models",
             command: &["project", "models"],
             permissions: &[Permission {
@@ -169,6 +183,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_capabilities",
             command: &["project", "capabilities", "get"],
             permissions: &[Permission {
@@ -182,6 +198,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_set_web_fetch",
             command: &["project", "capabilities", "set-web-fetch"],
             permissions: &[Permission {
@@ -195,6 +213,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_set_web_search",
             command: &["project", "capabilities", "set-web-search"],
             permissions: &[Permission {
@@ -208,6 +228,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_set_media_understanding_image",
             command: &["project", "capabilities", "set-media-understanding-image"],
             permissions: &[Permission {
@@ -221,6 +243,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_set_media_understanding_audio",
             command: &["project", "capabilities", "set-media-understanding-audio"],
             permissions: &[Permission {
@@ -234,6 +258,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_set_media_generation_image",
             command: &["project", "capabilities", "set-media-generation-image"],
             permissions: &[Permission {
@@ -247,6 +273,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_set_media_generation_speech",
             command: &["project", "capabilities", "set-media-generation-speech"],
             permissions: &[Permission {
@@ -260,6 +288,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_set_reversible_redaction",
             command: &["project", "capabilities", "set-reversible-redaction"],
             permissions: &[Permission {
@@ -273,6 +303,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_redaction_list",
             command: &["project", "redaction", "list"],
             permissions: &[Permission {
@@ -286,6 +318,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_redaction_create",
             command: &["project", "redaction", "create"],
             permissions: &[Permission {
@@ -299,6 +333,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: PROJECT,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_redaction_update",
             command: &["project", "redaction", "update"],
             permissions: &[Permission {
@@ -312,6 +348,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: RULE,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_redaction_delete",
             command: &["project", "redaction", "delete"],
             permissions: &[Permission {
@@ -325,6 +363,8 @@ pub(super) fn operations() -> OperationRegistry {
             sources: RULE,
         },
         OperationMeta {
+            timeout_hint_secs: None,
+            response_mode: None,
             operation_id: "project_redaction_test",
             command: &["project", "redaction", "test"],
             permissions: &[Permission {

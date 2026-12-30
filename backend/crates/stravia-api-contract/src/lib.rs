@@ -73,6 +73,10 @@ pub struct CandidateSource {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct OperationMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_hint_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_mode: Option<&'static str>,
     pub operation_id: &'static str,
     pub command: &'static [&'static str],
     pub permissions: &'static [Permission],
@@ -85,6 +89,8 @@ pub struct OperationMeta {
 
 /// CLI 明文读取必须单独审批，不能用日常确认代替。
 pub const API_KEY_REVEAL: OperationMeta = OperationMeta {
+    timeout_hint_secs: None,
+    response_mode: None,
     operation_id: "api_key_reveal",
     command: &["api-key", "reveal"],
     permissions: &[Permission {
