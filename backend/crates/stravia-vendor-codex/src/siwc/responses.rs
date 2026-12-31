@@ -412,6 +412,10 @@ mod tests {
             body,
             json!({"input":[{"type":"message","role":"developer","content":"instructions"}],"tools":schema,"store":false,"stream":true})
         );
+        assert_eq!(
+            serde_json::to_string(&body).unwrap(),
+            r#"{"input":[{"content":"instructions","role":"developer","type":"message"}],"store":false,"stream":true,"tools":[{"parameters":{"properties":{"metadata":{},"temperature":{"type":"string"}}},"type":"function"}]}"#
+        );
         for kind in [
             "file_search",
             "image_generation",

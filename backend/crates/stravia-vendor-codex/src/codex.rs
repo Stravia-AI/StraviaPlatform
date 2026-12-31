@@ -2700,6 +2700,35 @@ mod tests {
     }
 
     #[test]
+    fn projected_http_and_websocket_wire_bytes() {
+        let input = json!({
+            "model": "m", "input": [], "stream": false, "previous_response_id": "r",
+            "client_metadata": {"untrusted": true},
+            "tools": [{"type": "function", "name": "read", "untrusted": true,
+                "parameters": {"properties": {"untrusted": {"type": "string"}}}}]
+        });
+        let mut http = input.clone();
+        prepare_operation_body(&mut http, BodyOperation::Http).unwrap();
+        assert_eq!(
+            serde_json::to_string(&WireBody(&http)).unwrap(),
+            r#"{"model":"m","stream":true,"input":[],"tools":[{"name":"read","parameters":{"properties":{"untrusted":{"type":"string"}}},"type":"function"}],"store":false}"#
+        );
+
+        let mut frame = input;
+        prepare_operation_body(&mut frame, BodyOperation::WebSocket).unwrap();
+        frame["type"] = "response.create".into();
+        frame["client_metadata"] = json!({
+            WS_REQUEST_START_METADATA_KEY: "1700000000000", "x-codex-turn-state": "sticky"
+        });
+        assert_eq!(
+            serde_json::to_string(&WireBody(&frame)).unwrap(),
+            r#"{"type":"response.create","model":"m","stream":true,"previous_response_id":"r","input":[],"tools":[{"name":"read","parameters":{"properties":{"untrusted":{"type":"string"}}},"type":"function"}],"store":false,"client_metadata":{"x-codex-turn-state":"sticky","x-codex-ws-stream-request-start-ms":"1700000000000"}}"#
+        );
+        frame["unexpected"] = true.into();
+        assert!(serde_json::to_vec(&WireBody(&frame)).is_err());
+    }
+
+    #[test]
     fn wire_body_keeps_the_official_declaration_order() {
         let http = project(
             &NativeSession::new(&lite_provider(), BodyOperation::Http),

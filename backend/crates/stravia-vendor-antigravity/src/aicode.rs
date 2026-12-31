@@ -1006,6 +1006,18 @@ mod tests {
             Some("g1-ultra-tier"),
         );
         assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            concat!(
+                r#"{"aicode":{"experience":"gemini-3.8-flash-medium"},"#,
+                r#""contents":[{"parts":[{"text":"hi"}],"role":"user"}],"#,
+                r#""entitlement":{"userTier":"g1-ultra-tier"},"#,
+                r#""generationConfig":{"maxOutputTokens":65536,"responseMimeType":"","#,
+                r#""thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MEDIUM"}},"#,
+                r#""labels":{"request_id":"traj-0","trajectory_source":"CORTEX_TRAJECTORY_SOURCE_CLI"},"#,
+                r#""sessionId":"-123","systemInstruction":{"parts":[{"text":"sys"}],"role":"user"}}"#
+            )
+        );
+        assert_eq!(
             req["aicode"],
             json!({"experience": "gemini-3.8-flash-medium"})
         );
