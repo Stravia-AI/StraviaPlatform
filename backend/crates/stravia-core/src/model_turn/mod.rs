@@ -184,26 +184,16 @@ pub fn validate_target_capability(
         model.effective_available(),
         "Target Provider Model is unavailable"
     );
-    let capabilities = model
-        .metadata
-        .extensions
-        .get("capabilities")
-        .and_then(serde_json::Value::as_array);
-    if capability == Capability::MediaImage
-        || capabilities.is_some_and(|values| {
-            crate::provider_models::has_explicit_operation_capabilities(values)
-        })
-    {
-        anyhow::ensure!(
-            capabilities.is_some_and(|values| values.iter().any(|value| {
-                value.as_str() == Some(capability.as_str())
-                    || (capability == Capability::MediaImage
-                        && value.as_str() == Some("image_output"))
-            })),
-            "Target Provider Model does not support {}",
-            capability.as_str()
-        );
-    }
+    let purpose = if capability == Capability::MediaImage {
+        crate::db::models::RoutePurpose::ImageGeneration
+    } else {
+        crate::db::models::RoutePurpose::WebSearch
+    };
+    anyhow::ensure!(
+        model.metadata.supports_route_purpose(purpose),
+        "Target Provider Model does not support {}",
+        capability.as_str()
+    );
     Ok(())
 }
 
