@@ -101,6 +101,7 @@ const usage = $derived([
 
   {#if previews}
     <InteractionPreview
+      interactionId={interaction.id}
       summary={interaction.input}
       separator={INPUT_SEPARATOR}
       label={m.observation_card_input()}
@@ -112,6 +113,7 @@ const usage = $derived([
         {@const label = output ? m.observation_card_output() : m.observation_card_input()}
         {#if requested === side}
           <InteractionPreview
+            interactionId={interaction.id}
             summary={output ? interaction.output : interaction.input}
             separator={output ? OUTPUT_SEPARATOR : INPUT_SEPARATOR}
             {label}
@@ -148,6 +150,7 @@ const usage = $derived([
   {/if}
   {#if previews}
     <InteractionPreview
+      interactionId={interaction.id}
       summary={interaction.output}
       separator={OUTPUT_SEPARATOR}
       label={m.observation_card_output()}
