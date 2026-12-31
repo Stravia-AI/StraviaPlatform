@@ -228,6 +228,17 @@ fn model(id: &str) -> NewProviderModelRecord {
     }
 }
 
+// 旧来源快照没有输出模态或标签，写入后按 v2 声明保留搜索用途和原始限额。
+fn stored_source_metadata(id: &str) -> Option<ProviderModelMetadata> {
+    model(id)
+        .source_metadata
+        .map(|source| ProviderModelMetadata {
+            schema_version: 2,
+            operations: vec![ModelOperation::WebSearch],
+            ..source
+        })
+}
+
 fn change_for(p: &crate::db::models::Provider) -> ModelChangeRecord {
     ModelChangeRecord {
         id: String::new(),
@@ -361,7 +372,7 @@ async fn catalog_alias_restore_revision_and_change_search() -> Result<()> {
     assert!(matches!(restored, ProviderModelRestore::Applied { .. }));
     let current = models.get(id, "model").await?.context("restore")?;
     assert_eq!(current.revision, 3);
-    assert_eq!(current.source_metadata, model(id).source_metadata);
+    assert_eq!(current.source_metadata, stored_source_metadata(id));
     let invalid = current.source_metadata.context("source")?;
     let error = models
         .update_metadata(id, "model", invalid, SnapshotState::Local, 3)
@@ -1129,7 +1140,7 @@ async fn reconciliation_retains_source_limits_and_refreshes_maps_and_cost_rules(
         pinned: Default::default(),
     };
     let mut metadata = imported.metadata.clone();
-    let source = imported.source_metadata.clone();
+    let source = stored_source_metadata(id);
     let mut target = CreateTarget::provider(id, "model");
     target.thinking_level_map = generate_thinking_level_map(&metadata);
     models
