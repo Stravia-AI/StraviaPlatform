@@ -1822,7 +1822,7 @@ test.describe('custom rule Sheet', () => {
     const secret = sheet.getByLabel('Text to protect')
     await sheet.getByRole('button', { name: 'Show secret' }).click()
     await secret.fill('staging-secret-xyz')
-    await expect(secret).toHaveAttribute('data-revealed', 'true')
+    await expect(secret).toHaveCSS('-webkit-text-security', 'none')
 
     state.failNextWrite = { status: 200, json: { data: state.customRules[0], error: 'Fixture write failure' } }
     await sheet.getByRole('button', { name: 'Add rule' }).click()
@@ -1857,14 +1857,14 @@ test.describe('custom rule Sheet', () => {
     await page.getByRole('button', { name: /Staging token/ }).click()
     const reopened = sheet.getByLabel('Text to protect')
     await expect(reopened).toHaveValue('')
-    await expect(reopened).toHaveAttribute('data-revealed', 'false')
+    await expect(reopened).toHaveCSS('-webkit-text-security', 'disc')
     await expect(sheet.getByRole('button', { name: 'Show secret' })).toHaveAttribute('aria-pressed', 'false')
     await sheet.getByRole('button', { name: 'Show secret' }).click()
-    await expect(reopened).toHaveAttribute('data-revealed', 'true')
+    await expect(reopened).toHaveCSS('-webkit-text-security', 'none')
     await sheet.getByRole('button', { name: 'Cancel' }).click()
     await expect(sheet).toBeHidden()
     await page.getByRole('button', { name: /Staging token/ }).click()
-    await expect(sheet.getByLabel('Text to protect')).toHaveAttribute('data-revealed', 'false')
+    await expect(sheet.getByLabel('Text to protect')).toHaveCSS('-webkit-text-security', 'disc')
   })
 
   test('keeps the editor and typed secret when an edit fails', async ({ page }) => {

@@ -164,15 +164,15 @@ async fn sqlite_concurrent_clear_and_claim() -> anyhow::Result<()> {
 #[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_concurrent_clear_and_claim() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let db = crate::test_db::IsolatedPostgresSchema::connect_latest(
+    let (db, pool) = crate::test_db::pg18_fixture(
         &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
-        "bundle_claim",
+        chrono::Utc::now().timestamp_millis(),
         3,
     )
     .await?;
     let obs = InteractionObservation::new(
         None,
-        Some(db.pool.clone()),
+        Some(pool.clone()),
         dir.path().to_path_buf(),
         crate::history_retention::HistoryRetention::new(1),
         true,
@@ -182,7 +182,7 @@ async fn postgres_concurrent_clear_and_claim() -> anyhow::Result<()> {
     let peer_dir = tempfile::tempdir()?;
     let peer = InteractionObservation::new(
         None,
-        Some(db.pool.clone()),
+        Some(pool.clone()),
         peer_dir.path().to_path_buf(),
         crate::history_retention::HistoryRetention::new(1),
         true,
@@ -190,7 +190,8 @@ async fn postgres_concurrent_clear_and_claim() -> anyhow::Result<()> {
     )
     .await;
     let result = concurrent_clear_and_claim(obs, peer).await;
-    db.close().await?;
+    pool.close().await;
+    db.cleanup().await?;
     result
 }
 

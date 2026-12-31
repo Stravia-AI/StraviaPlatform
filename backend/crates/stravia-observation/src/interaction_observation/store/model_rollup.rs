@@ -136,35 +136,43 @@ mod tests {
     #[ignore = "requires an isolated PostgreSQL database"]
     async fn postgres_rollup_skips_locked_fact_and_credits_each_once() -> anyhow::Result<()> {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-        let schema =
-            crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "model_rollup", 3).await?;
+        let (isolated, pool) =
+            crate::test_db::pg18_fixture(&url, chrono::Utc::now().timestamp_millis(), 3).await?;
         let result = async {
-            let db = &schema.pool;
+            let db = &pool;
             let store = ObservationStore::Postgres(db.clone(), FlightRecorderEngine::degraded());
-            let mut tx = db.begin_write().await?;
-            sqlx::query(SEED).execute(&mut *tx).await?;
-            tx.commit().await?;
+            // PG18 以 outbox 行锁代替 v1 回收期的 advisory lock。先锁全批，再只锁 attempt。
+            sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload) VALUES
+                (2,'t',date_trunc('hour',now()),jsonb_build_object('charged_at',now(),'api_key_id','k','route_id','r')),
+                (3,'a',date_trunc('hour',now()),jsonb_build_object('charged_at',now(),'api_key_id','k','route_id','r','input_tokens',31,'cache_read_tokens',0,'output_tokens',17))").execute(db).await?;
             let mut reclaim = db.begin_write().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext(current_schema()),hashtext('stats_model_facts'))").execute(&mut *reclaim).await?;
+            sqlx::query("SELECT id FROM stats_rollup_outbox FOR UPDATE").execute(&mut *reclaim).await?;
             assert!(!store.fold_model_facts().await?);
             reclaim.commit().await?;
             let mut lock = db.begin_write().await?;
-            sqlx::query("SELECT source_id FROM stats_model_facts WHERE source_id='a' FOR UPDATE")
+            sqlx::query("SELECT source_id FROM stats_rollup_outbox WHERE source_id='a' FOR UPDATE")
                 .fetch_one(&mut *lock)
                 .await?;
             assert!(store.fold_model_facts().await?);
-            let mixed: (i64, i64, i64) = sqlx::query_as(TOTAL).fetch_one(db).await?;
+            const BUCKET:&str = "SELECT request_count,input_tokens_sum,output_tokens_sum FROM model_rollups_15m
+                WHERE filter_scope='api_key' AND filter_id='k' AND model_kind='route' AND model_key='r'";
+            let folded:(i64,i64,i64) = sqlx::query_as(BUCKET).fetch_one(db).await?;
+            assert_eq!(folded,(1,0,0));
+            let pending:(i64,i64) = sqlx::query_as("SELECT (payload->>'input_tokens')::bigint,(payload->>'output_tokens')::bigint FROM stats_rollup_outbox WHERE source_id='a'").fetch_one(db).await?;
+            let mixed = (folded.0,folded.1+pending.0,folded.2+pending.1);
             assert_eq!(mixed, (1, 31, 17));
             lock.rollback().await?;
             let (a, b) = tokio::try_join!(store.fold_model_facts(), store.fold_model_facts())?;
             assert_ne!(a, b);
             assert!(!store.fold_model_facts().await?);
-            let after: (i64, i64, i64) = sqlx::query_as(TOTAL).fetch_one(db).await?;
+            let after: (i64, i64, i64) = sqlx::query_as(BUCKET).fetch_one(db).await?;
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM stats_rollup_outbox").fetch_one(db).await?,0);
             assert_eq!(after, mixed);
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        schema.close().await?;
+        pool.close().await;
+        isolated.cleanup().await?;
         result
     }
 }

@@ -203,6 +203,10 @@ impl Serialize for CompactionView<'_> {
 pub fn encode_request_payload(request: &AiRequest, target_protocol: &str) -> CanonicalPayload {
     let family = Protocol::from_identifier(target_protocol)
         .or_else(|| request.meta.source_protocol.map(|source| source.protocol));
+    use crate::runtime::phase_stats::{STATS, Stats};
+    let _timer = STATS
+        .as_ref()
+        .map(|stats| Stats::time(&stats.execute_host_ser_us));
     encode_payload(&RequestView { request, family })
 }
 

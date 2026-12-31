@@ -66,10 +66,16 @@ impl RequestHookOutcome {
         candidate: &crate::generation_chain::HistoryBoundaryCandidate,
         request: &AiRequest,
         source_gap: usize,
+        prefix: &stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     ) -> Option<crate::generation_chain::HistoryBoundaryCandidate> {
         let mut gaps = [Some(source_gap)];
         self.project_history_gaps(&mut gaps);
-        candidate.at_projected_gap(request, gaps[0]?)
+        candidate.at_projected_gap_with_controls_with_prefix(
+            request,
+            gaps[0]?,
+            request,
+            Some(prefix),
+        )
     }
 
     /// 被替换区间内部的 gap 没有来源证明；区间外及两端仍可精确投影。

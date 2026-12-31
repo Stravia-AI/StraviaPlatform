@@ -6,6 +6,7 @@ use serde_json::json;
 use sqlx::{PgPool, SqlitePool};
 
 use super::{InteractionObservation, content_refs, store};
+use crate::history_recall::index::tests::{insert_pg_user_event, seed_pg_interaction};
 use crate::history_recall::index::{index_postgres, index_sqlite, index_sqlite_batch};
 
 #[derive(Clone)]
@@ -18,7 +19,7 @@ struct Fixture {
     db: Db,
     observation: InteractionObservation,
     _directory: tempfile::TempDir,
-    isolated: Option<crate::test_db::IsolatedPostgresSchema>,
+    isolated: Option<stravia_db::test_harness::IsolatedTestDb>,
 }
 
 impl Fixture {
@@ -30,16 +31,13 @@ impl Fixture {
     async fn postgres() -> anyhow::Result<Self> {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to an isolated PostgreSQL test database");
-        let isolated =
-            crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "stravia_index_test", 4)
-                .await?;
-        let pool = isolated.pool.clone();
+        let (isolated, pool) = crate::test_db::pg18_fixture(&url, 0, 4).await?;
         Self::new(Db::Postgres(pool), Some(isolated)).await
     }
 
     async fn new(
         db: Db,
-        isolated: Option<crate::test_db::IsolatedPostgresSchema>,
+        isolated: Option<stravia_db::test_harness::IsolatedTestDb>,
     ) -> anyhow::Result<Self> {
         let directory = tempfile::tempdir()?;
         let (sqlite, postgres) = match &db {
@@ -96,16 +94,7 @@ impl Fixture {
                     .bind(sequence).bind(ids[0]).execute(&mut *tx).await?;
                 tx.commit().await?;
             }
-            Db::Postgres(pool) => {
-                let mut tx = pool.begin().await?;
-                let mut content = [content_refs::text_content(text)];
-                let ids = content_refs::intern_postgres(&mut tx, "owner", &mut content).await?;
-                sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,kind) VALUES ($1,$1,'i','user_input_recorded')")
-                    .bind(sequence).execute(&mut *tx).await?;
-                sqlx::query("INSERT INTO observation_event_contents(sequence,ordinal,content_id) VALUES ($1,0,$2)")
-                    .bind(sequence).bind(ids[0]).execute(&mut *tx).await?;
-                tx.commit().await?;
-            }
+            Db::Postgres(pool) => insert_pg_user_event(pool, "i", sequence, text).await?,
         }
         Ok(())
     }
@@ -131,7 +120,7 @@ impl Fixture {
                 tx.commit().await?;
             }
             Db::Postgres(pool) => {
-                sqlx::query(sql)
+                sqlx::query("INSERT INTO observation_events(partition_day,sequence,occurred_at,interaction_id,kind,attrs) OVERRIDING SYSTEM VALUE VALUES (DATE '1970-01-01',$1,to_timestamp($1::bigint/1000.0),'i',$2,$3)")
                     .bind(sequence)
                     .bind(kind)
                     .bind(attrs)
@@ -162,7 +151,7 @@ impl Fixture {
                 assert_eq!(fts, counts.0, "contentless FTS rows track segment rows");
                 counts
             }
-            Db::Postgres(pool) => sqlx::query_as(sql).fetch_one(pool).await?,
+            Db::Postgres(pool) => sqlx::query_as("SELECT (SELECT COUNT(*) FROM history_search_segments),(SELECT COUNT(*) FROM history_search_interactions)").fetch_one(pool).await?,
         })
     }
 
@@ -173,25 +162,35 @@ impl Fixture {
             Db::Postgres(pool) => pool.close().await,
         }
         if let Some(isolated) = self.isolated {
-            isolated.close().await?;
+            isolated.cleanup().await?;
         }
         Ok(())
     }
 }
 
 async fn lifecycle(f: &Fixture) -> anyhow::Result<()> {
-    f.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('i','owner','i','run','route','running',0,0,0); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) VALUES ('run','i','responses','route','running',false,0,0)").await?;
-    // 单个事务最多推进 500 个已提交事件；返回值告诉调度器是否还需下一批。
-    for sequence in 1..=501 {
+    let batch = match &f.db {
+        Db::Sqlite(_) => {
+            f.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('i','owner','i','run','route','running',0,0,0); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) VALUES ('run','i','responses','route','running',false,0,0)").await?;
+            500
+        }
+        Db::Postgres(pool) => {
+            seed_pg_interaction(pool, "i", "run", "running", 0).await?;
+            crate::pg18::history_search::BATCH
+        }
+    };
+    // 两个后端都验证单批恰满后还剩一条的边界。
+    let last = batch as i64 + 1;
+    for sequence in 1..=last {
         f.user_event(sequence, "alpha beta").await?;
     }
-    f.execute("UPDATE interaction_observations SET last_event_sequence=501 WHERE id='i'")
+    f.execute("UPDATE interaction_observations SET last_event_sequence=(SELECT max(sequence) FROM observation_events) WHERE id='i'")
         .await?;
     assert!(f.index().await?);
-    assert_eq!(f.segments().await?.len(), 500);
+    assert_eq!(f.segments().await?.len(), batch);
     assert!(!f.index().await?);
     let incremental = f.segments().await?;
-    assert_eq!(incremental.len(), 501);
+    assert_eq!(incremental.len(), batch + 1);
     assert!(
         incremental
             .iter()
@@ -204,47 +203,63 @@ async fn lifecycle(f: &Fixture) -> anyhow::Result<()> {
 
     // 回看历史的调用不索引工具名或参数。
     f.tool_event(
-        502,
+        last + 1,
         "client_tool_handoff",
         json!({"path":"stravia://history/i"}),
     )
     .await?;
     f.tool_event(
-        503,
+        last + 2,
         "platform_tool_started",
         json!({"path":"stravia://history/i"}),
     )
     .await?;
-    f.tool_event(504, "client_tool_handoff", json!({"query":"needle"}))
+    f.tool_event(last + 3, "client_tool_handoff", json!({"query":"needle"}))
         .await?;
-    f.execute("UPDATE interaction_observations SET status='completed',last_event_sequence=504 WHERE id='i'; UPDATE inference_run_observations SET status='completed', client_output_committed=true WHERE id='run'").await?;
+    f.execute("UPDATE interaction_observations SET status='completed',last_event_sequence=(SELECT max(sequence) FROM observation_events) WHERE id='i'; UPDATE inference_run_observations SET status='completed', client_output_committed=true WHERE id='run'").await?;
     let (left, right) = tokio::join!(f.index(), f.index());
     assert!(!left?);
     assert!(!right?);
     let terminal = f.segments().await?;
-    assert_eq!(&terminal[..501], incremental.as_slice());
-    assert!(terminal.iter().all(|row| row.0 != 502 && row.0 != 503));
+    assert_eq!(&terminal[..batch + 1], incremental.as_slice());
+    assert!(
+        terminal
+            .iter()
+            .all(|row| row.0 != last + 1 && row.0 != last + 2)
+    );
     assert_eq!(
         terminal
             .iter()
-            .filter(|row| row.0 == 504 && row.2 == 1)
+            .filter(|row| row.0 == last + 3 && row.2 == 1)
             .count(),
         1
     );
     f.counts().await?;
 
     // 终结后续写并重建的结果，应与从空索引重建全部已提交事件一致。
-    f.user_event(505, "later input").await?;
-    f.user_event(506, &"word ".repeat(260)).await?;
-    f.execute("UPDATE interaction_observations SET last_event_sequence=506 WHERE id='i'")
+    f.user_event(last + 4, "later input").await?;
+    f.user_event(last + 5, &"word ".repeat(260)).await?;
+    f.execute("UPDATE interaction_observations SET last_event_sequence=(SELECT max(sequence) FROM observation_events) WHERE id='i'")
         .await?;
     assert!(!f.index().await?);
     let extended = f.segments().await?;
-    assert!(extended.contains(&(505, 0, 3, 0, 11)));
-    assert!(extended.contains(&(506, 0, 3, 0, 1279)));
-    assert!(extended.contains(&(506, 1, 3, 1205, 1299)));
-    f.execute("DELETE FROM history_search_segments; DELETE FROM history_search_progress;")
-        .await?;
+    assert!(extended.contains(&(last + 4, 0, 3, 0, 11)));
+    assert!(extended.contains(&(last + 5, 0, 3, 0, 1279)));
+    assert!(extended.contains(&(last + 5, 1, 3, 1205, 1299)));
+    match &f.db {
+        Db::Sqlite(_) => {
+            f.execute("DELETE FROM history_search_segments; DELETE FROM history_search_progress;")
+                .await?
+        }
+        Db::Postgres(_) => {
+            f.execute(
+                "DELETE FROM history_search_segments; DELETE FROM history_search_interactions;",
+            )
+            .await?;
+            assert!(f.index().await?);
+            assert_eq!(f.segments().await?.len(), batch);
+        }
+    }
     assert!(!f.index().await?);
     assert_eq!(f.segments().await?, extended);
     f.counts().await?;
@@ -253,7 +268,10 @@ async fn lifecycle(f: &Fixture) -> anyhow::Result<()> {
         .sweep_history(200_000_000, Duration::from_secs(86_400))
         .await?;
     assert_eq!(f.counts().await?, (0, 0));
-    f.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('i','owner','i','run','route','completed',0,0,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('run','i','responses','route','completed',false,0,0,true)").await?;
+    match &f.db {
+        Db::Sqlite(_) => f.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('i','owner','i','run','route','completed',0,0,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('run','i','responses','route','completed',false,0,0,true)").await?,
+        Db::Postgres(pool) => seed_pg_interaction(pool,"i","run","completed",1).await?,
+    }
     f.user_event(1, "clear this").await?;
     assert!(!f.index().await?);
     assert_eq!(f.counts().await?, (1, 1));

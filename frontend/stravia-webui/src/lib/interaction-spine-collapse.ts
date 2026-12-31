@@ -33,13 +33,21 @@ export function turnGraph(items: InteractionSummary[]) {
   const counts = new Map<string, number>()
   const queue: Turn[] = []
   let active: Turn | undefined
+  let activePath: Turn | undefined
   let deepest: Turn | undefined
-  function visit(turn: Turn) {
+  function visit(turn: Turn, cycle: boolean) {
     const { item, parent } = turn
     turn.number = (counts.get(item.root_id) ?? 0) + 1
     counts.set(item.root_id, turn.number)
+    if (cycle || parent?.depth === 0) {
+      turn.depth = 0
+      return
+    }
     turn.depth = (parent?.depth ?? 0) + 1
-    if (isActiveInteraction(item) && (!active || active.item.last_active_at <= item.last_active_at)) active = turn
+    if (isActiveInteraction(item)) {
+      if (!active || active.item.last_active_at <= item.last_active_at) active = turn
+      if (turn.depth >= 3 && (!activePath || activePath.item.last_active_at <= item.last_active_at)) activePath = turn
+    }
     if (
       !turn.children.length &&
       (!deepest ||
@@ -58,13 +66,10 @@ export function turnGraph(items: InteractionSummary[]) {
       current = current.parent
     }
     const cycle = current?.number === -1
-    while (queue.length) {
-      const next = queue.pop()!
-      visit(next)
-      if (cycle || next.parent?.depth === 0) next.depth = 0
-    }
+    while (queue.length) visit(queue.pop()!, cycle)
   }
-  return { turns, links, active, deepest }
+  const endpoint = activePath ?? (deepest && deepest.depth >= 3 ? deepest : (active ?? deepest))
+  return { turns, links, active, deepest, endpoint }
 }
 
 export function turnPath(end?: Turn) {
@@ -90,6 +95,30 @@ export interface Capsule {
   members: Turn[]
 }
 
+export function spineSession(epoch: number, expandAll = false) {
+  return {
+    epoch,
+    expandAll,
+    pins: new Set<string>(),
+    hidden: new Map<string, Capsule>(),
+    groups: new Map<string, string[]>(),
+  }
+}
+
+export function expandGroup(session: ReturnType<typeof spineSession>, capsule: Capsule) {
+  const ids = capsule.members.map((turn) => turn.item.id)
+  const groups = new Map(session.groups).set(ids[0], ids)
+  return { ...session, groups, pins: new Set([...session.pins, ...ids]) }
+}
+
+export function collapseGroup(session: ReturnType<typeof spineSession>, first: string) {
+  const groups = new Map(session.groups)
+  const pins = new Set(session.pins)
+  for (const id of groups.get(first) ?? []) pins.delete(id)
+  groups.delete(first)
+  return { ...session, groups, pins }
+}
+
 export function updateVisiblePins(
   pins: Set<string>,
   turns: ReadonlyMap<string, Turn>,
@@ -109,6 +138,7 @@ export function projectSpines(
     filtering: boolean
     pins: ReadonlySet<string>
     expandAll: boolean
+    groups?: ReadonlyMap<string, string[]>
   },
 ) {
   const { turns } = graph
@@ -128,7 +158,6 @@ export function projectSpines(
       item.id !== item.root_id &&
       turn.number !== 1 &&
       !context.includes(turn) &&
-      item.id !== options.selectedId &&
       !options.revealed.has(item.id) &&
       !isActiveInteraction(item) &&
       !abnormal(item) &&
@@ -136,7 +165,8 @@ export function projectSpines(
       !item.context_events?.some((event) => event.kind === 'compaction_operation')
     )
   }
-  let canCollapse = false
+  const collapsible = new Set<string>()
+  const expanded = new Map<string, { start: number; end: number }>()
   function fold(members: Turn[]) {
     if (members.length < 3) return
     const id = `collapse:${members[0].item.id}`
@@ -148,16 +178,23 @@ export function projectSpines(
   for (const turn of turns.values()) {
     if (!eligible(turn) || (turn.parent && eligible(turn.parent))) continue
     let run: Turn[] = []
-    let length = 0
-    for (let current = turn; eligible(current); current = current.children[0]) {
-      length++
-      if (options.expandAll || options.pins.has(current.item.id)) {
+    const segment: Turn[] = []
+    for (let current = turn; eligible(current); current = current.children[0]) segment.push(current)
+    if (segment.length < 3) continue
+    for (const current of segment) {
+      const id = current.item.id
+      collapsible.add(id)
+      if (options.expandAll || options.pins.has(id) || options.selectedId === id) {
         fold(run)
         run = []
       } else run.push(current)
     }
     fold(run)
-    if (length >= 3) canCollapse = true
+  }
+  for (const [first, ids] of options.groups ?? []) {
+    const start = turns.get(first)?.number
+    const end = turns.get(ids[ids.length - 1])?.number
+    if (start && end && ids.some((id) => collapsible.has(id))) expanded.set(first, { start, end })
   }
   const visibleId = (id: string) => hidden.get(id)?.id ?? id
   const links: CanvasLink[] = []
@@ -166,7 +203,16 @@ export function projectSpines(
       target = visibleId(link.target)
     if (source !== target) links.push({ ...link, source, target })
   }
-  return { hidden, capsules, links, visibleId, canCollapse }
+  return {
+    hidden,
+    capsules,
+    links,
+    visibleId,
+    expanded,
+    canCollapse: collapsible.size > 0,
+    hasExpanded: collapsible.size > hidden.size,
+    selectedWillFold: options.selectedId != null && collapsible.has(options.selectedId),
+  }
 }
 
 export function capsuleSummary(members: Turn[]) {

@@ -127,7 +127,9 @@ pub(crate) fn execute_inference(
     }
     stravia_vendor_common::ensure_native_platform();
     let preserve_upstream_errors = protocol == OPEN_RESPONSES_PROTOCOL
-        && stravia_vendor_sdk::codec::native_compaction_requested(&request);
+        && stravia_protocol_contract::protocol::ir::compaction::native_compaction_requested(
+            &request,
+        );
     let reasoning_source = if provider.provider_id == "custom" && protocol == OPENAI_CHAT_PROTOCOL {
         selected_custom_reasoning_field(&provider.options)
     } else {

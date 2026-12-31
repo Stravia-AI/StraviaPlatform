@@ -685,9 +685,10 @@ pub(crate) async fn index_postgres_batch_on(
     Ok(remaining)
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{IndexWork, PREPARE_BYTES, PgPool, Rebuild, index_postgres_batch_on, segments};
     use crate::interaction_observation::ObservationEvent;
+    use crate::pg18::history_search::BATCH;
 
     async fn index_postgres_batch(pool: &PgPool, ids: &[String]) -> anyhow::Result<Vec<String>> {
         index_postgres_batch_on(pool, ids, None).await
@@ -738,7 +739,24 @@ mod tests {
         assert_eq!(budget, 0);
     }
 
-    async fn insert_pg_user_event(
+    pub(crate) async fn seed_pg_interaction(
+        pool: &PgPool,
+        id: &str,
+        run: &str,
+        status: &str,
+        last: i64,
+    ) -> anyhow::Result<()> {
+        sqlx::query("WITH seeded AS (
+            INSERT INTO interaction_observations(partition_day,id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence)
+            VALUES (DATE '1970-01-01',$1,'owner',$1,$2,'route',$3,to_timestamp(0),to_timestamp(0),$4)
+            RETURNING partition_day,id,root_run_id,status,started_at,last_active_at)
+            INSERT INTO inference_run_observations(partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed)
+            SELECT partition_day,root_run_id,id,'responses','route',status,false,started_at,last_active_at,status='completed' FROM seeded")
+            .bind(id).bind(run).bind(status).bind(last).execute(pool).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn insert_pg_user_event(
         pool: &sqlx::PgPool,
         interaction: &str,
         sequence: i64,
@@ -755,17 +773,12 @@ mod tests {
         )
         .await?;
         sqlx::query(
-            "INSERT INTO observation_events(sequence,occurred_at,interaction_id,kind) VALUES ($1,$1,$2,'user_input_recorded')",
+            "INSERT INTO observation_events(partition_day,sequence,occurred_at,interaction_id,kind,content_ids)
+             OVERRIDING SYSTEM VALUE VALUES (DATE '1970-01-01',$1,to_timestamp($1::bigint/1000.0),$2,'user_input_recorded',$3)",
         )
         .bind(sequence)
         .bind(interaction)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO observation_event_contents(sequence,ordinal,content_id) VALUES ($1,0,$2)",
-        )
-        .bind(sequence)
-        .bind(ids[0])
+        .bind(ids)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -778,22 +791,10 @@ mod tests {
     -> anyhow::Result<()> {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to an isolated PostgreSQL test database");
-        let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "stravia_pg_batch_atomic",
-            4,
-        )
-        .await?;
-        let pool = &isolated.pool;
-
-        sqlx::raw_sql(
-            "INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) \
-             VALUES ('a','owner','a','run-a','route','completed',0,0,1), ('b','owner','b','run-b','route','completed',0,0,2); \
-             INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) \
-             VALUES ('run-a','a','responses','route','completed',false,0,0,true), ('run-b','b','responses','route','completed',false,0,0,true);",
-        )
-        .execute(pool)
-        .await?;
+        let (isolated, pool) = crate::test_db::pg18_fixture(&url, 0, 4).await?;
+        let pool = &pool;
+        seed_pg_interaction(pool, "a", "run-a", "completed", 1).await?;
+        seed_pg_interaction(pool, "b", "run-b", "completed", 2).await?;
         insert_pg_user_event(pool, "a", 1, "alpha").await?;
         insert_pg_user_event(pool, "b", 2, "bravo").await?;
 
@@ -806,7 +807,7 @@ mod tests {
         ];
         assert!(index_postgres_batch(pool, &batch).await?.is_empty());
         let counts: (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM history_search_segments),(SELECT COUNT(*) FROM history_search_progress WHERE indexed_terminal=TRUE)",
+            "SELECT (SELECT COUNT(*) FROM history_search_segments),(SELECT COUNT(*) FROM history_search_interactions WHERE indexed_terminal=TRUE)",
         )
         .fetch_one(pool)
         .await?;
@@ -823,7 +824,7 @@ mod tests {
         sqlx::raw_sql(
             "UPDATE interaction_observations SET last_event_sequence=3 WHERE id='a'; \
              CREATE FUNCTION fail_pg_progress() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'progress blocked'; END; $$ LANGUAGE plpgsql; \
-             CREATE TRIGGER fail_pg_progress_trg BEFORE UPDATE ON history_search_progress FOR EACH ROW EXECUTE FUNCTION fail_pg_progress();",
+             CREATE TRIGGER fail_pg_progress_trg BEFORE UPDATE ON history_search_interactions FOR EACH ROW EXECUTE FUNCTION fail_pg_progress();",
         )
         .execute(pool)
         .await?;
@@ -835,7 +836,7 @@ mod tests {
         assert_eq!(seg_count, 2);
 
         sqlx::raw_sql(
-            "DROP TRIGGER fail_pg_progress_trg ON history_search_progress; \
+            "DROP TRIGGER fail_pg_progress_trg ON history_search_interactions; \
              DROP FUNCTION fail_pg_progress();",
         )
         .execute(pool)
@@ -848,20 +849,22 @@ mod tests {
 
         // 进度行缺失且失去资格时，仍应清理残留段。
         sqlx::raw_sql(
-            "DELETE FROM history_search_progress WHERE interaction_id='a'; \
+            "DELETE FROM history_search_interactions WHERE interaction_id='a'; \
              UPDATE interaction_observations SET principal='anonymous' WHERE id='a';",
         )
         .execute(pool)
         .await?;
         assert!(index_postgres_batch(pool, &batch).await?.is_empty());
         let rem: (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM history_search_segments WHERE interaction_id='a'),(SELECT COUNT(*) FROM history_search_progress WHERE interaction_id='a')",
+            "SELECT (SELECT COUNT(*) FROM history_search_segments WHERE interaction_id='a'),(SELECT COUNT(*) FROM history_search_interactions WHERE interaction_id='a')",
         )
         .fetch_one(pool)
         .await?;
         assert_eq!(rem, (0, 0));
 
-        isolated.close().await
+        pool.close().await;
+        isolated.cleanup().await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -870,26 +873,12 @@ mod tests {
     {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to an isolated PostgreSQL test database");
-        let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "stravia_pg_batch_mixed",
-            4,
-        )
-        .await?;
-        let pool = &isolated.pool;
-
-        sqlx::raw_sql(
-            "INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) \
-             VALUES ('small','owner','small','run-small','route','completed',0,0,1), \
-                    ('huge','owner','huge','run-huge','route','completed',0,0,2), \
-                    ('active','owner','active','run-active','route','running',0,0,503); \
-             INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) \
-             VALUES ('run-small','small','responses','route','completed',false,0,0,true), \
-                    ('run-huge','huge','responses','route','completed',false,0,0,true), \
-                    ('run-active','active','responses','route','running',false,0,0,false);",
-        )
-        .execute(pool)
-        .await?;
+        let (isolated, pool) = crate::test_db::pg18_fixture(&url, 0, 4).await?;
+        let pool = &pool;
+        let last = BATCH as i64 + 3;
+        seed_pg_interaction(pool, "small", "run-small", "completed", 1).await?;
+        seed_pg_interaction(pool, "huge", "run-huge", "completed", 2).await?;
+        seed_pg_interaction(pool, "active", "run-active", "running", last).await?;
         insert_pg_user_event(pool, "small", 1, "smalltoken").await?;
         insert_pg_user_event(
             pool,
@@ -898,7 +887,7 @@ mod tests {
             &format!("{}charlie", "alpha ".repeat(45000)),
         )
         .await?;
-        for seq in 3..=503 {
+        for seq in 3..=last {
             insert_pg_user_event(pool, "active", seq, "streamword").await?;
         }
 
@@ -907,7 +896,7 @@ mod tests {
             String::from("huge"),
             String::from("active"),
         ];
-        // 首轮完成 small + huge（超预算独立流式提交）以及 active 首页 500 条，返回 active 续页。
+        // 首轮完成 small + huge 以及 active 首页 BATCH 条，返回 active 续页。
         let more = index_postgres_batch(pool, &batch).await?;
         assert_eq!(more, vec![String::from("active")]);
         let hit: (String, i64) = sqlx::query_as(
@@ -924,18 +913,16 @@ mod tests {
         )
         .fetch_one(pool)
         .await?;
-        assert_eq!(active_count, 501);
+        assert_eq!(active_count, BATCH as i64 + 1);
 
-        // 两个小交互都有新内容，反序提交需要同时锁住这两条进度，不能只命中 Current。
-        insert_pg_user_event(pool, "small", 504, "newsmall").await?;
-        sqlx::raw_sql(
-            "INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) \
-             VALUES ('peer','owner','peer','run-peer','route','completed',0,0,505); \
-             INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) \
-             VALUES ('run-peer','peer','responses','route','completed',false,0,0,true); \
-             UPDATE interaction_observations SET last_event_sequence=504 WHERE id='small';",
-        ).execute(pool).await?;
-        insert_pg_user_event(pool, "peer", 505, "newpeer").await?;
+        // 两个小交互都有新内容，反序并发提交仍只能各推进一次水位。
+        insert_pg_user_event(pool, "small", last + 1, "newsmall").await?;
+        seed_pg_interaction(pool, "peer", "run-peer", "completed", last + 2).await?;
+        sqlx::query("UPDATE interaction_observations SET last_event_sequence=$1 WHERE id='small'")
+            .bind(last + 1)
+            .execute(pool)
+            .await?;
+        insert_pg_user_event(pool, "peer", last + 2, "newpeer").await?;
         let forward = vec![String::from("small"), String::from("peer")];
         let reverse = vec![String::from("peer"), String::from("small")];
         let (left, right) = tokio::join!(
@@ -945,16 +932,16 @@ mod tests {
         assert!(left?.is_empty());
         assert!(right?.is_empty());
         let terminal_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM history_search_progress WHERE (interaction_id,last_event_sequence) \
-             IN (('small',504),('peer',505)) AND indexed_terminal=TRUE",
-        )
+            "SELECT COUNT(*) FROM history_search_interactions WHERE (interaction_id,last_event_sequence) \
+             IN (('small',$1),('peer',$2)) AND indexed_terminal=TRUE",
+        ).bind(last+1).bind(last+2)
         .fetch_one(pool)
         .await?;
         assert_eq!(terminal_count, 2);
         let indexed: Vec<i64> = sqlx::query_scalar(
-            "SELECT event_sequence FROM history_search_segments WHERE event_sequence>=504 ORDER BY event_sequence",
-        ).fetch_all(pool).await?;
-        assert_eq!(indexed, [504, 505]);
+            "SELECT event_sequence FROM history_search_segments WHERE event_sequence>$1 ORDER BY event_sequence",
+        ).bind(last).fetch_all(pool).await?;
+        assert_eq!(indexed, [last + 1, last + 2]);
 
         // 极易压缩的工具参数物理体积很小，仍须走超大交互路径，正文不能丢失。
         let attrs = crate::storage_codec::encode(std::borrow::Cow::Owned(serde_json::to_vec(
@@ -962,20 +949,23 @@ mod tests {
         )?))?;
         assert!(attrs.len() < PREPARE_BYTES);
         sqlx::query(
-            "INSERT INTO observation_events(sequence,occurred_at,interaction_id,kind,attrs) \
-                     VALUES (506,506,'peer','platform_tool_started',$1)",
+            "INSERT INTO observation_events(partition_day,sequence,occurred_at,interaction_id,kind,attrs) \
+             OVERRIDING SYSTEM VALUE VALUES (DATE '1970-01-01',$2,to_timestamp($2::bigint/1000.0),'peer','platform_tool_started',$1)",
         )
-        .bind(attrs)
+        .bind(attrs).bind(last+3)
         .execute(pool)
         .await?;
-        sqlx::query("UPDATE interaction_observations SET last_event_sequence=506 WHERE id='peer'")
+        sqlx::query("UPDATE interaction_observations SET last_event_sequence=$1 WHERE id='peer'")
+            .bind(last + 3)
             .execute(pool)
             .await?;
         assert!(index_postgres_batch(pool, &forward).await?.is_empty());
-        let hits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_search_segments WHERE event_sequence=506 AND tokens @@ to_tsquery('simple','bigtool')")
-            .fetch_one(pool).await?;
+        let hits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_search_segments WHERE event_sequence=$1 AND tokens @@ to_tsquery('simple','bigtool')")
+            .bind(last+3).fetch_one(pool).await?;
         assert_eq!(hits, 1);
 
-        isolated.close().await
+        pool.close().await;
+        isolated.cleanup().await?;
+        Ok(())
     }
 }

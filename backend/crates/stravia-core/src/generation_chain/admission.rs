@@ -187,11 +187,12 @@ impl GenerationChainWrite {
     /// Construct once per ModelTurn before request transforms; retries reuse it.
     pub(crate) fn history_boundary_candidate(&self) -> Option<HistoryBoundaryCandidate> {
         let context = self.atomic_context.as_ref()?;
-        history_boundary_candidate(
+        super::window::history_boundary_candidate_with_prefix(
             &context.admission_id,
             self.virtual_window?,
             &self.request,
             self.history_delta_start?,
+            self.effective_prefix_view(),
         )
     }
     pub(crate) fn virtual_window(&self) -> Option<VirtualWindow> {

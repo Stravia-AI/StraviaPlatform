@@ -9,7 +9,7 @@ from tests.common.helpers import http_request, stop_stravia_server, upload_artif
 from tests.e2e.admin.test_observations import _create_route, _forest, _proxy, _wait_for
 from tests.e2e.admin.test_reversible_redaction import REFERENCE, SECRET, set_enabled
 from tests.e2e.storage.test_cli_task_results import restarted
-from tests.e2e.storage.test_cli_tools import call, cli_runs, login, set_fetch, set_fetch_proxy, tools
+from tests.e2e.storage.test_cli_tools import assert_limit, call, cli_runs, login, set_fetch, set_fetch_proxy, tools
 from tests.e2e.storage.test_search_billing import search_gateway  # noqa: F401
 from tests.e2e.storage.test_cost_and_billing import admin, fetch_row, money, priced_route
 from tests.e2e.storage.test_instance_window import seed, window
@@ -179,7 +179,7 @@ def test_cli_paid_report_and_source_pages_do_not_use_new_rpm(search_gateway):
     source = report["report"]["sources"][0]["path"]
     assert call(url, cli, path=cursor)[1]["structured_content"]["content"].strip() == "Second line."
     page = call(url, cli, path=source)[1]["structured_content"]["next_path"]
-    assert call(url, cli, path=source) == (429, {"error": "user_rpm_limit"})
+    assert_limit(call(url, cli, path=source), "user_rpm_limit")
     for enabled in (True, False):
         if not enabled:
             admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
@@ -204,12 +204,12 @@ def test_cli_search_bills_once_and_rejects_over_budget(search_gateway):
     assert admin(env, "GET", f"projects/{project}")["spend"]["spent"] == "0.01"
     assert admin(env, "GET", f"api-keys/{key['id']}")["spend"]["spent"] == "0"
     admin(env, "PUT", "user-quota/spend", {"spend_limit": "0.01"})
-    assert call(url, cli, **args) == (429, {"error": "user_spend_limit"})
-    assert call(url, cli, path=result["structured_content"]["report"]["sources"][0]["path"]) == (429, {"error": "user_spend_limit"})
+    assert_limit(call(url, cli, **args), "user_spend_limit")
+    assert_limit(call(url, cli, path=result["structured_content"]["report"]["sources"][0]["path"]), "user_spend_limit")
     assert not upstream.pages
     admin(env, "PUT", "user-quota/spend", {"spend_limit": None})
     admin(env, "PATCH", f"projects/{project}", {"spend_limit": "0.01"})
-    assert call(url, cli, **args) == (429, {"error": "project_spend_limit"})
+    assert_limit(call(url, cli, **args), "project_spend_limit")
     assert call(url, cli, path=cursor)[1]["structured_content"]["content"].strip() == "Second line."
     assert http_request("GET", url, headers=cli)[0] == 200
     money(stats(env)["billing"], "0.01", 1)
@@ -311,7 +311,7 @@ def test_cli_history_links_do_not_start_search_in_another_project(usage_env, str
     invalid(env, a, cursor[:-1])
     invalid(env, a, ROOT + ":cursor=" + "a" * 8193)
     admin(env, "PATCH", f"projects/{a}", {"spend_limit": "0.01"})
-    assert call(tools(env, a), cli, **query) == (429, {"error": "project_spend_limit"})
+    assert_limit(call(tools(env, a), cli, **query), "project_spend_limit")
     continues(env)
     if env["backend"] == "postgres":
         with restarted({**env, "data_dir": env["data_dir"] / "peer"}, stravia_binary,

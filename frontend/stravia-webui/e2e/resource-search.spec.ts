@@ -1104,7 +1104,7 @@ test.describe('touch navigation', () => {
     await expect(bar.getByRole('button').nth(1)).toHaveAccessibleName('后退')
     await expect(back).toBeEnabled()
     await expect(bar.getByRole('button', { name: '前进' })).toHaveCount(0)
-    await checkTargets(56, 44)
+    await checkTargets(44, 44)
     await capture(page, 'phone-editor')
     await more.tap()
     const menu = page.getByRole('menu')

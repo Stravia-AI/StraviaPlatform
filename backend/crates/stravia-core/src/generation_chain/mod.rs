@@ -78,7 +78,7 @@ impl stravia_observation::seam::AncestorHistorySource for GenerationChain {
     }
 }
 #[cfg(not(test))]
-use window::{history_boundary_candidate, project_history_boundaries};
+use window::project_history_boundaries;
 #[cfg(test)]
 pub(crate) use window::{
     history_boundary_candidate, project_history_boundaries, source_history_proof,
@@ -338,6 +338,7 @@ pub(crate) struct GenerationChainWrite {
     admission_input: Arc<AiRequest>,
     prefix_view: Option<stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
     admission_hash_cache: Option<AdmissionHashCache>,
+    verified_prefix: Option<VerifiedParentPrefix>,
     prompt_admission: Option<crate::storage::PromptAdmission>,
     admitted_history_epoch: Option<i64>,
     atomic_context: Option<crate::plugin::execution::AtomicConversationContext>,
@@ -374,6 +375,7 @@ impl Clone for GenerationChainWrite {
             admission_input: Arc::clone(&self.admission_input),
             prefix_view: self.prefix_view.clone(),
             admission_hash_cache: self.admission_hash_cache,
+            verified_prefix: self.verified_prefix.clone(),
             prompt_admission: self.prompt_admission.clone(),
             admitted_history_epoch: self.admitted_history_epoch,
             atomic_context: self.atomic_context.clone(),
@@ -1097,6 +1099,7 @@ impl GenerationChain {
                 })?;
         }
 
+        let mut verified_prefix = None;
         let mut install_window_boundary = false;
         let mut window_proof_missing = false;
         let mut parent = if let Some(native) = native.as_ref() {
@@ -1244,6 +1247,7 @@ impl GenerationChain {
                 .await
             {
                 Ok(Some(discovered)) => {
+                    verified_prefix = discovered.verified;
                     project::retain_discovered_delta(&mut request_delta, discovered.matched_items);
                     discovered.active
                 }
@@ -1281,7 +1285,8 @@ impl GenerationChain {
             }
         }
 
-        if store::request_has_response_artifact_references(&request) {
+        let hydrate = store::request_has_response_artifact_references(&request);
+        if hydrate {
             hydrate_response_artifact_references(
                 &principal,
                 Arc::make_mut(&mut request),
@@ -1295,6 +1300,10 @@ impl GenerationChain {
         }
 
         let prefix_view = workspace.clone_hash_cache_for(&admission_input);
+        // 父代采用后只写了 previous_response_id；附件水合可能改写历史，不签发执行快照证明。
+        if !hydrate && let Some(verified) = &mut verified_prefix {
+            verified.effective = Some(DiscoveryHashCache::new(Arc::clone(&request)));
+        }
 
         Ok(GenerationChainWrite {
             chain: self.clone(),
@@ -1305,6 +1314,7 @@ impl GenerationChain {
             admission_input,
             prefix_view,
             admission_hash_cache: None,
+            verified_prefix,
             prompt_admission: None,
             admitted_history_epoch: None,
             atomic_context: None,
@@ -1567,21 +1577,34 @@ impl GenerationChainState {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn from_request(
         request: &AiRequest,
         target_namespace: &str,
         egress: impl Into<Option<ProtocolId>>,
     ) -> Self {
+        Self::from_request_with_prefix(request, target_namespace, egress, None)
+    }
+
+    pub(crate) fn from_request_with_prefix(
+        request: &AiRequest,
+        target_namespace: &str,
+        egress: impl Into<Option<ProtocolId>>,
+        prefix: Option<&DiscoveryHashCache>,
+    ) -> Self {
+        let hash = window::matching_prefix(request, prefix).map_or_else(
+            || {
+                stravia_runtime_contract::protocol::ir::canonical::history_context_hash(
+                    &request.items,
+                )
+            },
+            |view| view.history_prefixes()[request.items.len()].0,
+        );
         Self::from_request_with_context(
             request,
             target_namespace,
             egress,
-            (
-                stravia_runtime_contract::protocol::ir::canonical::history_context_hash(
-                    &request.items,
-                ),
-                request.items.len(),
-            ),
+            (hash, request.items.len()),
         )
     }
 
@@ -1698,9 +1721,21 @@ impl ActiveGenerationChain {
     }
 }
 
+/// 只在当前主体的一次发现中产生，绑定已逐项核验的两个不可变窗口；
+/// 客户端前缀与采用后的执行前缀不一定相同，不能互换证明。
+#[derive(Clone, Debug)]
+struct VerifiedParentPrefix {
+    admission: DiscoveryHashCache,
+    matched_items: usize,
+    client_parent: Arc<Vec<FrozenItem>>,
+    effective_parent: Arc<Vec<FrozenItem>>,
+    effective: Option<DiscoveryHashCache>,
+}
+
 #[derive(Clone, Debug)]
 struct DiscoveredGenerationPrefix {
     pub active: ActiveGenerationChain,
+    verified: Option<VerifiedParentPrefix>,
     pub matched_items: usize,
 }
 

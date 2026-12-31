@@ -14,7 +14,7 @@ from tests.common.helpers import (
     upload_artifact, wait_until_ready,
 )
 from tests.e2e.admin.test_observations import _wait_for
-from tests.e2e.storage.test_cli_tools import call, login, tools
+from tests.e2e.storage.test_cli_tools import assert_limit, call, login, tools
 from tests.e2e.storage.test_cost_and_billing import admin, key_reader, money, priced_route
 from tests.e2e.storage.test_usage_statistics import PNG, stats, usage_env  # noqa: F401
 
@@ -148,7 +148,15 @@ def test_cli_file_ownership_survives_restart(usage_env, stravia_binary):
         assert download(url, second, source) == text
         assert call(url, second, path=page["next_path"])[1]["structured_content"]["content"] == "owner only\n"
         assert call(url, first, path=source)[0] == 401
-        assert call(url, auth, path=source)[0] == 401
+        assert call(url, {"authorization": "Bearer invalid-project-key"}, path=source)[0] == 401
+        # 同项目个人 Key 能调用工具，但不拥有 OAuth 上传的文件或续读游标。
+        for path in (source, source + ":download", page["next_path"]):
+            status, denied = call(url, auth, path=path)
+            assert status == 200 and denied["is_error"] is True
+            assert denied["structured_content"] == {
+                "error": {"code": "read_failed", "message": "Artifact is not available"},
+            }
+            assert "owner only" not in json.dumps(denied) and "download_url" not in json.dumps(denied)
         for target, path in ((tools(env, "default"), source), (tools(env, "default"), source + ":download"),
                              (tools(env, "default"), page["next_path"]), (url, personal["path"])):
             status, result = call(target, second, path=path)
@@ -254,7 +262,7 @@ def test_cli_understands_project_media_and_only_charges_new_calls(usage_env):
     check_spend("0.09", 3)
     admin(env, "PUT", "user-quota/spend", {"spend_limit": "0.09"})
     for source in refs:
-        assert call(url, cli, path=source) == (429, {"error": "user_spend_limit"})
+        assert_limit(call(url, cli, path=source), "user_spend_limit")
         assert call(url, cli, path=source, body={"question": "new question"})[0] == 429
     assert send(url, cli, payload).status_code == 429
     assert download(url, cli, refs[0]) == base64.b64decode(PNG)

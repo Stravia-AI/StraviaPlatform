@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from tests.common.postgres import suspend_provider_allowance
+from tests.e2e.storage.conftest import age_observations
 from tests.common.helpers import save_setting
 from tests.common.helpers import (
     create_scoped_project,
@@ -820,17 +821,7 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
                 # 保留期下限为 1 天：把等待中的 Interaction 回拨到 N 天之外，保存保留天数即清扫。
                 # 先借 bundle 导出通道排空 writer 队列，避免迟到事件把 last_active_at 刷回当前时间。
                 download_observation_bundle(env, _detail(env, waiting["id"]))
-                aged_at = int(time.time() * 1000) - 40 * 24 * 60 * 60 * 1000
-                with psycopg.connect(env["dsn"]) as connection:
-                    connection.execute(
-                        "UPDATE inference_run_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE interaction_id = %s",
-                        (aged_at, waiting["id"]),
-                    )
-                    connection.execute(
-                        "UPDATE interaction_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE id = %s",
-                        (aged_at, waiting["id"]),
-                    )
-                    connection.commit()
+                age_observations(env, 40, [waiting["id"]])
                 status, setting = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int("7"), env["auth"])
                 assert status == 200 and "error" not in setting, setting
 
@@ -1671,15 +1662,7 @@ def test_upstream_errors_list_detail_filters_and_retention(
 
     # 明细随所属 Interaction 的保留期清理；统计桶不受影响（本测试只验证列表口径）。
     # 保留期没有到期列：把所属 Interaction 回拨到 N 天之外，再保存保留天数触发即时清扫。
-    database = admin_env["dsn"]
-    aged_at = int(time.time() * 1000) - 40 * 24 * 60 * 60 * 1000
-    with psycopg.connect(database) as connection:
-        connection.execute(
-            "UPDATE interaction_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE id=("
-            "SELECT interaction_id FROM inference_run_observations WHERE id=%s)",
-            (aged_at, recovered_run),
-        )
-        connection.commit()
+    age_observations(admin_env, 40, [recovered["interaction_id"]])
     status, saved = save_setting(f"{admin_env['admin']}/api/v1/settings/log_retention_days", int("7"), admin_env["auth"])
     assert status == 200 and "error" not in saved, saved
     assert recovered_id not in {

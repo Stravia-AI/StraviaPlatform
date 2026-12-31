@@ -89,6 +89,7 @@ const canvasEmpty = $derived(ws.canvasRoots.length === 0)
           followPaused={ws.followPaused}
           newActivityAvailable={ws.hasNewActivity}
           fitProgress={ws.fitProgress}
+          onclear={ws.closeInspector}
           onselect={oninspect}
           onloadmore={() => void ws.loadNextRootBatch()}
           onfitall={() => void ws.fitAll()}

@@ -15,7 +15,7 @@ struct Fixture {
 
 enum Cleanup {
     Sqlite(sqlx::SqlitePool),
-    Postgres(crate::test_db::IsolatedPostgresSchema),
+    Postgres(Box<stravia_db::test_harness::IsolatedTestDb>, sqlx::PgPool),
 }
 
 impl Fixture {
@@ -42,12 +42,10 @@ impl Fixture {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL recall contracts");
         let directory = tempfile::tempdir()?;
-        let isolated =
-            crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "stravia_recall_test", 4)
-                .await?;
+        let (isolated, pool) = crate::test_db::pg18_fixture(&url, 0, 4).await?;
         let observation = InteractionObservation::new(
             None,
-            Some(isolated.pool.clone()),
+            Some(pool.clone()),
             directory.path().to_path_buf(),
             crate::history_retention::HistoryRetention::new(1),
             true,
@@ -56,20 +54,24 @@ impl Fixture {
         .await;
         Ok(Self {
             observation,
-            cleanup: Cleanup::Postgres(isolated),
+            cleanup: Cleanup::Postgres(Box::new(isolated), pool),
             _directory: directory,
         })
     }
 
-    async fn execute(&self, sql: &'static str) -> anyhow::Result<()> {
+    async fn execute(&self, sql: &str) -> anyhow::Result<()> {
         match &self.cleanup {
             Cleanup::Sqlite(pool) => {
                 let mut tx = pool.begin_write().await?;
-                sqlx::raw_sql(sql).execute(&mut *tx).await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                    .execute(&mut *tx)
+                    .await?;
                 tx.commit().await?;
             }
-            Cleanup::Postgres(isolated) => {
-                sqlx::raw_sql(sql).execute(&isolated.pool).await?;
+            Cleanup::Postgres(_, pool) => {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                    .execute(pool)
+                    .await?;
             }
         }
         Ok(())
@@ -79,7 +81,10 @@ impl Fixture {
         self.observation.shutdown().await;
         match self.cleanup {
             Cleanup::Sqlite(pool) => pool.close().await,
-            Cleanup::Postgres(isolated) => isolated.close().await?,
+            Cleanup::Postgres(isolated, pool) => {
+                pool.close().await;
+                isolated.cleanup().await?;
+            }
         }
         Ok(())
     }
@@ -88,8 +93,18 @@ impl Fixture {
 // Fixed timestamps, parent links and terminal states make ordering and cutoff
 // boundaries independent of the wall clock and attribution heuristics.
 async fn listing_contract(fixture: &Fixture) -> anyhow::Result<()> {
-    fixture.execute("INSERT INTO interaction_observations
-        (id,principal,root_id,root_run_id,parent_interaction_id,first_route_id,first_model_display_name,status,started_at,last_active_at) VALUES
+    // 同一批毫秒时间与成员关系；只在写入侧适配 PG18 的分区日和时间类型。
+    let (day, day_value, start, active, finish) = match fixture.cleanup {
+        Cleanup::Sqlite(_) => ("", "", "s", "a", "f"),
+        Cleanup::Postgres(..) => (
+            "partition_day,",
+            "DATE '1970-01-01',",
+            "to_timestamp(s/1000.0)",
+            "to_timestamp(a/1000.0)",
+            "to_timestamp(f/1000.0)",
+        ),
+    };
+    fixture.execute(&format!("WITH data(id,principal,root_id,root_run_id,parent_interaction_id,first_route_id,first_model_display_name,status,s,a) AS (VALUES
         ('a','owner','chain-a','a',NULL,'route','head-model','completed',100,120),
         ('bad','owner','chain-a','bad','a','route',NULL,'interrupted',101,121),
         ('b','owner','chain-a','b','bad','route','child-model','completed',102,200),
@@ -98,9 +113,10 @@ async fn listing_contract(fixture: &Fixture) -> anyhow::Result<()> {
         ('cross','owner','chain-a','cross','other','route',NULL,'completed',105,150),
         ('old','owner','chain-old','old',NULL,'route',NULL,'completed',90,100),
         ('mcp','owner','chain-mcp','mcp',NULL,'route',NULL,'completed',106,300),
-        ('foreign','stranger','chain-foreign','foreign',NULL,'route',NULL,'completed',107,400);
-        INSERT INTO inference_run_observations
-        (id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,last_event_sequence,client_output_committed,terminal_reason) VALUES
+        ('foreign','stranger','chain-foreign','foreign',NULL,'route',NULL,'completed',107,400))
+        INSERT INTO interaction_observations({day}id,principal,root_id,root_run_id,parent_interaction_id,first_route_id,first_model_display_name,status,started_at,last_active_at)
+        SELECT {day_value}id,principal,root_id,root_run_id,parent_interaction_id,first_route_id,first_model_display_name,status,{start},{active} FROM data;
+        WITH data(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,s,a,f,last_event_sequence,client_output_committed,terminal_reason) AS (VALUES
         ('a','a','responses','route','completed',false,100,120,120,0,true,NULL),
         ('bad','bad','responses','route','failed',false,101,121,121,0,false,'upstream_error'),
         ('b','b','responses','route','completed',false,102,200,200,0,true,NULL),
@@ -109,9 +125,11 @@ async fn listing_contract(fixture: &Fixture) -> anyhow::Result<()> {
         ('cross','cross','responses','route','completed',false,105,150,150,0,true,NULL),
         ('old','old','responses','route','completed',false,90,99,99,0,true,NULL),
         ('mcp','mcp','mcp','route','completed',false,106,300,300,0,true,NULL),
-        ('foreign','foreign','responses','route','completed',false,107,400,400,0,true,NULL);
+        ('foreign','foreign','responses','route','completed',false,107,400,400,0,true,NULL))
+        INSERT INTO inference_run_observations({day}id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,last_event_sequence,client_output_committed,terminal_reason)
+        SELECT {day_value}id,interaction_id,ingress_protocol,route_id,status,debug_enabled,{start},{active},{finish},last_event_sequence,client_output_committed,terminal_reason FROM data;
         UPDATE interaction_observations SET project_id=principal;
-        UPDATE interaction_observations SET principal='other-key' WHERE id='b';").await?;
+        UPDATE interaction_observations SET principal='other-key' WHERE id='b';")).await?;
     // Interaction status is a run rollup and is never `failed`; a zero-output cancellation stays listed.
     fixture
         .execute("UPDATE interaction_observations SET status='interrupted' WHERE id='other'")
@@ -425,8 +443,9 @@ async fn events_contract(fixture: &Fixture) -> anyhow::Result<()> {
             .await?
             .is_empty()
     );
+    // 用真实活动时间验证严格大于边界；i64::MAX 毫秒超出 PostgreSQL 时间范围。
     assert!(
-        o.recall("events", i64::MAX)
+        o.recall("events", chain.last_active_at)
             .previews(std::slice::from_ref(id))
             .await?
             .is_empty()

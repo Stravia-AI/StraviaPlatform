@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use stravia_credential_protection::store::MappingStore;
 use stravia_runtime_contract::model_turn::ModelTurnError;
-use stravia_runtime_contract::protocol::ir::{AiRequest, canonical};
+use stravia_runtime_contract::protocol::ir::{AiRequest, CanonicalPrefixView, canonical};
 use stravia_runtime_contract::{CancellationToken, Principal};
 
 use crate::compaction::{Compaction, CompactionError, CompactionTarget, ResolvedCompaction};
@@ -15,7 +15,10 @@ use crate::plugin::execution::{AtomicConversationContext, ModelTurnRegistration}
 use crate::router::GenerationParentTarget;
 use crate::storage::PromptAdmissionStore;
 
-use super::window::{history_boundary_candidate, project_history_boundaries, source_history_proof};
+use super::window::{
+    history_boundary_candidate, project_history_boundaries, project_history_boundaries_with_prefix,
+    source_history_proof_with_prefix,
+};
 use super::{
     GenerationChain, GenerationChainWrite, HistoryBoundaryCandidate, LogicalTurn,
     PreparedCompactionInput, SourceHistoryProof, UserPromptMetadata, VirtualWindow,
@@ -373,7 +376,7 @@ impl TurnLineage {
                 candidate: write.history_boundary_candidate()?,
             })
         });
-        let prefix_view = write.and_then(|write| write.prefix_view().cloned());
+        let prefix_view = write.and_then(|write| write.effective_prefix_view().cloned());
         Self::from_write_core(
             principal,
             write,
@@ -443,10 +446,12 @@ impl TurnLineage {
             self.boundary = Some(boundary);
             return;
         }
+        let prefix = CanonicalPrefixView::for_request(self.prefix_view.as_ref(), request);
         let projected = usize::try_from(boundary.candidate.source_item_gap)
             .ok()
             .and_then(|index| boundary.gaps.get(index).copied())
-            .and_then(|gap| outcome.project_boundary(&boundary.candidate, request, gap));
+            .and_then(|gap| outcome.project_boundary(&boundary.candidate, request, gap, &prefix));
+        self.prefix_view = Some(prefix);
         if let Some(candidate) = projected {
             self.boundary = Some(BoundaryProvenance {
                 source: Arc::clone(request),
@@ -760,7 +765,9 @@ impl TurnLineage {
         F: AsyncFnOnce(&mut Arc<AiRequest>) -> Result<T, E>,
         E: Into<ModelTurnError>,
     {
-        let source_history = source_history_proof(request);
+        // 标记展开、附件水合或 Hook 均可能替换执行快照；脱敏前固定本次证明。
+        let prefix = CanonicalPrefixView::for_request(self.prefix_view.as_ref(), request);
+        let source_history = source_history_proof_with_prefix(request, Some(&prefix));
         let incoming_states = request
             .items
             .iter()
@@ -792,7 +799,7 @@ impl TurnLineage {
             source_history,
             incoming_states,
             boundary,
-            prefix_view: self.prefix_view,
+            prefix_view: Some(prefix),
         };
         Ok((sealed, protected))
     }
@@ -1253,8 +1260,15 @@ impl SealedTurnLineage {
                     .all(|gap| *gap <= provider_request.items.len())
                 && boundary.gaps.windows(2).all(|pair| pair[0] <= pair[1])
             {
-                let mut projected =
-                    project_history_boundaries(&boundary.source, candidate, &retained);
+                let source_prefix = self
+                    .prefix_view()
+                    .filter(|view| view.matches_request(&boundary.source));
+                let mut projected = project_history_boundaries_with_prefix(
+                    &boundary.source,
+                    candidate,
+                    &retained,
+                    source_prefix,
+                );
                 if projected.is_none() && !retained.is_empty() {
                     projected = boundary.project_writer_history(&retained);
                 }
@@ -1271,7 +1285,12 @@ impl SealedTurnLineage {
                         )
                         .await
                 {
-                    projected = project_history_boundaries(&boundary.source, candidate, &recovered);
+                    projected = project_history_boundaries_with_prefix(
+                        &boundary.source,
+                        candidate,
+                        &recovered,
+                        source_prefix,
+                    );
                 }
                 if projected.is_none() && !retained.is_empty() {
                     return Err(TurnLineageError::HistoryBoundaryUnavailable(
@@ -1322,8 +1341,9 @@ impl SealedTurnLineage {
                     });
                     let reasoning_changes = full.reasoning.level != provider_request.reasoning.level
                         || full.reasoning.target_control != provider_request.reasoning.target_control;
+                    let full_prefix = self.prefix_view().filter(|view| view.matches_request(&full));
                     if !tools_change && !reasoning_changes {
-                        return candidate.at_projected_gap(&full, gap);
+                        return candidate.at_projected_gap_with_controls_with_prefix(&full, gap, &full, full_prefix);
                     }
                     // Control fingerprints do not include history. Copy only the
                     // persisted control fields, never the potentially large items.
@@ -1345,7 +1365,7 @@ impl SealedTurnLineage {
                     }
                     let mut controls = Arc::new(controls);
                     apply_provider_reasoning(&mut controls, &provider_request.reasoning);
-                    candidate.at_projected_gap_with_controls(&full, gap, &controls)
+                    candidate.at_projected_gap_with_controls_with_prefix(&full, gap, &controls, full_prefix)
                 })
                 .ok_or_else(|| {
                     TurnLineageError::HistoryBoundaryUnavailable(
@@ -1770,6 +1790,7 @@ mod tests {
         .expect("admitted");
 
         let protect_calls = Arc::new(AtomicUsize::new(0));
+        let pre_redaction = Arc::clone(&effective_request);
         let protect_calls_clone = Arc::clone(&protect_calls);
         let (sealed, ()) = admitted
             .seal_before_redaction(
@@ -1786,6 +1807,14 @@ mod tests {
             .await
             .expect("sealed");
         assert_eq!(protect_calls.load(Ordering::Relaxed), 1);
+        let prefix = sealed.prefix_view().unwrap();
+        assert!(prefix.matches_request(&pre_redaction));
+        assert!(!prefix.matches_request(&effective_request));
+        assert!(!prefix.matches_request(&original_request));
+        assert_eq!(
+            sealed.source_history,
+            super::super::window::source_history_proof(&pre_redaction)
+        );
 
         // Provider request has redacted text + target-resolved reasoning level.
         let mut provider_request = Arc::clone(&effective_request);
@@ -2218,6 +2247,27 @@ mod tests {
         let initial_lineage =
             TurnLineage::for_generation(&principal, Some(&write), None, Vec::new());
         assert!(initial_lineage.prefix_view.is_some());
+
+        let mut projected = write.request_snapshot();
+        Arc::make_mut(&mut projected).items[0] = user_item("projected");
+        let (sealed, ()) = initial_lineage
+            .seal_before_redaction(
+                &mut projected,
+                &gateway.compaction,
+                &principal,
+                async |_| Ok::<_, ModelTurnError>(()),
+            )
+            .await
+            .unwrap();
+        assert!(sealed.prefix_view().unwrap().matches_request(&projected));
+        assert_eq!(
+            sealed.source_history,
+            super::super::window::source_history_proof(&projected)
+        );
+        assert_ne!(
+            sealed.source_history,
+            super::super::window::source_history_proof(&initial_request)
+        );
 
         let mut followup_raw = initial_request.as_ref().clone();
         followup_raw.items.push(AiItem::function_call_output(

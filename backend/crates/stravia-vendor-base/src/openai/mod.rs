@@ -227,7 +227,9 @@ fn infer(
     stravia_vendor_common::ensure_native_platform();
     let preserve_upstream_errors = operation == Operation::Infer
         && protocol == OPEN_RESPONSES_2026_04_24
-        && stravia_vendor_sdk::codec::native_compaction_requested(&request);
+        && stravia_protocol_contract::protocol::ir::compaction::native_compaction_requested(
+            &request,
+        );
     if operation == Operation::Compact {
         stravia_vendor_sdk::codec::prepare_responses_compaction_request(&mut request)
             .map_err(|err| err.into_request_plugin_error())?;

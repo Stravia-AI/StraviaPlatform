@@ -310,7 +310,7 @@ macro_rules! backend {
                 intern_scoped::<PG>(connection, LookupScope::Id(scope_id), contents).await
             }
 
-            /// 仅供冻结的 v1 0037→0038 离线转换。该表的回收标记在独立 content_gc 中。
+            /// 仅供冻结的 v1 共享正文迁移和观测规范化使用。回收标记在独立 content_gc 中。
             pub async fn intern_upgrade_v1(
                 connection: &mut $conn,
                 scope_id: i64,

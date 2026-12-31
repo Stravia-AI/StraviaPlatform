@@ -388,8 +388,8 @@ test.describe('statistics absolute time windows', () => {
     }
     await selectWindow({ start: LIVE_END - 24 * HOUR, end: LIVE_END }, () => page.goto('/stats'), undefined, true)
     await expect(page.getByRole('button', { name: 'Date and time range', exact: true })).toContainText('Live')
-    await expect(page.getByRole('button', { name: 'Previous window', exact: true })).toHaveText('Older')
-    await expect(page.getByRole('button', { name: 'Next window', exact: true })).toHaveText('Newer')
+    await expect(page.getByRole('button', { name: 'Previous window', exact: true })).toHaveText('Previous window')
+    await expect(page.getByRole('button', { name: 'Next window', exact: true })).toHaveText('Next window')
     await expect(page.getByRole('button', { name: 'Next window', exact: true })).toBeDisabled()
     const previous = { start: LIVE_END - 48 * HOUR, end: LIVE_END - 24 * HOUR }
     await selectWindow(previous, () => page.getByRole('button', { name: 'Previous window', exact: true }).click())
@@ -722,8 +722,9 @@ test.describe('statistics range dialog validation', () => {
     const before = requests.length
 
     await start.fill('2026-10-01T00:01')
-    const startError = dialog.locator('[data-slot="field"]:has(#stats-start)').getByRole('alert')
-    const endError = dialog.locator('[data-slot="field"]:has(#stats-end)').getByRole('alert')
+    const fields = dialog.locator('[data-slot="field"]')
+    const startError = fields.filter({ has: page.getByLabel('Start', { exact: true }) }).getByRole('alert')
+    const endError = fields.filter({ has: page.getByLabel('End', { exact: true }) }).getByRole('alert')
     await expect(startError).toBeVisible()
     await expect(endError).toHaveCount(0)
     await expect(start).toHaveAttribute('aria-invalid', 'true')

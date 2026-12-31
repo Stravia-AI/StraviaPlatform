@@ -896,7 +896,7 @@ impl Database {
         const POSTGRES: &str = "SELECT
             (SELECT COUNT(*) FROM vendor_atomic_leases) + (SELECT COUNT(*) FROM vendor_atomic_lineages),
             (SELECT COUNT(*) FROM vendor_atomic_journal_nodes) + (SELECT COUNT(*) FROM vendor_atomic_journal_pins),
-            (SELECT COUNT(*) FROM contents), (SELECT COUNT(*) FROM contents WHERE gc_candidate_at IS NOT NULL)";
+            (SELECT COUNT(*) FROM contents), (SELECT COUNT(*) FROM content_gc_dirty_scopes)";
         Ok(match self {
             Self::Sqlite(pool) => sqlx::query_as(SQLITE).fetch_one(pool).await?,
             Self::Postgres(pool) => sqlx::query_as(POSTGRES).fetch_one(pool.primary()).await?,
@@ -924,10 +924,9 @@ impl Database {
                 crate::content_store::sweep_sqlite(pool).await?;
             }
             Self::Postgres(pool) => {
-                crate::content_store::sweep_postgres(&sqlx::PgPool::from_native(
-                    pool.primary().clone(),
-                ))
-                .await?;
+                let pool = sqlx::PgPool::from_native(pool.primary().clone());
+                crate::test_support::age_fixture_contents(&pool).await?;
+                crate::content_store::sweep_postgres(&pool).await?;
             }
         }
         Ok(())

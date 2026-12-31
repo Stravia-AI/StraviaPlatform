@@ -2716,6 +2716,7 @@
   "observation_min_runs": "Minimum rounds",
   "observation_min_runs_hint": "Counts total rounds (R1, R2…) across the whole chain. Set to All to show every chain.",
   "observation_expand_all": "Expand all",
+  "observation_collapse_group": "Collapse T{start}–T{end}",
   "observation_collapse_spine": "Collapse chains",
   "observation_turn_rail": "Turns",
   "observation_turn_help": "[ Previous turn · ] Next turn · E Issue · F Branch · Shift + E/F Search backward · 0 Latest turn",

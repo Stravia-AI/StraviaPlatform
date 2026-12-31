@@ -86,12 +86,13 @@ pub async fn stage_content_digests(
         sqlx::raw_sql("LOCK TABLE contents IN SHARE ROW EXCLUSIVE MODE; CREATE TEMP VIEW stravia_source_0019 AS SELECT id,format::bigint,raw_len,body,digest FROM contents").execute(&mut *conn).await?;
     }
     sqlx::query("CREATE TEMP TABLE stravia_digest_0019(id bigint PRIMARY KEY, digest bytea NOT NULL) ON COMMIT DROP").execute(&mut *conn).await?;
+    type DigestSourceRow = (i64, i64, i64, Option<Vec<u8>>, Vec<u8>);
     let mut last = None;
     let mut processed = 0usize;
     loop {
         check()?;
         // 只探查薄元数据，首个超预算单元独占一批；不把整张表的 TOAST 拉进内存。
-        let rows: Vec<(i64,i64,i64,Option<Vec<u8>>,Vec<u8>)> = sqlx::query_as(
+        let rows: Vec<DigestSourceRow> = sqlx::query_as(
             "WITH batch AS MATERIALIZED (SELECT id,raw_len FROM pg_temp.stravia_source_0019
              WHERE id >= coalesce($1, '-9223372036854775808'::bigint) ORDER BY id LIMIT 512),
              sizes AS (SELECT id,sum(raw_len) OVER (ORDER BY id) AS bytes,row_number() OVER (ORDER BY id) AS n FROM batch)
