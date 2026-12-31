@@ -858,7 +858,7 @@ def test_user_spend_survives_restart_without_replaying_history(usage_env, stravi
         stop_stravia_server(process, logs)
 
 
-def test_crash_during_priced_attempt_records_unknown_cost_without_charge(
+def test_crash_during_priced_attempt_preserves_basis_without_settlement(
     usage_env, stravia_binary: Path,
 ):
     env = usage_env
@@ -942,16 +942,23 @@ def test_crash_during_priced_attempt_records_unknown_cost_without_charge(
         restarted_env = {
             **env, "admin": base, "proxy": base, "auth": session.auth_headers(),
         }
-        overview = _wait_for(
-            "recovered unknown attempt cost",
-            lambda: (lambda view: view if view["actual_cost"]["unknown_count"] == 1 else None)(
-                stats(restarted_env)
-            ),
-            timeout=60.0,  # SIGKILL 后须等待 30s 租约到期和下一次恢复。
-        )
-        money(overview["actual_cost"], "0", 0, 1)
+        # 恢复只关闭中断的观测，不得抢占迟到结算的幂等键。先等租约过期，
+        # 否则零金额可能只是恢复尚未执行。并发重放由 pg18_billing_recovery_before_concurrent_replay 验证。
+        def interrupted_attempt():
+            row = fetch_row(
+                restarted_env,
+                "SELECT status, cost_basis, error_code, cost_usd_nanos, billing_state "
+                "FROM target_attempt_observations WHERE interaction_id=%s",
+                (interaction["id"],),
+            )
+            return row if row and row[0] == "interrupted" else None
+
+        attempt = _wait_for("interrupted priced attempt", interrupted_attempt, timeout=60.0)
+        assert attempt == ("interrupted", "usage", "process_restarted", None, None)
+        assert fetch_row(restarted_env, "SELECT count(*) FROM billing_entries") == (0,)
+        money(stats(restarted_env)["actual_cost"], "0", 0)
         model_row = stats(restarted_env, "models")[0]
-        money(model_row["cost"], "0", 0, 1)
+        money(model_row["cost"], "0", 0)
         # Recovery leaves billing untouched: no charge and no unknown charge.
         money(model_row["billing"], "0", 0)
         api_row = stats(restarted_env, "api-keys")[0]
