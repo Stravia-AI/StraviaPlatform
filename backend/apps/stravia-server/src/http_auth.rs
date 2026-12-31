@@ -8,7 +8,8 @@ use axum::routing::{get, post, put};
 use axum::{Extension, Json, RequestExt, Router};
 use serde::{Deserialize, Serialize};
 use stravia_admin::identity::{
-    AdminAction, AdminAuthProvider, AdminAuthorizer, AdminResourceRef, AuthError, SessionTokens,
+    AdminAction, AdminAuthProvider, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthError,
+    SessionTokens,
 };
 use stravia_api_contract::{AdminOriginContext, ErrorEnvelope, RequestOrigin};
 
@@ -27,13 +28,28 @@ pub(crate) struct AdminHttpState {
 }
 
 impl AdminHttpState {
-    fn session_cookie<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
-        self.auth_provider
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<AdminPrincipal, AuthError> {
+        if self.mode == AdminMode::Desktop {
+            let token = bearer_token(headers).ok_or(AuthError::Unauthorized)?;
+            return self.auth_provider.authenticate(token).await;
+        }
+        for name in self
+            .auth_provider
             .session_cookie_names()
             .iter()
-            .find_map(|name| cookie(headers, name))
-            .or_else(|| cookie(headers, ACCESS_COOKIE))
+            .copied()
+            .chain([ACCESS_COOKIE])
+        {
+            if let Some(token) = cookie(headers, name) {
+                match self.auth_provider.authenticate(token).await {
+                    Err(AuthError::Unauthorized) => continue,
+                    result => return result,
+                }
+            }
+        }
+        Err(AuthError::Unauthorized)
     }
+
     #[cfg(test)]
     pub(crate) fn single_admin(auth: stravia_admin::identity::AdminAuth, mode: AdminMode) -> Self {
         Self {
@@ -169,15 +185,7 @@ pub(crate) async fn require_admin(
         return *response;
     }
 
-    let token = match state.mode {
-        AdminMode::Desktop => bearer_token(request.headers()),
-        AdminMode::Server => state.session_cookie(request.headers()),
-    };
-    let Some(token) = token else {
-        return auth_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    };
-
-    let principal = match state.auth_provider.authenticate(token).await {
+    let principal = match state.authenticate(request.headers()).await {
         Ok(principal) => principal,
         Err(error) => return map_auth_error(error),
     };
@@ -189,51 +197,58 @@ pub(crate) async fn require_admin(
         )
             .into_response()
     };
-    match request.extensions().get::<AdminRouteScope>().copied() {
+    let resource_scope = match request.extensions().get::<AdminRouteScope>().copied() {
         Some(AdminRouteScope::Instance) if !principal.is_instance_admin() => return forbidden(),
         Some(AdminRouteScope::Resource {
             kind,
             id_param,
             project_param,
         }) => {
-            let params = request.extract_parts::<RawPathParams>().await.ok();
-            let param = |name| params.as_ref().and_then(|params| route_param(params, name));
-            let mut resource = AdminResourceRef::new(kind, None);
-            if let Some(name) = project_param {
-                let Some(project) = param(name) else {
-                    return forbidden();
-                };
-                if principal
-                    .project_scopes
-                    .as_ref()
-                    .is_some_and(|scopes| !scopes.iter().any(|id| id == project))
-                {
-                    return forbidden();
-                }
-                resource.project_id = Some(project);
+            if project_param.is_none() && !principal.is_instance_admin() {
+                return forbidden();
             }
-            if let Some(name) = id_param {
-                let Some(id) = param(name) else {
-                    return forbidden();
-                };
-                resource.id = Some(id);
-            }
-            if let Err(denied) = state
-                .authorizer
-                .authorize(&principal, admin_action(request.method()), &resource)
-                .await
-            {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(ErrorEnvelope::new(denied.code, denied.message)),
-                )
-                    .into_response();
-            }
-            request.extensions_mut().insert(principal.to_session());
-            request.extensions_mut().insert(principal);
-            return next.run(request).await;
+            Some((kind, id_param, project_param))
         }
-        _ => {}
+        Some(AdminRouteScope::ResourcePolicy { kind, id_param }) => Some((kind, id_param, None)),
+        Some(AdminRouteScope::Instance) | None => None,
+    };
+    if let Some((kind, id_param, project_param)) = resource_scope {
+        let params = request.extract_parts::<RawPathParams>().await.ok();
+        let param = |name| params.as_ref().and_then(|params| route_param(params, name));
+        let mut resource = AdminResourceRef::new(kind, None);
+        if let Some(name) = project_param {
+            let Some(project) = param(name) else {
+                return forbidden();
+            };
+            if principal
+                .project_scopes
+                .as_ref()
+                .is_some_and(|scopes| !scopes.iter().any(|id| id == project))
+            {
+                return forbidden();
+            }
+            resource.project_id = Some(project);
+        }
+        if let Some(name) = id_param {
+            let Some(id) = param(name) else {
+                return forbidden();
+            };
+            resource.id = Some(id);
+        }
+        if let Err(denied) = state
+            .authorizer
+            .authorize(&principal, admin_action(request.method()), &resource)
+            .await
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorEnvelope::new(denied.code, denied.message)),
+            )
+                .into_response();
+        }
+        request.extensions_mut().insert(principal.to_session());
+        request.extensions_mut().insert(principal);
+        return next.run(request).await;
     }
 
     use crate::admin_routes::cli::catalog::{Catalog, SessionAccess};
@@ -257,17 +272,10 @@ pub(crate) async fn require_admin(
 }
 
 async fn auth_state(State(state): State<AdminHttpState>, headers: HeaderMap) -> Response {
-    let token = match state.mode {
-        AdminMode::Desktop => bearer_token(&headers),
-        AdminMode::Server => state.session_cookie(&headers),
-    };
-    let principal = match token {
-        Some(token) => match state.auth_provider.authenticate(token).await {
-            Ok(principal) => Some(principal),
-            Err(AuthError::Unauthorized) => None,
-            Err(error) => return map_auth_error(error),
-        },
-        None => None,
+    let principal = match state.authenticate(&headers).await {
+        Ok(principal) => Some(principal),
+        Err(AuthError::Unauthorized) => None,
+        Err(error) => return map_auth_error(error),
     };
     Json(AuthStateResponse {
         mode: match state.mode {
@@ -352,18 +360,9 @@ async fn logout(
     if let Err(response) = validate_web_request(origin.as_deref(), &headers, false) {
         return *response;
     }
-    let session_id = if let Some(token) = state.session_cookie(&headers) {
-        match state.auth_provider.authenticate(token).await {
-            Ok(principal) => Some(principal.session_id),
-            Err(AuthError::Unauthorized) => None,
-            Err(error) => return map_auth_error(error),
-        }
-    } else {
-        None
-    };
-    let session_id = match session_id {
-        Some(session_id) => Some(session_id),
-        None => match cookie(&headers, REFRESH_COOKIE) {
+    let session_id = match state.authenticate(&headers).await {
+        Ok(principal) => Some(principal.session_id),
+        Err(AuthError::Unauthorized) => match cookie(&headers, REFRESH_COOKIE) {
             Some(token) => match state.auth_provider.refresh(token).await {
                 Ok(tokens) => Some(tokens.session_id),
                 Err(AuthError::Unauthorized) => None,
@@ -371,6 +370,7 @@ async fn logout(
             },
             None => None,
         },
+        Err(error) => return map_auth_error(error),
     };
     if let Some(session_id) = session_id
         && let Err(error) = state.auth_provider.logout(&session_id).await
@@ -379,6 +379,7 @@ async fn logout(
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
     clear_session_cookies(
+        state.auth_provider.session_cookie_names(),
         origin.as_deref().is_some_and(RequestOrigin::is_secure),
         response.headers_mut(),
     );
@@ -397,10 +398,7 @@ async fn change_credentials(
     if let Err(response) = validate_web_request(origin.as_deref(), &headers, true) {
         return *response;
     }
-    let Some(token) = state.session_cookie(&headers) else {
-        return auth_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    };
-    let principal = match state.auth_provider.authenticate(token).await {
+    let principal = match state.authenticate(&headers).await {
         Ok(principal) => principal,
         Err(error) => return map_auth_error(error),
     };
@@ -417,6 +415,7 @@ async fn change_credentials(
         Ok(result) if result.sessions_revoked => {
             let mut response = StatusCode::NO_CONTENT.into_response();
             clear_session_cookies(
+                state.auth_provider.session_cookie_names(),
                 origin.as_deref().is_some_and(RequestOrigin::is_secure),
                 response.headers_mut(),
             );
@@ -514,14 +513,25 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
-        .filter(|value| !value.is_empty())
+    if name.is_empty() || name.contains(['=', ';']) {
+        return None;
+    }
+    let mut values = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .flat_map(|field| field.as_bytes().split(|b| *b == b';'))
+        .filter_map(|part| {
+            part.trim_ascii()
+                .strip_prefix(name.as_bytes())?
+                .strip_prefix(b"=")
+        })
+        .map(<[u8]>::trim_ascii)
+        .filter(|value| !value.is_empty());
+    let value = values.next()?;
+    if values.next().is_some() || !value.iter().all(u8::is_ascii_graphic) {
+        return None;
+    }
+    std::str::from_utf8(value).ok()
 }
 
 fn append_cookie(
@@ -546,7 +556,12 @@ pub(crate) fn clear_root_access_cookie(secure: bool, headers: &mut HeaderMap) {
     append_cookie(headers, ACCESS_COOKIE, "", "/", secure, 0);
 }
 
-fn clear_session_cookies(secure: bool, headers: &mut HeaderMap) {
+fn clear_session_cookies(extra_names: &[&str], secure: bool, headers: &mut HeaderMap) {
+    for name in extra_names {
+        if axum::http::HeaderName::try_from(*name).is_ok() {
+            append_cookie(headers, name, "", "/", secure, 0);
+        }
+    }
     clear_root_access_cookie(secure, headers);
     for (name, path) in [(ACCESS_COOKIE, "/api/v1"), (REFRESH_COOKIE, "/api/v1/auth")] {
         let secure = if secure { "; Secure" } else { "" };

@@ -1,5 +1,5 @@
 import adapter from '@sveltejs/adapter-static'
-import { copyFileSync } from 'node:fs'
+import { copyFileSync, existsSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, posix, relative, sep } from 'node:path'
 import process from 'node:process'
@@ -25,11 +25,16 @@ function cleanPath(id: string): string {
   return process.platform === 'win32' ? path.toLowerCase() : path
 }
 
+function boundaryPath(id: string): string {
+  const file = id.split(/[?#]/, 1)[0]
+  return cleanPath(isAbsolute(file) && existsSync(file) ? realpathSync(file) : file)
+}
+
 // Vite rewrites aliases before user plugins, so check the resolved file, not just the import spelling.
 export function hostBoundaryPlugin(): Plugin {
-  const sourceRoot = cleanPath(fileURLToPath(new URL('./src/', import.meta.url)))
-  const generatedRoot = cleanPath(fileURLToPath(new URL('./.svelte-kit/', import.meta.url)))
-  const vendorRoot = cleanPath(dawnroofRoot)
+  const sourceRoot = boundaryPath(fileURLToPath(new URL('./src/', import.meta.url))) + '/'
+  const generatedRoot = boundaryPath(fileURLToPath(new URL('./.svelte-kit', import.meta.url))) + '/'
+  const vendorRoot = boundaryPath(dawnroofRoot) + '/'
   const uiPackage = createRequire(`${dawnroofRoot}package.json`)
   const allowed = ['lib/host/', 'lib/components/ui/'].map((dir) => sourceRoot + dir)
   const message = 'External extensions must import #host/* instead of private host sources'
@@ -39,16 +44,17 @@ export function hostBoundaryPlugin(): Plugin {
     async resolveId(source, importer, options) {
       // 严格模式保留原包名，按 exports 解析。直接导入供应目录仍受下方边界检查。
       if (/^@dawnroof\/ui(?:[/?#]|$)/.test(source)) {
-        if (/[?#]/.test(source)) this.error(message)
+        if (/[?#]/.test(source) || source.endsWith('/package.json')) this.error(message)
         try {
-          const file = uiPackage.resolve(source)
-          if (cleanPath(file).startsWith(vendorRoot)) return file
+          const file = realpathSync(uiPackage.resolve(source))
+          const target = cleanPath(file)
+          if (target.startsWith(vendorRoot) && !target.endsWith('/package.json')) return file
         } catch (cause) {
           this.error(`${message}: ${String(cause)}`)
         }
         this.error(message)
       }
-      const from = importer && !importer.startsWith('\0') ? cleanPath(importer) : undefined
+      const from = importer && !importer.startsWith('\0') ? boundaryPath(importer) : undefined
       const external = from && !from.startsWith(sourceRoot) && !from.startsWith(generatedRoot)
       const resolve = (id: string) => this.resolve(id, importer, { ...options, skipSelf: true })
       if (/^#lib(?:[/?#]|$)/.test(source)) {
@@ -59,7 +65,7 @@ export function hostBoundaryPlugin(): Plugin {
       if (source.startsWith('#host/') || source.startsWith('#app-css/')) this.error(message)
       const result = await resolve(source)
       if (result) {
-        const target = cleanPath(result.id)
+        const target = boundaryPath(result.id)
         if (target.startsWith(vendorRoot) && !from.startsWith(vendorRoot)) this.error(message)
         if (target.startsWith(sourceRoot) && !allowed.some((dir) => target.startsWith(dir))) this.error(message)
       }

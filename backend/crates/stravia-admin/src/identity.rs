@@ -169,7 +169,8 @@ pub trait AdminAuthProvider: Send + Sync {
         "single_admin"
     }
 
-    /// 服务端按声明顺序读取的额外会话 Cookie 名，均未提供时使用原生会话。
+    /// 按声明顺序尝试额外会话 Cookie，未认证时再尝试原生会话。仅声明合法且互异的名称。
+    /// 登出或凭据变更撤销会话时，服务端清除当前主机 Path=/ 的额外 Cookie；其他范围由宿主清理。
     fn session_cookie_names(&self) -> &[&str] {
         &[]
     }

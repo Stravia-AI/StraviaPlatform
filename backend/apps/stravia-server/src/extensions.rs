@@ -114,12 +114,17 @@ pub enum AdminRouteScope {
     /// 兼容旧路由：仅实例管理员，且继续按 `http_route` 和请求路径授权。
     Instance,
     /// 按资源授权。参数名对应 Axum 路径捕获，不含花括号；缺失时拒绝。
-    /// 未声明 `project_param` 时由授权器判断资源权限。声明后必须以该路径参数为准，
+    /// 未声明 `project_param` 时仅限实例管理员。声明后必须以该路径参数为准，
     /// 处理器不得用查询或请求体覆盖它。
     Resource {
         kind: &'static str,
         id_param: Option<&'static str>,
         project_param: Option<&'static str>,
+    },
+    /// 无项目路径参数，显式委托授权器判断资源权限，包括受限主体的访问。
+    ResourcePolicy {
+        kind: &'static str,
+        id_param: Option<&'static str>,
     },
 }
 

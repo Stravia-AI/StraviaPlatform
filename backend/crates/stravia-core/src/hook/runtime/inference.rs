@@ -9,7 +9,7 @@ impl HookRuntime {
     pub fn with_tools(hooks: Vec<Arc<dyn Hook>>, tools: PlatformToolRegistry) -> Self {
         Self {
             hooks: hooks.into(),
-            forwarded_request_headers: Vec::new(),
+            forwarded_request_headers: Arc::default(),
             tools,
             dynamic_tool_loaders: Arc::from([]),
         }
@@ -19,15 +19,32 @@ impl HookRuntime {
         &mut self,
         names: Vec<String>,
     ) -> anyhow::Result<()> {
+        let mut allowed = Vec::new();
         for name in names {
             let name = http::HeaderName::try_from(name)?;
-            if name != "x-stravia-csrf"
-                && !crate::plugin::network::is_sensitive_header_name(name.as_str())
-                && !self.forwarded_request_headers.contains(&name)
+            let lower = name.as_str();
+            if crate::plugin::network::is_sensitive_header_name(lower)
+                || lower.starts_with("proxy-")
+                || lower.contains("apikey")
+                || lower.starts_with("x-auth_")
+                || matches!(
+                    lower,
+                    "www-authenticate" | "x-stravia-csrf" | "x-stravia-approval" | "x-auth"
+                )
             {
-                self.forwarded_request_headers.push(name);
+                tracing::warn!(
+                    header = lower,
+                    "sensitive request header excluded from hooks"
+                );
+            } else if allowed.len() < 32 && !allowed.contains(&name) {
+                allowed.push(name);
             }
         }
+        self.forwarded_request_headers = if allowed.is_empty() {
+            Arc::default()
+        } else {
+            allowed.into()
+        };
         Ok(())
     }
 
@@ -36,15 +53,23 @@ impl HookRuntime {
         headers: &http::HeaderMap,
     ) -> std::collections::BTreeMap<String, String> {
         let mut selected = std::collections::BTreeMap::new();
-        for name in &self.forwarded_request_headers {
+        let mut remaining = 8192;
+        for name in self.forwarded_request_headers.iter() {
             // 不接受重复或二进制值，避免中间件与 Hook 看到不同的归因。
             let mut values = headers.get_all(name).iter();
             if let Some(value) = values.next()
                 && values.next().is_none()
                 && !value.is_sensitive()
+                && value.as_bytes().len() <= 4096
                 && let Ok(text) = value.to_str()
+                && !text.bytes().any(|b| b.is_ascii_control())
             {
-                selected.insert(name.to_string(), text.to_owned());
+                let text = text.trim();
+                let size = name.as_str().len() + text.len();
+                if !text.is_empty() && size <= remaining {
+                    remaining -= size;
+                    selected.insert(name.to_string(), text.to_owned());
+                }
             }
         }
         selected

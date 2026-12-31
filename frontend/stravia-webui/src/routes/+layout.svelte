@@ -178,6 +178,8 @@ $effect(() => {
 })
 
 function startApplication() {
+  serverConnectionError = false
+  serverAuthenticationError = undefined
   let disposed = false
   let applicationInitializationStarted = false
   let disconnectDesktopStartup: (() => void) | undefined
@@ -237,6 +239,7 @@ function startApplication() {
       }
       if (state.authenticated) await personalSettings.refresh()
     } catch (cause) {
+      if (disposed) return false
       if (desktop) {
         failDesktopStartup('session', 'frontend_auth_bootstrap_failed')
         return false

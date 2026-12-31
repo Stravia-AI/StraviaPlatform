@@ -51,6 +51,11 @@ describe('WebUiExtensionRegistry', () => {
     expect(registry.matchPublicRoute(`${pattern}/demo/login`)?.route.id).toBe('root')
     expect(registry.matchPublicRoute(`${pattern}/docs/start`)?.route.id).toBe('nested')
     expect(registry.matchPublicRoute(`${pattern}/docs`)?.route.id).toBe('exact')
+    for (const segment of ['.', '..', '%2e', '.%2E']) {
+      expect(registry.matchPublicRoute(`${pattern}/${segment}/admin`)).toBeNull()
+    }
+    registry.register({ id: 'tie', publicRoutes: [{ id: 'first', pattern, matchPrefix: true, load }] })
+    expect(registry.matchPublicRoute(pattern)?.route.id).toBe('first')
     for (const path of ['/projects', '/providers', '/login', '/cli/authorize', '/setup', '/']) {
       expect(registry.matchPublicRoute(path)).toBeNull()
     }

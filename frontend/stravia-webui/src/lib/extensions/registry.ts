@@ -397,6 +397,7 @@ export class WebUiExtensionRegistry {
     isFallbackPage = true,
   ): MatchedExtensionRoute<PublicRouteProps> | null {
     const pathname = path.split(/[?#]/, 1)[0]
+    if (/(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i.test(pathname)) return null
     let prefix: PublicExtensionRoute | undefined
     const active = activeCapabilities !== undefined ? new Set(activeCapabilities) : null
     const candidates: Array<{
@@ -412,7 +413,9 @@ export class WebUiExtensionRegistry {
         if (route.matchPrefix) {
           if (
             isFallbackPage &&
-            (!prefix || route.pattern.length > prefix.pattern.length) &&
+            (!prefix ||
+              route.pattern.length > prefix.pattern.length ||
+              (route.pattern.length === prefix.pattern.length && route.id.localeCompare(prefix.id) < 0)) &&
             (pathname === route.pattern || pathname.startsWith(`${route.pattern}/`))
           ) {
             prefix = route

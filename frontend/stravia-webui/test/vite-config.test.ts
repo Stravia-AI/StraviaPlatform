@@ -40,6 +40,7 @@ for (const strict of [false, true]) {
           }
           for (const source of [
             '@dawnroof/ui/ui/button?raw',
+            '@dawnroof/ui/package.json',
             '@dawnroof/ui/src/index.ts',
             '@dawnroof/ui/utils/../../../../src/lib/auth',
             '../stravia-webui/vendor/dawnroof-ui/src/ui/button/index.ts',

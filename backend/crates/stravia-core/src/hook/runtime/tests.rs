@@ -158,6 +158,12 @@ fn custom_headers_only_include_explicit_non_sensitive_values() {
         "X-Api-Key",
         "X-Goog-Api-Key",
         "X-Stravia-Csrf",
+        "X-Stravia-Approval",
+        "Proxy-Connection",
+        "Www-Authenticate",
+        "X-ApiKey",
+        "X-Auth",
+        "X-Auth_Value",
         "X-Duplicate",
         "X-Private",
     ];
@@ -175,6 +181,38 @@ fn custom_headers_only_include_explicit_non_sensitive_values() {
         runtime.custom_headers(&headers),
         std::collections::BTreeMap::from([("x-trace-ref".into(), "sample".into())])
     );
+}
+
+#[test]
+fn custom_headers_bound_count_bytes_and_reject_controls() {
+    let mut runtime = HookRuntime::default();
+    runtime
+        .set_forwarded_request_headers((0..33).map(|i| format!("x-{i}")).collect())
+        .unwrap();
+    let mut headers = http::HeaderMap::new();
+    for i in 0..33 {
+        headers.insert(
+            http::HeaderName::try_from(format!("x-{i}")).unwrap(),
+            http::HeaderValue::from_static(" value "),
+        );
+    }
+    let selected = runtime.custom_headers(&headers);
+    assert_eq!(selected.len(), 32);
+    assert!(!selected.contains_key("x-32"));
+    assert_eq!(selected["x-0"], "value");
+    headers.clear();
+    for (name, value) in [("x-0", "a\tb"), ("x-1", "  "), ("x-2", "\ttext")] {
+        headers.insert(name, value.parse().unwrap());
+    }
+    headers.insert("x-3", "a".repeat(4097).parse().unwrap());
+    assert!(runtime.custom_headers(&headers).is_empty());
+    headers.insert("x-4", "a".repeat(4096).parse().unwrap());
+    headers.insert("x-5", "b".repeat(4090).parse().unwrap());
+    headers.insert("x-6", http::HeaderValue::from_static("c"));
+    let selected = runtime.custom_headers(&headers);
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected["x-4"].len(), 4096);
+    assert_eq!(selected["x-5"].len(), 4090);
 }
 
 fn session_context() -> SessionContext {

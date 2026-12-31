@@ -28,7 +28,12 @@ impl stravia_admin::identity::AdminAuthProvider for ProjectAdmin {
     fn session_cookie_names(&self) -> &[&str] {
         &["custom_session"]
     }
-    async fn authenticate(&self, _: &str) -> Result<AdminPrincipal, AuthError> {
+    async fn authenticate(&self, token: &str) -> Result<AdminPrincipal, AuthError> {
+        match token {
+            "expired" => return Err(AuthError::Unauthorized),
+            "unavailable" => return Err(AuthError::Storage(anyhow::anyhow!("unavailable"))),
+            _ => {}
+        }
         Ok(AdminPrincipal {
             user_id: "user".into(),
             session_id: "session".into(),
@@ -46,8 +51,9 @@ impl stravia_admin::identity::AdminAuthProvider for ProjectAdmin {
         unreachable!()
     }
 
-    async fn logout(&self, _: &str) -> Result<(), AuthError> {
-        unreachable!()
+    async fn logout(&self, session: &str) -> Result<(), AuthError> {
+        assert_eq!(session, "session");
+        Ok(())
     }
 
     async fn change_credentials(
@@ -57,7 +63,10 @@ impl stravia_admin::identity::AdminAuthProvider for ProjectAdmin {
         _: Option<&str>,
         _: Option<&str>,
     ) -> Result<CredentialChangeResult, AuthError> {
-        unreachable!()
+        Ok(CredentialChangeResult {
+            username: None,
+            sessions_revoked: true,
+        })
     }
 }
 
@@ -83,12 +92,7 @@ impl AdminAuthorizer for ResourcePolicy {
             "http_route" => assert_eq!(target.id, Some("/global")),
             "settings" => {
                 assert_eq!(target.project_id, None);
-                if !principal.is_instance_admin() {
-                    return Err(AuthorizationDenied::forbidden(
-                        "forbidden",
-                        "Access denied.",
-                    ));
-                }
+                assert!(principal.is_instance_admin());
             }
             "widget" => {
                 assert!(matches!(target.project_id, Some("proj_a" | "proj_b")));
@@ -103,14 +107,95 @@ impl AdminAuthorizer for ResourcePolicy {
     }
 }
 
+#[test]
+fn session_cookie_handles_split_fields_and_rejects_ambiguity() {
+    use crate::http_auth::cookie;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.append(
+        header::COOKIE,
+        "=bad; session= ; x_session=other".parse().unwrap(),
+    );
+    headers.append(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(b"note=\x80; session= padded==  ").unwrap(),
+    );
+    assert_eq!(cookie(&headers, ""), None);
+    assert_eq!(cookie(&headers, "session"), Some("padded=="));
+    headers.append(header::COOKIE, "session=second".parse().unwrap());
+    assert_eq!(cookie(&headers, "session"), None);
+    headers.insert(header::COOKIE, "session=one; session=two".parse().unwrap());
+    assert_eq!(cookie(&headers, "session"), None);
+}
+
+#[tokio::test]
+async fn session_cookie_fallback_stops_on_storage_failure_and_clears_root() {
+    let routes = MountedHttpRoutes::default().with_admin_auth_provider(Arc::new(ProjectAdmin));
+    let (app, token, _dir) = gateway_and_token(
+        routes,
+        AdminMode::Server,
+        AdminEntryPolicy::new(&[], &[]).unwrap(),
+    )
+    .await;
+    let request = |method, path: &str, first: &str| {
+        Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/auth/{path}"))
+            .extension(ConnectInfo("127.0.0.1:1".parse::<SocketAddr>().unwrap()))
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::http_auth::CSRF_HEADER, "1")
+            .header(
+                header::COOKIE,
+                format!(
+                    "custom_session={first}; {}={token}",
+                    crate::http_auth::ACCESS_COOKIE
+                ),
+            )
+            .body(Body::from(json!({"current_password":""}).to_string()))
+            .unwrap()
+    };
+    let failed = app
+        .clone()
+        .oneshot(request(Method::GET, "state", "unavailable"))
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let state = app
+        .clone()
+        .oneshot(request(Method::GET, "state", "expired"))
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(state.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(body["authenticated"], true);
+    for (method, path) in [(Method::POST, "logout"), (Method::PUT, "credentials")] {
+        let response = app
+            .clone()
+            .oneshot(request(method, path, "expired"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| {
+                    let value = value.to_str().unwrap();
+                    value.starts_with("custom_session=; Path=/;") && value.contains("Max-Age=0")
+                })
+        );
+    }
+}
+
 #[tokio::test]
 async fn session_cookie_and_unscoped_resource_use_configured_providers() {
     for custom in [false, true] {
         let mut routes = MountedHttpRoutes::default().with_scoped_admin_routes(
-            AdminRouteScope::Resource {
+            AdminRouteScope::ResourcePolicy {
                 kind: "report",
                 id_param: Some("id"),
-                project_param: None,
             },
             Router::new().route("/report/{id}", get(|| async { StatusCode::OK })),
         );
