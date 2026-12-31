@@ -29,6 +29,10 @@ describe('provider model form', () => {
   test('removes retired specification fields while preserving explicit supported efforts', () => {
     const metadata = {
       name: 'Model',
+      schema_version: 2,
+      operations: [],
+      features: ['vision'],
+      capabilities: ['image_input'],
       attachment: true,
       reasoning: true,
       tool_call: true,
@@ -58,6 +62,9 @@ describe('provider model form', () => {
     expect(JSON.parse(result.json!)).toEqual({
       id: 'model-id',
       name: 'Model',
+      schema_version: 2,
+      operations: [],
+      features: ['vision'],
       limit: { context: 128000, output: 32000 },
       reasoning_efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'custom'],
     })

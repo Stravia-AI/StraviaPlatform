@@ -2,7 +2,7 @@
 import type { Snippet } from 'svelte'
 import { routePurposeLabels } from '#lib/logical-model.js'
 import * as m from '#lib/paraglide/messages.js'
-import type { VendorCapability } from '#lib/types.js'
+import type { ProviderModelOperation, VendorCapability } from '#lib/types.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -17,9 +17,9 @@ let {
   presets = false,
 }: {
   channelCapabilities: readonly VendorCapability[]
-  value: string[]
+  value: ProviderModelOperation[]
   disabled: boolean
-  onChange: (operations: string[]) => void
+  onChange: (operations: ProviderModelOperation[]) => void
   pinned?: Snippet
   presets?: boolean
 } = $props()
@@ -27,11 +27,13 @@ let {
 const uid = $props.id()
 const choices = $derived(declarationOptions(channelCapabilities))
 const shortcuts = $derived(
-  [
-    { label: m.provider_declaration_chat(), operations: ['infer'] },
-    { label: m.provider_declaration_search(), operations: ['infer', 'web_search'] },
-    { label: m.provider_declaration_voice(), operations: ['audio_speech', 'audio_transcription'] },
-  ].filter((preset) => preset.operations.every((op) => choices.some((choice) => choice.operation === op))),
+  (
+    [
+      { label: m.provider_declaration_chat(), operations: ['infer'] },
+      { label: m.provider_declaration_search(), operations: ['infer', 'web_search'] },
+      { label: m.provider_declaration_voice(), operations: ['audio_speech', 'audio_transcription'] },
+    ] satisfies { label: string; operations: ProviderModelOperation[] }[]
+  ).filter((preset) => preset.operations.every((op) => choices.some((choice) => choice.operation === op))),
 )
 </script>
 
@@ -59,10 +61,6 @@ const shortcuts = $derived(
           onChange(checked ? [...value, option.operation] : value.filter((op) => op !== option.operation))} />
       <Field.Label for={`${uid}-${option.operation}`}>{routePurposeLabels[option.purpose]()}</Field.Label>
     </Field.Field>
-  {:else}
-    <Field.Description>{m.provider_declaration_unavailable()}</Field.Description>
   {/each}
-  {#if choices.length}
-    <Field.Description>{m.provider_declaration_modalities()}</Field.Description>
-  {/if}
+  <Field.Description>{m.provider_declaration_modalities()}</Field.Description>
 </Field.FieldSet>

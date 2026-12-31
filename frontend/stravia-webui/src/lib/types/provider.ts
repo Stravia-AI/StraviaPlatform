@@ -4,7 +4,11 @@ import type { ProviderOAuthStatus } from './oauth'
 import type { AllowanceSuspension, ProviderAccountHold } from './provider-allowance'
 import type { RoutePurpose, ThinkingLevelMapping } from './route'
 
-export type { ProviderModelLimit } from '#lib/generated/admin/types.gen.js'
+export type {
+  ProviderModelLimit,
+  ProviderModelOperation,
+  ProviderModelChanges,
+} from '#lib/generated/admin/types.gen.js'
 
 export interface Provider {
   id: string
@@ -130,14 +134,12 @@ export type SnapshotState =
 
 export type ProviderModelSelectionPolicy = 'auto' | 'force_enabled' | 'force_disabled'
 
-export interface ProviderModelModalities {
-  input: string[]
-  output: string[]
-}
+export type ProviderModelModalities = Admin.ProviderModelModalities
 
-export interface ModelSpecification {
-  limit?: Admin.ProviderModelLimit | null
-  modalities?: ProviderModelModalities | null
+export interface ModelSpecification extends Pick<
+  Admin.ProviderModelSpecification,
+  'schema_version' | 'operations' | 'features' | 'limit' | 'modalities'
+> {
   reasoning_efforts?: string[] | null
 }
 
@@ -180,9 +182,6 @@ export interface ProviderModelCost extends ProviderModelPrices {
 }
 
 export interface ProviderModelMetadata extends ModelSpecification {
-  schema_version?: number
-  operations?: string[]
-  features?: string[]
   id?: string | null
   name?: string | null
   description?: string | null

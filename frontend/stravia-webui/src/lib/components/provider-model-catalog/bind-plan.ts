@@ -1,23 +1,31 @@
 import { sortLogicalModels } from '#lib/logical-model.js'
 import { isTextPurpose } from '#lib/worker-text.js'
 import { declarationChanges } from './operations.js'
-import type { BindRouteInput, ProviderModelDetail, ProviderModelSummary, Route, RoutePurpose } from '#lib/types.js'
+import type {
+  BindRouteInput,
+  ProviderModelChanges,
+  ProviderModelDetail,
+  ProviderModelOperation,
+  ProviderModelSummary,
+  Route,
+  RoutePurpose,
+} from '#lib/types.js'
 
 export type BindDestinationMode = 'existing' | 'create'
 
 export interface BindConfirmation {
   mode: BindDestinationMode
   routeId: string
-  operations?: string[]
+  operations?: ProviderModelOperation[]
 }
 
 // 声明与绑定是两次独立提交。先记录已保存状态，重试时仅重做绑定。
 export async function confirmProviderBind<T>(params: {
   purpose: RoutePurpose
-  operations?: string[]
+  operations?: ProviderModelOperation[]
   saved?: RoutePurpose[]
   load: () => Promise<Pick<ProviderModelDetail, 'metadata' | 'revision'>>
-  update: (changes: Record<string, string[]>, revision: number) => Promise<Pick<ProviderModelDetail, 'route_purposes'>>
+  update: (changes: ProviderModelChanges, revision: number) => Promise<Pick<ProviderModelDetail, 'route_purposes'>>
   onSaved: (purposes: RoutePurpose[]) => void
   bind: () => Promise<T>
 }): Promise<T | undefined> {

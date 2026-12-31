@@ -41,7 +41,7 @@
   "provider_declaration_voice": "Two-way voice",
   "provider_declaration_bind_one": "Bind now",
   "provider_declaration_submit": "Save and bind",
-  "provider_declaration_unavailable": "No purposes are available for this channel.",
+  "provider_declaration_features": "Model features",
   "provider_declaration_not_supported": "Purposes saved, but this channel cannot bind the selected purpose. Check the model settings.",
   "provider_declaration_bind_failed": "Purposes saved, but binding failed. Try again. {error}",
   "provider_batch_description": "Select upstream models on {provider}. All selected bindings are saved together.",

@@ -16,7 +16,9 @@ import { validOutputLimit } from '#lib/provider-model-editing.js'
 import { providerModelSelectionPolicyLabel } from '#lib/provider-model-labels.js'
 import { inputValue } from '#lib/utils.js'
 import type {
+  ProviderModelChanges,
   ProviderModelDetail,
+  ProviderModelOperation,
   ProviderModelSelectionPolicy,
   ProviderModelSummary,
   VendorCapability,
@@ -53,7 +55,7 @@ let saving = $state(false)
 let detail = $state.raw<ProviderModelDetail>()
 let error = $state('')
 let limit = $state('')
-let operations = $state<string[]>()
+let operations = $state<ProviderModelOperation[]>()
 let input = $state<string[]>([])
 let output = $state<string[]>([])
 let efforts = $state<string[]>([])
@@ -147,7 +149,7 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
       await admin.providers.updateModelSelection(id, snapshot.id, selection, snapshot.revision)
     } else {
       // 单元格保存只提交实际变化的字段；出现的字段由服务端固定。
-      const changes: Record<string, unknown> = {}
+      const changes: ProviderModelChanges = {}
       if (currentField === 'context' || currentField === 'output') {
         const next = limit === '' ? null : Number(limit)
         if (currentField === 'output' && !validOutputLimit(next)) {
@@ -274,7 +276,7 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
               {channelCapabilities}
               disabled={saving || locked}
               value={operations ?? detail.metadata.operations ?? []}
-              onChange={(next: string[]) => {
+              onChange={(next: ProviderModelOperation[]) => {
                 operations = next
                 const changes = declarationChanges(next, { input, output })
                 input = changes['modalities.input'] ?? input

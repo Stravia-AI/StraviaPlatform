@@ -3,7 +3,14 @@ import { untrack } from 'svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId, routePurposeLabels } from '#lib/logical-model.js'
 import type { SearchComboboxOption } from '#lib/search-combobox-option.js'
-import type { BindRouteInput, ProviderModelSummary, Route, RoutePurpose, VendorCapability } from '#lib/types.js'
+import type {
+  BindRouteInput,
+  ProviderModelOperation,
+  ProviderModelSummary,
+  Route,
+  RoutePurpose,
+  VendorCapability,
+} from '#lib/types.js'
 import OperationSelect from './operation-select.svelte'
 import { selectedPurposes } from './operations.js'
 import {
@@ -60,7 +67,7 @@ let {
 
 const eligible = $derived(model ? supportedRoutePurposes(model) : [])
 const declaring = $derived(eligible.length === 0)
-let operations = $state<string[]>([])
+let operations = $state<ProviderModelOperation[]>([])
 const purposes = $derived(declaring ? selectedPurposes(operations) : eligible)
 const isMultiPurpose = $derived(purposes.length > 1)
 
@@ -214,7 +221,7 @@ const displayError = $derived(validationError || submitError)
             value={operations}
             disabled={submitting}
             presets
-            onChange={(next: string[]) => (operations = next)} />
+            onChange={(next: ProviderModelOperation[]) => (operations = next)} />
         {/if}
         {#if purposes.length > 0}
           {#if !declaring || isMultiPurpose}

@@ -1,5 +1,15 @@
 import { describe, expect, test } from 'bun:test'
 import { formatSpecificationTokens } from '../src/lib/model-specification'
+import { emptySpecificationFilter, matchesSpecification } from '../src/lib/model-specification-filter'
+
+test('filters treat omitted modality directions as unknown, never implicit text', () => {
+  const input = { ...emptySpecificationFilter, inputModalities: ['text'] }
+  const output = { ...emptySpecificationFilter, outputModalities: ['text'] }
+  const model = { schema_version: 2, features: ['vision'], operations: [], modalities: { output: ['text'] } }
+  expect(matchesSpecification(model, input)).toBe(false)
+  expect(matchesSpecification(model, output)).toBe(true)
+  expect(matchesSpecification({ modalities: { input: ['text'] } }, output)).toBe(false)
+})
 
 describe('formatSpecificationTokens', () => {
   test.each([

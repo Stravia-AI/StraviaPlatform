@@ -14,6 +14,7 @@ import { providerModelSelectionPolicyLabel } from '#lib/provider-model-labels.js
 import type {
   ProviderModelDetail,
   ProviderModelMetadata,
+  ProviderModelOperation,
   ProviderModelSelectionPolicy,
   VendorCapability,
 } from '#lib/types.js'
@@ -157,7 +158,7 @@ function addStringField(key: StringField): void {
 }
 
 function addModalities(): void {
-  metadata.modalities = { input: [], output: [] }
+  metadata.modalities = {}
   void focusControl('provider-model-input-modalities')
 }
 
@@ -182,7 +183,7 @@ function setStringField(key: StringField, value: string): void {
 }
 
 function setModalityValues(target: 'input' | 'output', values: string[]): void {
-  metadata.modalities ??= { input: [], output: [] }
+  metadata.modalities ??= {}
   metadata.modalities[target] = values
   touch(`modalities.${target}`)
 }
@@ -356,7 +357,7 @@ export function submit(): void {
             {channelCapabilities}
             {disabled}
             value={metadata.operations ?? []}
-            onChange={(operations: string[]) => {
+            onChange={(operations: ProviderModelOperation[]) => {
               metadata = withDeclaredOperations(metadata, operations)
               touch('operations')
             }}>

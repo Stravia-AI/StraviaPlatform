@@ -20,7 +20,7 @@ import {
   withDeclaredOperations,
 } from '../src/lib/components/provider-model-catalog/operations.js'
 import { buildProviderModelChanges, emptyPriceForm } from '../src/lib/components/price-form.js'
-import type { Provider, ProviderModelSummary, Route, RoutePurpose } from '../src/lib/types.js'
+import type { Provider, ProviderModelOperation, ProviderModelSummary, Route, RoutePurpose } from '../src/lib/types.js'
 
 function makeModel(id: string, route_purposes: RoutePurpose[]): ProviderModelSummary {
   return {
@@ -93,7 +93,7 @@ const account: Provider = {
 describe('provider operation declaration', () => {
   test('projects only required fields, preserving other modalities and non-routing tags', () => {
     const metadata = { features: ['vision'], modalities: { input: ['pdf'], output: ['audio'] } }
-    const operations = ['infer', 'audio_transcription', 'audio_speech', 'image_generation']
+    const operations: ProviderModelOperation[] = ['infer', 'audio_transcription', 'audio_speech', 'image_generation']
     const draft = withDeclaredOperations(metadata, operations)
     expect(draft.features).toEqual(['vision'])
     const { changes } = buildProviderModelChanges(metadata, draft, emptyPriceForm(), emptyPriceForm(), new Set())
@@ -124,11 +124,33 @@ describe('provider operation declaration', () => {
     })
   })
 
+  test('preserves absent directions and explicit empty declarations without pinning unrelated fields', () => {
+    const initial = { schema_version: 2, operations: [], features: ['vision'], modalities: { output: ['image'] } }
+    const cost = emptyPriceForm()
+    const draft = withDeclaredOperations(initial, ['infer'])
+    expect(draft.modalities).toEqual({ output: ['image', 'text'] })
+    expect(buildProviderModelChanges(initial, draft, cost, cost, new Set()).changes).toEqual({
+      operations: ['infer'],
+      'modalities.output': ['image', 'text'],
+    })
+    expect(buildProviderModelChanges(draft, { ...draft, operations: [] }, cost, cost, new Set()).changes).toEqual({
+      operations: [],
+    })
+    expect(buildProviderModelChanges(initial, { ...initial, name: 'Edited' }, cost, cost, new Set()).changes).toEqual({
+      name: 'Edited',
+    })
+  })
+
   test('filters declaration options by channel and counts only available models with no usable purpose', () => {
-    expect(declarationOptions(['search']).map((item) => item.operation)).toEqual(['web_search'])
-    expect(declarationOptions(['media_image']).map((item) => item.operation)).toEqual(['image_generation'])
-    expect(selectedPurposes(declarationOptions(['infer']).map((item) => item.operation))).toEqual([
+    const available = (capabilities: Parameters<typeof declarationOptions>[0]) =>
+      selectedPurposes(declarationOptions(capabilities).map((item) => item.operation))
+    const direct: RoutePurpose[] = ['inference', 'image_generation', 'audio_speech', 'audio_transcription']
+    expect(available(['media_image'])).toEqual(direct)
+    expect(available(['infer'])).toEqual(direct)
+    expect(available(['search'])).toEqual([
       'inference',
+      'image_generation',
+      'web_search',
       'audio_speech',
       'audio_transcription',
     ])

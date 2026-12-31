@@ -41,7 +41,7 @@
   "provider_declaration_voice": "双向语音",
   "provider_declaration_bind_one": "本次绑定",
   "provider_declaration_submit": "保存并绑定",
-  "provider_declaration_unavailable": "此通道暂无可选用途。",
+  "provider_declaration_features": "模型特性",
   "provider_declaration_not_supported": "用途已保存，但此通道无法绑定所选用途。请检查模型设置。",
   "provider_declaration_bind_failed": "用途已保存，绑定失败。请重试。{error}",
   "provider_batch_description": "选择「{provider}」上的上游模型。所选绑定将一起保存。",
