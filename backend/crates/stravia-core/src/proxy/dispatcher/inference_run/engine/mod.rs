@@ -1373,6 +1373,165 @@ async fn dispatch_pipeline_inner(context: DispatchContext<'_>) -> Response {
     }
     response
 }
+
+// 只投影可能不同的字段。保留原键、数组下标和缺省规则，让统一 diff 负责
+// 新增键的顺序、指针转义和全局路径上限，而不是逐字段重建这些规则。
+fn diff_ai_request_pointer_paths(before: &AiRequest, after: &AiRequest) -> Vec<String> {
+    use serde_json::{Map, Value, to_value};
+    use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent};
+
+    fn unchanged(a: &AiItem, b: &AiItem) -> bool {
+        let (MessageContent::Text(x), MessageContent::Text(y)) = (&a.content, &b.content) else {
+            // ContentBlock 没有 PartialEq，交给局部 JSON 投影比较。
+            return false;
+        };
+        (Arc::ptr_eq(x, y) || x == y)
+            && a.role == b.role
+            && a.tool_calls == b.tool_calls
+            && a.tool_call_id == b.tool_call_id
+            && a.meta == b.meta
+    }
+
+    fn fields(a: &AiRequest, b: &AiRequest) -> serde_json::Result<Map<String, Value>> {
+        let mut out = Map::new();
+        if a.model != b.model {
+            out.insert("model".into(), to_value(&a.model)?);
+        }
+        if a.instructions != b.instructions && a.instructions.is_some() {
+            out.insert("instructions".into(), to_value(&a.instructions)?);
+        }
+        // 这些配置没有 PartialEq；按序列化语义比较（包括浮点数的符号）。
+        out.insert("generation".into(), to_value(&a.generation)?);
+        if a.stream.enabled != b.stream.enabled || a.stream.include_usage != b.stream.include_usage
+        {
+            out.insert("stream".into(), to_value(&a.stream)?);
+        }
+        if a.tools != b.tools {
+            out.insert("tools".into(), to_value(&a.tools)?);
+        }
+        if a.tool_choice.is_some() || b.tool_choice.is_some() {
+            out.insert("tool_choice".into(), to_value(&a.tool_choice)?);
+        }
+        if a.parallel_tool_calls != b.parallel_tool_calls && a.parallel_tool_calls.is_some() {
+            out.insert(
+                "parallel_tool_calls".into(),
+                to_value(a.parallel_tool_calls)?,
+            );
+        }
+        if a.reasoning.level != b.reasoning.level
+            || a.reasoning.summary != b.reasoning.summary
+            || a.reasoning.target_control != b.reasoning.target_control
+        {
+            out.insert("reasoning".into(), to_value(&a.reasoning)?);
+        }
+        if let Some(format) = &a.response_format {
+            out.insert("response_format".into(), to_value(format)?);
+        }
+        out.insert("parameters".into(), to_value(&a.parameters)?);
+        if a.provider_options != b.provider_options && !a.provider_options.is_empty() {
+            out.insert("provider_options".into(), to_value(&a.provider_options)?);
+        }
+        if a.meta.source_protocol != b.meta.source_protocol
+            || a.meta.media_routing != b.meta.media_routing
+            || a.meta.vendor.ingress != b.meta.vendor.ingress
+            || a.meta.vendor.egress != b.meta.vendor.egress
+            || a.meta.vendor.passthrough_safe != b.meta.vendor.passthrough_safe
+        {
+            out.insert("meta".into(), to_value(&a.meta)?);
+        }
+        Ok(out)
+    }
+
+    fn project(a: &AiRequest, b: &AiRequest) -> serde_json::Result<(Value, Value)> {
+        let mut left = fields(a, b)?;
+        let mut right = fields(b, a)?;
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for (i, (x, y)) in a.items.iter().zip(&b.items).enumerate() {
+            if !unchanged(x, y) {
+                xs.resize(i, Value::Null);
+                ys.resize(i, Value::Null);
+                xs.push(to_value(x)?);
+                ys.push(to_value(y)?);
+            }
+        }
+        // 尾部增删只记录下标，不需要序列化新增或删除的项。
+        if a.items.len() != b.items.len() {
+            xs.resize(a.items.len(), Value::Null);
+            ys.resize(b.items.len(), Value::Null);
+        }
+        if !xs.is_empty() || !ys.is_empty() {
+            left.insert("items".into(), Value::Array(xs));
+            right.insert("items".into(), Value::Array(ys));
+        }
+        Ok((Value::Object(left), Value::Object(right)))
+    }
+
+    match project(before, after) {
+        Ok((left, right)) => crate::flight_recorder::diff_json_pointer_paths(&left, &right),
+        Err(error) => {
+            tracing::debug!(%error, "request hook diff serialization failed");
+            Vec::new()
+        }
+    }
+}
+
+#[test]
+fn diff_ai_request_pointer_paths_matches_full_value_diff() {
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, MessageContent, ResponseFormat, Role, ToolCall, ToolChoice,
+    };
+    let item = AiItem {
+        role: Role::User,
+        content: MessageContent::Text(Arc::new("hello".into())),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    };
+    let before = AiRequest::new("model", vec![item.clone(); 3]);
+    let check = |after: &AiRequest| {
+        let a = serde_json::to_value(&before).unwrap();
+        let b = serde_json::to_value(after).unwrap();
+        assert_eq!(
+            diff_ai_request_pointer_paths(&before, after),
+            crate::flight_recorder::diff_json_pointer_paths(&a, &b)
+        );
+        assert_eq!(
+            diff_ai_request_pointer_paths(after, &before),
+            crate::flight_recorder::diff_json_pointer_paths(&b, &a)
+        );
+    };
+    let mut after = before.clone();
+    check(&after);
+    after.items.push(item.clone());
+    check(&after);
+    after = before.clone();
+    after.generation.temperature = Some(0.7);
+    after.parameters.top_k = Some(5);
+    check(&after);
+    after.items[1].content = MessageContent::Text(Arc::new("edited".into()));
+    check(&after);
+    after.items[2].tool_calls = Some(vec![ToolCall::json("id", "search", "{}")]);
+    check(&after);
+    after.items.push(item.clone());
+    check(&after);
+    after
+        .meta
+        .vendor
+        .ingress
+        .insert("a/b~c".into(), true.into());
+    after.instructions = Some("test".into());
+    after.parallel_tool_calls = Some(false);
+    after.model = "other".into();
+    after.stream.enabled = true;
+    after.tool_choice = Some(ToolChoice::Auto);
+    after.response_format = Some(ResponseFormat::JsonObject);
+    after.items[0].content = MessageContent::Blocks(Vec::new());
+    check(&after);
+    after.items.extend(vec![item; 70]);
+    check(&after);
+}
+
 async fn dispatch_round(
     context: DispatchContext<'_>,
     delivery_state: &mut DeliveryState,
@@ -1425,11 +1584,8 @@ async fn dispatch_round(
         let observer = ctx
             .extensions
             .get::<crate::interaction_observation::RunObserver>();
-        let before_snapshot = if observer.is_some() && !active_hook_ids.is_empty() {
-            serde_json::to_value(request.as_ref()).ok()
-        } else {
-            None
-        };
+        let before_snapshot =
+            (observer.is_some() && !active_hook_ids.is_empty()).then(|| Arc::clone(request));
         let hook_started = std::time::Instant::now();
         let request_hook_result = inference_run
             .as_mut()
@@ -1452,11 +1608,10 @@ async fn dispatch_round(
                 Err(_) => "error",
             };
             let modified_pointer_paths = match before_snapshot {
-                Some(before) => serde_json::to_value(request.as_ref())
-                    .ok()
-                    .map(|after| crate::flight_recorder::diff_json_pointer_paths(&before, &after))
-                    .unwrap_or_default(),
-                None => Vec::new(),
+                Some(before) if !Arc::ptr_eq(&before, request) => {
+                    diff_ai_request_pointer_paths(&before, request)
+                }
+                _ => Vec::new(),
             };
             let hooks = if active_hook_ids.is_empty() {
                 vec![crate::flight_recorder::HookCheckpoint {

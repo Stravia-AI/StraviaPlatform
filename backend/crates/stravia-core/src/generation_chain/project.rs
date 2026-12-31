@@ -45,12 +45,31 @@ pub(super) fn projection_prefix(
     }
 }
 
+#[cfg(test)]
 pub(super) fn project_client_commit_cached(
     parent: &ActiveGenerationChain,
     request_delta: &AiRequest,
     response: &AiResponse,
     cached_admission: Option<(&AiRequest, AdmissionHashCache)>,
     gemini_output: Option<Vec<AiItem>>,
+) -> Result<ProjectedClientCommit, TurnCommitError> {
+    project_client_commit_cached_with_prefix(
+        parent,
+        request_delta,
+        response,
+        cached_admission,
+        gemini_output,
+        None,
+    )
+}
+
+pub(super) fn project_client_commit_cached_with_prefix(
+    parent: &ActiveGenerationChain,
+    request_delta: &AiRequest,
+    response: &AiResponse,
+    cached_admission: Option<(&AiRequest, AdmissionHashCache)>,
+    gemini_output: Option<Vec<AiItem>>,
+    verified: Option<&VerifiedParentPrefix>,
 ) -> Result<ProjectedClientCommit, TurnCommitError> {
     let fresh_states = &parent.fresh_inline_states;
     let mut client_request_delta = canonical_client_history_request(request_delta);
@@ -104,12 +123,36 @@ pub(super) fn project_client_commit_cached(
             let controls = (std::ptr::eq(request_delta, admission_input)
                 && matches!(client_request_delta, Cow::Borrowed(_)))
             .then_some(cache.controls_hash);
-            let prefix = projection_prefix(
-                inherited,
-                &client_items[..client_history_end],
-                &admission_input.items,
-                cache,
-            );
+            let prefix = if let Some(proof) = verified.filter(|proof| {
+                !replace_client_history
+                    && !rewrites_delta
+                    && proof.admission.matches(admission_input)
+                    && Arc::ptr_eq(&proof.client_parent, &parent.parent_client_items)
+            }) {
+                // 已核验的父代可有不同的条目分组；两侧分别按各自的边界截取，
+                // 仍逐单元核验本轮增量，不依赖父 ID 或指纹相等。
+                if items_equal(
+                    &client_items[parent_items..client_history_end],
+                    &admission_input.items[proof.matched_items..],
+                ) {
+                    Some((client_history_end, cache.hash, cache.units))
+                } else {
+                    inherited
+                }
+            } else if controls.is_some()
+                && parent_items == 0
+                && !replace_client_history
+                && !rewrites_delta
+            {
+                Some((client_history_end, cache.hash, cache.units))
+            } else {
+                projection_prefix(
+                    inherited,
+                    &client_items[..client_history_end],
+                    &admission_input.items,
+                    cache,
+                )
+            };
             (controls, prefix)
         }
         None => (None, inherited),

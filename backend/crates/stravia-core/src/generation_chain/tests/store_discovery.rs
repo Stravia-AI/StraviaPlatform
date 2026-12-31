@@ -3542,6 +3542,7 @@ async fn matching_prefix_prefers_ephemeral_upstream_continuation_when_transport_
                     namespace: "provider:model",
                     protocol: Some(OPEN_RESPONSES_2026_04_24),
                     actual_model: "model",
+                    prefix: resumed.effective_prefix_view(),
                     allow_ephemeral_response: false,
                 },
                 &resumed.parent_target(),
@@ -3562,6 +3563,7 @@ async fn matching_prefix_prefers_ephemeral_upstream_continuation_when_transport_
                     namespace: "provider:model",
                     protocol: Some(OPEN_RESPONSES_2026_04_24),
                     actual_model: "model",
+                    prefix: None,
                     allow_ephemeral_response: true,
                 },
                 &crate::router::GenerationParentTarget::Unresolved,
@@ -3583,6 +3585,7 @@ async fn matching_prefix_prefers_ephemeral_upstream_continuation_when_transport_
                     namespace: "provider:model",
                     protocol: Some(OPEN_RESPONSES_2026_04_24),
                     actual_model: "model",
+                    prefix: resumed.effective_prefix_view(),
                     allow_ephemeral_response: true,
                 },
                 &resumed.parent_target(),
@@ -3714,6 +3717,17 @@ async fn controls_prefix_wins_when_same_session_candidate_does_not_match() {
     assert_eq!(
         resumed.parent.parent_id.as_deref(),
         Some(controls_root.id())
+    );
+    let ingress = resumed.prefix_view().unwrap();
+    let effective = resumed.effective_prefix_view().unwrap();
+    assert!(ingress.matches_request(resumed.admission_input()));
+    assert!(!ingress.matches(resumed.request()));
+    assert!(effective.matches(resumed.request()));
+    assert_eq!(
+        effective.history_prefixes().last().unwrap().0,
+        stravia_runtime_contract::protocol::ir::canonical::history_context_hash(
+            &resumed.request().items
+        )
     );
     assert_eq!(resumed.request_delta.items.len(), 1);
     assert!(items_equal(

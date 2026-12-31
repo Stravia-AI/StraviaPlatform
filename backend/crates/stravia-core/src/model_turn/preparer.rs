@@ -406,6 +406,9 @@ async fn prepare_continuation(
                 principal,
                 ContinuationTarget {
                     namespace: target_namespace,
+                    prefix: lineage
+                        .prefix_view()
+                        .filter(|view| view.matches_request(provider_request)),
                     protocol: egress,
                     actual_model,
                     allow_ephemeral_response: allow_responses_websocket

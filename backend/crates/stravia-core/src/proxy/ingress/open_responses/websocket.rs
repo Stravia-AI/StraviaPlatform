@@ -271,7 +271,7 @@ impl StreamForwardProgress {
             self.observe_sequence(sequence);
             return;
         }
-        let Ok(mut body) = serde_json::from_str::<Value>(event) else {
+        let Ok(mut body) = crate::proxy::ingress::host_json::parse_value(event.as_bytes()) else {
             return;
         };
         self.observe_sequence(body.get("sequence_number").and_then(Value::as_u64));
@@ -306,7 +306,7 @@ fn terminal_event(text: &str) -> bool {
     if let Some((kind, _)) = crate::proxy::ingress::host_json::event(text) {
         return terminal(kind);
     }
-    serde_json::from_str::<Value>(text)
+    crate::proxy::ingress::host_json::parse_value(text.as_bytes())
         .ok()
         .is_some_and(|event| {
             event
@@ -383,7 +383,7 @@ async fn serve(
                         .extensions
                         .insert(connection_observation.clone());
                     let ingress = websocket_ingress(&gateway, pending_handshake.take());
-                    let parsed = serde_json::from_str::<Value>(&text);
+                    let parsed = crate::proxy::ingress::host_json::parse_value(text.as_bytes());
                     ingress.record_debug(|| {
                         ws_wire(
                             "client_to_platform",
@@ -902,7 +902,7 @@ async fn forward_response(
             }
         }
     } else {
-        let decoded = serde_json::from_slice::<Value>(&buffer).ok();
+        let decoded = crate::proxy::ingress::host_json::parse_value(&buffer).ok();
         let message = decoded
             .as_ref()
             .and_then(|body| {
