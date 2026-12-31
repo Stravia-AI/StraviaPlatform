@@ -43,6 +43,11 @@ pub(super) async fn insert_provider(
     tx: &mut sqlx::SqliteConnection<'_>,
     input: &Provider,
 ) -> anyhow::Result<()> {
+    // 冻结的 v1 表没有供应商 RPM 列，不能向调用方谎报保存成功。
+    anyhow::ensure!(
+        input.rpm_limit.is_none(),
+        "Provider RPM requires PostgreSQL v2"
+    );
     ensure_unique_name(tx, &input.name, None).await?;
     let vendor = normalize_provider_vendor(input.vendor.as_deref());
     let models_source = input
@@ -145,6 +150,10 @@ impl ProviderStore for SqliteProviderStore {
     }
 
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider> {
+        anyhow::ensure!(
+            input.rpm_limit.flatten().is_none(),
+            "Provider RPM requires PostgreSQL v2"
+        );
         let mut tx = self.pool.begin_write().await?;
         let current = sqlx::query_as::<_, Provider>(
     "SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode, last_test_success, last_test_at, is_enabled, credential_status, credential_invalid_at, revision, created_at, updated_at FROM providers WHERE id = ?",

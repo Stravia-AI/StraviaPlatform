@@ -48,6 +48,9 @@ pub(crate) async fn publish(
 
 // 删除代理和选用代理以同一修订号为事务前置条件。校验后任一方发布都会让另一方 CAS 失败。
 fn revision_key(key: &str) -> String {
+    if key == stravia_core::rpm::SETTINGS_KEY {
+        return stravia_core::rpm::RpmConfig::revision_key();
+    }
     let domain = if key == stravia_core::outbound_proxy::UPDATE_PROXY_MODE_KEY {
         stravia_core::outbound_proxy::SETTINGS_KEY
     } else {

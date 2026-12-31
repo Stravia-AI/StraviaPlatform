@@ -1513,9 +1513,9 @@ async fn copy_provider_targets_adds_connected_provider_once() -> anyhow::Result<
 async fn copy_provider_does_not_append_targets_by_default() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
     let mut input = api_key_provider_input("no-route-copy-provider");
-    input.rpm_limit = Some(20);
+    input.rpm_limit = Some(1000);
     let original = gw.admin().create_provider(input).await?;
-    assert_eq!(original.rpm_limit, Some(20));
+    assert_eq!(original.rpm_limit, Some(1000));
     add_manual_provider_model(&gw, &original.id, "source-upstream-model").await?;
 
     gw.admin()
@@ -1543,13 +1543,16 @@ async fn copy_provider_does_not_append_targets_by_default() -> anyhow::Result<()
         })
         .await?;
 
-    let mut copy_input = api_key_provider_input("another-provider");
-    copy_input.rpm_limit = original.rpm_limit;
-    let (copy, _) = gw
-        .admin()
-        .connect_provider_copy(&original.id, uuid::Uuid::new_v4(), false, copy_input, None)
-        .await?;
-    assert_eq!(copy.rpm_limit, None);
+    for (name, limit) in [("another-provider", None), ("limited-copy", Some(20))] {
+        let mut copy_input = api_key_provider_input(name);
+        copy_input.rpm_limit = limit;
+        let (copy, _) = gw
+            .admin()
+            .connect_provider_copy(&original.id, uuid::Uuid::new_v4(), false, copy_input, None)
+            .await?;
+        assert_eq!(copy.rpm_limit, limit);
+        assert_eq!(gw.admin().get_provider(&copy.id).await?.rpm_limit, limit);
+    }
 
     let models = gw.admin().list_models().await?;
     assert_eq!(models.len(), 1);

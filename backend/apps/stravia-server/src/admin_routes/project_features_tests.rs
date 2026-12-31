@@ -76,6 +76,113 @@ async fn send_json(
     Ok((status, json))
 }
 
+#[tokio::test]
+async fn provider_rpm_http_contract() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let mut config = GatewayConfig::default();
+    config.storage.backend = stravia_core::config::StorageBackendKind::Postgres;
+    config.storage.postgres.url = Some(db.database_url().to_owned());
+    let result = tokio::spawn(provider_rpm_contract(config)).await;
+    db.cleanup().await?;
+    result?
+}
+
+async fn provider_rpm_contract(mut config: GatewayConfig) -> anyhow::Result<()> {
+    use stravia_core::db::models::ProviderCredentialVersion;
+    let dir = tempfile::tempdir()?;
+    config.data_dir = dir.path().to_path_buf();
+    let gw = Gateway::new(config).await?;
+    let auth = AdminAuth::new(gw.storage.clone());
+    auth.ensure_native_admin().await?;
+    let token = auth.login_native().await?.access_token;
+    let app = create_router(
+        gw.clone(),
+        AdminHttpState::single_admin(auth, AdminMode::Desktop),
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
+    let path = "/api/v1/providers";
+    let mut id = String::new();
+    for (i, limit) in [
+        None,
+        Some(Value::Null),
+        Some(json!(0)),
+        Some(json!(-1)),
+        Some(json!(1)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = json!({"name":format!("rpm-http-{i}"),
+            "source":{"type":"custom","vendor":"custom","channel":"default","protocol":"openai-compatible","base_url":"http://127.0.0.1:1"},
+            "credential":{"type":"api_key","value":uuid::Uuid::new_v4().to_string()}});
+        if let Some(value) = &limit {
+            body["rpm_limit"] = value.clone();
+        }
+        let (status, result) = send_json(&app, &token, Method::POST, path, Some(body)).await?;
+        if limit
+            .as_ref()
+            .and_then(Value::as_i64)
+            .is_some_and(|n| n <= 0)
+        {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["data"]["rpm_limit"], limit.unwrap_or(Value::Null));
+        id = result["data"]["id"].as_str().unwrap().to_owned();
+    }
+    assert!(
+        gw.rpm_admission
+            .try_record_provider_send(&id, "first")
+            .is_ok()
+    );
+    assert!(
+        gw.rpm_admission
+            .try_record_provider_send(&id, "sibling")
+            .is_err()
+    );
+    let store = gw.storage.providers();
+    let provider = store.get(&id).await?.unwrap();
+    assert!(
+        store
+            .mark_credential_invalid(
+                &id,
+                ProviderCredentialVersion {
+                    provider_revision: provider.revision,
+                    oauth_status_version: None
+                }
+            )
+            .await?
+    );
+    let uri = format!("{path}/{id}");
+    for (patch, expected) in [
+        (json!({}), Some(json!(1))),
+        (json!({"rpm_limit":20}), Some(json!(20))),
+        (json!({"rpm_limit":0}), None),
+        (json!({"rpm_limit":-1}), None),
+        (json!({"rpm_limit":null}), Some(Value::Null)),
+    ] {
+        let (status, result) = send_json(&app, &token, Method::PATCH, &uri, Some(patch)).await?;
+        if let Some(limit) = expected {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["data"]["rpm_limit"], limit);
+            assert_eq!(result["data"]["credential_status"], "invalid");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(store.get(&id).await?.unwrap().rpm_limit, Some(20));
+        }
+    }
+    assert!(
+        gw.rpm_admission
+            .try_record_provider_send(&id, "sibling")
+            .is_ok()
+    );
+    Ok(())
+}
+
 async fn seed_openai_provider(gw: &Gateway, name: &str) -> anyhow::Result<String> {
     let provider = gw
         .storage

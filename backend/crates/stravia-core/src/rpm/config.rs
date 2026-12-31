@@ -49,6 +49,21 @@ impl DestinationRpmLimit {
 }
 
 impl RpmConfig {
+    pub fn revision_key() -> String {
+        format!("setting_revision:{SETTINGS_KEY}")
+    }
+
+    pub(crate) fn without_provider(raw: Option<&str>, id: &str) -> anyhow::Result<Option<String>> {
+        let mut config = Self::from_setting(raw)?;
+        let before = config.destinations.len();
+        config
+            .destinations
+            .retain(|entry| entry.worker_id.is_some() || entry.provider_id != id);
+        if before == config.destinations.len() {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_string(&config)?))
+    }
     pub fn from_setting(value: Option<&str>) -> anyhow::Result<Self> {
         let config: Self = value
             .map(serde_json::from_str)

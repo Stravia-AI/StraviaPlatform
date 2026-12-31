@@ -772,12 +772,8 @@ impl RouteScheduler {
                 self.default_worker_wait_ms(),
             );
 
-            if let Some(pref_rpm_at) = dispatch.preferred_rpm_wait_at
-                && (dispatch.idle_count == 0
-                    || policy.worth_waiting(
-                        pref_rpm_at.saturating_duration_since(now),
-                        preferred_rpm_remaining,
-                    ))
+            if let Some(pref_rpm_at) =
+                policy.preferred_wait(&dispatch, now, preferred_rpm_remaining)
             {
                 drop(queue_guard.take());
                 if let Some(observer) = observer {

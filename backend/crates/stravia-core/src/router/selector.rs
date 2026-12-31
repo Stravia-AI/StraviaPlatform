@@ -358,6 +358,7 @@ pub struct TargetRuntimeStatus {
 
 #[derive(Clone)]
 pub struct RoutePolicyState {
+    pub(crate) counters: Arc<crate::rpm::metrics::Counters>,
     pg18: Arc<std::sync::OnceLock<Arc<RoutingAvailability>>>,
     pub(crate) model_routing_holds: Arc<arc_swap::ArcSwap<crate::gateway::ModelRoutingHolds>>,
     origin: Instant,
@@ -542,6 +543,7 @@ impl RoutePolicyState {
             pg18: Default::default(),
             model_routing_holds: Default::default(),
             origin: Instant::now(),
+            counters: Default::default(),
             inner: Arc::new(Mutex::new(RoutePolicyStateInner::default())),
             worker_release_notify: Arc::new(tokio::sync::Notify::new()),
             worker_release_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -873,6 +875,7 @@ impl RoutePolicyState {
     /// Drop every cached price: a local admin write committed or a config
     /// epoch change was observed. Bumping the generation keeps loads that started
     /// before this call from reinserting stale entries.
+    /// 只更新已领取目标且 epoch 仍匹配的样本，过期尝试不得污染新一轮探测。
     pub(crate) fn record_first_token(&self, key: &str, epoch: u64, ms: i64) {
         let mut state = self.inner.lock();
         if let Some(runtime) = state.targets.get_mut(key)
@@ -1216,11 +1219,16 @@ impl RouteAttemptPolicy {
     ) {
         // 只复制恢复时间；绝不在健康锁内进入 RPM 锁（发包顺序为 RPM → 健康）。
         let (recovered, seq) = {
-            let inner = self.state.inner.lock();
+            let mut inner = self.state.inner.lock();
             (
                 self.ordered
                     .iter()
-                    .map(|c| inner.targets.get(&c.key).and_then(|r| r.recovered))
+                    .map(|c| {
+                        inner.targets.get_mut(&c.key).and_then(|r| {
+                            r.recovered = crate::rpm::gcra::active_recovery(r.recovered, now);
+                            r.recovered
+                        })
+                    })
                     .collect::<Vec<_>>(),
                 inner.selection_sequence,
             )
@@ -1260,17 +1268,36 @@ impl RouteAttemptPolicy {
         }
     }
 
-    pub(super) fn worth_waiting(&self, wait: Duration, preferred_left: Duration) -> bool {
-        // 同一根请求中的隐藏轮次是既有粘滞预算，非跨请求缓存亲和。
+    pub(super) fn preferred_wait(
+        &self,
+        dispatch: &WorkerDispatchSnapshot,
+        now: Instant,
+        remaining: Duration,
+    ) -> Option<Instant> {
+        let at = dispatch.preferred_rpm_wait_at?;
+        let wait = at.saturating_duration_since(now);
+        let alternative = if dispatch.idle_count > 0 {
+            Duration::ZERO
+        } else {
+            dispatch.earliest_rpm_at?.saturating_duration_since(now)
+        };
+        (wait <= remaining
+            && (alternative >= wait
+                || self.worth_waiting(wait.saturating_sub(alternative), remaining)))
+        .then_some(at)
+    }
+
+    fn worth_waiting(&self, wait: Duration, preferred_left: Duration) -> bool {
+        // 根请求内的上次选择不是跨请求缓存命中，不能为它额外阻塞更早就绪的候选。
         if self.preferred_source == Some("last_selected") {
-            return true;
+            return false;
         }
         let units = self
             .context
             .cache_affinity_match
             .as_ref()
             .map_or(0, |m| m.matched_prefix_units as u64);
-        // 无实测 prefill 时用 2k tokens/s、每匹配单元 4 tokens 作保守估算。外层另扣根请求剩余 preferred 预算。
+        // 无实测 prefill 时按 2k tokens/s、每匹配单元 4 tokens 估算，加 1.2 倍余量即 tokens × 3/5 ms。
         let tokens = self
             .context
             .estimated_uncached_input_tokens
@@ -1421,13 +1448,17 @@ impl RouteAttemptPolicy {
                         runtime.probe_epoch.is_none()
                     })
         });
-        // Skip 0-slot busy workers when selecting an immediate target to dispatch.
-        let priority = self
-            .ordered
-            .iter()
-            .filter(|item| effective_worker_available_slots(item, &inner).is_none_or(|s| s > 0))
-            .map(|item| item.target.priority)
-            .max()?;
+        // 先固定可投递泳道，再为整个泳道选一种比较规则，避免混合限额下的非传递比较。
+        let lane = |item: &RouteCandidate| {
+            (effective_worker_available_slots(item, &inner) != Some(0)).then_some((
+                preferred != Some(item.key.as_str()),
+                item.amber,
+                std::cmp::Reverse(item.target.priority),
+            ))
+        };
+        let best = self.ordered.iter().filter_map(lane).min()?;
+        let candidates = self.ordered.iter().filter(|item| lane(item) == Some(best));
+        let hrw = candidates.clone().all(|item| item.hrw.is_some());
         let explore = inner.selection_sequence % 64 == 63;
         let latency_of = |item: &RouteCandidate| {
             inner
@@ -1438,14 +1469,9 @@ impl RouteAttemptPolicy {
                 .or(item.latency)
         };
         let latency = self.strategy == RouteSelectionStrategy::LatencyPreference
-            && self
-                .ordered
-                .iter()
-                .filter(|item| {
-                    item.target.priority == priority
-                        && latency_of(item).is_some()
-                        && effective_worker_available_slots(item, &inner).is_none_or(|s| s > 0)
-                })
+            && candidates
+                .clone()
+                .filter(|item| latency_of(item).is_some())
                 .take(2)
                 .count()
                 == 2;
@@ -1454,9 +1480,7 @@ impl RouteAttemptPolicy {
             .ordered
             .iter()
             .enumerate()
-            .filter(|(_, item)| {
-                effective_worker_available_slots(item, &inner).is_none_or(|s| s > 0)
-            })
+            .filter(|(_, item)| lane(item) == Some(best))
             .min_by(|(_, left), (_, right)| {
                 let left_load = inner
                     .targets
@@ -1466,56 +1490,56 @@ impl RouteAttemptPolicy {
                     .targets
                     .get(&right.key)
                     .map_or_else(TargetLoad::default, |item| item.load);
-                let affinity = (preferred == Some(right.key.as_str()))
-                    .cmp(&(preferred == Some(left.key.as_str())));
                 let left_warm = left.worker_state.as_ref().is_some_and(|w| w.warm_loaded);
                 let right_warm = right.worker_state.as_ref().is_some_and(|w| w.warm_loaded);
-                affinity
-                    .then_with(|| left.amber.cmp(&right.amber))
-                    .then_with(|| right.target.priority.cmp(&left.target.priority))
-                    .then_with(|| {
-                        if latency {
-                            if explore {
-                                return left_load.last_selected.cmp(&right_load.last_selected);
-                            }
-                            let cost = |item: &RouteCandidate, load: TargetLoad| {
-                                latency_of(item).unwrap_or(f64::INFINITY)
-                                    * (1.0 + load.attempts as f64)
-                            };
-                            cost(left, left_load).total_cmp(&cost(right, right_load))
+                let order = if latency && explore {
+                    left_load.last_selected.cmp(&right_load.last_selected)
+                } else if latency || hrw {
+                    let cost = |item: &RouteCandidate, load: TargetLoad| {
+                        let base = if latency {
+                            latency_of(item).unwrap_or(f64::INFINITY)
                         } else {
-                            if let (Some(l), Some(r)) = (left.hrw, right.hrw) {
-                                return l.total_cmp(&r);
-                            }
-                            left_load.attempts.cmp(&right_load.attempts).then_with(|| {
-                                let left_tokens = if self.context.purpose == RoutePurpose::Inference
-                                {
-                                    left_load.input_tokens as f64
-                                } else {
-                                    0.0
-                                };
-                                let right_tokens =
-                                    if self.context.purpose == RoutePurpose::Inference {
-                                        right_load.input_tokens as f64
-                                    } else {
-                                        0.0
-                                    };
-                                ((1.0 + left.traffic + left_tokens) / left.recovery)
-                                    .partial_cmp(
-                                        &((1.0 + right.traffic + right_tokens) / right.recovery),
-                                    )
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                        }
+                            item.hrw.expect("finite lane")
+                        };
+                        base * (1.0 + load.attempts as f64)
+                    };
+                    cost(left, left_load).total_cmp(&cost(right, right_load))
+                } else {
+                    left_load.attempts.cmp(&right_load.attempts).then_with(|| {
+                        let pressure = |item: &RouteCandidate, load: TargetLoad| {
+                            let tokens = if self.context.purpose == RoutePurpose::Inference {
+                                load.input_tokens as f64
+                            } else {
+                                0.0
+                            };
+                            (1.0 + item.traffic + tokens) / item.recovery
+                        };
+                        pressure(left, left_load).total_cmp(&pressure(right, right_load))
                     })
+                };
+                order
                     .then_with(|| right_warm.cmp(&left_warm))
                     .then_with(|| left_load.last_selected.cmp(&right_load.last_selected))
             })
             .map(|(index, _)| index)?;
         let chosen = &self.ordered[index];
+        let counters = &self.state.counters;
+        use std::sync::atomic::Ordering::Relaxed;
+        if latency && explore {
+            counters.probe.fetch_add(1, Relaxed);
+        } else if latency
+            && candidates
+                .filter_map(latency_of)
+                .any(|ms| ms < latency_of(chosen).unwrap_or(f64::INFINITY))
+        {
+            // 在途惩罚使本轮避开未加权的最低延迟目标。
+            counters.switched.fetch_add(1, Relaxed);
+        }
         let reason = if preferred == Some(chosen.key.as_str()) {
+            counters.hit.fetch_add(1, Relaxed);
             "affiliated_hit"
         } else if preferred.is_some() {
+            counters.migrate.fetch_add(1, Relaxed);
             "affiliated_migrate"
         } else if !chosen.amber
             && self
@@ -1523,6 +1547,7 @@ impl RouteAttemptPolicy {
                 .iter()
                 .any(|c| c.amber && c.target.priority >= chosen.target.priority)
         {
+            counters.spill.fetch_add(1, Relaxed);
             "fresh_overflow"
         } else if latency && explore {
             "latency_explore"
@@ -1889,18 +1914,19 @@ fn latency_score(purpose: RoutePurpose, snapshot: &TargetSchedulingSnapshot) -> 
     if snapshot.successes_1h < 20 || snapshot.attempts_1h == 0 {
         return None;
     }
-    let (total, n) =
-        if purpose == RoutePurpose::Inference && snapshot.successful_first_token_ms_1h.is_some() {
-            (
-                snapshot.successful_first_token_ms_1h?,
-                snapshot.first_token_samples,
-            )
-        } else {
-            (
-                snapshot.successful_upstream_ms_1h?,
-                snapshot.duration_samples,
-            )
-        };
+    let (total, n) = if matches!(purpose, RoutePurpose::Inference | RoutePurpose::AudioSpeech)
+        && snapshot.successful_first_token_ms_1h.is_some()
+    {
+        (
+            snapshot.successful_first_token_ms_1h?,
+            snapshot.first_token_samples,
+        )
+    } else {
+        (
+            snapshot.successful_upstream_ms_1h?,
+            snapshot.duration_samples,
+        )
+    };
     let n = n.unwrap_or(snapshot.successes_1h);
     (total > 0 && n > 0).then_some(total as f64 / n as f64)
 }
@@ -2150,6 +2176,113 @@ mod tests {
             rpm.is_target_rpm_blocked(&to_selected(&targets[0], None), Instant::now()),
             Some(Instant::now() + Duration::from_secs(3))
         );
+    }
+
+    #[test]
+    fn affinity_wait_compares_extra_delay_and_absolute_budget() {
+        let now = Instant::now();
+        let targets = [target("small", 0), target("large", 0)];
+        let mut ctx = context(0);
+        ctx.cache_affinity_target = Some("small:model".into());
+        let mut policy = RouteAttemptPolicy::new(
+            "traffic_equalization",
+            &targets,
+            ctx,
+            &Default::default(),
+            Default::default(),
+        );
+        let mut dispatch = policy.inspect_worker_dispatch(
+            |t| {
+                Some(
+                    now + Duration::from_millis(if selected_target_key(t) == "small:model" {
+                        3000
+                    } else {
+                        60
+                    }),
+                )
+            },
+            true,
+            &targets,
+            &HashSet::new(),
+            0,
+        );
+        let budget = Duration::from_secs(5);
+        assert_eq!(dispatch.idle_count, 0);
+        assert_eq!(
+            dispatch.earliest_rpm_at,
+            Some(now + Duration::from_millis(60))
+        );
+        assert_eq!(policy.preferred_wait(&dispatch, now, budget), None);
+        dispatch.earliest_rpm_at = Some(now + Duration::from_millis(2900));
+        assert_eq!(
+            policy.preferred_wait(&dispatch, now, budget),
+            Some(now + Duration::from_secs(3))
+        );
+        assert_eq!(
+            policy.preferred_wait(&dispatch, now, Duration::from_secs(2)),
+            None
+        );
+        policy.preferred_source = Some("last_selected");
+        assert_eq!(policy.preferred_wait(&dispatch, now, budget), None);
+    }
+
+    #[test]
+    fn mixed_lane_is_order_independent_and_finite_lane_charges_inflight() {
+        let state = RoutePolicyState::default();
+        let make = |names: &[&str]| {
+            let targets = names.iter().map(|id| target(id, 0)).collect::<Vec<_>>();
+            let mut p = RouteAttemptPolicy::new(
+                "traffic_equalization",
+                &targets,
+                context(0),
+                &Default::default(),
+                state.clone(),
+            );
+            for item in &mut p.ordered {
+                (item.hrw, item.traffic) = match item.key.as_str() {
+                    "a:model" => (Some(1.0), 3.0),
+                    "b:model" => (Some(1.5), 1.0),
+                    _ => (None, 2.0),
+                };
+            }
+            p
+        };
+        for order in [
+            ["a", "b", "c"],
+            ["b", "c", "a"],
+            ["c", "a", "b"],
+            ["a", "c", "b"],
+            ["b", "a", "c"],
+            ["c", "b", "a"],
+        ] {
+            assert_eq!(next_provider(&mut make(&order)).as_deref(), Some("b"));
+        }
+        let mut first = make(&["a", "b"]);
+        let mut second = make(&["a", "b"]);
+        assert_eq!(next_provider(&mut first).as_deref(), Some("a"));
+        assert_eq!(next_provider(&mut second).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn overflow_uses_latency_of_green_lane() {
+        let targets = [target("small", 10), target("slow", 0), target("fast", 0)];
+        let mut p = RouteAttemptPolicy::new(
+            "latency_preference",
+            &targets,
+            context(0),
+            &Default::default(),
+            Default::default(),
+        );
+        for item in &mut p.ordered {
+            item.amber = item.key == "small:model";
+            item.latency = Some(if item.key == "fast:model" {
+                10.0
+            } else {
+                100.0
+            });
+            item.traffic = if item.key == "fast:model" { 50.0 } else { 0.0 };
+        }
+        assert_eq!(next_provider(&mut p).as_deref(), Some("fast"));
     }
 
     #[test]
@@ -4185,7 +4318,7 @@ mod tests {
             k_slow
         );
 
-        // AudioSpeech 与其他独立能力统一以完整请求耗时排序。
+        // AudioSpeech 优先比较首个音频块耗时，缺少样本时回退到完整请求耗时。
         let tts_snapshot = RouteSchedulingSnapshot {
             targets: vec![
                 TargetSchedulingSnapshot {
@@ -4219,8 +4352,8 @@ mod tests {
             RoutePolicyState::default(),
         );
         assert_eq!(
-            selected_target_key(&tts_policy.next_healthy().expect("fast E2E target")),
-            k_slow
+            selected_target_key(&tts_policy.next_healthy().expect("fast TTFB target")),
+            k_fast
         );
 
         // 3. >= 20 samples on AudioTranscription ranks by success_rate / avg_e2e_secs (E2E):

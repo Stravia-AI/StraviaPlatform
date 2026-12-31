@@ -1,5 +1,6 @@
 mod config;
 pub(crate) mod gcra;
+pub(crate) mod metrics;
 pub mod runtime;
 pub use config::{DestinationRpmLimit, RpmConfig, SETTINGS_KEY};
 pub use runtime::RouteScheduler;

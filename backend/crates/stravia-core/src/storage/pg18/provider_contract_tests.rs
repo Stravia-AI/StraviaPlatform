@@ -122,11 +122,27 @@ async fn provider_rpm_patch_and_orphan_cleanup() -> anyhow::Result<()> {
         assert_eq!(store.update(id,patch(Some(None))).await?.rpm_limit,None);
         let settings=storage.settings();
         let key=crate::rpm::SETTINGS_KEY;
-        settings.set(key,&serde_json::json!({"destinations":[{"provider_id":id,"model":"a","rpm_limit":20},{"provider_id":"other","model":"b","rpm_limit":1000}]}).to_string()).await?;
-        store.delete(id).await?;
+        let raw = serde_json::json!({"destinations":[
+            {"provider_id":id,"model":"a","rpm_limit":20},
+            {"provider_id":"other","model":"b","rpm_limit":1000},
+            {"provider_id":"","worker_id":"w","worker_engine_id":"engine","model":"a","rpm_limit":30}
+        ]}).to_string();
+        let revision=crate::rpm::RpmConfig::revision_key();
+        assert!(settings.publish_revision(&revision,None,"1",&[(key,&raw)]).await?);
+        let changes = [(key, raw.as_str())];
+        let ((), published) = tokio::try_join!(
+            store.delete(id),
+            settings.publish_revision(&revision, Some("1"), "2", &changes)
+        )?;
+        // 表单先提交则删除在新版本上清理；删除先提交则表单必须冲突。
+        let version = if published { "3" } else { "2" };
+        assert_eq!(settings.get(&revision).await?.as_deref(), Some(version));
+        // 删除提交后，先前打开的表单即使带完整旧配置也不能复活孤儿。
+        assert!(!settings.publish_revision(&revision,Some("1"),"2",&[(key,&raw)]).await?);
         let config=crate::rpm::RpmConfig::from_setting(settings.get(key).await?.as_deref())?;
-        assert_eq!(config.destinations.len(),1);
+        assert_eq!(config.destinations.len(),2);
         assert_eq!(config.destinations[0].provider_id,"other");
+        assert_eq!(config.destinations[1].worker_id.as_deref(),Some("w"));
         Ok(())
     }.await;
     isolated.cleanup().await?;

@@ -388,19 +388,41 @@ impl ProviderStore for Pg18DomainStore {
             return Ok(());
         }
         super::routes::lock_bound_routes(&mut tx, id).await?;
+        // 与 publish_revision 同序：先锁修订号，再锁正文。旧配置可能没有修订号，
+        // 临时占位避免并发首次发布越过空行锁；未改正文时恢复缺省状态。
+        let revision = crate::rpm::RpmConfig::revision_key();
+        let inserted = sqlx::query(
+            "INSERT INTO settings(name,value) VALUES ($1,'0') ON CONFLICT(name) DO NOTHING",
+        )
+        .bind(&revision)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .rows_affected()
+            == 1;
+        let prior: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE name=$1 FOR UPDATE")
+                .bind(&revision)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
         let setting =
             sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE name=$1 FOR UPDATE")
                 .bind(crate::rpm::SETTINGS_KEY)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(map_sqlx_error)?;
-        let mut config = crate::rpm::RpmConfig::from_setting(setting.as_deref())?;
-        let before = config.destinations.len();
-        config.destinations.retain(|entry| entry.provider_id != id);
-        if before != config.destinations.len() {
-            sqlx::query("UPDATE settings SET value=$1, updated_at=CURRENT_TIMESTAMP WHERE name=$2")
-                .bind(serde_json::to_string(&config)?)
-                .bind(crate::rpm::SETTINGS_KEY)
+        if let Some(next) = crate::rpm::RpmConfig::without_provider(setting.as_deref(), id)? {
+            let version = prior
+                .parse::<u64>()?
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("revision overflow"))?;
+            sqlx::query("UPDATE settings SET value=CASE WHEN name=$1 THEN $2 ELSE $3 END, updated_at=CURRENT_TIMESTAMP WHERE name IN ($1,$4)")
+                .bind(&revision).bind(version.to_string()).bind(next).bind(crate::rpm::SETTINGS_KEY)
+                .execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        } else if inserted {
+            sqlx::query("DELETE FROM settings WHERE name=$1")
+                .bind(&revision)
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx_error)?;

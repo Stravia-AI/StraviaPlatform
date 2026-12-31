@@ -770,6 +770,25 @@ impl ProviderStore for MemoryStorage {
         let mut routes = self.models.write().await;
         let mut provider_models = self.provider_models.write().await;
         let mut oauth_credentials = self.oauth_credentials.credentials.write().await;
+        let mut settings = self.settings.write().await;
+        let revision = crate::rpm::RpmConfig::revision_key();
+        let cleanup = if let Some(index) = settings
+            .iter()
+            .position(|(k, _)| k == crate::rpm::SETTINGS_KEY)
+            && let Some(next) =
+                crate::rpm::RpmConfig::without_provider(Some(&settings[index].1), id)?
+        {
+            let prior = settings
+                .iter()
+                .find(|(k, _)| k == &revision)
+                .map(|(_, v)| v.parse::<u64>())
+                .transpose()?
+                .unwrap_or_default();
+            let version = prior.checked_add(1).context("revision overflow")?;
+            Some((index, next, version.to_string()))
+        } else {
+            None
+        };
         self.plugin_store.remove_memory_provider_data(id).await;
         {
             let mut plans = self.provider_cost_plans.write().await;
@@ -802,6 +821,14 @@ impl ProviderStore for MemoryStorage {
                     price_currency: None,
                     created_at: now_rfc3339(),
                 });
+            }
+        }
+        if let Some((index, next, version)) = cleanup {
+            settings[index].1 = next;
+            if let Some((_, v)) = settings.iter_mut().find(|(k, _)| k == &revision) {
+                *v = version;
+            } else {
+                settings.push((revision, version));
             }
         }
         providers.retain(|provider| provider.id != id);
@@ -2853,6 +2880,32 @@ mod tests {
         assert_eq!(updated.targets[0].provider_id().unwrap(), "p2");
         assert_eq!(updated.targets[0].id, surviving_id);
         assert_eq!(updated.targets[0].created_at, surviving_created_at);
+    }
+
+    #[tokio::test]
+    async fn provider_rpm_memory_delete_rejects_stale_settings() -> anyhow::Result<()> {
+        let storage = MemoryStorage::new(vec![provider("p1")], Vec::new(), Vec::new());
+        let key = crate::rpm::SETTINGS_KEY;
+        let revision = crate::rpm::RpmConfig::revision_key();
+        let raw = r#"{"destinations":[{"provider_id":"p1","model":"m","rpm_limit":20}]}"#;
+        SettingsStore::set(&storage, key, raw).await?;
+        ProviderStore::delete(&storage, "p1").await?;
+        assert_eq!(
+            SettingsStore::get(&storage, &revision).await?.as_deref(),
+            Some("1")
+        );
+        assert!(
+            !storage
+                .publish_revision(&revision, None, "1", &[(key, raw)])
+                .await?
+        );
+        let stored = SettingsStore::get(&storage, key).await?;
+        assert!(
+            crate::rpm::RpmConfig::from_setting(stored.as_deref())?
+                .destinations
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[tokio::test]

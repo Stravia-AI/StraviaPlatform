@@ -844,6 +844,7 @@ pub struct ApiKeyWithBindings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateProvider {
+    #[serde(default)]
     pub rpm_limit: Option<i32>,
     #[serde(default)]
     pub name: Option<String>,

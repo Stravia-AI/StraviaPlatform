@@ -1939,6 +1939,51 @@ mod rpm_admission {
     }
 
     #[tokio::test]
+    async fn provider_rpm_busy_skips_sibling_before_another_send() -> anyhow::Result<()> {
+        let fixture = fixture(false).await;
+        let gw = &fixture.gateway;
+        let [a, b] = &fixture.providers;
+        gw.admin().create_manual_provider_model(a, "sibling", CreateManualProviderModel {
+            metadata: serde_json::json!({"id":"sibling", "name":"sibling", "modalities":{"input":["text"],"output":["text"]}}),
+            template_id: None,
+        }).await?;
+        let mut first = target(a);
+        first.priority = Some(2);
+        let mut sibling = target(a);
+        sibling.model = "sibling".into();
+        sibling.priority = Some(1);
+        gw.admin()
+            .create_model(CreateRoute {
+                purpose: crate::db::models::RoutePurpose::Inference,
+                model_id: "rpm-mixed".into(),
+                display_name: None,
+                balance: None,
+                targets: vec![first, sibling, target(b)],
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await?;
+        let rpm = &gw.rpm_admission;
+        rpm.apply_provider_limit(a, Some(1));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *rpm.validation_gate.lock() = Some((entered.clone(), release.clone()));
+        let gateway = gw.clone();
+        let key = fixture.key.clone();
+        let pending = tokio::spawn(async move { execute(&gateway, &key, "rpm-mixed").await });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified()).await?;
+        // 另一条路由在选中 A/m1 后、发送提交前占用 A 的最后一个名额。
+        let competing = execute(gw, &fixture.key, "rpm-a").await;
+        release.notify_one();
+        assert!(competing?.iter().all(Result::is_ok));
+        assert!(pending.await??.iter().all(Result::is_ok));
+        assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.calls[1].load(Ordering::SeqCst), 1);
+        assert_eq!(rpm.metrics_snapshot()["rpm_reject_total"]["provider"], 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn account_suspension_between_selection_and_send_blocks_dispatch() -> anyhow::Result<()> {
         use crate::db::models::{AllowanceSuspensionState, ProviderCredentialVersion};
         let fixture = fixture(true).await;
@@ -2437,7 +2482,7 @@ mod rpm_admission {
     }
 
     #[tokio::test]
-    async fn original_target_gets_five_seconds_before_an_available_backup() {
+    async fn original_target_outside_budget_immediately_uses_an_available_backup() {
         let fixture = fixture(false).await;
         let mut preferred = target(&fixture.providers[0]);
         preferred.priority = Some(10);
@@ -2472,14 +2517,14 @@ mod rpm_admission {
             CancellationToken::new(),
             stravia_runtime_contract::Deadline::never(),
         );
-        fixture.gateway.rpm_admission.wait_started.notified().await;
-        tokio::time::advance(Duration::from_millis(4_999)).await;
-        assert!(!waiting.is_finished());
-        assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 1);
-        assert_eq!(fixture.calls[1].load(Ordering::SeqCst), 0);
-        // Tokio 的 timer wheel 向上取整到毫秒；精确离窗边界另以直接请求验证。
-        tokio::time::advance(Duration::from_millis(2)).await;
-        waiting.await.unwrap().unwrap();
+        // 旧目标还要等 60s，远超 5s 优先预算；必须立即切换且不占用等待位。
+        let before = tokio::time::Instant::now();
+        tokio::select! {
+            biased;
+            () = fixture.gateway.rpm_admission.wait_started.notified() => panic!("unreachable preferred target queued"),
+            result = waiting => { result.unwrap().unwrap(); }
+        }
+        assert_eq!(tokio::time::Instant::now(), before);
         assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 1);
         assert_eq!(fixture.calls[1].load(Ordering::SeqCst), 1);
     }
@@ -2506,6 +2551,8 @@ mod rpm_admission {
         .await
         .unwrap()
         .unwrap();
+        // 让唯一目的地恰好在优先预算内恢复；下一隐藏轮次只能再等 25s。
+        tokio::time::advance(Duration::from_secs(55)).await;
         let waiting = spawn_root(
             &fixture,
             root.clone(),
@@ -2513,11 +2560,25 @@ mod rpm_admission {
             stravia_runtime_contract::Deadline::never(),
         );
         fixture.gateway.rpm_admission.wait_started.notified().await;
-        tokio::time::advance(Duration::from_millis(5_001)).await;
+        tokio::time::advance(Duration::from_millis(4_999)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        waiting.await.unwrap().unwrap();
+        assert_eq!(
+            fixture.gateway.rpm_admission.metrics_snapshot()["affiliated_routing_total"]["wait"],
+            1
+        );
+        let waiting = spawn_root(
+            &fixture,
+            root.clone(),
+            CancellationToken::new(),
+            stravia_runtime_contract::Deadline::never(),
+        );
         fixture.gateway.rpm_admission.wait_started.notified().await;
         tokio::time::advance(Duration::from_millis(24_998)).await;
         assert!(!waiting.is_finished());
-        assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 2);
         tokio::time::advance(Duration::from_millis(2)).await;
         exhausted(waiting.await.unwrap());
         let before = tokio::time::Instant::now();
@@ -2532,7 +2593,7 @@ mod rpm_admission {
             .unwrap(),
         );
         assert_eq!(tokio::time::Instant::now(), before);
-        assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

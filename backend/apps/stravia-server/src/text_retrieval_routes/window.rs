@@ -341,7 +341,12 @@ async fn last_slot(
     key: &str,
     policy: &Entitlement,
 ) -> anyhow::Result<()> {
-    app.fixture("DELETE FROM instance_window_counts; INSERT INTO instance_window_counts(instance_id,started_at_ms,cumulative) SELECT instance_id,last_at_ms-3600123,9999 FROM instance_window_clock").await?;
+    let pg = app.gateway.postgres_pool().is_some();
+    app.fixture(if pg {
+        "DELETE FROM instance_window_counts; INSERT INTO instance_window_counts(instance_id,shard_id,started_at,cumulative) SELECT instance_id,min(shard_id),max(last_clock_at)-interval '3600123 milliseconds',9999 FROM instance_window_shard_state GROUP BY instance_id"
+    } else {
+        "DELETE FROM instance_window_counts; INSERT INTO instance_window_counts(instance_id,started_at_ms,cumulative) SELECT instance_id,last_at_ms-3600123,9999 FROM instance_window_clock"
+    }).await?;
     let before = app.window().await?;
     assert_eq!(before["available"], 1);
     let release = before["earliest_release_at_ms"].as_i64().unwrap();
@@ -373,13 +378,19 @@ async fn last_slot(
         denied.json::<Value>().await?["error"]["code"],
         "target_rpm_exceeded"
     );
-    app.rpm(worker, "ranker", 2).await?;
+    // 1 → 2 仍保留首发的 60s TAT，后续实例故障检查必须独立于先前的目标窗口。
+    app.set_rpm(&json!({"preferred_wait_ms":0,"total_wait_ms":0,"destinations":[]}))
+        .await?;
     let paid = app.window().await?;
     assert_eq!(paid["total"], 10_002);
     assert!(paid["limit"].is_null());
     policy.paid.store(false, Ordering::Relaxed);
-    app.fixture("UPDATE instance_window_counts SET started_at_ms=0 WHERE cumulative=9999")
-        .await?;
+    app.fixture(if pg {
+        "UPDATE instance_window_counts SET started_at=timestamptz 'epoch' WHERE cumulative=9999"
+    } else {
+        "UPDATE instance_window_counts SET started_at_ms=0 WHERE cumulative=9999"
+    })
+    .await?;
     assert_eq!(app.window().await?["available"], 9997);
     Ok(())
 }
@@ -399,11 +410,19 @@ async fn no_dispatch(
 
 async fn unavailable(app: &Platform, worker: &mut Worker, key: &str) -> anyhow::Result<()> {
     for (fault, code, restore) in [
-        (
-            "UPDATE instance_window_clock SET last_at_ms=last_at_ms+86400000",
-            "instance_clock_anomaly",
-            "UPDATE instance_window_clock SET last_at_ms=last_at_ms-86400000",
-        ),
+        if app.gateway.postgres_pool().is_some() {
+            (
+                "UPDATE instance_window_shard_state SET last_clock_at=last_clock_at+interval '1 day'",
+                "instance_clock_anomaly",
+                "UPDATE instance_window_shard_state SET last_clock_at=last_clock_at-interval '1 day'",
+            )
+        } else {
+            (
+                "UPDATE instance_window_clock SET last_at_ms=last_at_ms+86400000",
+                "instance_clock_anomaly",
+                "UPDATE instance_window_clock SET last_at_ms=last_at_ms-86400000",
+            )
+        },
         (
             "ALTER TABLE instance_window_counts RENAME TO unavailable_counts",
             "instance_window_unavailable",
@@ -1073,7 +1092,9 @@ async fn queue_full_after_admission(config: GatewayConfig) -> anyhow::Result<()>
     // 唯一等待位也能复用；排队本身不计次。
     let (next, resume) = enqueue("next").await?;
     assert_eq!(app.window().await?["total"], 3);
-    config["destinations"][0]["rpm_limit"] = json!(3);
+    // 连续 GCRA 调整上限保留旧 TAT：2 → 3 的突发容量均为 2，不会多出第三个名额。
+    // 清除目标限额释放已复用等待位的请求。
+    config["destinations"] = json!([]);
     app.set_rpm(&config).await?;
     resume.send(()).unwrap();
     serve_one(&mut worker).await?;

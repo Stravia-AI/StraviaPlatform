@@ -17,16 +17,24 @@ pub(super) struct Rate {
     burst: u32,
 }
 
+pub(crate) const SLOW_START_WINDOW: Duration = Duration::from_secs(30);
+
+pub(crate) fn active_recovery(since: Option<Instant>, now: Instant) -> Option<Instant> {
+    since.filter(|t| now.saturating_duration_since(*t) < SLOW_START_WINDOW)
+}
+
 pub(crate) fn ramp(elapsed: Duration) -> f64 {
-    0.20 + 0.80 * (elapsed.as_secs_f64() / 30.0).min(1.0)
+    0.20 + 0.80 * (elapsed.as_secs_f64() / SLOW_START_WINDOW.as_secs_f64()).min(1.0)
 }
 
 impl Rate {
     pub(super) fn new(limit: i32, ratio: f64) -> Self {
-        let rpm = f64::from(limit) * ratio;
+        let rpm = f64::from(limit.max(1)) * ratio;
         // 允许很小的并发对（重定向、Worker 预留），通常为六秒的额度，最高 60。
         // 1/2/20/1000 RPM 对应 1/2/2/60；恢复使用浮点速率，不会取整断流。
-        let burst = (limit as u32).div_ceil(10).clamp(2, 60).min(limit as u32);
+        let burst = ((rpm / 10.0).ceil() as u32)
+            .clamp(2, 60)
+            .min((rpm.ceil() as u32).max(1));
         Self {
             rpm,
             interval: Duration::from_nanos((60_000_000_000.0 / rpm).ceil() as u64),
@@ -92,6 +100,9 @@ mod tests {
             recovered: Some(now),
             ..Default::default()
         };
+        assert_eq!(Rate::new(0, 1.0).burst, 1);
+        assert_eq!(b.rate(1000, now).burst, 20);
+        assert_eq!(b.rate(1000, now + SLOW_START_WINDOW).burst, 60);
         assert_eq!(b.rate(20, now).rpm, 4.0);
         assert_eq!(b.rate(20, now).interval, Duration::from_secs(15));
         assert_eq!(b.rate(20, now + Duration::from_secs(30)).rpm, 20.0);

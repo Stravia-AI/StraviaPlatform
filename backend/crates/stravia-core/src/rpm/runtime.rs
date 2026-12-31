@@ -1,5 +1,6 @@
 use super::gcra::{Bucket as DestinationWindow, Rate};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -197,6 +198,7 @@ impl RouteScheduler {
 
 #[derive(Default)]
 struct State {
+    counters: Arc<super::metrics::Counters>,
     #[cfg(feature = "test-support")]
     text_gate: Option<TextGate>,
     config: RpmConfig,
@@ -258,7 +260,29 @@ impl State {
         })
     }
 
-    fn blocked(&self, key: &DestinationKey, now: Instant) -> Option<(Instant, BusyScope)> {
+    fn reconcile_windows(&mut self, now: Instant) {
+        self.windows.retain(|key, window| {
+            window.recovered = super::gcra::active_recovery(window.recovered, now);
+            if self.limits.contains_key(key) || (window.recovered.is_some() && matches!(key, DestinationKey::Provider { provider_id, .. } if self.providers.contains_key(provider_id))) {
+                return true;
+            }
+            // 不限期间不保留债务；在途资格仍由原 guard 释放。
+            window.reset();
+            window.recovered = None;
+            window.pending != 0
+        });
+    }
+
+    fn blocked(&mut self, key: &DestinationKey, now: Instant) -> Option<(Instant, BusyScope)> {
+        if let Some(window) = self.windows.get_mut(key)
+            && window.recovered.is_some()
+            && super::gcra::active_recovery(window.recovered, now).is_none()
+        {
+            window.recovered = None;
+            if window.pending == 0 && !self.limits.contains_key(key) {
+                self.windows.remove(key);
+            }
+        }
         let provider = self
             .provider(key)
             .and_then(|(limit, b)| b.blocked_until(*limit, 0, now));
@@ -447,9 +471,12 @@ impl Default for RouteScheduler {
 impl RouteScheduler {
     pub(crate) fn new(policy: crate::router::RoutePolicyState) -> Self {
         Self {
+            inner: Arc::new(Mutex::new(State {
+                counters: policy.counters.clone(),
+                ..Default::default()
+            })),
             policy,
             worker_publication: Default::default(),
-            inner: Default::default(),
             changed: Default::default(),
             published: Default::default(),
             #[cfg(test)]
@@ -539,16 +566,8 @@ impl RouteScheduler {
         }
         let publication = self.worker_publication.write();
         let mut state = self.inner.lock();
-        // 不限期间不记录历史；只有始终受限的目的地保留窗口，数值调整不返还发送额度。
-        state.windows.retain(|key, window| {
-            if limits.contains_key(key) {
-                return true;
-            }
-            // 在途资格随 guard 释放，不能在取消再启用限额时错扣另一请求的预留。
-            window.reset();
-            window.pending != 0
-        });
         state.limits = limits;
+        state.reconcile_windows(Instant::now());
         state.config = config;
         state.publish();
         drop(state);
@@ -561,11 +580,12 @@ impl RouteScheduler {
         state.providers = providers
             .into_iter()
             .filter_map(|p| {
-                let rpm = p.rpm_limit?;
+                let rpm = p.rpm_limit.filter(|n| *n > 0)?;
                 let bucket = state.providers.remove(&p.id).unwrap_or_default().1;
                 Some((p.id, (rpm, bucket)))
             })
             .collect();
+        state.reconcile_windows(Instant::now());
         state.publish();
         drop(state);
         self.notify_publication();
@@ -575,8 +595,8 @@ impl RouteScheduler {
         let mut state = self.inner.lock();
         if let Some(limit) = limit.filter(|n| *n > 0) {
             state.providers.entry(id.into()).or_default().0 = limit;
-        } else {
-            state.providers.remove(id);
+        } else if state.providers.remove(id).is_some() {
+            state.reconcile_windows(Instant::now());
         }
         state.publish();
         drop(state);
@@ -609,7 +629,7 @@ impl RouteScheduler {
             .or_else(|| recovered.and_then(|_| state.provider(&key).map(|p| p.0)))
         {
             let b = state.windows.entry(key).or_default();
-            b.recovered = b.recovered.max(recovered);
+            b.recovered = super::gcra::active_recovery(b.recovered.max(recovered), now);
             let rate = b.rate(limit, now);
             sample(rate, b.pressure(rate, now));
         }
@@ -648,7 +668,16 @@ impl RouteScheduler {
         self.inner.lock().version
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
+    pub fn try_record_provider_send(&self, id: &str, model: &str) -> Result<(), Instant> {
+        Self::record_send(
+            &mut self.inner.lock(),
+            &DestinationKey::for_provider(id, model),
+            Instant::now(),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     fn record_send(state: &mut State, key: &DestinationKey, now: Instant) -> Result<(), Instant> {
         match Self::admit_send(state, key, now, SendPhase::FollowUp).unwrap() {
             SendDecision::WaitUntil(at) => Err(at),
@@ -664,6 +693,11 @@ impl RouteScheduler {
         phase: SendPhase,
     ) -> Result<SendDecision, AdmissionError> {
         if let Some((at, scope)) = state.blocked(key, now) {
+            match scope {
+                BusyScope::Provider => &state.counters.provider_busy,
+                BusyScope::Destination => &state.counters.destination_busy,
+            }
+            .fetch_add(1, Relaxed);
             tracing::trace!(?scope, ?phase, "route scheduler busy");
             return match phase {
                 SendPhase::Initial => Err(AdmissionError::Busy(scope)),
@@ -710,6 +744,7 @@ impl RouteScheduler {
             let total_left =
                 Duration::from_millis(state.config.total_wait_ms).saturating_sub(total_used);
             if total_left.is_zero() {
+                state.counters.exhausted.fetch_add(1, Relaxed);
                 return Err(AdmissionError::Exhausted {
                     retry_after: Some(next.saturating_duration_since(now)),
                 });
@@ -733,6 +768,7 @@ impl RouteScheduler {
             }
             if wait.waiters == 0 {
                 if state.waiting_roots >= state.config.queue_capacity {
+                    state.counters.queue_full.fetch_add(1, Relaxed);
                     return Err(AdmissionError::QueueFull);
                 }
                 state.waiting_roots += 1;
@@ -740,6 +776,7 @@ impl RouteScheduler {
             }
             wait.waiters += 1;
             if preferred {
+                state.counters.wait.fetch_add(1, Relaxed);
                 if wait.preferred_waiters == 0 {
                     wait.preferred_started = Some(now);
                 }
@@ -770,7 +807,9 @@ impl RouteScheduler {
             () = tokio::time::sleep_until(until) => Ok(()),
         };
         drop(guard);
-        result?;
+        result.inspect_err(|_| {
+            self.policy.counters.interrupted.fetch_add(1, Relaxed);
+        })?;
         let state = self.inner.lock();
         let wait = root.shared.wait.lock();
         let used = wait.total
@@ -779,10 +818,12 @@ impl RouteScheduler {
                 .map_or(Duration::ZERO, |started| started.elapsed());
         // 窗口释放与预算耗尽同时发生时，旧 root 不能获得一次迟到发送。
         if used >= Duration::from_millis(state.config.total_wait_ms) {
+            state.counters.exhausted.fetch_add(1, Relaxed);
             return Err(AdmissionError::Exhausted {
                 retry_after: Some(next.saturating_duration_since(Instant::now())),
             });
         }
+        state.counters.woke.fetch_add(1, Relaxed);
         Ok(())
     }
 }
@@ -978,6 +1019,16 @@ impl SendEligibility {
                     error.to_string(),
                 ))
             })?;
+        if !availability.permits_model(
+            &self.target_key,
+            &provider.id,
+            model
+                .as_ref()
+                .map_or(model_id, |model| model.model_id.as_str()),
+            chrono::Utc::now().timestamp_millis(),
+        ) {
+            return Err(rejected());
+        }
         if let Some(model) = &model {
             if !model.effective_available() {
                 return Err(rejected());
@@ -998,14 +1049,6 @@ impl SendEligibility {
                 {
                     return Err(rejected());
                 }
-            }
-            if !availability.permits_model(
-                &self.target_key,
-                &provider.id,
-                &model.model_id,
-                chrono::Utc::now().timestamp_millis(),
-            ) {
-                return Err(rejected());
             }
         }
         if !model
@@ -1267,6 +1310,37 @@ mod tests {
             Err(now + Duration::from_secs(3))
         );
         RouteScheduler::record_send(&mut state, &b, now + Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn recovery_only_bucket_survives_reload_and_expires() {
+        let scheduler = RouteScheduler::default();
+        let key = DestinationKey::for_provider("p", "m");
+        let now = Instant::now();
+        scheduler.apply_provider_limit("p", Some(1000));
+        scheduler
+            .inner
+            .lock()
+            .windows
+            .entry(key.clone())
+            .or_default()
+            .recovered = Some(now);
+        scheduler.apply_capacity_config(RpmConfig::default());
+        assert_eq!(scheduler.inner.lock().destination_limit(&key), Some(1000));
+        scheduler
+            .inner
+            .lock()
+            .blocked(&key, now + super::super::gcra::SLOW_START_WINDOW);
+        assert!(!scheduler.inner.lock().windows.contains_key(&key));
+        scheduler
+            .inner
+            .lock()
+            .windows
+            .entry(key.clone())
+            .or_default()
+            .recovered = Some(now);
+        scheduler.apply_provider_limit("p", None);
+        assert!(!scheduler.inner.lock().windows.contains_key(&key));
     }
 
     #[test]

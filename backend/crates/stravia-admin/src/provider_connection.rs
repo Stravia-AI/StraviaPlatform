@@ -874,10 +874,9 @@ impl AdminService {
         source: &str,
         request_id: uuid::Uuid,
         copy_targets: bool,
-        mut input: CreateProvider,
+        input: CreateProvider,
         session_id: Option<&str>,
     ) -> anyhow::Result<(Provider, bool)> {
-        input.rpm_limit = None;
         use sha2::{Digest, Sha256};
         anyhow::ensure!(
             request_id.get_version_num() == 4,
@@ -1028,7 +1027,15 @@ impl AdminService {
             None
         };
         if auth.is_none() && copy.is_none() {
-            return Ok((self.gw.storage.providers().create(record).await?, true));
+            let _write = stravia_core::rpm::CONFIG_WRITE.lock().await;
+            let provider = self.gw.storage.providers().create(record).await?;
+            self.gw
+                .rpm_admission
+                .apply_provider_limit(&provider.id, provider.rpm_limit);
+            stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+                .await
+                .context(OperationCommitted)?;
+            return Ok((provider, true));
         }
         let (source, id, targets) = match &copy {
             Some(copy) => (Some(copy.key.0.as_str()), copy.id.clone(), copy.targets),
@@ -1116,6 +1123,8 @@ impl AdminService {
                 let fence = guard.take();
                 (id, guard, fence)
             });
+            // put_batch 在同一事务发布配置代际；与 reload_config_epoch 串行至本地限额生效。
+            let write = stravia_core::rpm::CONFIG_WRITE.lock().await;
             let result = gw.storage.routes().put_batch(routes, changes).await;
             #[cfg(test)]
             let result = if result.is_ok()
@@ -1150,6 +1159,11 @@ impl AdminService {
                     Err(error)
                 }
             };
+            if let Ok(saved) = &result {
+                gw.rpm_admission
+                    .apply_provider_limit(&saved.id, saved.rpm_limit);
+            }
+            drop(write);
             if let Some((id, guard, Some(_))) = auth {
                 remove_claimed_session(&gw, &id, guard).await;
             }
@@ -1162,8 +1176,6 @@ impl AdminService {
             // 发布属于托管任务，调用方断连也必须刷新本实例。失败只返回发布状态，不回滚连接。
             let result = match result {
                 Ok(provider) => {
-                    gw.rpm_admission
-                        .apply_provider_limit(&provider.id, provider.rpm_limit);
                     let published = !targets
                         || super::routes::RouteModule::new(&gw)
                             .publish_bindings()
@@ -1681,6 +1693,7 @@ impl AdminService {
                 .unwrap_or_default()
                 .to_owned()
         };
+        let write = stravia_core::rpm::CONFIG_WRITE.lock().await;
         let provider = self
             .gw
             .storage
@@ -1725,6 +1738,7 @@ impl AdminService {
         self.gw
             .rpm_admission
             .apply_provider_limit(id, provider.rpm_limit);
+        drop(write);
         if !provider.is_enabled || old_scope != crate::provider_allowance::sample_scope(&provider) {
             self.provider_allowance_state().forget_recovery(id).await;
         }
