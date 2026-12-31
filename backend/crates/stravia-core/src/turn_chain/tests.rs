@@ -2434,7 +2434,7 @@ async fn pg18_checkpoints_preserve_logical_nodes_and_independent_mutations() -> 
     // 同一 scope 混入无主正文，证明真实 GC 已执行，而非空跑。
     sqlx::query("INSERT INTO contents(scope_id,digest,format,raw_len,body) SELECT id,sha256(''::bytea),0,0,'' FROM content_scopes").execute(&pool).await?;
     sqlx::query("INSERT INTO content_gc_dirty_scopes(scope_id) SELECT id FROM content_scopes ON CONFLICT DO NOTHING").execute(&pool).await?;
-    crate::content_store::postgres::wait_for_fixture_watermark(&pool).await?;
+    crate::test_support::age_fixture_contents(&pool).await?;
     assert_eq!(crate::content_store::sweep_postgres(&pool).await?, 1);
     let restored = store
         .materialize(&owner, TurnNodeKind::Response, &branches[0])
