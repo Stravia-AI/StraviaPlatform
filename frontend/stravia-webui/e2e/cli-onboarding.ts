@@ -23,7 +23,8 @@ export async function onboardCli(
   await page.goto(`${origin}/projects/${project.id}/connect?tab=stravia-cli`)
   const guide = page.getByRole('tabpanel', { name: 'Stravia CLI' })
   await expect(guide).toContainText(project.id)
-  const options = { cwd: home, env: { ...process.env, HOME: home, USERPROFILE: home } }
+  // Playwright 强制启用彩色输出；管道按 CLI 的纯文本协议读取 URL 与设备码。
+  const options = { cwd: home, env: { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: '1' } }
   // 只运行已核对的参数，不将页面内容交给 shell。
   async function command(line: string) {
     const text = await guide.getByText(line, { exact: true }).innerText()
