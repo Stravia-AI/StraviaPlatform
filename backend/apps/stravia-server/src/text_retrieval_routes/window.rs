@@ -141,6 +141,26 @@ impl Platform {
 
     pub(super) async fn availability(&self, terminal: u64, failed: u64) -> anyhow::Result<Value> {
         self.gateway.admin().observation_flush().await?;
+        if let Some(pool) = self.gateway.postgres_pool() {
+            // v2 的 writer 屏障只保证终态进入 outbox。独立归并事务同时删增量、写统计桶；
+            // 隔离库中等终态增量全部提交再读 HTTP，不用预期统计值作等待条件。
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut check = tokio::time::interval(Duration::from_millis(50));
+                loop {
+                    check.tick().await;
+                    let pending: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT FROM stats_rollup_outbox WHERE source_kind=1 AND payload->>'terminal'='true')",
+                    )
+                    .fetch_one(pool)
+                    .await?;
+                    if !pending {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("terminal observation rollup did not drain"))??;
+        }
         let stats = self.admin_data("/api/v1/stats/overview").await?;
         assert_eq!(stats["terminal_request_count"], terminal);
         assert_eq!(stats["failed_request_count"], failed);
