@@ -96,7 +96,7 @@ function weekdayLabel(day: number): string {
         <Field.Label for={`${idPrefix}-peak-timezone`}>{m.pricing_peak_timezone()}</Field.Label>
         <TimezoneSelect
           id={`${idPrefix}-peak-timezone`}
-          bind:value={() => peak.timezone, (timezone) => selectTimezone(peak, timezone)}
+          bind:value={() => peak.timezone, (timezone: string) => selectTimezone(peak, timezone)}
           defaultToBrowser={false}
           aria-invalid={!peak.timezone.trim()}
           locale={localeState.current}
