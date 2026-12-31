@@ -61,9 +61,12 @@ async fn cold_start_and_fast_shutdown() -> Result<()> {
     );
     let data = root.join("pg-data/18");
     assert_eq!(fs::read_to_string(data.join("PG_VERSION"))?.trim(), "18");
-    for name in ["postgresql.conf", "postgresql.auto.conf"] {
-        assert!(!fs::read_to_string(data.join(name))?.contains("lz4"));
-    }
+    let codec = query(
+        &root,
+        "SELECT CASE WHEN bool_and('lz4'=ANY(enumvals)) THEN 'lz4' ELSE 'pglz' END FROM pg_settings WHERE name IN ('default_toast_compression','wal_compression')",
+    )?;
+    assert_eq!(query(&root, "SHOW default_toast_compression")?, codec);
+    assert_eq!(query(&root, "SHOW wal_compression")?, codec);
     let meta = state(&root)?;
     assert_eq!(meta.as_object().expect("object").len(), 12);
     assert_eq!(meta["schema_version"], 1);

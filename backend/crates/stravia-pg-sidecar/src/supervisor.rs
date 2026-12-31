@@ -450,7 +450,7 @@ impl PgSidecarSupervisor {
 
     async fn launch_in(&self, layout: Layout, version: String) -> Result<Running> {
         let mut state = layout.load(version)?;
-        let config = Config::for_profile(&layout.run, self.profile)?;
+        let mut config = Config::for_profile(&layout.run, self.profile)?;
         // 代次与本次配置生成的临时口令绑定；换端口重试或重复读取指纹不生成新代次。
         #[cfg(windows)]
         let credential_generation = {
@@ -495,6 +495,9 @@ impl PgSidecarSupervisor {
         );
         self.clear_residual(data).await?;
         atomic_write(&data.join("postgresql.conf"), config.base.as_bytes())?;
+        config
+            .apply_runtime_tuning(self.profile, self.command("postgres"), data)
+            .await?;
         let tuning = if layout.migrating {
             super::config::migration_tuning(&config.tuning)
         } else {

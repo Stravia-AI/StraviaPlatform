@@ -130,6 +130,35 @@ impl Config {
             tuning: profile.tuning(),
         })
     }
+    /// 用本次将启动的 postgres 同时校验两个 GUC，不从宿主机版本或 PATH 推断编译选项。
+    pub(super) async fn apply_runtime_tuning(
+        &mut self,
+        profile: RuntimeProfile,
+        mut postgres: tokio::process::Command,
+        data: &Path,
+    ) -> Result<()> {
+        let lz4 = postgres
+            .arg("-D")
+            .arg(data)
+            .args([
+                "-C",
+                "default_toast_compression",
+                "-c",
+                "default_toast_compression=lz4",
+                "-c",
+                "wal_compression=lz4",
+            ])
+            .status()
+            .await?
+            .success();
+        self.tuning.push_str(compression(lz4));
+        if matches!(profile, RuntimeProfile::Server) {
+            self.tuning
+                .push_str(&server_overrides(|name| std::env::var_os(name))?);
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     pub fn reserve_loopback(&mut self, data: &Path) -> Result<std::net::TcpListener> {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
@@ -226,6 +255,51 @@ temp_buffers = 256MB
     )
 }
 
+fn compression(lz4: bool) -> &'static str {
+    if lz4 {
+        "default_toast_compression = lz4\nwal_compression = lz4\n"
+    } else {
+        "default_toast_compression = pglz\nwal_compression = pglz\n"
+    }
+}
+
+// 仅允许覆盖这三个整数；不把原始环境变量拼入 PostgreSQL 配置。
+fn server_overrides(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<String> {
+    let mut out = String::new();
+    for (name, setting, unit, range) in [
+        (
+            "STRAVIA_PG_SHARED_BUFFERS_MB",
+            "shared_buffers",
+            "MB",
+            256..=8_388_607,
+        ),
+        (
+            "STRAVIA_PG_MAX_WAL_SIZE_MB",
+            "max_wal_size",
+            "MB",
+            1024..=i32::MAX,
+        ),
+        (
+            "STRAVIA_PG_MAX_LOCKS_PER_TRANSACTION",
+            "max_locks_per_transaction",
+            "",
+            256..=i32::MAX,
+        ),
+    ] {
+        if let Some(raw) = get(name) {
+            let value = raw
+                .to_str()
+                .and_then(|v| v.parse::<i32>().ok())
+                .filter(|v| range.contains(v))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("invalid {name}: expected an integer in {range:?}")
+                })?;
+            out.push_str(&format!("{setting} = {value}{unit}\n"));
+        }
+    }
+    Ok(out)
+}
+
 fn tuning(profile: RuntimeProfile, mb: u64) -> String {
     let connections = profile.max_connections();
     let (buffers, cache, work, maintenance, max_wal, min_wal) = match profile {
@@ -246,7 +320,6 @@ fn tuning(profile: RuntimeProfile, mb: u64) -> String {
             256,
         ),
     };
-    // 保持 pglz/off；待六平台 Sidecar 回归验通后再通过独立开关启用 LZ4。
     format!(
         "shared_buffers = {buffers}MB
 work_mem = {work}MB
@@ -306,6 +379,35 @@ impl PgEndpointFingerprint {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compression_capability_and_server_overrides() {
+        for (supported, codec) in [(true, "lz4"), (false, "pglz")] {
+            assert_eq!(
+                super::compression(supported),
+                format!("default_toast_compression = {codec}\nwal_compression = {codec}\n")
+            );
+        }
+        let large = super::server_overrides(|key| {
+            Some(
+                match key {
+                    "STRAVIA_PG_SHARED_BUFFERS_MB" => "8192",
+                    "STRAVIA_PG_MAX_WAL_SIZE_MB" => "4096",
+                    "STRAVIA_PG_MAX_LOCKS_PER_TRANSACTION" => "1024",
+                    _ => unreachable!(),
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            large,
+            "shared_buffers = 8192MB\nmax_wal_size = 4096MB\nmax_locks_per_transaction = 1024\n"
+        );
+        for invalid in ["0", "-1", "999999999999", "4096\nfsync=off"] {
+            assert!(super::server_overrides(|_| Some(invalid.into())).is_err());
+        }
+    }
+
     #[test]
     fn memory_boundary() {
         use super::{

@@ -30,7 +30,12 @@ async fn pg18_billing_detach_guards() {
     let template = TemplateDb::shared(&[]).await.unwrap();
     let db = template.clone_isolated().await.unwrap();
     let maintainer = db.pool().partition_maintainer();
-    for parent in ["billing_entries", "audit_events"] {
+    for parent in [
+        "billing_entries",
+        "audit_events",
+        "usage_rollups_15m",
+        "model_rollups_15m",
+    ] {
         let child = format!("{parent}_p202601");
         for result in [
             maintainer
@@ -524,6 +529,27 @@ async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
     .await
     .expect("seed old telemetry gpu bucket");
 
+    sqlx::raw_sql(
+        "INSERT INTO providers(id,name,protocol,base_url,api_key) VALUES ('pm_p','pm','openai','https://example.invalid','');
+         INSERT INTO provider_allowance_samples(provider_id,sampled_at,allowance_key) VALUES ('pm_p','2020-01-01','k');
+         INSERT INTO provider_allowance_samples_v2(provider_id,account_identity,raw_item_key,item_kind,item_state,event_kind,sampled_at,is_heartbeat)
+         VALUES ('pm_p','a','r','k','s','e','2020-01-01',false);",
+    ).execute(pool.primary()).await.unwrap();
+    // 删除和级联必须在同一个事务内；回滚后让实际维护器卸载有数据的叶子。
+    let mut deletion = pool.primary().begin().await.unwrap();
+    sqlx::raw_sql("DELETE FROM providers WHERE id='pm_p'; DELETE FROM workers WHERE id='wk_pm_1';")
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+    let remaining: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM provider_allowance_samples WHERE provider_id='pm_p'
+                       UNION ALL SELECT FROM provider_allowance_samples_v2 WHERE provider_id='pm_p'
+                       UNION ALL SELECT FROM worker_telemetry_buckets WHERE worker_id='wk_pm_1'
+                       UNION ALL SELECT FROM worker_telemetry_gpu_buckets WHERE worker_id='wk_pm_1')",
+    ).fetch_one(&mut *deletion).await.unwrap();
+    assert!(!remaining);
+    deletion.rollback().await.unwrap();
+
     // dry_run 必须前置校验 PartitionSpec，不能演练放过非法规格。
     let bad_dry_plan = PartitionMaintenancePlan::empty()
         .with_extra_specs(&[PartitionSpec::daily(
@@ -615,6 +641,16 @@ async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
             .expect("list audit_events")
             .contains(&"audit_events_p202001".to_owned())
     );
+
+    for spec in CE_MONTHLY_PARTITION_TABLES {
+        let name = format!("{}_p202001", spec.parent_table);
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&name)
+            .fetch_one(pool.primary())
+            .await
+            .unwrap();
+        assert_eq!(exists, spec.retention_units.is_none(), "{name}");
+    }
 
     // 4. 验证自定义扩展 PartitionSpec 注入与 ReplicaLease 多副本互斥单活运行器 run_until_shutdown。
     sqlx::raw_sql(
