@@ -90,6 +90,13 @@ fn filter_identities(filter: &StatsFilter) -> Vec<String> {
 }
 
 // 与 SQLite 一致：部分未知不丢弃已知用量，未报告缓存读取时不给派生输入折扣。
+// Attempt 继承交互归属日，而非 started_at 的日期。除 UTC 小时窗外也要包括活跃的旧日续接。
+const ROUTE_SCHEDULING_DAYS: &str = "SELECT (now() AT TIME ZONE 'UTC')::date
+    UNION SELECT ((now() - interval '1 hour') AT TIME ZONE 'UTC')::date
+    UNION SELECT partition_day FROM observation_member_index
+          WHERE last_active_at >= now() - interval '1 hour'
+            AND partition_day < ((now() - interval '1 hour') AT TIME ZONE 'UTC')::date";
+
 const ROUTE_SCHEDULING_SQL: &str =
     "SELECT CASE
                 WHEN backend_kind = 'worker'
@@ -119,7 +126,8 @@ const ROUTE_SCHEDULING_SQL: &str =
         NULL::DOUBLE PRECISION AS cost_cache_read,
         NULL::DOUBLE PRECISION AS cost_cache_write
              FROM target_attempt_observations
-             WHERE started_at >= now() - interval '1 hour'
+             WHERE partition_day = ANY($1::date[])
+               AND started_at >= now() - interval '1 hour'
                AND upstream_model <> ''
                AND (
                    (backend_kind = 'provider' AND provider_id IS NOT NULL AND provider_id <> '')
@@ -142,11 +150,21 @@ impl UsageStatsStore for Pg18DomainStore {
             .get_or_refresh(|| {
                 let pool = self.pool.primary().clone();
                 async move {
-                    sqlx::query_as::<_, crate::router::TargetSchedulingSnapshot>(
+                    let mut tx = pool
+                        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                        .await?;
+                    let days: Vec<chrono::NaiveDate> = sqlx::query_scalar(ROUTE_SCHEDULING_DAYS)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                    let rows = sqlx::query_as::<_, crate::router::TargetSchedulingSnapshot>(
                         ROUTE_SCHEDULING_SQL,
                     )
-                    .fetch_all(&pool)
-                    .await
+                    .bind(days)
+                    .persistent(false)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    Ok(rows)
                 }
             })
             .await

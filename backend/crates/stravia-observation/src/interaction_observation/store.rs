@@ -3907,13 +3907,26 @@ pub(super) fn event_operation_id(attrs: Option<&Value>) -> Option<&str> {
 
 /// 只保留 kind 独有属性；`kind` 由列单独保存，读取时再拼回事件视图。
 pub(super) fn encode_attrs(payload: &Value) -> anyhow::Result<Option<Vec<u8>>> {
+    encode_event_attrs(
+        payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        payload,
+    )
+}
+
+/// 上游地址仅供调试，不能随开始事件落盘；计费投影仍消费原始 RunEvent。
+pub(super) fn encode_event_attrs(kind: &str, payload: &Value) -> anyhow::Result<Option<Vec<u8>>> {
     let Value::Object(object) = payload else {
         return Ok(None);
     };
     let mut bytes = Vec::with_capacity(128);
     serde::Serializer::collect_map(
         &mut serde_json::Serializer::new(&mut bytes),
-        object.iter().filter(|(key, _)| *key != "kind"),
+        object.iter().filter(|(key, _)| {
+            *key != "kind" && !(kind == "target_attempt_started" && *key == "upstream_url")
+        }),
     )?;
     Ok(Some(crate::storage_codec::encode(bytes.into())?))
 }
@@ -3931,6 +3944,10 @@ fn attrs_without_kind(event: &RunEvent) -> anyhow::Result<serde_json::Map<String
         return Ok(serde_json::Map::new());
     };
     object.remove("kind");
+    // 合并到 model_turn_started.attempt 之前即移除，避免复制整份载荷。
+    if matches!(event, RunEvent::TargetAttemptStarted { .. }) {
+        object.remove("upstream_url");
+    }
     Ok(object)
 }
 
@@ -3944,7 +3961,7 @@ async fn insert_event_sqlite(
     event: EventInsert<'_>,
 ) -> anyhow::Result<()> {
     let attrs = attrs_value(event.payload);
-    sqlx::query("INSERT INTO observation_events (sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs,tool_id,operation_id) VALUES (?,?,?,?,?,?,?,?,?)").bind(event.sequence).bind(event.occurred_at).bind(event.interaction_id).bind(event.run_id).bind(event.rejection_id).bind(event.kind).bind(encode_attrs(event.payload)?).bind(event_tool_id(attrs)).bind(event_operation_id(attrs)).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO observation_events (sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs,tool_id,operation_id) VALUES (?,?,?,?,?,?,?,?,?)").bind(event.sequence).bind(event.occurred_at).bind(event.interaction_id).bind(event.run_id).bind(event.rejection_id).bind(event.kind).bind(encode_event_attrs(event.kind, event.payload)?).bind(event_tool_id(attrs)).bind(event_operation_id(attrs)).execute(&mut *tx).await?;
     Ok(())
 }
 fn pg_time(at: i64) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
@@ -3983,7 +4000,7 @@ async fn append_on_day(
     payload: &Value,
 ) -> anyhow::Result<i64> {
     let attrs = attrs_value(payload);
-    Ok(sqlx::query_scalar("INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind,attrs,tool_id,operation_id) SELECT partition_day,interaction_id,id,$3,$4,$5,$6,$7 FROM inference_run_observations WHERE id=$2 AND interaction_id=$1 AND ($8::date IS NULL OR partition_day=$8) RETURNING sequence").bind(iid).bind(rid).bind(pg_time(at)?).bind(kind).bind(encode_attrs(payload)?).bind(event_tool_id(attrs)).bind(event_operation_id(attrs)).bind(day).fetch_one(tx).await?)
+    Ok(sqlx::query_scalar("INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind,attrs,tool_id,operation_id) SELECT partition_day,interaction_id,id,$3,$4,$5,$6,$7 FROM inference_run_observations WHERE id=$2 AND interaction_id=$1 AND ($8::date IS NULL OR partition_day=$8) RETURNING sequence").bind(iid).bind(rid).bind(pg_time(at)?).bind(kind).bind(encode_event_attrs(kind, payload)?).bind(event_tool_id(attrs)).bind(event_operation_id(attrs)).bind(day).fetch_one(tx).await?)
 }
 
 /// 一个复用事件最多 50 个映射 × 50 个位置；按块写入，绑定参数数留有余量。
@@ -10782,6 +10799,24 @@ mod tests {
     }
 
     #[test]
+    fn attempt_attrs_drop_debug_url_but_preserve_cost() -> anyhow::Result<()> {
+        let payload =
+            serde_json::json!({"upstream_url":"local", "cost_basis":"usage", "attempt_id":"a"});
+        let attrs = encode_event_attrs("target_attempt_started", &payload)?.unwrap();
+        let decoded: Value = serde_json::from_slice(&crate::storage_codec::decode(&attrs)?)?;
+        assert_eq!(
+            decoded,
+            serde_json::json!({"attempt_id":"a", "cost_basis":"usage"})
+        );
+        let terminal = encode_event_attrs("target_attempt_finished", &payload)?.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&crate::storage_codec::decode(&terminal)?)?,
+            payload
+        );
+        Ok(())
+    }
+
+    #[test]
     fn attrs_exclude_only_top_level_kind() -> anyhow::Result<()> {
         let nested = serde_json::json!({"kind": "tool_input", "args": [{"kind": 1}]});
         let payload = serde_json::json!({"kind": "platform_tool_started", "input": nested});
@@ -11109,6 +11144,9 @@ mod tests {
                         upstream_url: "http://localhost".into(),
                         cost_basis: None,
                     };
+                    let merged = attrs_without_kind(&attempt)?;
+                    assert!(!merged.contains_key("upstream_url"));
+                    assert_eq!(merged["attempt_id"], "same-attempt");
                     store
                         .persist_turn_start(
                             run,

@@ -5,7 +5,7 @@
 use serde_json::Value;
 use sqlx::QueryBuilder;
 
-use super::store::{attrs_value, encode_attrs, event_operation_id, event_tool_id};
+use super::store::{attrs_value, encode_event_attrs, event_operation_id, event_tool_id};
 
 // 给旧 SQLite 的 999 个绑定参数上限留余量。普通事件不绑定规范项的空列。
 const EVENT_ROWS_PER_INSERT: usize = 900 / 13;
@@ -89,7 +89,7 @@ impl<'a> EventWrites<'a> {
             occurred_at,
             kind: kind.to_owned(),
             block,
-            attrs: encode_attrs(payload)?,
+            attrs: encode_event_attrs(kind, payload)?,
             tool_id: event_tool_id(attrs).map(str::to_owned),
             operation_id: event_operation_id(attrs).map(str::to_owned),
         });

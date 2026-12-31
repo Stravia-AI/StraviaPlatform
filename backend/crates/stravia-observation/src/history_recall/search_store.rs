@@ -176,6 +176,7 @@ fn term_query<DB: Database>(
     active_since: i64,
     scope: SearchScope<'_>,
     term: &QueryTerm,
+    restrict_days: impl FnOnce(&mut QueryBuilder<DB>),
 ) where
     DB::Arguments: Default,
     String: for<'q> Encode<'q, DB> + Type<DB>,
@@ -192,6 +193,7 @@ fn term_query<DB: Database>(
             builder.push("SELECT s.interaction_id,s.root_id,CAST(MAX(s.role_weight) AS BIGINT) AS weight,(extract(epoch from MAX(s.occurred_at))*1000)::bigint AS latest_hit_at FROM history_search_interactions h JOIN history_search_segments s USING(partition_day,interaction_id,principal) JOIN interaction_observations i ON i.partition_day=s.partition_day AND i.id=s.interaction_id AND i.principal=s.principal WHERE s.tokens @@ ")
                 .push_bind(postgres_tsquery(term))
                 .push("::tsquery");
+            restrict_days(builder);
         }
     }
     common_predicates(builder, project_id, active_since, scope);
@@ -214,6 +216,7 @@ async fn sqlite_term_hits(
         active_since,
         scope,
         term,
+        |_| {},
     );
     let query = builder.build_query_as::<TermHitRow>();
     Ok(query.fetch_all(pool).await?)
@@ -236,6 +239,18 @@ async fn postgres_term_hits(
         )
         .await;
     }
+    // 归属日可能远早于最近一次续接。成员定位和词项授权必须读取同一快照。
+    let (root, id) = match scope {
+        SearchScope::Chain(root) => (root, None),
+        SearchScope::Interaction(root, id) => (root, Some(id)),
+        SearchScope::Root => unreachable!(),
+    };
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let days: Vec<chrono::NaiveDate> = sqlx::query_scalar(
+        "SELECT DISTINCT partition_day FROM observation_member_index WHERE root_id=$1 AND ($2::text IS NULL OR id=$2) AND project_id=$3 AND last_active_at>to_timestamp($4::bigint/1000.0)",
+    ).bind(root).bind(id).bind(project_id).bind(active_since).fetch_all(&mut *tx).await?;
     let mut builder = QueryBuilder::<sqlx::Postgres>::new("");
     term_query(
         &mut builder,
@@ -244,9 +259,19 @@ async fn postgres_term_hits(
         active_since,
         scope,
         term,
+        |b| {
+            b.push(" AND s.partition_day=ANY(")
+                .push_bind(&days)
+                .push(") AND h.partition_day=ANY($2) AND i.partition_day=ANY($2)");
+        },
     );
-    let query = builder.build_query_as::<TermHitRow>();
-    Ok(query.fetch_all(pool).await?)
+    let hits = builder
+        .build_query_as::<TermHitRow>()
+        .persistent(false)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(hits)
 }
 
 /// 全项目检索按段时间滚动；分区日和交互索引时间都不代表最近的命中。
@@ -356,6 +381,7 @@ async fn recent_term_hits(
             active_since,
             SearchScope::Root,
             term,
+            |_| {},
         );
         b.build_query_as::<TermHitRow>().fetch_all(&mut *tx).await?
     } else {
@@ -1062,6 +1088,16 @@ async fn pg18_search_filters_project_and_reads_segments() -> anyhow::Result<()> 
         postgres_term_hits(&pool, "project", since, SearchScope::Root, &query.terms[0]).await?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].interaction_id, "i");
+    for scope in [SearchScope::Chain("i"), SearchScope::Interaction("i", "i")] {
+        let hits = postgres_term_hits(&pool, "project", since, scope, &query.terms[0]).await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].interaction_id, "i");
+        assert!(
+            postgres_term_hits(&pool, "other", since, scope, &query.terms[0])
+                .await?
+                .is_empty()
+        );
+    }
     assert!(
         postgres_term_hits(&pool, "other", since, SearchScope::Root, &query.terms[0])
             .await?
@@ -1113,6 +1149,12 @@ async fn pg18_search_filters_project_and_reads_segments() -> anyhow::Result<()> 
     assert_eq!(collision.len(), 1);
     assert_eq!(collision[0].weight, 7);
     assert_eq!(collision[0].latest_hit_at, hits[0].latest_hit_at);
+    for scope in [SearchScope::Chain("i"), SearchScope::Interaction("i", "i")] {
+        let scoped = postgres_term_hits(&pool, "project", since, scope, &query.terms[0]).await?;
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].weight, 7);
+        assert_eq!(scoped[0].latest_hit_at, hits[0].latest_hit_at);
+    }
     db.cleanup().await?;
     Ok(())
 }

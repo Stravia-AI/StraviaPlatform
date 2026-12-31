@@ -506,7 +506,12 @@ impl Rebuild {
             (self.work, rows)
         };
         if offload {
-            Ok(tokio::task::spawn_blocking(encode).await?)
+            let submitted = std::time::Instant::now();
+            Ok(tokio::task::spawn_blocking(move || {
+                stravia_db::pool::INDEX_QUEUE.record_since(submitted);
+                encode()
+            })
+            .await?)
         } else {
             Ok(encode())
         }
