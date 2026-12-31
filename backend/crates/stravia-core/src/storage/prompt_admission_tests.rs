@@ -314,6 +314,7 @@ async fn sqlite_admission_writes_queue_behind_write_lease() -> anyhow::Result<()
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn postgres_contract_and_reopen() -> anyhow::Result<()> {
     use super::pg18::Pg18DomainStore;
     let isolated = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;

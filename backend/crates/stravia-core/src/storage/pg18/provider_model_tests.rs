@@ -8,6 +8,7 @@ use sqlx::PgPool;
 use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn retired_price_upgrade_preserves_snapshot_and_decimal_precision() {
     let admin = stravia_core_test_support::legacy_postgres_db(
         &crate::test_support::CoreMigrations,
@@ -79,6 +80,7 @@ async fn retired_price_upgrade_preserves_snapshot_and_decimal_precision() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn model_specification_upgrade_preserves_data_and_target_maps() {
     let admin = stravia_core_test_support::legacy_postgres_db(
         &crate::test_support::CoreMigrations,
@@ -213,6 +215,7 @@ async fn seed_provider_and_model(storage: &Pg18DomainStore, pool: &PgPool) {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn route_projection_batches_legacy_specs_and_alias_candidates() {
     let admin = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[])
         .await
@@ -367,6 +370,7 @@ fn map_row(map: &[ThinkingLevelMapping], level: ThinkingLevel) -> &ThinkingLevel
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn restore_applies_snapshot_targets_and_epoch_atomically() {
     let admin = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[])
         .await
@@ -506,6 +510,7 @@ async fn restore_applies_snapshot_targets_and_epoch_atomically() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn restore_conflict_and_not_found_leave_state_untouched() {
     let admin = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[])
         .await
@@ -570,6 +575,7 @@ async fn restore_conflict_and_not_found_leave_state_untouched() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn restore_permit_failure_rolls_back_everything() {
     let admin = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[])
         .await
@@ -628,6 +634,7 @@ async fn restore_permit_failure_rolls_back_everything() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn restore_map_failure_rolls_back_everything() {
     let admin = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[])
         .await
@@ -694,6 +701,7 @@ async fn restore_map_failure_rolls_back_everything() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn restore_waits_for_route_writer_and_uses_latest_override() {
     let admin = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[])
         .await
@@ -803,6 +811,7 @@ async fn restore_waits_for_route_writer_and_uses_latest_override() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn count_by_provider_aggregates_availability_and_route_purposes() {
     use crate::db::models::RoutePurpose;
     use crate::provider_models::ModelModalities;

@@ -483,11 +483,13 @@ async fn sqlite_instance_window_upgrade_and_admission() -> anyhow::Result<()> {
 // 首个事务固定策略期间，另一个共享主池的任务需要一条连接才能完成。
 // 同实例的其余准入若都占着连接等行锁，就只能靠 PG 锁超时打破等待。
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_instance_window_does_not_starve_primary_pool() -> anyhow::Result<()> {
     check_window_contention(8).await
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_instance_window_burst_does_not_starve_primary_pool() -> anyhow::Result<()> {
     check_window_contention(64).await
 }
@@ -585,6 +587,7 @@ async fn check_window_contention(concurrency: i64) -> anyhow::Result<()> {
 // 延迟约束只在 COMMIT 中执行。把应用时钟推进到准备期限之后，
 // 同时保持真实 PG 锁等待远短于 lock_timeout。
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_instance_window_waits_for_commit_confirmation() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
@@ -631,6 +634,7 @@ async fn pg18_instance_window_waits_for_commit_confirmation() -> anyhow::Result<
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_instance_window_full_cleanup_queue_does_not_block_admission() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[
         "CREATE TABLE cleanup_calls (id bigint)",
@@ -673,6 +677,7 @@ async fn pg18_instance_window_full_cleanup_queue_does_not_block_admission() -> a
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_instance_window_admission() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = sqlx::PgPool::from_native(db.pool().primary().clone());

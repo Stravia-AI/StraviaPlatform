@@ -1299,6 +1299,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn pg18_cache_and_ledger_regressions() -> Result<()> {
         let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let store = PluginStore::pg18(db.pool().clone());

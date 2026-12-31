@@ -264,6 +264,13 @@ opt-level = 3
 [profile.release.package.zlib-rs]
 opt-level = 3
 
+# 仅供 SDK 契约测试的 Wasm 组件，不用于发布。
+[profile.wasm-test]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+
 # Wasm vendor 插件专用极限体积 profile（不影响主二进制构建速度）。
 [profile.wasm-release]
 inherits = "release"

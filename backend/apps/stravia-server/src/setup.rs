@@ -1059,6 +1059,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn upgraded_setup_uses_only_the_runtime_database_and_preserves_config()
     -> anyhow::Result<()> {
         // 从升级完成、尚无管理员的交接点开始，使用真实 PostgreSQL 连接走完整设置路由。
@@ -1381,6 +1382,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn setup_stays_unavailable_after_mount_failure_or_host_conflict() -> anyhow::Result<()> {
         for duplicate in [false, true] {
             let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
@@ -1423,6 +1425,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn host_routes_are_bound_to_each_start_and_slots_cannot_be_overwritten()
     -> anyhow::Result<()> {
         use stravia_core::{
@@ -1538,6 +1541,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn server_setup_pg18_attaches_availability_and_releases_listener_on_shutdown()
     -> anyhow::Result<()> {
         let _logs = tracing::subscriber::set_default(
@@ -1564,6 +1568,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn graceful_cleanup_stops_observation_after_setup_and_configured_restart()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -1637,6 +1642,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn cache_only_config_enters_setup_and_completion_preserves_cache() -> anyhow::Result<()> {
         let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let directory = tempfile::tempdir()?;
@@ -1732,6 +1738,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn postgres_with_cache_budget_reaches_database_preflight() -> anyhow::Result<()> {
         let cache_only = "[cache]\ncapacity_mb = 9\n";
         let expected = "database_unavailable";

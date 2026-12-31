@@ -135,6 +135,8 @@ const compilerEnvironment = Object.fromEntries(
     )
     .sort(([a], [b]) => a.localeCompare(b)),
 )
+// 并发度只影响调度；仍传给 Cargo，但不作为编译产物的缓存输入。
+const { CARGO_BUILD_JOBS: _jobs, ...signatureEnvironment } = compilerEnvironment
 // 缓存中只记录摘要，不写出可能存在于编译环境中的私有值。
 const signature = createHash('sha256')
   .update(
@@ -149,7 +151,7 @@ const signature = createHash('sha256')
         'Cargo.toml', 'Cargo.lock', 'Taskfile.yml', '.cargo/config.toml',
         ...readdirSync(join(repository, 'patches')).filter((name) => name.endsWith('.patch') && name.includes('+')).sort().map((name) => `patches/${name}`),
       ].map((path) => [path, readFileSync(join(repository, path)).toString('base64')]),
-      environment: compilerEnvironment,
+      environment: signatureEnvironment,
     }),
   )
   .digest('hex')

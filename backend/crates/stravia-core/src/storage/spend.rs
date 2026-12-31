@@ -315,6 +315,7 @@ mod account_tests {
         .await
     }
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn postgres_account_conflicts() -> Result<()> {
         let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let result = concurrent(

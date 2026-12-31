@@ -151,6 +151,18 @@ async fn pg18_three_layer_harness_speed_and_isolation() {
         "FILE_COPY template clone should be fast, got {clone_a_ms}ms"
     );
 
+    if std::env::var("STRAVIA_TEST_PG18_TEMPLATE_CACHE").as_deref() == Ok("1")
+        && std::env::var("STRAVIA_TEST_PG18_URL").is_ok_and(|url| !url.trim().is_empty())
+    {
+        let allows_connections: bool =
+            sqlx::query_scalar("SELECT datallowconn FROM pg_database WHERE datname = $1")
+                .bind(tpl1.template_name())
+                .fetch_one(iso_a.pool().primary())
+                .await
+                .expect("inspect shared template");
+        assert!(!allows_connections, "共享模板禁止跨进程直连写入");
+    }
+
     // 验证 iso_a 使用了 builtin C.UTF-8。
     let caps = iso_a.pool().capabilities().await.expect("probe iso_a caps");
     assert_eq!(caps.locale_provider, "builtin");

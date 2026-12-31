@@ -86,30 +86,19 @@ tasks:
   build:vendor-fixtures:
     desc: Build real Wasm components for Gateway lifecycle and capability regressions.
     deps: [build:vendors:all]
-    sources:
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - patches/*+*.patch
-      - target/vendor-plugins/manifest.json
-      - backend/crates/stravia-vendor-sdk/Cargo.toml
-      - backend/crates/stravia-vendor-sdk/fixtures/build.ts
-      - tests/common/build-plugin-marketplace-fixtures.ts
-      - backend/crates/stravia-vendor-sdk/fixtures/*/Cargo.toml
-      - backend/crates/stravia-vendor-sdk/fixtures/*/build.rs
-      - backend/crates/stravia-vendor-sdk/fixtures/*/messages/*.json
-      - backend/crates/stravia-vendor-sdk/fixtures/*/src/**/*.rs
-      - backend/crates/stravia-vendor-sdk/fixtures/*/wit/**/*.wit
-      - backend/crates/stravia-vendor-sdk/src/**/*.rs
-      - backend/crates/stravia-vendor-sdk/build-support/**/*.rs
-      - backend/crates/stravia-vendor-sdk/wit/**/*.wit
-      - backend/crates/stravia-protocol-contract/Cargo.toml
-      - backend/crates/stravia-protocol-contract/src/**/*.rs
-    generates:
-      - target/vendor-test-fixtures/*.wasm
-      - target/vendor-test-fixtures/marketplace/stravia-plugin-catalog.json
+    # build.ts 按组件校验输入和产物；不能用 *.wasm 存在性代替完整性检查。
     cmds:
       - bun backend/crates/stravia-vendor-sdk/fixtures/build.ts
+      - task: build:vendor-marketplace-fixtures
+
+  build:vendor-marketplace-fixtures:
+    internal: true
+    sources:
+      - tests/common/build-plugin-marketplace-fixtures.ts
+      - target/vendor-test-fixtures/*.wasm
+    generates:
+      - target/vendor-test-fixtures/marketplace/stravia-plugin-catalog.json
+    cmds:
       - bun tests/common/build-plugin-marketplace-fixtures.ts
 
   dev:web:
@@ -342,6 +331,8 @@ tasks:
   test:
     desc: Run WebUI and supported Rust unit tests without building embedded WebUI assets.
     deps: [install:web, build:vendor-fixtures]
+    env:
+      STRAVIA_TEST_CACHE_DIR: '{{.STRAVIA_TEST_CACHE_DIR | default (joinPath .ROOT_DIR "target" "test-runtime-cache")}}'
     cmds:
       - bun tests/common/run-in-tempdir.ts bun run --filter stravia-webui test:unit
       - bun tests/common/run-in-tempdir.ts cargo test --locked --workspace --exclude stravia-desktop --exclude stravia-vendor-capability-contract-fixture --exclude stravia-vendor-lifecycle-contract-fixture --exclude stravia-vendor-management-contract-fixture --exclude stravia-vendor-manual-contract-fixture --exclude stravia-vendor-net-1-0-compat-fixture --exclude stravia-vendor-state-contract-fixture

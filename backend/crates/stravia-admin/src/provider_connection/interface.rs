@@ -370,8 +370,16 @@ mod tests {
         Ok(())
     }
 
+    // 占住随机回环端口但不监听，确保真实连接被拒；固定的 discard 端口可能被静默丢包。
+    fn refused_endpoint() -> std::io::Result<tokio::net::TcpSocket> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())?;
+        Ok(socket)
+    }
+
     #[tokio::test]
     async fn existing_test_records_connection_failure() -> anyhow::Result<()> {
+        let endpoint = refused_endpoint()?;
         let (_data_dir, gateway) = memory_gateway().await?;
         let admin = gateway.admin();
         let providers = ProviderConnection::new(&admin);
@@ -382,7 +390,7 @@ mod tests {
                     vendor: "openai".into(),
                     channel: "default".into(),
                     protocol: Some("openai".into()),
-                    base_url: "http://127.0.0.1:9".into(),
+                    base_url: format!("http://{}", endpoint.local_addr()?),
                     models_source: None,
                     static_models: None,
                 },
@@ -672,13 +680,14 @@ mod tests {
         let (_data_dir, gateway) = memory_gateway().await?;
         let admin = gateway.admin();
         let providers = ProviderConnection::new(&admin);
+        let endpoint = refused_endpoint()?;
         let input = CreateProvider {
             name: Some("Unsaved Candidate".into()),
             source: ProviderSourceInput::Custom {
                 vendor: "openai".into(),
                 channel: "default".into(),
                 protocol: Some("openai".into()),
-                base_url: "http://127.0.0.1:9".into(),
+                base_url: format!("http://{}", endpoint.local_addr()?),
                 models_source: None,
                 static_models: None,
             },

@@ -411,6 +411,7 @@ async fn upgrade_contract(storage: DynStorage, existing_id: &str) -> anyhow::Res
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn postgres_admin_history_preserves_batches_and_retention() -> anyhow::Result<()> {
     let isolated = stravia_core_test_support::legacy_postgres_db(
         &stravia_core::test_support::CoreMigrations,

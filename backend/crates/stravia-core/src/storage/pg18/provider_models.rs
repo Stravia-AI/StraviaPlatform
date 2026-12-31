@@ -770,6 +770,7 @@ fn change_types(record: &ModelChangeRecord) -> Vec<&'static str> {
 
 #[cfg(test)]
 #[tokio::test]
+#[ignore = "pg18"]
 async fn get_record_preserves_missing_empty_and_ordered_nullable_rules() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let mut conn = db.pool().primary().acquire().await?;

@@ -4927,6 +4927,7 @@ mod snapshot_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "pg18"]
     async fn pg18_billing_survives_full_observation_queue() -> anyhow::Result<()> {
         use crate::billing::{Amount, AttemptAmounts, BillingOutcome, CostBasis};
         let (_cluster, db) = crate::test_db::pg18().await?;

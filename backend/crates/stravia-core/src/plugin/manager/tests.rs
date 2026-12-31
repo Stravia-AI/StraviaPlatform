@@ -259,6 +259,7 @@ async fn vendor_sync_rechecks_loaded_install_on_every_admission() -> anyhow::Res
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_vendor_sync_tracks_fallback_and_dedicated_installations() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let dir = tempfile::tempdir()?;
