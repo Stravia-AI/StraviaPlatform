@@ -59,6 +59,7 @@ import type { ProviderModelSubmission } from '#lib/components/price-form.js'
 import EditorActions from '@dawnroof/ui/components/editor-actions'
 import ProviderModelEditor from '#lib/components/provider-model-editor.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
+import { Separator } from '#lib/components/ui/separator/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import {
   DataTable,
@@ -100,6 +101,7 @@ interface Props {
   routes: Route[]
   routeReferencesReady: boolean
   syncing: boolean
+  connectionHref: string
   onSync: (providerId: string) => Promise<ProviderModelSyncSummary | undefined>
 }
 
@@ -108,7 +110,7 @@ type SourceFilter = 'all' | 'discovered' | 'manual'
 type ReferenceFilter = 'all' | 'referenced' | 'unreferenced'
 
 const CATALOG_VIEW_STATE_KEY = 'stravia:provider-model-catalog:view-v1'
-let { provider, providers, routes, routeReferencesReady, onSync, syncing }: Props = $props()
+let { provider, connectionHref, providers, routes, routeReferencesReady, onSync, syncing }: Props = $props()
 const providerId = $derived(provider.id)
 const initialProviderId = untrack(() => providerId)
 const savedViewState = restoreCatalogViewState(
@@ -312,9 +314,9 @@ const providerModelColumns = $derived(
     }),
     providerModelColumnHelper.display({
       id: 'output',
-      header: () => m.provider_model_editor_output(),
+      header: () => m.provider_model_catalog_max_output(),
       cell: (context) => renderSnippet(providerModelOutputCell, context),
-      meta: { label: () => m.provider_model_editor_output(), exportable: false },
+      meta: { label: () => m.provider_model_catalog_max_output(), exportable: false },
       size: 160,
     }),
     providerModelColumnHelper.display({
@@ -961,7 +963,10 @@ function clearManualTemplate(): void {
     <div class="mb-3 flex flex-col gap-2" data-testid="model-inventory-toolbar">
       <div class="flex flex-wrap items-center gap-x-4 gap-y-2" data-toolbar-row="actions">
         {#if provider.rpm_limit != null}
-          <p class="text-sm text-muted-foreground">{m.rpm_provider_limit({ limit: provider.rpm_limit })}</p>
+          <Badge variant="secondary" href={connectionHref} title={m.provider_detail_tab_connection()}>
+            {m.rpm_provider_limit({ limit: provider.rpm_limit })}
+          </Badge>
+          {#if syncStateQuery.data}<Separator orientation="vertical" class="data-[orientation=vertical]:h-4" />{/if}
         {/if}
         {#if syncStateQuery.data}
           <div class="flex items-center gap-3 text-sm">
@@ -1167,7 +1172,7 @@ function clearManualTemplate(): void {
                 </dd>
               </div>
               <div class="col-span-2 flex min-w-0 items-center gap-1.5">
-                <dt class="shrink-0 text-xs text-muted-foreground">{m.provider_model_editor_output()}</dt>
+                <dt class="shrink-0 text-xs text-muted-foreground">{m.provider_model_catalog_max_output()}</dt>
                 <dd class="min-w-0 flex-1">{@render modelLimit(model, 'output', true)}</dd>
               </div>
               <div class="col-span-2 flex min-w-0 items-center gap-1.5">

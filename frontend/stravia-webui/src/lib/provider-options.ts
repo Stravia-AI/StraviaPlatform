@@ -43,8 +43,8 @@ export function providerCopyDraft(
   appendTargets: boolean,
 ): ProviderCopyDraft {
   const names = new Set(providers.map((provider) => provider.name.trim().toLowerCase()))
-  const base = `${source.name.trim()}_Copy`
-  let name = base
+  const base = m.providers_copy_name({ name: source.name.trim() })
+  let name: string = base
   for (let suffix = 2; names.has(name.toLowerCase()); suffix++) name = `${base}${suffix}`
 
   // Free-form plugin values can contain account or device identifiers even when not marked secret.

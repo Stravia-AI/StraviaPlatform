@@ -692,6 +692,9 @@ function configureCopy(): void {
           href={resolve(providerViewPath(provider, 'connection'))}>
           {provider.name.trim() || provider.id}
         </a>
+        {#if provider.rpm_limit != null}<Badge size="compact" variant="secondary">
+            {m.rpm_value({ limit: provider.rpm_limit })}
+          </Badge>{/if}
         {#if !desktop}{@render enabledStatus(provider)}{/if}
       </div>
       {#if desktop}{@render activity(provider)}{/if}

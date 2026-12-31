@@ -545,10 +545,10 @@ test('detail footer saves an RPM-only change once without rewriting the model sp
     }
   })
   await page.reload()
-  await expect(page.getByText('Provider limit: 90 RPM')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'RPM limit for model-a: No separate limit' })).toBeVisible()
+  await expect(page.getByText('Total limit 90 RPM')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Request limit for model-a: No separate limit' })).toBeVisible()
   await openModel(page, 'Alpha Model')
-  const rpm = page.getByRole('spinbutton', { name: 'Requests per minute', exact: true })
+  const rpm = page.getByRole('spinbutton', { name: 'Model limit', exact: true })
   await expect(rpm).toHaveAttribute('placeholder', 'No separate limit')
   await rpm.fill('12')
   await page.getByRole('button', { name: 'Save model', exact: true }).click()
@@ -576,7 +576,7 @@ test('RPM failure after a successful specification save protects the remaining d
     await route.fulfill({ json: { data: { ...saved, revision: 2 } } })
   }
   await openModel(page, 'Alpha Model')
-  const limit = page.getByRole('spinbutton', { name: 'Requests per minute', exact: true })
+  const limit = page.getByRole('spinbutton', { name: 'Model limit', exact: true })
   const save = page.getByRole('button', { name: 'Save model', exact: true })
   await nameField(page).fill('Saved specification')
   await limit.fill('75')

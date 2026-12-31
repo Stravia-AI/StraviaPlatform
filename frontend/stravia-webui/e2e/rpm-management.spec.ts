@@ -194,7 +194,7 @@ test('real management persists root and destination RPM limits and queue setting
           new URL(response.url()).pathname === '/api/v1/settings/rpm_admission' &&
           response.request().method() === 'PUT',
       ),
-      sheet.getByRole('button', { name: 'Save RPM settings', exact: true }).click(),
+      sheet.getByRole('button', { name: 'Save settings', exact: true }).click(),
     ])
     expect(response.ok()).toBe(true)
     await expect(sheet).toBeHidden()
@@ -213,7 +213,7 @@ test('real management persists root and destination RPM limits and queue setting
   const conflict = page.waitForResponse(
     (response) => response.request().method() === 'PUT' && response.url().endsWith('/settings/rpm_admission'),
   )
-  await queueSheet.getByRole('button', { name: 'Save RPM settings', exact: true }).click()
+  await queueSheet.getByRole('button', { name: 'Save settings', exact: true }).click()
   expect((await conflict).status()).toBe(409)
   expect((await readback).ok()).toBe(true)
   await expect(queueSheet.locator('#rpm-preferred-wait')).toHaveValue('1500')
@@ -227,15 +227,16 @@ test('real management persists root and destination RPM limits and queue setting
   await saveQueueSettings(queueSheet)
   expect(await readRpm()).toMatchObject({ preferred_wait_ms: 1500, total_wait_ms: 9000, queue_capacity: 16 })
   await page.reload()
-  await expect(queue).toContainText(/1,?500/)
-  await expect(queue).toContainText(/9,?000/)
-  // 行标题已标注 (ms)，只读值不再重复单位。
-  await expect(queue).not.toContainText(/1,?500 ms/)
+  await expect(queue).toContainText(/1,?500 ms/)
+  await expect(queue).toContainText(/9,?000 ms/)
+  await expect(queue).not.toContainText('(ms)')
   await expect(queue).toContainText('16')
   await page.screenshot({ path: test.info().outputPath('rpm-queue-en.png'), fullPage: true })
 
   const catalogUrl = `/admin/providers/${encodeURIComponent(provider.id)}?view=models`
-  const rpmTrigger = page.locator('.route-desktop-table').getByRole('button', { name: /^RPM limit for rpm-upstream:/ })
+  const rpmTrigger = page
+    .locator('.route-desktop-table')
+    .getByRole('button', { name: /^Request limit for rpm-upstream:/ })
   const rpmDialog = page.getByRole('dialog')
   const readDestination = async () =>
     (await readRpm()).destinations.find((item) => item.provider_id === provider.id && item.model === 'rpm-upstream')
@@ -244,34 +245,37 @@ test('real management persists root and destination RPM limits and queue setting
     await expect(rpmDialog).toBeHidden()
   }
   await goto(catalogUrl)
-  await expect(rpmTrigger).toHaveAccessibleName('RPM limit for rpm-upstream: Unlimited')
+  await expect(rpmTrigger).toHaveAccessibleName('Request limit for rpm-upstream: Unlimited')
   await rpmTrigger.click()
   await expect(
-    rpmDialog.getByText('All requests to this upstream model count toward the same limit, including retries.'),
+    rpmDialog.getByText(
+      'Requests to this upstream model count together, including retries. The provider limit also applies.',
+    ),
   ).toBeVisible()
-  const limitInput = rpmDialog.getByLabel('Requests per minute', { exact: true })
+  const limitInput = rpmDialog.getByLabel('Model limit', { exact: true })
   await limitInput.fill('0')
   await expect(limitInput).toHaveAttribute('aria-invalid', 'true')
   await expect(limitInput).toHaveAccessibleDescription(/Enter a positive whole number or leave blank\./)
   await limitInput.fill('30')
   await saveDestination()
   expect(await readDestination()).toEqual({ provider_id: provider.id, model: 'rpm-upstream', rpm_limit: 30 })
-  await expect(rpmTrigger).toHaveAccessibleName('RPM limit for rpm-upstream: 30 RPM')
+  await expect(rpmTrigger).toHaveAccessibleName('Request limit for rpm-upstream: 30 RPM')
   await page.reload()
-  await expect(rpmTrigger).toHaveAccessibleName('RPM limit for rpm-upstream: 30 RPM')
+  await expect(rpmTrigger).toHaveAccessibleName('Request limit for rpm-upstream: 30 RPM')
   await goto('/settings?view=advanced')
   queueSheet = await openQueue()
+  await expect(queueSheet).toContainText('Destination limits: 1.')
   await queueSheet.locator('#rpm-total-wait').fill('10000')
   await saveQueueSettings(queueSheet)
   expect(await readDestination()).toEqual({ provider_id: provider.id, model: 'rpm-upstream', rpm_limit: 30 })
   await goto(catalogUrl)
   await rpmTrigger.click()
-  await expect(rpmDialog.getByLabel('Requests per minute', { exact: true })).toHaveValue('30')
-  await rpmDialog.getByLabel('Requests per minute', { exact: true }).fill('')
+  await expect(rpmDialog.getByLabel('Model limit', { exact: true })).toHaveValue('30')
+  await rpmDialog.getByLabel('Model limit', { exact: true }).fill('')
   await saveDestination()
   expect(await readDestination()).toBeUndefined()
   await page.reload()
-  await expect(rpmTrigger).toHaveAccessibleName('RPM limit for rpm-upstream: Unlimited')
+  await expect(rpmTrigger).toHaveAccessibleName('Request limit for rpm-upstream: Unlimited')
   expect(await readRpm()).toMatchObject({ preferred_wait_ms: 1500, total_wait_ms: 10000, queue_capacity: 16 })
 
   const readModel = () => api<ProviderModelDetail>(page, `/providers/${provider.id}/model?model_id=rpm-upstream`)
@@ -332,7 +336,7 @@ test('real management persists root and destination RPM limits and queue setting
   expect((await readModel()).selection_policy).toBe('force_enabled')
 
   await goto(`${catalogUrl}&model=rpm-upstream`)
-  const detailRpm = page.getByRole('spinbutton', { name: 'Requests per minute', exact: true })
+  const detailRpm = page.getByRole('spinbutton', { name: 'Model limit', exact: true })
   await detailRpm.fill('21')
   await page.getByRole('button', { name: 'Save model', exact: true }).click()
   await expect.poll(async () => (await readDestination())?.rpm_limit).toBe(21)
@@ -357,16 +361,16 @@ test('real management persists root and destination RPM limits and queue setting
   await goto(catalogUrl)
   const mobileRpmTrigger = page
     .locator('.route-mobile-list')
-    .getByRole('button', { name: /^rpm-upstream 的 RPM 限额：/ })
-  await expect(mobileRpmTrigger).toHaveAccessibleName('rpm-upstream 的 RPM 限额：不限')
+    .getByRole('button', { name: /^rpm-upstream 的请求上限：/ })
+  await expect(mobileRpmTrigger).toHaveAccessibleName('rpm-upstream 的请求上限：不限')
   await mobileRpmTrigger.click()
-  const mobileLimit = rpmDialog.getByLabel('每分钟请求数', { exact: true })
+  const mobileLimit = rpmDialog.getByLabel('单模型上限', { exact: true })
   await expect(mobileLimit).toHaveAttribute('placeholder', '不限')
   await mobileLimit.fill('18')
   await rpmDialog.getByRole('button', { name: '保存限额', exact: true }).click()
   await expect(rpmDialog).toBeHidden()
   await page.reload()
-  await expect(mobileRpmTrigger).toHaveAccessibleName('rpm-upstream 的 RPM 限额：18 RPM')
+  await expect(mobileRpmTrigger).toHaveAccessibleName('rpm-upstream 的请求上限：18 RPM')
   await mobileRpmTrigger.click()
   await expect(mobileLimit).toHaveValue('18')
   await mobileLimit.fill('')
@@ -384,7 +388,7 @@ test('real management persists root and destination RPM limits and queue setting
       (response) =>
         new URL(response.url()).pathname === '/api/v1/settings/rpm_admission' && response.request().method() === 'PUT',
     ),
-    zhQueueSheet.getByRole('button', { name: '保存 RPM 设置', exact: true }).click(),
+    zhQueueSheet.getByRole('button', { name: '保存设置', exact: true }).click(),
   ])
   expect(zhQueueResponse.ok()).toBe(true)
   await expect(zhQueueSheet).toBeHidden()

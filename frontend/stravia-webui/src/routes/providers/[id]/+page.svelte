@@ -141,6 +141,10 @@ const routeReferences = $derived(
   ),
 )
 
+function detailHref(id: ProviderDetailView) {
+  return `admin/providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(id)}` as const
+}
+
 const detailTabs: Array<{ id: ProviderDetailView; label: () => string; count?: number }> = $derived([
   { id: 'connection', label: m.provider_detail_tab_connection },
   ...(usesProviderModels ? [{ id: 'models' as const, label: m.provider_detail_tab_models }] : []),
@@ -338,12 +342,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
         retry={reading.retryTargets}
         retrying={reading.snapshot.fetching} />
     {/if}
-    <RouteTabs
-      label={m.common_model_service_details()}
-      items={detailTabs}
-      current={effectiveView}
-      href={(id: ProviderDetailView) =>
-        `admin/providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(id)}`}>
+    <RouteTabs label={m.common_model_service_details()} items={detailTabs} current={effectiveView} href={detailHref}>
       {#snippet suffix(item: (typeof detailTabs)[number])}
         {#if item.id === 'allowance' && allowance?.summary.state === 'alert'}
           <span class="sr-only"> · {m.allowances_alerts()}</span>
@@ -424,6 +423,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           </section>
         {/if}
         <ProviderModelCatalog
+          connectionHref={resolve(detailHref('connection'))}
           {provider}
           providers={providersQuery.data ?? []}
           routes={routesQuery.data ?? []}

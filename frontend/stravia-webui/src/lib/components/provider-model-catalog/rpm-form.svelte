@@ -112,6 +112,8 @@ export async function save(): Promise<void> {
   <fieldset disabled={saving || !ready} class={cn('flex min-w-0 flex-col gap-4', !embedded && 'p-4')}>
     <Field.Group>
       <RpmLimitField
+        model
+        disabled={saving || !ready}
         help={m.rpm_limit_help()}
         placeholder={query.error ? m.common_unavailable() : ready ? emptyLimit : ''}
         value={ready ? draft.limit : ''}

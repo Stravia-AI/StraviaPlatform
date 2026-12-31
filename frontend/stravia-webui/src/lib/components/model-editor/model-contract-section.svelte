@@ -136,7 +136,7 @@ const balanceOptions = $derived<readonly SegmentedControlOption<RouteSelectionSt
       </Select.Root>
     </Field.Field>
     <Field.Field>
-      <Field.Label id="route-balance-label" hint={strategyHelp(form.balance)}>
+      <Field.Label id="route-balance-label">
         {m.model_editor_how_requests_sent()}
       </Field.Label>
       <SegmentedControl
@@ -147,7 +147,9 @@ const balanceOptions = $derived<readonly SegmentedControlOption<RouteSelectionSt
           form.balance = value
         }}
         ariaLabelledby="route-balance-label"
+        ariaDescribedby="route-balance-help"
         disabled={saving} />
+      <Field.Description id="route-balance-help">{strategyHelp(form.balance)}</Field.Description>
     </Field.Field>
   </Field.Group>
   {#if workerOnly}

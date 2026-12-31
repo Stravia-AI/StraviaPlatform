@@ -798,6 +798,8 @@ test('Provider draft submission locks editing and dismissal until a failed write
     await expect(name).toBeDisabled()
     await expect(baseUrl).toBeDisabled()
     await expect(secret).toBeDisabled()
+    await expect(page.getByRole('spinbutton', { name: 'Request limit', exact: true })).toBeDisabled()
+    await expect(page.locator('label').filter({ hasText: /^Request limit$/ })).toHaveCSS('opacity', '0.5')
     await expect(page.getByRole('combobox', { name: 'Proxy' })).toBeDisabled()
     await expect(page.getByRole('button', { name: 'Back', exact: true })).toBeDisabled()
     await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
@@ -919,10 +921,13 @@ test('connection edits clear an existing provider RPM limit only on explicit sav
     return route.fulfill({ json: { data: provider } })
   })
   await page.goto('/providers/credential-provider?view=connection')
-  const rpm = page.getByRole('spinbutton', { name: 'Requests per minute', exact: true })
+  const rpm = page.getByRole('spinbutton', { name: 'Request limit', exact: true })
   const save = page.getByRole('button', { name: 'Save connection', exact: true })
+  const label = page.locator('label').filter({ hasText: /^Request limit$/ })
+  await expect(label).toHaveCSS('opacity', '1')
   await expect(rpm).toHaveValue('30')
   await rpm.fill('2.5')
+  await expect(label).toHaveCSS('opacity', '1')
   await expect(rpm).toHaveAccessibleDescription(/Enter a positive whole number or leave blank\./)
   await expect(save).toBeDisabled()
   await rpm.fill('')
@@ -1445,11 +1450,11 @@ for (const mode of [
     await open()
     await page.getByLabel('Add this copy to the same models').check()
     await page.getByRole('alertdialog').getByRole('button', { name: 'Next' }).click()
-    await expect(page.getByLabel('Connection name')).toHaveValue('Original_Copy')
-    const rpmLimit = page.getByRole('spinbutton', { name: 'Requests per minute', exact: true })
+    await expect(page.getByLabel('Connection name')).toHaveValue('Original Copy')
+    const rpmLimit = page.getByRole('spinbutton', { name: 'Request limit', exact: true })
     await expect(rpmLimit).toHaveValue('')
     await expect(rpmLimit).toHaveAccessibleDescription(
-      'The copy and the original provider have separate request counts and limits.',
+      'The copy counts requests separately and does not inherit or share the original limit.',
     )
     if (!oauth) await expect(page.getByLabel('Mid-conversation instructions')).toContainText('Native roles')
     await page.keyboard.press('Escape')
@@ -2353,19 +2358,19 @@ test('Model specification filters combine all conditions and compose with catalo
   await expect(table.getByRole('row').filter({ hasText: 'Unknown Values' })).toHaveCount(0)
 
   await page.locator('#provider-model-search-desktop').fill('Exact Match')
-  await page.getByRole('button', { name: 'Show filter menu for Model availability' }).click()
-  const availabilityDialog = page.getByRole('dialog', { name: 'Filter by Model availability' })
-  await availabilityDialog.locator('[data-slot="select-trigger"][aria-label="Model availability"]').click()
+  await page.getByRole('button', { name: 'Show filter menu for Status' }).click()
+  const availabilityDialog = page.getByRole('dialog', { name: 'Filter by Status' })
+  await availabilityDialog.locator('[data-slot="select-trigger"][aria-label="Status"]').click()
   await page.getByRole('option', { name: 'Available', exact: true }).click()
   await availabilityDialog.getByRole('button', { name: 'Apply' }).click()
-  await page.getByRole('button', { name: 'Show filter menu for How models were added' }).click()
-  const sourceDialog = page.getByRole('dialog', { name: 'Filter by How models were added' })
-  await sourceDialog.locator('[data-slot="select-trigger"][aria-label="How models were added"]').click()
+  await page.getByRole('button', { name: 'Show filter menu for Source' }).click()
+  const sourceDialog = page.getByRole('dialog', { name: 'Filter by Source' })
+  await sourceDialog.locator('[data-slot="select-trigger"][aria-label="Source"]').click()
   await page.getByRole('option', { name: 'Added manually', exact: true }).click()
   await sourceDialog.getByRole('button', { name: 'Apply' }).click()
-  await page.getByRole('button', { name: 'Show filter menu for Model usage' }).click()
-  const usageDialog = page.getByRole('dialog', { name: 'Filter by Model usage' })
-  await usageDialog.locator('[data-slot="select-trigger"][aria-label="Model usage"]').click()
+  await page.getByRole('button', { name: 'Show filter menu for Usage' }).click()
+  const usageDialog = page.getByRole('dialog', { name: 'Filter by Usage' })
+  await usageDialog.locator('[data-slot="select-trigger"][aria-label="Usage"]').click()
   await page.getByRole('option', { name: 'In use', exact: true }).click()
   await usageDialog.getByRole('button', { name: 'Apply' }).click()
   await expect(table.getByRole('row').filter({ hasText: /Exact Match.*exact-match/ })).toHaveCount(1)
@@ -3532,7 +3537,7 @@ test('Provider detail separates connection, inventory, references, and guarded m
   await expect(page.getByRole('button', { name: 'Clear filters' })).toBeVisible()
   await expect(page.locator('#provider-model-search-desktop')).toBeVisible()
   await expect(modelTable.locator('input')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Show filter menu for Model availability' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Show filter menu for Status' })).toBeVisible()
   await expect
     .poll(() =>
       modelTable
@@ -3558,9 +3563,9 @@ test('Provider detail separates connection, inventory, references, and guarded m
   expect(restoreBody).toMatchObject({ model_id: 'openai/gpt-test', revision: 1, fields: ['name'] })
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(modelTable).toBeVisible()
-  await page.getByRole('button', { name: 'Show filter menu for Model availability' }).click()
-  let availabilityFilterDialog = page.getByRole('dialog', { name: 'Filter by Model availability' })
-  await availabilityFilterDialog.locator('[data-slot="select-trigger"][aria-label="Model availability"]').click()
+  await page.getByRole('button', { name: 'Show filter menu for Status' }).click()
+  let availabilityFilterDialog = page.getByRole('dialog', { name: 'Filter by Status' })
+  await availabilityFilterDialog.locator('[data-slot="select-trigger"][aria-label="Status"]').click()
   await page.getByRole('option', { name: 'All models', exact: true }).click()
   await expect(page.getByRole('row').filter({ hasText: /Retired Model.*retired-model/ })).toHaveCount(0)
   await availabilityFilterDialog.getByRole('button', { name: 'Apply' }).click()
@@ -3583,9 +3588,9 @@ test('Provider detail separates connection, inventory, references, and guarded m
   await expect(modelTable.getByRole('row').filter({ hasText: /GPT Test.*openai\/gpt-test/ })).toBeVisible()
   await expect(modelTable.getByRole('row').filter({ hasText: /Retired Model.*retired-model/ })).toBeVisible()
 
-  await page.getByRole('button', { name: 'Show filter menu for Model availability' }).click()
-  availabilityFilterDialog = page.getByRole('dialog', { name: 'Filter by Model availability' })
-  await availabilityFilterDialog.locator('[data-slot="select-trigger"][aria-label="Model availability"]').click()
+  await page.getByRole('button', { name: 'Show filter menu for Status' }).click()
+  availabilityFilterDialog = page.getByRole('dialog', { name: 'Filter by Status' })
+  await availabilityFilterDialog.locator('[data-slot="select-trigger"][aria-label="Status"]').click()
   await page.getByRole('option', { name: 'Unavailable', exact: true }).click()
   await availabilityFilterDialog.getByRole('button', { name: 'Apply' }).click()
   await page.locator('#provider-model-search-desktop').fill('retired')
@@ -3634,9 +3639,9 @@ test('Provider detail separates connection, inventory, references, and guarded m
   await expect(page.getByText('These models send requests to this provider')).toHaveCount(0)
   routeQueryFails = true
   await page.goto(`/providers/${provider.id}?view=models`)
-  await page.getByRole('button', { name: 'Show filter menu for Model availability' }).click()
-  availabilityFilterDialog = page.getByRole('dialog', { name: 'Filter by Model availability' })
-  await availabilityFilterDialog.locator('[data-slot="select-trigger"][aria-label="Model availability"]').click()
+  await page.getByRole('button', { name: 'Show filter menu for Status' }).click()
+  availabilityFilterDialog = page.getByRole('dialog', { name: 'Filter by Status' })
+  await availabilityFilterDialog.locator('[data-slot="select-trigger"][aria-label="Status"]').click()
   await page.getByRole('option', { name: 'Unavailable', exact: true }).click()
   await availabilityFilterDialog.getByRole('button', { name: 'Apply' }).click()
   await page
@@ -5632,11 +5637,11 @@ for (const width of [390, 320]) {
     const labels = row.locator('dt:not(.sr-only)')
     await expect(labels).toHaveText([
       'Context',
-      'RPM limit',
-      'Max output tokens',
+      'Request limit',
+      'Max output',
       'Modalities',
       'Reasoning effort',
-      'Model availability',
+      'Status',
     ])
 
     // 五类单元格的编辑入口都可见且在视口内。
@@ -5669,7 +5674,7 @@ for (const width of [390, 320]) {
     await expect(row).not.toHaveCSS('border-top-left-radius', '0px')
     await expect(row).toHaveCSS('border-bottom-left-radius', '0px')
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-    await row.getByText('RPM limit', { exact: true }).click()
+    await row.getByText('Request limit', { exact: true }).click()
     await expect(page).toHaveURL(/view=models&model=mobile-a/)
   })
 }

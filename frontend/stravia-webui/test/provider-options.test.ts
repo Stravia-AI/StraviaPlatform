@@ -86,9 +86,9 @@ describe('provider options', () => {
       base_url: 'https://fixture.invalid/v1?key=private',
       vendor_options: { stream: false, device_id: 'old', api_key: 'old', token: 'old' },
     }
-    const draft = providerCopyDraft(source, option, [source, { ...source, name: '  account_COPY ' }], false)
+    const draft = providerCopyDraft(source, option, [source, { ...source, name: '  account COPY ' }], false)
     expect(draft.fields).toEqual({
-      name: 'Account_Copy2',
+      name: 'Account Copy2',
       protocol: 'openai',
       proxyMode: 'none',
       rpmLimit: '',
