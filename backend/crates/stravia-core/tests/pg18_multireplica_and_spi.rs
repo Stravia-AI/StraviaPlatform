@@ -313,6 +313,14 @@ async fn unlogged_rpm_slides_and_isolates_concurrent_subjects() -> Result<()> {
     assert_eq!(successes, 3);
     assert_eq!(store.rpm_count(RpmSubject::Project("limited")).await?, 3);
     assert_eq!(store.rpm_count(subject).await?, 200);
+    let (hits, aligned): (i64, bool) = sqlx::query_as(
+        "SELECT sum(cardinality(offsets_us)), bool_and(window_start=date_trunc('second',window_start)
+                AND request_count=cardinality(offsets_us)) FROM rpm_window_counters
+         WHERE scope=1 AND isfinite(window_start)",
+    )
+    .fetch_one(db.pool().primary())
+    .await?;
+    assert_eq!((hits, aligned), (200, true));
     assert_eq!(store.rpm_count(project).await?, 1);
     assert_eq!(store.rpm_count(user).await?, 1);
     sqlx::query("UPDATE rpm_window_counters SET window_start=window_start-interval '60 seconds' WHERE scope=1").execute(db.pool().primary()).await?;
@@ -736,6 +744,29 @@ async fn rpm_atomic_layers_retry_after_and_input_boundaries() -> Result<()> {
     assert_eq!(store.rpm_count(project).await?, 1);
     assert_eq!(store.rpm_count(user).await?, 1);
     assert_eq!(store.prune_idle_rpm_subjects(10).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn rpm_partial_seconds_preserve_open_left_closed_right_window() -> Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = db.pool().primary();
+    sqlx::query(
+        "INSERT INTO rpm_window_counters VALUES
+         (1,'edge','2026-01-01 00:00:00Z',3,ARRAY[0,500000,999999]),
+         (1,'edge','2026-01-01 00:01:00Z',3,ARRAY[0,500000,999999]),
+         (1,'edge','2026-01-01 00:00:00.500000Z',2,NULL),
+         (1,'edge','2026-01-01 00:00:00.500001Z',2,NULL)",
+    )
+    .execute(pool)
+    .await?;
+    let hits: Vec<i32> = sqlx::query_scalar(
+        "SELECT hits FROM rpm_window_hits(1::smallint,'edge','2026-01-01 00:01:00.5Z') ORDER BY started",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(hits, [1, 2, 2]);
     Ok(())
 }
 

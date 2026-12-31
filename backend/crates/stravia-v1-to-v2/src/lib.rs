@@ -906,6 +906,8 @@ async fn partitions(
             "provider_allowance_samples"
                 | "worker_telemetry_buckets"
                 | "worker_telemetry_gpu_buckets"
+                | "usage_rollups_15m"
+                | "model_rollups_15m"
         ) {
             continue;
         }
