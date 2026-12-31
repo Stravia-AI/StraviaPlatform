@@ -324,8 +324,9 @@ async fn provider_list_reports_model_inventory_with_the_effective_availability_r
 async fn provider_list_reports_supported_route_purposes_by_available_models_and_channel()
 -> anyhow::Result<()> {
     use stravia_core::provider_models::{
-        ModelModalities, NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
-        ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
+        ModelModalities, ModelOperation, NewProviderModelRecord, ProviderModelMetadata,
+        ProviderModelPresence, ProviderModelSelectionPolicy, ProviderModelSourceKind,
+        SnapshotState,
     };
 
     let data_dir = tempfile::tempdir()?;
@@ -366,17 +367,13 @@ async fn provider_list_reports_supported_route_purposes_by_available_models_and_
                      model_id: &str,
                      selection_policy: ProviderModelSelectionPolicy,
                      output: Vec<&str>,
-                     capabilities: Option<Vec<&str>>| {
+                     operation: ModelOperation| {
         let mut metadata = ProviderModelMetadata::bare(model_id);
+        metadata.operations = vec![operation];
         metadata.modalities = Some(ModelModalities {
             input: vec!["text".into()],
             output: output.into_iter().map(str::to_owned).collect(),
         });
-        if let Some(values) = capabilities {
-            metadata
-                .extensions
-                .insert("capabilities".into(), serde_json::json!(values));
-        }
         NewProviderModelRecord {
             provider_id: provider_id.into(),
             model_id: model_id.into(),
@@ -396,14 +393,14 @@ async fn provider_list_reports_supported_route_purposes_by_available_models_and_
             "chat",
             ProviderModelSelectionPolicy::Auto,
             vec!["text"],
-            None,
+            ModelOperation::Infer,
         ),
         add_model(
             &inference_only.id,
             "disabled-img",
             ProviderModelSelectionPolicy::ForceDisabled,
             vec!["image"],
-            None,
+            ModelOperation::ImageGeneration,
         ),
         // Search-capable channel with search-only model -> only web_search.
         add_model(
@@ -411,7 +408,7 @@ async fn provider_list_reports_supported_route_purposes_by_available_models_and_
             "grounding",
             ProviderModelSelectionPolicy::Auto,
             vec!["text"],
-            Some(vec!["search"]),
+            ModelOperation::WebSearch,
         ),
         // Image-only model -> only image_generation.
         add_model(
@@ -419,7 +416,7 @@ async fn provider_list_reports_supported_route_purposes_by_available_models_and_
             "painter",
             ProviderModelSelectionPolicy::Auto,
             vec!["image"],
-            None,
+            ModelOperation::ImageGeneration,
         ),
     ] {
         gateway
