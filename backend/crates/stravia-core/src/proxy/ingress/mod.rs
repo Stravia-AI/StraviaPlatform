@@ -5,6 +5,12 @@ pub(crate) mod anthropic_messages;
 pub mod google_generative;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod host_json;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod host_json {
+    pub(super) fn parse_value(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
+        serde_json::from_slice(bytes)
+    }
+}
 pub(crate) mod observation;
 pub mod open_responses;
 pub mod openai_compatible;
@@ -41,9 +47,17 @@ impl<S: Send + Sync, T: serde::de::DeserializeOwned + 'static> FromRequest<S> fo
             let result = bytes::Bytes::from_request(request, state)
                 .await
                 .map_err(JsonRejection::from)
-                .and_then(|bytes| match host_json::parse(&bytes) {
-                    Some(body) => Ok(body),
-                    None => Json::<T>::from_bytes(&bytes).map(|Json(body)| body),
+                .and_then(|bytes| {
+                    let mut body = None::<T>;
+                    if let Some(value) =
+                        (&mut body as &mut dyn std::any::Any).downcast_mut::<Option<Value>>()
+                    {
+                        *value = host_json::parse_value(&bytes).ok();
+                    }
+                    match body {
+                        Some(body) => Ok(body),
+                        None => Json::<T>::from_bytes(&bytes).map(|Json(body)| body),
+                    }
                 });
             return Ok(Self(result.map_err(json_rejection)));
         }
