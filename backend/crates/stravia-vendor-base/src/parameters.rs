@@ -15,7 +15,7 @@ use stravia_vendor_common::origin::{ANTHROPIC, official_openai_origin, official_
 use stravia_vendor_sdk::codec::EncodedBody;
 use stravia_vendor_sdk::{PluginError, ProviderSnapshot};
 
-fn instruction_capability(
+pub(crate) fn instruction_capability(
     provider: &ProviderSnapshot,
     endpoint: ProtocolEndpoint,
     websocket_url: Option<&str>,
@@ -231,27 +231,33 @@ fn official_reasoning_model(model: &str) -> bool {
     })
 }
 
-fn legalize_model_controls(provider: &ProviderSnapshot, request: &mut AiRequest) {
+pub(crate) fn model_control_removals(provider: &ProviderSnapshot) -> (bool, bool) {
     let metadata = provider
         .model_metadata
         .as_ref()
         .map(|metadata| &metadata.extensions);
     let compat = metadata.and_then(|metadata| metadata.get("compat"));
-    if compat
-        .and_then(|compat| compat.get("supportsSamplingParams"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
+    let disabled = |key: &str| {
+        compat
+            .and_then(|compat| compat.get(key))
+            .and_then(Value::as_bool)
+            == Some(false)
+    };
+    (
+        disabled("supportsSamplingParams"),
+        disabled("supportsPenaltyAndStopParams"),
+    )
+}
+
+fn legalize_model_controls(provider: &ProviderSnapshot, request: &mut AiRequest) {
+    let (remove_sampling, remove_penalty_stop) = model_control_removals(provider);
+    if remove_sampling {
         request.generation.temperature = None;
         request.generation.top_p = None;
         request.parameters.top_k = None;
         request.parameters.min_p = None;
     }
-    if compat
-        .and_then(|compat| compat.get("supportsPenaltyAndStopParams"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
+    if remove_penalty_stop {
         request.generation.frequency_penalty = None;
         request.generation.presence_penalty = None;
         request.parameters.repetition_penalty = None;

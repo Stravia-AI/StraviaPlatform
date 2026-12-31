@@ -15,5 +15,6 @@ pub use request_compat::{
     encode_protocol_selection, encode_request_payload, project_guest_request,
 };
 pub use runtime::{
-    ComponentBytes, ComponentSource, LoadedPlugin, OperationScope, SourceError, VendorRuntime,
+    ComponentBytes, ComponentSource, ExecutionInput, LoadedPlugin, OperationScope, SourceError,
+    VendorRuntime,
 };

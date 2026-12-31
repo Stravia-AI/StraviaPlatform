@@ -1,0 +1,24 @@
+package stravia:inference@1.0.0;
+
+/// Opt-in extension to vendor@1.0.0. An infer payload may be a JSON u64
+/// instead of the canonical object. Handles are single-use and store-local.
+interface http {
+    use stravia:net/types@1.1.0.{field, net-error, options};
+    use stravia:net/http@1.1.0.{response};
+    use stravia:codec/transform@1.0.0.{codec-error};
+    type request-handle = u64;
+    type body-handle = u64;
+    record encoded {
+        path: string,
+        headers: list<tuple<string, string>>,
+        body: body-handle,
+        native-compaction: bool,
+    }
+    /// Materialize the original format-1 request for guest-side rewrites.
+    read: func(handle: request-handle) -> list<u8>;
+    /// Encode with the selected protocol, replacing only model and capping
+    /// an explicit output budget. Options use the transform encoder schema.
+    encode-from-handle: func(handle: request-handle, model: string, output-limit: option<u32>, options-json: list<u8>) -> result<encoded, codec-error>;
+    /// Same authorization, observation and response resource as net/http.start.
+    start: func(method: string, url: string, headers: list<field>, body: body-handle, opts: borrow<options>) -> result<response, net-error>;
+}
