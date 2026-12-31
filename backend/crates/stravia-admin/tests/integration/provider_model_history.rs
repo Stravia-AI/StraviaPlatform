@@ -97,11 +97,10 @@ async fn seed(gateway: &Gateway, record: ModelChangeRecord) -> anyhow::Result<()
 
 async fn history_contract(storage: DynStorage) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let mut config = GatewayConfig {
+    let config = GatewayConfig {
         data_dir: directory.path().to_path_buf(),
         ..Default::default()
     };
-    config.cache.redis_url = std::env::var("STRAVIA_TEST_REDIS_URL").ok();
     let gateway = Gateway::from_storage(config, storage).await?;
     let result = history_assertions(&gateway).await;
     gateway.shutdown().await;
@@ -383,11 +382,10 @@ async fn upgrade_contract(storage: DynStorage, existing_id: &str) -> anyhow::Res
         .create(provider_input("New service"))
         .await?;
     let directory = tempfile::tempdir()?;
-    let mut config = GatewayConfig {
+    let config = GatewayConfig {
         data_dir: directory.path().to_path_buf(),
         ..Default::default()
     };
-    config.cache.redis_url = std::env::var("STRAVIA_TEST_REDIS_URL").ok();
     let gateway = Gateway::from_storage(config, storage).await?;
     let existing_state = gateway
         .admin()

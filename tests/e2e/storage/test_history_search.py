@@ -161,11 +161,11 @@ def search_upstream() -> Iterator[SearchUpstream]:
 
 @contextmanager
 def history_server(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str, upstream: SearchUpstream,
+    stravia_binary: Path, tmp_path: Path, upstream: SearchUpstream,
 ) -> Iterator[dict[str, Any]]:
     base = f"http://127.0.0.1:{find_free_port()}"
     args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1",
-            "--port", base.rsplit(":", 1)[1], *storage_runtime["server_args"](backend)]
+            "--port", base.rsplit(":", 1)[1]]
     with isolated_postgres() as database:
         process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
         try:
@@ -241,12 +241,12 @@ def completed(env: dict[str, Any], route: str, count: int) -> list[dict[str, Any
 
 @BACKENDS
 def test_history_search_reads_hits_excludes_issuer_isolates_projects_and_clears(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
+    stravia_binary: Path, tmp_path: Path, backend: str,
 ) -> None:
     tag = uuid.uuid4().hex[:12]
     model = f"history-search-{tag}"
     zebra, cobalt, needle = f"zebra{tag}", f"cobalt{tag}", f"needle{tag}"
-    with search_upstream() as upstream, history_server(stravia_binary, storage_runtime, tmp_path, backend, upstream) as env:
+    with search_upstream() as upstream, history_server(stravia_binary, tmp_path, upstream) as env:
         route, _ = _create_route(env, model)
         project = create_scoped_project(env["admin"], env["auth"], [route])
         outside = create_scoped_project(env["admin"], env["auth"], [route])
@@ -311,7 +311,7 @@ def test_history_search_reads_hits_excludes_issuer_isolates_projects_and_clears(
 
 @BACKENDS
 def test_history_search_preserves_but_hides_pre_project_history(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str, pg_upgrade,
+    stravia_binary: Path, tmp_path: Path, backend: str, pg_upgrade,
 ) -> None:
     fixture = load_fixture()
     phrase = "OpenAI fixture question"
@@ -320,7 +320,7 @@ def test_history_search_preserves_but_hides_pre_project_history(
     model = fixture["expectations"]["openai"]["model"]
     key = fixture["expectations"]["openai"]["key"]
     with search_upstream() as upstream, migrated_server(
-        stravia_binary, storage_runtime, tmp_path, backend, fixture, pg_upgrade,
+        stravia_binary, tmp_path, backend, fixture, pg_upgrade,
     ) as env:
         repoint_provider(env, "fixture-openai-provider", upstream.base_url)
         detail = _finished_detail(env, legacy_id)

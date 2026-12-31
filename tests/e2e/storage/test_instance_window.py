@@ -106,7 +106,6 @@ def test_instance_window_last_slot_and_restart(usage_env, stravia_binary):
     base = f"http://127.0.0.1:{find_free_port()}"
     process, logs = start_stravia_server(stravia_binary=stravia_binary, args=[
         "--data-dir", str(env["data_dir"]), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1],
-        *env["storage_runtime"]["server_args"](env["backend"]),
     ])
     try:
         wait_until_ready(base + "/readyz")

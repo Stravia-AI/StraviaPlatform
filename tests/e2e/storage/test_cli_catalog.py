@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.storage]
 def catalog_host(env, binary, *flags):
     stop_stravia_server(env["process"], [])
     args = ["--data-dir", str(env["data_dir"]), "--host", "127.0.0.1", "--port", env["admin"].rsplit(":", 1)[1],
-            *env["storage_runtime"]["server_args"](env["backend"]), *flags]
+            *flags]
     process, logs = start_stravia_server(stravia_binary=binary, args=args)
     try:
         wait_until_ready(env["admin"] + "/readyz")

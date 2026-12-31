@@ -46,7 +46,7 @@ def test_signed_marketplace_install_update_and_removed_source_preserve_origin(
         process, logs = start_stravia_server(
             stravia_binary=stravia_binary,
             args=["--data-dir", str(tmp_path / backend), "--host", "127.0.0.1", "--port", str(port),
-                  "--test-plugin-marketplace-url", upstream.base_url] + storage_runtime["server_args"](backend),
+                  "--test-plugin-marketplace-url", upstream.base_url],
         )
         wait_until_ready(f"{base_url}/api/v1/auth/state")
         session = initialize_server(base_url, wait_for_setup_token(logs, process), database)
@@ -170,7 +170,7 @@ def test_postgres_key_retrust_on_another_instance_invalidates_pending_installati
             process, logs = start_stravia_server(
                 stravia_binary=stravia_binary,
                 args=["--data-dir", str(tmp_path / f"node-{index}"), "--host", "127.0.0.1", "--port", str(port),
-                      "--test-plugin-marketplace-url", upstream.base_url] + config_args + storage_runtime["server_args"]("postgres"),
+                      "--test-plugin-marketplace-url", upstream.base_url] + config_args,
             )
             processes.append((process, logs))
             wait_until_ready(f"{base_url}/readyz" if index else f"{base_url}/api/v1/auth/state")

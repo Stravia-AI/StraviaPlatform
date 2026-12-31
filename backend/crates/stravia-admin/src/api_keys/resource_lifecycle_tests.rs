@@ -177,7 +177,7 @@ async fn sqlite_revocation_and_history_cleanup() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_revocation_and_history_cleanup() -> anyhow::Result<()> {
     let isolated = stravia_core::test_support::IsolatedPostgresSchema::connect_latest(
         &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
@@ -188,7 +188,6 @@ async fn postgres_revocation_and_history_cleanup() -> anyhow::Result<()> {
     let mut config = GatewayConfig::default();
     config.storage.backend = StorageBackendKind::Postgres;
     config.storage.postgres.url = Some(isolated.isolated_url()?);
-    config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
     let result = tokio::spawn(exercise(config)).await;
     isolated.close().await?;
     result?

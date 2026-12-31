@@ -752,9 +752,8 @@ def main():
     parser.add_argument("--label", required=True)
     parser.add_argument("--backend", choices=("sqlite", "postgres"), default="sqlite")
     parser.add_argument("--database-url")
-    parser.add_argument("--redis-url", help="Dedicated loopback Redis for PostgreSQL runtime cache")
     parser.add_argument("--confirm-isolated-database", action="store_true",
-                        help="Confirm database and any supplied Redis are dedicated isolated benchmark resources")
+                        help="Confirm the database is dedicated to this benchmark")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--candidates", type=int, default=48)
@@ -762,7 +761,7 @@ def main():
     parser.add_argument("--history-items", choices=("text", "tool-json"), default="text",
                         help="Add a completed client-owned tool call/result to each new user; tool-json retains structured arguments and exact large integers")
     parser.add_argument("--shared-rounds", type=int, default=8, help="Rounds in the independent common-ancestor chain")
-    parser.add_argument("--cache-capacity-mb", type=int, default=0, help="SharedCache capacity; 0 disables it for cold-path measurement")
+    parser.add_argument("--cache-capacity-mb", type=int, default=0, help="LocalCache capacity; 0 disables it for cold-path measurement")
     parser.add_argument("--http-connection", choices=("fresh", "persistent"), default="fresh",
                         help="Inference socket lifetime; connect_ms is separate from http_request_ms")
     parser.add_argument("--psql", default="psql", help="PostgreSQL-only test fixture executable; no Python DB driver required")
@@ -781,19 +780,12 @@ def main():
         parser.error("trace-completed-capacity >=1 required")
     if args.backend == "postgres" and args.repetitions != 1:
         parser.error("Postgres requires --repetitions 1 and a fresh dedicated database per invocation")
-    if args.backend == "postgres" and not args.redis_url:
-        parser.error("Postgres requires --redis-url for its dedicated loopback runtime cache")
-    if args.redis_url:
-        redis = urlsplit(args.redis_url)
-        if redis.scheme not in ("redis", "rediss") or redis.hostname not in ("127.0.0.1", "localhost", "::1") or not args.confirm_isolated_database:
-            parser.error("Redis requires a loopback redis/rediss URL and --confirm-isolated-database; never supply production storage")
     database = database_config(args)
     binary = args.binary.resolve()
     with binary.open("rb") as source:
         sha = hashlib.file_digest(source, "sha256").hexdigest()
     metadata = {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()}
     metadata["database_url"] = "isolated loopback database (credentials omitted)" if args.database_url else None
-    metadata["redis_url"] = "isolated loopback Redis (credentials omitted)" if args.redis_url else None
     result = {"schema_version": 4, "label": args.label, "binary_sha256": sha, "platform": platform.platform(), "workload": metadata, "seed": "history-paths-v1", "session_header": "x-session-id=history-paths-v1:<model>; fixed per route across root, candidates and compact", "compaction_source": "canonical full history without response item identities; same controls as source generations", "native_prefix_compaction_source": "independent successful penultimate-generation prefix plus a deterministic new user; newer same-depth decoys must not be selected over that source; not the original exact-window case", "candidate_depth": "main chain minus one round; distinct content in shared session namespace", "rejected_session_case": "unchanged canonical full history with legal mismatched instructions; observed null parent required, projection filtering allowed", "cache": {"capacity_mb": args.cache_capacity_mb}, "performance_debug": performance_debug, "ordinary_observation_history": True, "projection_fixtures": [], "samples": [], "requests": [], "valid": False, "failure_reasons": []}
     result.update(
         performance_captures=[],
@@ -837,8 +829,6 @@ def main():
                 try:
                     config_path = Path(directory) / "benchmark.toml"
                     config_text = f"[cache]\ncapacity_mb = {args.cache_capacity_mb}\n"
-                    if args.redis_url:
-                        config_text += "redis_url = " + json.dumps(args.redis_url) + "\n"
                     config_path.write_text(config_text, encoding="utf-8")
                     command = ["--host", "127.0.0.1", "--port", "0", "--data-dir", directory, "--config", str(config_path), "--test-catalog-base-url", f"http://127.0.0.1:{catalog.server_port}"]
                     stage = f"repetition-{repetition}:server-start"

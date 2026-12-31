@@ -17,10 +17,6 @@ struct ExtraArgs {
     test_plugin_marketplace_url: Option<String>,
 
     #[cfg(feature = "test-harness")]
-    #[arg(long, env = "STRAVIA_TEST_REDIS_URL", hide = true)]
-    test_redis_url: Option<String>,
-
-    #[cfg(feature = "test-harness")]
     #[arg(long, hide = true)]
     test_tool_wait_elapsed: bool,
 
@@ -60,7 +56,6 @@ impl ServerHostHooks for Hooks {
         data_dir: PathBuf,
     ) -> anyhow::Result<stravia_core::config::GatewayConfig> {
         let mut gateway = common.gateway_config(data_dir);
-        gateway.cache.redis_url = extra.test_redis_url.clone();
         gateway.catalog_base_url = extra.test_catalog_base_url.clone();
         gateway.catalog_background_refresh = gateway.catalog_base_url.is_some();
         gateway.test_plugin_marketplace_url = extra.test_plugin_marketplace_url.clone();

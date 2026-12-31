@@ -1,6 +1,6 @@
 """PostgreSQL 并发争用实测：K 个并发写入客户端 + 后台反复强制历史扫描。
 
-适用于新二进制与 baseline（baseline 不得提供 --redis-url）。强制扫描的机制见
+适用于新二进制与 baseline。强制扫描的机制见
 `measure_history_sweep`：`PUT /api/v1/settings/log_retention_days` 在请求内同步执行
 `observation.apply_retention_change` 与 `history.sweep`。后台线程在 N 与 N+1 之间交替
 保存（两者都不会删除新鲜数据），每次之间隔 `--sweep-interval`（0 = 背靠背），直到写入负载结束。

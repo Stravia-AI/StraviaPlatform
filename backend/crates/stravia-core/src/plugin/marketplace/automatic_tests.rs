@@ -84,20 +84,11 @@ async fn test_gateway(
     directory: &tempfile::TempDir,
     url: Option<String>,
 ) -> Gateway {
-    let mut config = GatewayConfig {
+    let config = GatewayConfig {
         data_dir: directory.path().to_owned(),
         test_plugin_marketplace_url: url,
         ..Default::default()
     };
-    if storage
-        .bootstrap()
-        .persistence_backend()
-        .unwrap()
-        .is_some_and(|backend| backend.is_pg18())
-    {
-        config.cache.redis_url =
-            Some(std::env::var("STRAVIA_TEST_REDIS_URL").expect("isolated Redis URL"));
-    }
     Gateway::from_storage(config, storage).await.unwrap()
 }
 
@@ -1037,7 +1028,7 @@ async fn sqlite_shared_queue_and_reinstall() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated PostgreSQL DB_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires DB_URL pointing to an isolated PostgreSQL test server"]
 async fn postgres_reservation_distinguishes_statement_and_commit_failure() -> anyhow::Result<()> {
     let isolated = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(
         &std::env::var("DB_URL")?,
@@ -1076,7 +1067,7 @@ async fn postgres_reservation_distinguishes_statement_and_commit_failure() -> an
 }
 
 #[tokio::test]
-#[ignore = "requires isolated PostgreSQL DB_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires DB_URL pointing to an isolated PostgreSQL test server"]
 async fn postgres_shared_queue_and_reinstall() -> anyhow::Result<()> {
     let url = std::env::var("DB_URL")?;
     let isolated = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(&url, &[]).await?;

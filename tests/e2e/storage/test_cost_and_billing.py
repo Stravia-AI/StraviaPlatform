@@ -839,8 +839,7 @@ def test_user_spend_survives_restart_without_replaying_history(usage_env, stravi
     assert before["spend"]["spent"] == "0.02"
     stop_stravia_server(env["process"], [])
     base = f"http://127.0.0.1:{find_free_port()}"
-    args = ["--data-dir", str(env["data_dir"]), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1],
-            *env["storage_runtime"]["server_args"](env["backend"])]
+    args = ["--data-dir", str(env["data_dir"]), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1]]
     process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
     try:
         wait_until_ready(base + "/readyz")
@@ -927,7 +926,6 @@ def test_crash_during_priced_attempt_records_unknown_cost_without_charge(
         args = [
             "--data-dir", str(env["data_dir"]),
             "--host", "127.0.0.1", "--port", str(port),
-            *env["storage_runtime"]["server_args"](env["backend"]),
         ]
         restarted, restarted_logs = start_stravia_server(
             stravia_binary=stravia_binary, args=args,
@@ -997,7 +995,6 @@ def test_postgres_peer_currency_refresh_uses_snapshot_and_converted_limit(
                 args=[
                     "--data-dir", str(node_a),
                     "--host", "127.0.0.1", "--port", str(port_a),
-                    *storage_runtime["server_args"]("postgres"),
                 ],
             )
             wait_until_ready(f"{base_a}/api/v1/auth/state")
@@ -1024,7 +1021,6 @@ def test_postgres_peer_currency_refresh_uses_snapshot_and_converted_limit(
                     "--config", str(node_a / "server.toml"),
                     "--host", "127.0.0.1", "--port", str(port_b),
                     "--config-poll-interval", "1",
-                    *storage_runtime["server_args"]("postgres"),
                 ],
             )
             wait_until_ready(f"{base_b}/readyz")

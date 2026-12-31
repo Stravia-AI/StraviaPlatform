@@ -123,12 +123,12 @@ async fn sqlite_image_fault() -> anyhow::Result<()> {
     image_fault(Default::default()).await
 }
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_worker_fault() -> anyhow::Result<()> {
     window::on_postgres(worker_fault).await
 }
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_image_fault() -> anyhow::Result<()> {
     window::on_postgres(image_fault).await
 }

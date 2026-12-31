@@ -86,7 +86,7 @@ docker run --rm \
 
 ### First Run
 
-1. **Initialize** — Open <http://127.0.0.1:23471/setup>, paste the one-time setup token from the console, connect to an external PostgreSQL 18 database, and create the admin account. The server defaults to an in-process cache; a Valkey or Redis-compatible external cache is optional.
+1. **Initialize** — Open <http://127.0.0.1:23471/setup>, paste the one-time setup token from the console, connect to an external PostgreSQL 18 database, and create the admin account. The runtime cache is in-process only. Remove obsolete connection settings from `[cache]` in `server.toml` before upgrading; only `capacity_mb` is accepted.
 2. **Add a Provider** — Configure an API key or OAuth channel (e.g., Codex, Claude Code, Grok, Devin). Stravia syncs its model catalog automatically.
 3. **Create a Model Route** — Choose the route purpose (chat, image generation, or web search) and bind matching upstream targets; the **Model ID** is the route clients call.
 4. **Create an API Key & Connect** — Open **Connect clients** to generate a ready-to-apply config patch for Claude Code, Codex CLI, Gemini CLI, or OpenCode (Desktop can apply it directly).
@@ -251,10 +251,10 @@ Before invoking `cargo` directly or opening the workspace in an IDE, run `task p
 | `task dev:desktop` | Start Tauri desktop app in development mode |
 | `task check` | Run WebUI check, ESLint, `rustfmt`, and Cargo checks |
 | `task test` | Run WebUI and Rust unit tests |
-| `task test:all` | Run the full local test matrix; starts isolated `postgres:18` and `redis:8-alpine` containers and sets the test URLs automatically |
-| `DB_URL=… STRAVIA_TEST_REDIS_URL=… task test:e2e` | Run Proxy, Admin, PostgreSQL 18 storage, and v1 upgrade E2E tests with isolated test services |
+| `task test:all` | Run the full local test matrix; starts an isolated `postgres:18` container and sets the test URLs automatically |
+| `DB_URL=… task test:e2e` | Run Proxy, Admin, PostgreSQL 18 storage, and v1 upgrade E2E tests with isolated test services |
 
-When running the PostgreSQL storage E2E tests directly, supply `DB_URL` and `STRAVIA_TEST_REDIS_URL`. CI supplies `redis:8-alpine` for this suite.
+When running the PostgreSQL storage E2E tests directly, set `DB_URL` to an isolated test database.
 
 ---
 

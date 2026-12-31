@@ -291,7 +291,7 @@ async fn cli_history_requires_current_observation_body_access() -> anyhow::Resul
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_cli_history_requires_current_observation_body_access() -> anyhow::Result<()> {
     run_cli_history_body_access(StorageBackendKind::Postgres).await
 }
@@ -314,7 +314,6 @@ async fn run_cli_history_body_access(backend: StorageBackendKind) -> anyhow::Res
     // 资源由检查外层持有，初始化后任意一步出错或断言失败都先关服务再删本例数据库。
     let mut result = AssertUnwindSafe(async {
         if backend == StorageBackendKind::Postgres {
-            config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
             let database = Pg18V2TestDb::clone_from_admin_url(
                 &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
                 &[],

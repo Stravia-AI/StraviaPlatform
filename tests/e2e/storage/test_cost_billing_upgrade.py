@@ -56,7 +56,7 @@ def remove_failure(connection, backend, name):
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 @pytest.mark.parametrize("interrupted", [False, True], ids=["upgrade", "resume"])
 def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path,
+    stravia_binary: Path, tmp_path: Path,
     backend: str, interrupted: bool, pg_upgrade,
 ):
     dsn = None
@@ -99,8 +99,7 @@ def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
         if backend == "sqlite":
             (tmp_path / "server.toml").write_text('[database]\nbackend = "sqlite"\n', encoding="utf-8")
         base = f"http://127.0.0.1:{find_free_port()}"
-        args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1],
-                *storage_runtime["server_args"](backend)]
+        args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1]]
         if interrupted:
             if backend == "postgres":
                 with pytest.raises(RuntimeError, match="injected billing upgrade failure"):

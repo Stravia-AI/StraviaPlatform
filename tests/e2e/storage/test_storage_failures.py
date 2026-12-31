@@ -77,7 +77,7 @@ class HostLog:
 
 
 @contextmanager
-def isolated_host(host, backend, stravia_binary, storage_runtime, tmp_path, controls):
+def isolated_host(host, stravia_binary, storage_runtime, tmp_path, controls):
     __tracebackhide__ = True
     schema = None
     if host == 'server':
@@ -125,7 +125,7 @@ def isolated_host(host, backend, stravia_binary, storage_runtime, tmp_path, cont
             command = [str(stravia_binary), '--data-dir', str(tmp_path / 'data'),
                        '--host', '127.0.0.1', '--port', '0',
                        '--test-catalog-base-url', f'http://127.0.0.1:{catalog.server_port}',
-                       ] + storage_runtime['server_args'](backend)
+                       ]
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, encoding='utf-8', env={**os.environ, **controls})
         log = HostLog(process)
@@ -223,7 +223,7 @@ def test_observation_queue_preserves_model_event_times(
 ):
     hold_port = find_free_port()
     controls = {'STRAVIA_TEST_OBSERVATION_QUEUE_HOLD_ADDR': f'127.0.0.1:{hold_port}'}
-    with isolated_host('server', backend, stravia_binary, storage_runtime, tmp_path, controls) as (env, _, log):
+    with isolated_host('server', stravia_binary, storage_runtime, tmp_path, controls) as (env, _, log):
         with streaming_upstream() as (upstream, entered, release, _):
             env['mock'] = f'http://127.0.0.1:{upstream.server_port}'
             model = 'queued-observation-event-times'
@@ -291,7 +291,7 @@ def test_diagnostic_limits_preserve_real_host_inference(
     controls = ({'STRAVIA_TEST_OBSERVATION_QUEUE_CAPACITY': '4',
                  'STRAVIA_TEST_OBSERVATION_QUEUE_HOLD_ADDR': f'127.0.0.1:{hold_port}'}
                 if control == 'queue-full' else {'STRAVIA_TEST_TRACE_WIRE_CAPTURE_LIMIT_BYTES': '32'})
-    with isolated_host(host, backend, stravia_binary, storage_runtime, tmp_path, controls) as (env, process, log):
+    with isolated_host(host, stravia_binary, storage_runtime, tmp_path, controls) as (env, process, log):
         with streaming_upstream() as upstream:
             server, _, release, attempts = upstream
             release.set()
@@ -365,7 +365,7 @@ def test_storage_failure_preserves_active_and_following_inference(
     controls = {'STRAVIA_TEST_STORAGE_FAULT': source,
                 'STRAVIA_TEST_STORAGE_FAULT_KIND': kind,
                 'STRAVIA_TEST_STORAGE_FAULT_ARM_FILE': str(arm)}
-    with isolated_host(host, backend, stravia_binary, storage_runtime, tmp_path, controls) as (env, process, _log):
+    with isolated_host(host, stravia_binary, storage_runtime, tmp_path, controls) as (env, process, _log):
         with streaming_upstream() as upstream:
             server, entered, release, attempts = upstream
             env['mock'] = f'http://127.0.0.1:{server.server_port}'
@@ -605,7 +605,7 @@ def test_storage_failure_preserves_published_background_media_task(
     controls = {'STRAVIA_TEST_STORAGE_FAULT': 'artifact',
                 'STRAVIA_TEST_STORAGE_FAULT_KIND': 'io-full',
                 'STRAVIA_TEST_STORAGE_FAULT_ARM_FILE': str(arm)}
-    with isolated_host(host, backend, stravia_binary, storage_runtime, tmp_path, controls) as (env, process, _log):
+    with isolated_host(host, stravia_binary, storage_runtime, tmp_path, controls) as (env, process, _log):
         with media_background_upstream() as (upstream, entered, release, parent_requests, media_requests):
             env['mock'] = f'http://127.0.0.1:{upstream.server_port}'
             route_id, _ = _create_route(env, 'background-media-parent', retry_budget=0)

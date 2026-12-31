@@ -268,7 +268,7 @@ Proxy 推理（含 **Responses V2 Compact**）和独立联网搜索 共用该 Ke
 `SelectionPolicy`（`auto` / `force_enabled` / `force_disabled`）与发现状态和生命周期共同确定可用性，影响新绑定及后续发送；不自动删除已有 Target，也不覆盖 Provider 禁用或凭据限制。
 
 编辑通过 revision 防止并发覆盖。更新规格、成本规则、配置 epoch 与受影响 Target 的 Generated Mapping 在同一个事务提交；显式 Overridden 行不改写。
-跨实例配置通过 PostgreSQL `LISTEN/NOTIFY` 和配置代际对账异步刷新，不依赖可选的外部缓存。价格字段与计费逻辑见[成本与计费](cost-and-billing.md)。
+跨实例配置通过 PostgreSQL `LISTEN/NOTIFY` 和配置代际对账异步刷新。价格字段与计费逻辑见[成本与计费](cost-and-billing.md)。
 
 ### 模型变更记录
 
@@ -357,14 +357,14 @@ Flake 同次构建并嵌入生产 WebUI、翻译和随包官方 Wasm Vendor；�
 ```
 
 证书、DNS 与 Nginx 的防火墙由部署者负责；模块的 `openFirewall` 不改变监听地址、不生成 TLS，也不应为此代理场景打开 Stravia 的后端端口。
-`configFile` 是应用可原子替换的绝对运行时路径，不可指向 Nix store；应用在该文件中管理数据库配置，也可按需配置 Valkey 或 Redis 兼容的外部缓存。
+`configFile` 是应用可原子替换的绝对运行时路径，不可指向 Nix store；应用在该文件中管理数据库配置，`[cache]` 仅用于设置进程内 `LocalCache` 的容量。
 完整选项与默认值见 [NixOS module](../../nix/nixos-module.nix)，信任边界见[管理入口与代理信任](admin-auth-bootstrap.md#管理入口与代理信任)。
 
 ## 开发环境与 patch-crate
 
 Linux 开发可在根目录运行 `devenv shell`，工具链以 `devenv.nix`、`rust-toolchain.toml` 和 `package.json` 为准。
 使用 direnv 时先审阅 `.envrc` 再 `direnv allow`。进入环境不会自动安装工作区依赖或启动服务；开发入口见 [Taskfile](../../Taskfile.yml)。
-跨 worktree 预热只补齐缺少的目录：源目录为 bcachefs subvolume 时优先用 `bcachefs subvolume snapshot` 瞬间预热，否则回退 `cp --reflink=always` 选择性复制。本地状态可能含凭据，复制或快照前停止源实例和构建，不把文件复制或快照视为在线数据库备份，也不假定外部 PostgreSQL 或已配置的外部缓存与当前 worktree 隔离。
+跨 worktree 预热只补齐缺少的目录：源目录为 bcachefs subvolume 时优先用 `bcachefs subvolume snapshot` 瞬间预热，否则回退 `cp --reflink=always` 选择性复制。本地状态可能含凭据，复制或快照前停止源实例和构建，不把文件复制或快照视为在线数据库备份，也不假定外部 PostgreSQL与当前 worktree 隔离。
 
 直接运行 Cargo 前执行：
 

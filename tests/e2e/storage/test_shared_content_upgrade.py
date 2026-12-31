@@ -66,10 +66,10 @@ def fixture() -> dict[str, Any]:
 
 @contextmanager
 def upgraded_server(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
+    stravia_binary: Path, tmp_path: Path, backend: str,
     fixture: dict[str, Any], pg_upgrade,
 ) -> Iterator[dict[str, Any]]:
-    with migrated_server(stravia_binary, storage_runtime, tmp_path, backend, fixture, pg_upgrade) as env:
+    with migrated_server(stravia_binary, tmp_path, backend, fixture, pg_upgrade) as env:
         with ExitStack() as stack:
             env["received"] = attach_upstreams(env, fixture["expectations"], stack)
             yield env
@@ -77,7 +77,7 @@ def upgraded_server(
 
 @contextmanager
 def migrated_server(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
+    stravia_binary: Path, tmp_path: Path, backend: str,
     fixture: dict[str, Any], pg_upgrade,
 ) -> Iterator[dict[str, Any]]:
     """先在 0036 写入录制数据，再运行后续迁移，最后启动新服务端。"""
@@ -112,7 +112,7 @@ def migrated_server(
 
         base = f"http://127.0.0.1:{find_free_port()}"
         args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1",
-                "--port", base.rsplit(":", 1)[1], *storage_runtime["server_args"](backend)]
+                "--port", base.rsplit(":", 1)[1]]
         process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
         wait_until_ready(f"{base}/api/v1/auth/state")
         try:
@@ -534,10 +534,10 @@ def assert_api_key_injections_converted(env: dict[str, Any]) -> None:
 
 @BACKENDS
 def test_upgrade_keeps_turn_content_markers_mappings_and_compactions(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
+    stravia_binary: Path, tmp_path: Path, backend: str,
     fixture: dict[str, Any], pg_upgrade,
 ) -> None:
-    with upgraded_server(stravia_binary, storage_runtime, tmp_path, backend, fixture, pg_upgrade) as env:
+    with upgraded_server(stravia_binary, tmp_path, backend, fixture, pg_upgrade) as env:
         status, body = http_request("GET", f"{env['admin']}/api/v1/settings/log_retention_days", headers=env["auth"])
         assert status == 200 and str(body["data"]["setting"]["value"]) == fixture["settings"]["log_retention_days"], body
         assert_api_key_injections_converted(env)
@@ -552,11 +552,11 @@ def test_upgrade_keeps_turn_content_markers_mappings_and_compactions(
 
 @BACKENDS
 def test_upgrade_does_not_shorten_dependency_expiry_across_retention_sweep(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
+    stravia_binary: Path, tmp_path: Path, backend: str,
     fixture: dict[str, Any], pg_upgrade,
 ) -> None:
     """清扫保留续期 Marker，回收过期 Marker，并遵循 0053 的映射寿命。"""
-    with upgraded_server(stravia_binary, storage_runtime, tmp_path, backend, fixture, pg_upgrade) as env:
+    with upgraded_server(stravia_binary, tmp_path, backend, fixture, pg_upgrade) as env:
         status, body = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int(fixture["settings"]["log_retention_days"]), env["auth"])
         # 保存设置会 await sweep_history；不依赖启动清扫进度，也不让回放请求改变引用。
         assert status == 200 and body["data"]["setting"] == {

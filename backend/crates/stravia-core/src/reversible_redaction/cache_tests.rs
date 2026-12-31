@@ -463,15 +463,12 @@ async fn oversized_snapshot_falls_back_to_store() {
 }
 
 #[tokio::test]
-#[ignore = "requires STRAVIA_TEST_REDIS_URL pointing to an isolated Redis instance"]
-async fn redis_mapping_snapshots_preserve_data_and_invalidation() {
-    let url = std::env::var("STRAVIA_TEST_REDIS_URL")
-        .expect("STRAVIA_TEST_REDIS_URL must point to an isolated Redis instance");
-    let runtime = RuntimeCache::redis(&url, 1024 * 1024).await.unwrap();
+async fn local_mapping_snapshots_preserve_data_and_invalidation() {
+    let runtime = RuntimeCache::local(1024 * 1024);
     let inner = Arc::new(MemoryStore::default());
-    let cache = Arc::new(CachedMappingStore::new(inner.clone(), runtime.clone()));
-    let alice = Principal::new("redis-cache-alice");
-    let bob = Principal::new("redis-cache-bob");
+    let cache = Arc::new(CachedMappingStore::new(inner.clone(), runtime));
+    let alice = Principal::new("local-cache-alice");
+    let bob = Principal::new("local-cache-bob");
     assert_plaintexts(&cache.active(&alice).await.unwrap(), &[]);
     assert_plaintexts(&cache.active(&bob).await.unwrap(), &[]);
     assert!(!cache.any_active().await.unwrap());
@@ -480,19 +477,19 @@ async fn redis_mapping_snapshots_preserve_data_and_invalidation() {
         .intern(
             &alice,
             &[DetectedSecret {
-                secret: "synthetic-redis-secret".to_owned(),
+                secret: "synthetic-local-secret".to_owned(),
                 rule_ids: vec!["rule-one".to_owned(), "rule-two".to_owned()],
             }],
         )
         .await
         .unwrap();
     let snapshot = cache.active(&alice).await.unwrap();
-    assert_plaintexts(&snapshot, &["synthetic-redis-secret"]);
+    assert_plaintexts(&snapshot, &["synthetic-local-secret"]);
     assert_eq!(snapshot[0].rule_ids.as_slice(), &["rule-one", "rule-two"]);
-    // A store reload fails, so this also exercises decoding the Redis snapshot.
+    // A store reload fails, so this must reuse the cached snapshot.
     inner.0.lock().unwrap().fail_load = true;
     let hot = cache.active(&alice).await.unwrap();
-    assert_plaintexts(&hot, &["synthetic-redis-secret"]);
+    assert_plaintexts(&hot, &["synthetic-local-secret"]);
     assert_eq!(hot[0].rule_ids.as_slice(), &["rule-one", "rule-two"]);
     inner.0.lock().unwrap().fail_load = false;
     assert_plaintexts(&cache.active(&bob).await.unwrap(), &[]);
@@ -527,5 +524,4 @@ async fn redis_mapping_snapshots_preserve_data_and_invalidation() {
     inner.0.lock().unwrap().sweep = Sweep::Delete;
     assert_eq!(cache.sweep(0, Duration::ZERO).await.unwrap(), 1);
     assert_plaintexts(&cache.active(&bob).await.unwrap(), &[]);
-    runtime.shutdown().await;
 }

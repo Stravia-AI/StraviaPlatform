@@ -15,10 +15,7 @@
 # turn_contents 178000 / markers 17000（ADR-0089 §升级的开发库规模），可用 TARGET_EVENTS、
 # TARGET_CONTENTS、TARGET_MARKERS 覆盖；实际达成规模写入 $out/upgrade-source-<backend>.json。
 #
-# 环境变量：MEASURE_OUT（默认 target/benchmarks/adr0089）、PG_ADMIN_URL（默认
-# postgresql://postgres@127.0.0.1:55432）、REDIS_URL（默认 redis://127.0.0.1:56379/0，PostgreSQL
-# 后端的 baseline 与新二进制都要求 Redis，否则 setup 返回 cache_unavailable；必须是专用空实例，
-# 每次 PG 运行前由运行者 FLUSHDB；实例与其他任务共用时只清 DB 0：redis-cli -p 56379 -n 0 flushdb）。
+# 环境变量：MEASURE_OUT（默认 target/benchmarks/adr0089）、PG_ADMIN_URL（仅限隔离测试库）。
 set -euo pipefail
 
 mode=${1:?mode: counts|lease|pg|sweep|contention|toolflow|upgrade-gen|verify-fixture|upgrade}
@@ -26,7 +23,6 @@ binary=${2:?server binary}
 label=${3:?label}
 out=${MEASURE_OUT:-target/benchmarks/adr0089}
 pg_admin=${PG_ADMIN_URL:-postgresql://postgres@127.0.0.1:55432}
-redis=${REDIS_URL:-redis://127.0.0.1:56379/0}
 mkdir -p "$out"
 harness=(uv run --locked --group test python -m tests.common.measure_protocol_http)
 sha=$(sha256sum "$binary" | cut -d' ' -f1)
@@ -61,11 +57,10 @@ lease)
 pg)
   db="stravia_benchmark_${label//[^a-zA-Z0-9]/_}"
   psql "$pg_admin/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db"
-  extra=(--redis-url "$redis")
   "${harness[@]}" --binary "$binary" --label "$label" --output "$out/$label-pg.json" \
     --ingress openai-chat --upstream openai-chat --delivery unary stream --mode fixed-workers \
     --concurrency 32 --warmup 5 --duration 120 --seed 1 \
-    --backend postgres --database-url "$pg_admin/$db" --confirm-isolated-database "${extra[@]}" || status=$?
+    --backend postgres --database-url "$pg_admin/$db" --confirm-isolated-database || status=$?
   psql "$pg_admin/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE $db"
   exit "${status:-0}"
   ;;
@@ -77,7 +72,7 @@ sweep)
     db=${PG_DATABASE:?PG_DATABASE: 已升级的（或现场新建的）PG 库名}
     uv run --locked --group test python -m tests.common.measure_history_sweep --binary "$binary" --label "$label" \
       --output "$out/$label-sweep-pg.json" --backend postgres --database-url "$pg_admin/$db" \
-      --confirm-isolated-database --redis-url "$redis" "${sweep_flags[@]}" ${DATA_DIR:+--reuse-data-dir --data-dir "$DATA_DIR"}
+      --confirm-isolated-database "${sweep_flags[@]}" ${DATA_DIR:+--reuse-data-dir --data-dir "$DATA_DIR"}
   elif [[ -n ${DATA_DIR:-} ]]; then
     uv run --locked --group test python -m tests.common.measure_history_sweep --binary "$binary" --label "$label" \
       --output "$out/$label-sweep-sqlite.json" --reuse-data-dir --data-dir "$DATA_DIR" --startup-timeout 3600 "${sweep_flags[@]}"
@@ -94,7 +89,7 @@ contention)
   [[ -n ${SWEEP_SPAN:-} ]] && sweep_flags+=(--sweep-span "$SWEEP_SPAN")
   uv run --locked --group test python -m tests.common.measure_pg_contention --binary "$binary" --label "$label" \
     --output "$out/$label-contention-pg.json" --backend postgres --database-url "$pg_admin/$db" \
-    --confirm-isolated-database --redis-url "$redis" --workers "${WORKERS:-32}" --duration "${DURATION:-120}" \
+    --confirm-isolated-database --workers "${WORKERS:-32}" --duration "${DURATION:-120}" \
     "${sweep_flags[@]}" || status=$?
   psql "$pg_admin/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE $db"
   exit "${status:-0}"
@@ -104,10 +99,9 @@ toolflow)
   if [[ $backend == postgres ]]; then
     db="stravia_toolflow_${label//[^a-zA-Z0-9]/_}"
     psql "$pg_admin/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db"
-    extra=(--redis-url "$redis")
     uv run --locked --group test python -m tests.common.measure_tool_flow --binary "$binary" --label "$label" --output "$out/$label-toolflow-pg.json" \
       --conversations "${CONVERSATIONS:-8}" --backend postgres --database-url "$pg_admin/$db" \
-      --confirm-isolated-database "${extra[@]}" || status=$?
+      --confirm-isolated-database || status=$?
     psql "$pg_admin/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE $db"
     exit "${status:-0}"
   fi
@@ -143,7 +137,7 @@ upgrade)
   [[ -n ${KEEP_UPGRADED:-} ]] && keep=(--keep)   # 升级后的副本留给 sweep 模式复用（SQLite 目录 / PG 库 <源库>_<label>）
   if [[ $backend == postgres ]]; then
     uv run --locked --group test python -m tests.common.measure_upgrade --binary "$binary" --backend postgres \
-      --source stravia_upgrade_source --pg-admin-url "$pg_admin/postgres" --redis-url "$redis" \
+      --source stravia_upgrade_source --pg-admin-url "$pg_admin/postgres" \
       --label "$label" --output "$out/$label-upgrade-postgres.json" "${keep[@]}"
   else
     rm -rf "$out/upgrade-work-$label"

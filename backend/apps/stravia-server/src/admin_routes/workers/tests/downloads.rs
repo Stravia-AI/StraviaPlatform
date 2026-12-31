@@ -8,7 +8,7 @@ async fn concurrent_enqueues_reveal_only_the_active_job_as_blocker() -> anyhow::
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_concurrent_enqueues_return_resource_in_use() -> anyhow::Result<()> {
     use futures::FutureExt;
     use std::panic::{AssertUnwindSafe, resume_unwind};
@@ -20,7 +20,6 @@ async fn postgres_concurrent_enqueues_return_resource_in_use() -> anyhow::Result
         ..Default::default()
     };
     config.storage.backend = StorageBackendKind::Postgres;
-    config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
     let schema = IsolatedPostgresSchema::connect_latest(
         &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
         "worker_download_race",

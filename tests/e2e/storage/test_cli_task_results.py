@@ -29,7 +29,7 @@ ORIGIN = "http://article.example.org/"
 def restarted(env, binary, *extra):
     base = f"http://127.0.0.1:{find_free_port()}"
     args = ["--data-dir", str(env["data_dir"]), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1],
-            "--test-tool-wait-elapsed", *extra, *env["storage_runtime"]["server_args"](env["backend"])]
+            "--test-tool-wait-elapsed", *extra]
     process, logs = start_stravia_server(stravia_binary=binary, args=args)
     try:
         wait_until_ready(base + "/readyz")

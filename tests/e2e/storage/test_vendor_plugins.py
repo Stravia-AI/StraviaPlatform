@@ -275,12 +275,11 @@ def _start_initialized_server(
     data_dir: Path,
     port: int,
     database: dict[str, Any],
-    cache_args: list[str],
 ) -> tuple[Any, list[str], WebSession]:
     base_url = f"http://127.0.0.1:{port}"
     process, logs = start_stravia_server(
         stravia_binary=stravia_binary,
-        args=["--data-dir", str(data_dir), "--host", "127.0.0.1", "--port", str(port)] + cache_args,
+        args=["--data-dir", str(data_dir), "--host", "127.0.0.1", "--port", str(port)],
     )
     try:
         wait_until_ready(f"{base_url}/api/v1/auth/state")
@@ -292,12 +291,12 @@ def _start_initialized_server(
 
 
 def _restart_server(
-    stravia_binary: Path, data_dir: Path, port: int, cache_args: list[str]
+    stravia_binary: Path, data_dir: Path, port: int
 ) -> tuple[Any, list[str], WebSession]:
     base_url = f"http://127.0.0.1:{port}"
     process, logs = start_stravia_server(
         stravia_binary=stravia_binary,
-        args=["--data-dir", str(data_dir), "--host", "127.0.0.1", "--port", str(port)] + cache_args,
+        args=["--data-dir", str(data_dir), "--host", "127.0.0.1", "--port", str(port)],
     )
     try:
         wait_until_ready(f"{base_url}/api/v1/auth/state")
@@ -327,7 +326,6 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
 ) -> None:
     pg_url = storage_runtime["pg_url"]
     schema: str | None = None
-    cache_args = storage_runtime["server_args"](backend)
 
     fixtures = repo_root / "target" / "vendor-test-fixtures"
     data_dir = tmp_path / backend
@@ -357,7 +355,7 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
         }
 
         process, logs, session = _start_initialized_server(
-            stravia_binary, data_dir, port, database, cache_args
+            stravia_binary, data_dir, port, database
         )
         initial_plugins = _plugins(session)
         assert {
@@ -378,7 +376,7 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
         assert_base_artifact()
         stop_stravia_server(process, logs)
         process = None
-        process, logs, session = _restart_server(stravia_binary, data_dir, port, cache_args)
+        process, logs, session = _restart_server(stravia_binary, data_dir, port)
         restarted = _plugins(session)["base"]
         assert restarted["status"] == "ready" and restarted["digest"] == base_digest
         assert_base_artifact()
@@ -480,7 +478,7 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
         assert _wait_for_api_key_usage(session, api_key["id"], 4)["request_count"] == 4
         stop_stravia_server(process, logs)
         process = None
-        process, logs, session = _restart_server(stravia_binary, data_dir, port, cache_args)
+        process, logs, session = _restart_server(stravia_binary, data_dir, port)
         plugins = _plugins(session)
         assert (plugins[LIFECYCLE_VENDOR]["version"], plugins[LIFECYCLE_VENDOR]["source"]) == (
             "1.0.0",
@@ -649,7 +647,7 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
 
         stop_stravia_server(process, logs)
         process = None
-        process, logs, session = _restart_server(stravia_binary, data_dir, port, cache_args)
+        process, logs, session = _restart_server(stravia_binary, data_dir, port)
         plugins = _plugins(session)
         assert (plugins[LIFECYCLE_VENDOR]["version"], plugins[LIFECYCLE_VENDOR]["source"]) == (
             "3.0.0",
@@ -702,7 +700,7 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
         process = None
         digest = hashlib.sha256((fixtures / "lifecycle-v3.wasm").read_bytes()).hexdigest()
         (artifact_dir / f"{digest}.wasm").unlink()
-        process, logs, session = _restart_server(stravia_binary, data_dir, port, cache_args)
+        process, logs, session = _restart_server(stravia_binary, data_dir, port)
         assert _plugins(session)[LIFECYCLE_VENDOR]["status"] == "unavailable"
         # configured_credential_fields 依赖已加载描述符；组件不可用时它为空，不代表凭据被删除。
         unavailable_provider_facts = {
@@ -744,7 +742,7 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
         )
         stop_stravia_server(process, logs)
         process = None
-        process, logs, session = _restart_server(stravia_binary, data_dir, port, cache_args)
+        process, logs, session = _restart_server(stravia_binary, data_dir, port)
         assert LIFECYCLE_VENDOR not in _plugins(session)
         assert _provider_fact(session, first["provider_id"]) == unavailable_provider_facts[first["provider_id"]]
         assert _route_fact(session, first["model_id"]) == route_facts[first["model_id"]]

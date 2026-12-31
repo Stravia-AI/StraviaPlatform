@@ -14,8 +14,7 @@ pub(super) const AFFINITY_TTL: Duration = Duration::from_secs(1_800);
 const CACHE_AFFINITY_KEY_PREFIX: &str = "v2:affinity";
 const CONVERSATION_AFFINITY_KEY_PREFIX: &str = "v2:conversation_affinity";
 const DEFAULT_CACHE_AFFINITY_CAPACITY: usize = 1_024;
-/// 单桶字节预算上限：避免多条重度会话撑爆 `RuntimeCache` 的 `Affinity` 类别份额
-/// 或在 Redis 模式下触发 100ms 写超时。
+/// 单桶字节预算上限：避免多条重度会话耗尽 `RuntimeCache` 的 `Affinity` 类别份额。
 const DEFAULT_MAX_BUCKET_BYTES: usize = 512 * 1024;
 const PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -175,7 +174,7 @@ impl RouteAffinityStore {
         if base_bytes.saturating_add(incoming_bytes) > self.max_bucket_bytes {
             return;
         }
-        // 所有 clone 共用 RMW 门；等待锁和 Redis 读写共用可选发布的总 deadline。
+        // 所有 clone 共用 RMW 门；等待锁和缓存读写共用可选发布的总 deadline。
         // 超时直接放弃，不让已完成推理的 reservation/Observation 无限排队。
         let publication = async {
             let _guard = self.mutation.lock().await;
@@ -221,7 +220,7 @@ impl RouteAffinityStore {
         }
     }
 
-    /// 异步读取托管在共享 `RuntimeCache` 中的会话亲和目标（兼容本地 LocalCache 与远端 Redis，fail-open）。
+    /// 异步读取托管在共享 `RuntimeCache` 中的会话亲和目标。
     pub(crate) async fn conversation_target(
         &self,
         principal: &str,
@@ -235,7 +234,7 @@ impl RouteAffinityStore {
             .map(|target| target.as_ref().clone())
     }
 
-    /// 同步读取本地内存层已有会话亲和目标，不阻塞 Tokio 线程也不发起远端 Redis 往返。
+    /// 同步读取本地内存层已有会话亲和目标，不阻塞 Tokio 线程。
     pub(crate) fn conversation_target_local(
         &self,
         principal: &str,

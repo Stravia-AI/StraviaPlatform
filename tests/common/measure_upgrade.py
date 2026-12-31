@@ -92,7 +92,6 @@ def main() -> None:
     parser.add_argument("--source", required=True,
                         help="SQLite：scale_upgrade_fixture 生成的 data-dir；PostgreSQL：源库名（同一实例）")
     parser.add_argument("--pg-admin-url", default="postgresql://postgres@127.0.0.1:55432/postgres")
-    parser.add_argument("--redis-url", help="PostgreSQL 后端的新二进制必需（专用空 Redis）")
     parser.add_argument("--work", help="副本名（SQLite 目录路径 / PG 库名）；默认按标签生成，必须不存在")
     parser.add_argument("--label", required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -118,13 +117,10 @@ def main() -> None:
         inventory_args = Namespace(backend="sqlite", database_url=None)
         disk = lambda: tree_bytes(work_dir)  # noqa: E731
         directory = work_dir
-        server_extra: list[str] = []
         cleanup = lambda: shutil.rmtree(work_dir, ignore_errors=False)  # noqa: E731
     else:
         import psycopg
         work_name = args.work or f"{args.source}_{args.label}".replace("-", "_")
-        if not args.redis_url:
-            parser.error("--redis-url is required for postgres")
         admin = psycopg.connect(args.pg_admin_url, autocommit=True)
         t = time.monotonic()
         admin.execute(f'CREATE DATABASE "{work_name}" TEMPLATE "{args.source}"')
@@ -150,9 +146,6 @@ def main() -> None:
         work_dir = Path(args.output).with_suffix(".data")
         work_dir.mkdir(parents=True, exist_ok=False)
         directory = work_dir
-        config = work_dir / "upgrade.toml"
-        config.write_text("[cache]\nredis_url = " + json.dumps(args.redis_url) + "\n", encoding="utf-8")
-        server_extra = ["--config", str(config)]
 
         def cleanup() -> None:
             pg.close()
@@ -168,7 +161,7 @@ def main() -> None:
     started = time.perf_counter()
     process, logs = start_stravia_server(
         stravia_binary=args.binary,
-        args=["--data-dir", str(work_dir), "--host", "127.0.0.1", "--port", str(port), *server_extra],
+        args=["--data-dir", str(work_dir), "--host", "127.0.0.1", "--port", str(port)],
         env={"RUST_LOG": "warn,stravia_server=info,stravia_core=info"},
     )
     sampler = None

@@ -164,7 +164,7 @@ def test_public_tool_execution_cleanup_and_restart(
     origin = f"http://127.0.0.1:{port}"
     args = ["--host", "127.0.0.1", "--port", str(port), "--data-dir", str(tmp_path / backend),
             "--test-handoff-barrier", f"127.0.0.1:{handoff.server_address[1]}",
-            "--test-catalog-base-url", upstream.url, *storage_runtime["server_args"](backend)]
+            "--test-catalog-base-url", upstream.url]
 
     def start() -> None:
         nonlocal process, logs

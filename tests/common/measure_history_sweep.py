@@ -24,7 +24,6 @@ span 通过轮询 `/api/v1/performance/timeline` 等待出现，超时即失败�
 任何 `dropped_*`、`storage_errors` 非零都使对应测量作废。span 名称取自实际时间线，不做假设：
 baseline（ADR-0089 之前）没有 `history.sweep`，保存设置只触发 `observation.maintenance.sweep`
 （其余域的扫描不在该请求内），baseline 请加 `--sweep-span observation.maintenance.sweep`。
-PostgreSQL 上 baseline 与新二进制一样需要 `--redis-url`（否则 setup 返回 cache_unavailable）。
 """
 from __future__ import annotations
 
@@ -44,7 +43,6 @@ from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
 
 from tests.common.helpers import (
     WebSession, find_free_port, initialize_server, start_stravia_server,
@@ -90,7 +88,6 @@ def add_stack_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--backend", choices=("sqlite", "postgres"), default="sqlite")
     parser.add_argument("--database-url")
     parser.add_argument("--confirm-isolated-database", action="store_true")
-    parser.add_argument("--redis-url", help="仅新二进制在 PostgreSQL 上使用；baseline 必须留空")
     parser.add_argument("--data-dir", type=Path,
                         help="保留数据目录（默认必须不存在）；与 --reuse-data-dir 合用时必须已初始化")
     parser.add_argument("--reuse-data-dir", action="store_true",
@@ -140,12 +137,10 @@ def validate_stack_arguments(parser: argparse.ArgumentParser, args: argparse.Nam
         parser.error("input token range cannot reserve the requested continuation budget")
     if args.images < 0 or args.image_size < 2:
         parser.error("--images must be nonnegative and --image-size at least 2")
-    if args.backend == "sqlite" and (args.database_url or args.redis_url):
-        parser.error("--database-url/--redis-url require --backend postgres")
+    if args.backend == "sqlite" and args.database_url:
+        parser.error("--database-url requires --backend postgres")
     if args.reuse_data_dir and not args.data_dir:
         parser.error("--reuse-data-dir requires --data-dir")
-    if args.redis_url and urlsplit(args.redis_url).hostname not in ("127.0.0.1", "localhost", "::1"):
-        parser.error("Redis must be a dedicated loopback instance")
     try:
         database_config(args)
     except ValueError as error:
@@ -164,8 +159,7 @@ def validate_stack_arguments(parser: argparse.ArgumentParser, args: argparse.Nam
 
 def redacted_command(args: argparse.Namespace) -> list[str]:
     """命令行记录：连接串不落盘。"""
-    secrets = {args.database_url, args.redis_url} - {None}
-    return [("[connection URL omitted]" if part in secrets else part) for part in sys.argv]
+    return ["[connection URL omitted]" if part == args.database_url else part for part in sys.argv]
 
 
 def base_result(args: argparse.Namespace, kind: str) -> dict:
@@ -176,13 +170,13 @@ def base_result(args: argparse.Namespace, kind: str) -> dict:
     for key, item in vars(args).items():
         if key == "workload_generator":
             continue
-        if key in ("database_url", "redis_url"):
+        if key == "database_url":
             item = "provided (omitted)" if item else None
         metadata[key] = str(item) if isinstance(item, Path) else item
     return {"schema_version": 1, "kind": kind, "run_id": uuid.uuid4().hex, "label": args.label,
             "timestamp": time.time(), "command": redacted_command(args),
             "binary": str(binary), "binary_sha256": sha, "backend": args.backend,
-            "redis_configured": bool(args.redis_url), "platform": platform.platform(),
+            "platform": platform.platform(),
             "arguments": metadata, "valid": False, "failure_reasons": [], "fatal_error": None}
 
 
@@ -246,12 +240,6 @@ def open_stack(stack: Stack, args: argparse.Namespace, cleanup: ExitStack, catal
     port = find_free_port()
     command = ["--host", "127.0.0.1", "--port", str(port), "--data-dir", stack.directory,
                "--test-catalog-base-url", f"http://127.0.0.1:{catalog.server_port}"]
-    if args.redis_url:
-        # 配置文件放在独立临时目录，复用的数据目录保持只读语义。
-        config_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="adr0089-config-")))
-        config_path = config_dir / "redis.toml"
-        config_path.write_text("[cache]\nredis_url = " + json.dumps(args.redis_url) + "\n", encoding="utf-8")
-        command.extend(["--config", str(config_path)])
     stack.process, stack.logs = start_stravia_server(
         stravia_binary=args.binary.resolve(), args=command,
         env={"RUST_LOG": "warn,stravia_server=info"})
@@ -445,9 +433,8 @@ def safe_logs(stack: Stack, args: argparse.Namespace, upstreams: dict[str, Upstr
                 line = line.replace(item, "[synthetic credential omitted]")
         leaks += leaked
         line = re.sub(r"(Stravia setup token:)\s*\S+", r"\1 [redacted]", line)
-        for url in (args.database_url, args.redis_url):
-            if url:
-                line = line.replace(url, "[connection URL omitted]")
+        if args.database_url:
+            line = line.replace(args.database_url, "[connection URL omitted]")
         safe.append(line)
     return safe, leaks
 

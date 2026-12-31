@@ -660,8 +660,8 @@ struct CachedCatalog {
     expires_at: std::time::Instant,
 }
 
-// Cache namespaces are process-local. Preserve the exact monotonic deadline
-// through Redis instead of reconstructing it from a remaining TTL at read time.
+// Preserve the exact process-local monotonic deadline across serialization
+// instead of reconstructing it from a remaining TTL at read time.
 mod cache_deadline {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::sync::OnceLock;
@@ -2268,10 +2268,7 @@ impl GenerationChainStore {
         let cached = parent_id
             .as_ref()
             .and_then(|id| self.peek_generation(&principal_key, id));
-        let warm = if self.sql_turn_chain.is_some()
-            && self.runtime_cache.is_local()
-            && (parent_id.is_none() || cached.is_some())
-        {
+        let warm = if self.sql_turn_chain.is_some() && (parent_id.is_none() || cached.is_some()) {
             let days = self.retention.days();
             let deadline =
                 std::time::Instant::now() + std::time::Duration::from_secs(u64::from(days) * 86400);

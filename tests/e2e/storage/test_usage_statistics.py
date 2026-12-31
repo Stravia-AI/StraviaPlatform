@@ -212,7 +212,7 @@ def _usage_schema(backend, stravia_binary, storage_runtime, data_dir):
         with usage_upstream() as (upstream, entered, release, attempts):
             base = f"http://127.0.0.1:{find_free_port()}"
             args = ["--data-dir", str(data_dir), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1]]
-            process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args + storage_runtime["server_args"](backend))
+            process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
             wait_until_ready(f"{base}/api/v1/auth/state")
             session = initialize_server(base, wait_for_setup_token(logs, process), database)
             yield {"admin": base, "proxy": base, "auth": session.auth_headers(),
