@@ -1,4 +1,5 @@
-import { spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { clearPostgresEnvironment } from "./test-environment";
 import { randomUUID } from "node:crypto";
 import {
   createWriteStream,
@@ -73,10 +74,7 @@ delete environment.DATABASE_URL;
 delete environment.STRAVIA_TEST_POSTGRES_URL;
 delete environment.STRAVIA_TEST_PG18_URL;
 delete environment.STRAVIA_STORAGE_TEST_POSTGRES_URLS;
-// libpq 的 PGHOSTADDR 可覆盖 psql -h 的实际目的地址，服务配置也不能继承。
-delete environment.PGHOSTADDR;
-delete environment.PGSERVICE;
-delete environment.PGSERVICEFILE;
+clearPostgresEnvironment(environment);
 delete environment.STRAVIA_STORAGE_HARNESS_BINARY;
 delete environment.STRAVIA_DESKTOP_E2E_RUN_ROOT;
 
@@ -97,12 +95,24 @@ interface RustManifest {
 const results: Result[] = [];
 const rustManifest: RustManifest[] = [];
 const preparationFailures: unknown[] = [];
+const children = new Set<ChildProcess>();
+let interrupted: "SIGINT" | "SIGTERM" | undefined;
+let cleaning = false;
+
+function interrupt(signal: "SIGINT" | "SIGTERM") {
+  if (interrupted) return;
+  interrupted = signal;
+  if (!cleaning) for (const child of children) child.kill(signal);
+}
+const onInterrupt = () => interrupt("SIGINT");
+const onTerminate = () => interrupt("SIGTERM");
 
 async function run(
   name: string,
   command: string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv; capture?: boolean } = {},
 ): Promise<string> {
+  if (interrupted && !cleaning) throw new Error(`Interrupted by ${interrupted}`);
   const begin = performance.now();
   const log = join(
     logDirectory,
@@ -114,6 +124,8 @@ async function run(
     env: { ...environment, ...options.env },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  // 等待服务启动命令返回，避免清理与守护进程创建并发。
+  if (name !== "postgres-start" && name !== "postgres-local-start") children.add(child);
   let captured = "";
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
@@ -128,6 +140,7 @@ async function run(
       child.once("close", (code) => resolveExit(code ?? 1));
     });
   } finally {
+    children.delete(child);
     output.end();
     await finished(output);
     const seconds = (performance.now() - begin) / 1000;
@@ -807,11 +820,14 @@ async function loadRustBinaries(
   );
 }
 
+process.once("SIGINT", onInterrupt);
+process.once("SIGTERM", onTerminate);
 try {
   await runMatrix();
 } catch (error) {
   failure = error;
 } finally {
+  cleaning = true;
   try {
     // pg_ctl -w 超时也可能留下仍在启动的进程；停机失败时保留现场，绝不删除活动数据目录。
     if (localBin && (localStarted || existsSync(join(data, "postmaster.pid")))) {
@@ -872,7 +888,7 @@ try {
       {
         seconds,
         budgetSeconds: 300,
-        passed: !failure && seconds <= 300,
+        passed: !interrupted && !failure && seconds <= 300,
         results,
         rustManifest,
       },
@@ -891,4 +907,10 @@ try {
 if (failure) {
   console.error(failure);
   process.exitCode = 1;
+}
+process.off("SIGINT", onInterrupt);
+process.off("SIGTERM", onTerminate);
+if (interrupted) {
+  process.exitCode = interrupted === "SIGINT" ? 130 : 143;
+  process.kill(process.pid, interrupted);
 }

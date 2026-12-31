@@ -307,7 +307,7 @@ pub async fn cached_sqlite_template(
     key: String,
     build: impl Future<Output = anyhow::Result<Arc<[u8]>>>,
 ) -> anyhow::Result<Arc<[u8]>> {
-    anyhow::ensure!(key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    anyhow::ensure!(!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     let Some(root) = shared_test_cache_root() else {
         return build.await;
     };

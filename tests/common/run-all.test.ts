@@ -1,3 +1,4 @@
+import { clearPostgresEnvironment } from "./test-environment";
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -93,6 +94,44 @@ test("真实 libtest 逐二进制发现宏展开与模块全名，只精确执�
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("隔离矩阵清除所有 PG 前缀变量，保留显式测试配置", () => {
+  const env = {
+    PGHOST: "invalid",
+    PGPORT: "0",
+    PGDATA: "invalid",
+    PGOPTIONS: "invalid",
+    PGSSLMODE: "require",
+    PGUNKNOWN: "future",
+    STRAVIA_TEST_PG_BIN: "bin",
+  };
+  clearPostgresEnvironment(env);
+  expect(env).toEqual({ STRAVIA_TEST_PG_BIN: "bin" });
+});
+
+test("nextest pg18 筛选与所有显式 pg18 声明一致", async () => {
+  const root = resolve(import.meta.dir, "../..");
+  const selectors: string[] = [];
+  await auditWorkspace(root, (path, name) => {
+    const [, pkg, source, target] = path
+      .replaceAll("\\", "/")
+      .split("/")
+      .slice(1);
+    if (source !== "src" && source !== "tests")
+      throw new Error(`Unknown test target: ${path}`);
+    const binary =
+      source === "src" ? pkg : `${pkg}::${target.replace(/\.rs$/, "")}`;
+    selectors.push(`(binary_id(=${binary}) & test(/(^|::)${name}$/))`);
+  });
+  expect(selectors.length).toBeGreaterThan(0);
+  expect(new Set(selectors).size).toBe(selectors.length);
+  const config = Bun.TOML.parse(
+    await Bun.file(join(root, ".config/nextest.toml")).text(),
+  );
+  expect(config.profile.pg18["default-filter"].trim()).toBe(
+    selectors.sort().join(" |\n"),
+  );
 });
 
 test("工作区所有 ignore 声明均能分类，包括非本机平台", async () => {

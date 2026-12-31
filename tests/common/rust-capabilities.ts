@@ -6,6 +6,7 @@ const reasons = {
     "requires PG 18",
     "requires PG 18 and isolated STRAVIA_TEST_POSTGRES_URL",
     "requires private PostgreSQL 18 cluster",
+    "requires private PostgreSQL 18 cluster with capacity for 800 days",
     "requires isolated PG18",
     "requires isolated PostgreSQL 18",
     "requires STRAVIA_TEST_PG_BIN (PG18), creates 1800 partitions",
@@ -50,6 +51,8 @@ const reasons = {
     "requires STRAVIA_TEST_WORKER_BIN and STRAVIA_TEST_LLAMA_ARCHIVE",
   ],
   "manual-benchmark": [
+    "dev microbenchmark",
+    "manual PG18 durable settlement throughput benchmark; seeds one million rows",
     "explicit large-DB benchmark for 0072 worker_foundation",
   ],
   "windows-only": ["requires Windows STRAVIA_TEST_PG_BIN with PostgreSQL 18"],
@@ -140,7 +143,10 @@ export function localArgs(
 }
 
 // 轻量预检也覆盖非当前平台。只统计属性（宏模板计一次），实际选择以 libtest 展开结果为准。
-export async function auditWorkspace(root: string) {
+export async function auditWorkspace(
+  root: string,
+  onPg18?: (path: string, name: string) => void,
+) {
   const counts = new Map<Capability, number>();
   let local = 0;
   let total = 0;
@@ -149,6 +155,12 @@ export async function auditWorkspace(root: string) {
     for (const match of source.matchAll(/^[ \t]*#\[ignore\b(.*)$/gm)) {
       const reason = /^\s*=\s*"([^"]+)"\s*\]/.exec(match[1])?.[1];
       const { capability, local: selected } = classify(path, reason ?? "");
+      if (reason === "pg18" && onPg18) {
+        const following = source.slice(match.index + match[0].length);
+        const name = /^\s*(?:async\s+)?fn\s+(\w+)\s*\(/.exec(following)?.[1];
+        if (!name) throw new Error(`Cannot identify pg18 test in ${path}`);
+        onPg18(path, name);
+      }
       counts.set(capability, (counts.get(capability) ?? 0) + 1);
       total++;
       if (selected) local++;

@@ -13,20 +13,85 @@ test-group = "migrations"
 retries = 0
 
 # 配合 --run-ignored only：只选原 CI 默认套件的 PG18 测试。
-# 其余需要本地二进制、Redis 等能力的用例由 run-all.ts 按 ignore 理由分派。
+# 其余需要本地二进制等能力的用例由 run-all.ts 按 ignore 理由分派。
 [profile.pg18]
 test-threads = 4
 retries = 0
+# 按二进制和完整函数名筛选；run-all.test.ts 对照声明校验，避免模块移动或改名漏跑。
 default-filter = '''
-(binary_id(=stravia-core) & (
-  test(/^storage::pg18::/) |
-  test(/^storage::.*::postgres_/) |
-  test(/^route_output_modality::postgres_/) |
-  test(/^agent::artifact::store::/) |
-  test(/^(agent::artifact|compaction|instance_window|plugin::store|turn_chain)::.*::pg18_/) |
-  test(=gateway::runtime::tests::pg18_key_delete_hook_runs_under_lock_and_rolls_back)
-)) |
-(binary_id(=stravia-server) & test(/^(setup|startup)::tests::/)) |
-(package(=stravia-admin) & (test(=account_preferences::tests::postgres_rejected_preference_write_preserves_both_keys) |
-  test(=provider_model_history::postgres_admin_history_preserves_batches_and_retention)))
+(binary_id(=stravia-admin) & test(/(^|::)postgres_rejected_preference_write_preserves_both_keys$/)) |
+(binary_id(=stravia-admin::integration) & test(/(^|::)postgres_admin_history_preserves_batches_and_retention$/)) |
+(binary_id(=stravia-core) & test(/(^|::)allowance_stale_history_and_missing_provider$/)) |
+(binary_id(=stravia-core) & test(/(^|::)allowance_suspension_storage_contract$/)) |
+(binary_id(=stravia-core) & test(/(^|::)appeal_hold_storage_contract$/)) |
+(binary_id(=stravia-core) & test(/(^|::)cli_exchange_rotate_and_revoke$/)) |
+(binary_id(=stravia-core) & test(/(^|::)count_by_provider_aggregates_availability_and_route_purposes$/)) |
+(binary_id(=stravia-core) & test(/(^|::)currency_plans_and_ledger_resets$/)) |
+(binary_id(=stravia-core) & test(/(^|::)delayed_pg_sweep_releases_primary_and_serializes_renewal$/)) |
+(binary_id(=stravia-core) & test(/(^|::)fingerprints_keep_results_across_config_cas$/)) |
+(binary_id(=stravia-core) & test(/(^|::)get_record_preserves_missing_empty_and_ordered_nullable_rules$/)) |
+(binary_id(=stravia-core) & test(/(^|::)injected_pg18_storage_supplies_gateway_domains$/)) |
+(binary_id(=stravia-core) & test(/(^|::)legacy_operations_projection_matches_storage_and_counts$/)) |
+(binary_id(=stravia-core) & test(/(^|::)missing_spend_owners_are_not_found$/)) |
+(binary_id(=stravia-core) & test(/(^|::)model_allowance_suspension_storage_contract$/)) |
+(binary_id(=stravia-core) & test(/(^|::)model_specification_upgrade_preserves_data_and_target_maps$/)) |
+(binary_id(=stravia-core) & test(/(^|::)oauth_binding_generation$/)) |
+(binary_id(=stravia-core) & test(/(^|::)oauth_refresh_recovery_storage_contract$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_admission_distinguishes_missing_checkpoint_and_stale_writers$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_agent_definitions_read_both_sides_of_a_fork$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_allowance_snapshot_roundtrip$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_atomic_checkpoint_publication_is_insert_only_and_rolls_back$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_atomic_state_isolation_and_lifecycle$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_cache_and_ledger_regressions$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_checkpoints_preserve_logical_nodes_and_independent_mutations$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_compaction_roundtrip$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_compaction_storage_diagnostic_omits_database_message$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_credential_roundtrip$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_definition_synchronization$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_download_lifecycle_survives_reconstruction$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_inline_contents_reread_conflicts_and_replace_deleted_rows$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_instance_window_admission$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_instance_window_burst_does_not_starve_primary_pool$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_instance_window_does_not_starve_primary_pool$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_instance_window_full_cleanup_queue_does_not_block_admission$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_instance_window_waits_for_commit_confirmation$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_key_delete_hook_runs_under_lock_and_rolls_back$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_large_history_keeps_ordinals_and_shared_bodies_across_batches$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_legacy_full_checkpoint_is_a_segment_anchor$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_outbound_proxy_default_and_custom_upgrade$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_reusable_prefix_store_contract$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_save_publishes_only_committed_heads_and_retires_the_parent$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_shortened_retention_collects_existing_turn$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_staging_quota_and_cleanup$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_temporary_journal_cleanup$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_thin_tool_envelopes_share_bodies_and_round_trip$/)) |
+(binary_id(=stravia-core) & test(/(^|::)pg18_vendor_sync_tracks_fallback_and_dedicated_installations$/)) |
+(binary_id(=stravia-core) & test(/(^|::)plugin_package_and_private_state$/)) |
+(binary_id(=stravia-core) & test(/(^|::)postgres_account_conflicts$/)) |
+(binary_id(=stravia-core) & test(/(^|::)postgres_contract_and_reopen$/)) |
+(binary_id(=stravia-core) & test(/(^|::)postgres_credential_invalid_lifecycle$/)) |
+(binary_id(=stravia-core) & test(/(^|::)postgres_drifted_text_route_can_stop_before_repair$/)) |
+(binary_id(=stravia-core) & test(/(^|::)postgres_route_worker_engine_and_seven_purposes_roundtrip$/)) |
+(binary_id(=stravia-core) & test(/(^|::)postgres_upgrade_defaults_unconfigured_routes_to_text_and_preserves_identity$/)) |
+(binary_id(=stravia-core) & test(/(^|::)postgres_worker_storage_contract_and_on_delete_restrict$/)) |
+(binary_id(=stravia-core) & test(/(^|::)profile_lookup_with_one_lock_connection$/)) |
+(binary_id(=stravia-core) & test(/(^|::)project_readback_failure_rolls_back_write$/)) |
+(binary_id(=stravia-core) & test(/(^|::)restore_applies_snapshot_targets_and_epoch_atomically$/)) |
+(binary_id(=stravia-core) & test(/(^|::)restore_conflict_and_not_found_leave_state_untouched$/)) |
+(binary_id(=stravia-core) & test(/(^|::)restore_map_failure_rolls_back_everything$/)) |
+(binary_id(=stravia-core) & test(/(^|::)restore_permit_failure_rolls_back_everything$/)) |
+(binary_id(=stravia-core) & test(/(^|::)restore_waits_for_route_writer_and_uses_latest_override$/)) |
+(binary_id(=stravia-core) & test(/(^|::)retired_price_upgrade_preserves_snapshot_and_decimal_precision$/)) |
+(binary_id(=stravia-core) & test(/(^|::)rollups_cover_global_filtered_and_project_queries$/)) |
+(binary_id(=stravia-core) & test(/(^|::)route_projection_batches_legacy_specs_and_alias_candidates$/)) |
+(binary_id(=stravia-core) & test(/(^|::)transcript_round_trip$/)) |
+(binary_id(=stravia-observation) & test(/(^|::)pg18_billing_survives_full_observation_queue$/)) |
+(binary_id(=stravia-server) & test(/(^|::)cache_only_config_enters_setup_and_completion_preserves_cache$/)) |
+(binary_id(=stravia-server) & test(/(^|::)graceful_cleanup_stops_observation_after_setup_and_configured_restart$/)) |
+(binary_id(=stravia-server) & test(/(^|::)host_routes_are_bound_to_each_start_and_slots_cannot_be_overwritten$/)) |
+(binary_id(=stravia-server) & test(/(^|::)listener_precedes_migration_and_preserves_entry_policy_through_cutover$/)) |
+(binary_id(=stravia-server) & test(/(^|::)postgres_with_cache_budget_reaches_database_preflight$/)) |
+(binary_id(=stravia-server) & test(/(^|::)server_setup_pg18_attaches_availability_and_releases_listener_on_shutdown$/)) |
+(binary_id(=stravia-server) & test(/(^|::)setup_stays_unavailable_after_mount_failure_or_host_conflict$/)) |
+(binary_id(=stravia-server) & test(/(^|::)upgraded_setup_uses_only_the_runtime_database_and_preserves_config$/))
 '''
