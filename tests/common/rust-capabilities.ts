@@ -52,6 +52,7 @@ const reasons = {
   ],
   "manual-benchmark": [
     "dev microbenchmark",
+    "requires built base component and STRAVIA_WASM_PHASE_STATS=1; run in isolation",
     "manual PG18 durable settlement throughput benchmark; seeds one million rows",
     "explicit large-DB benchmark for 0072 worker_foundation",
   ],
