@@ -16,7 +16,7 @@ from tests.common.helpers import (
 )
 from tests.e2e.admin.test_observations import _wait_for
 from tests.e2e.storage.test_cli_files import frame, send, submit
-from tests.e2e.storage.test_cli_tools import call, cli_runs, login, set_fetch, tools
+from tests.e2e.storage.test_cli_tools import assert_tool_error, call, cli_runs, login, set_fetch, tools
 from tests.e2e.storage.test_cost_and_billing import admin, call as charge, fetch_row, money, priced_route, wait_spent
 from tests.e2e.storage.test_tool_executions import HandoffController
 from tests.e2e.storage.test_usage_statistics import PNG, _run_sql, stats, usage_env  # noqa: F401
@@ -71,7 +71,7 @@ def test_cli_media_continuation_authorizes_before_the_last_slot(usage_env):
     _wait_for("parent media Run", lambda: cli_runs(env) == 1)
 
     def rejected(status, code, count, runs):
-        assert call(url, cli, **query) == (status, {"error": code})
+        assert_tool_error(call(url, cli, **query), status, code)
         sql = ("SELECT COUNT(*) FROM rejected_request_observations WHERE ingress_protocol='cli' "
                "AND code={0} AND status_code={0}").format("%s" if env["backend"] == "postgres" else "?")
         if status == 503:
@@ -303,10 +303,19 @@ def test_cli_task_results_survive_login_cleanup_and_restart(usage_env, stravia_b
         assert completed["path"] == path and completed["status"] == "completed"
         assert completed["result"]["content"] == "retained page"
         other = call(tools(env, "default"), cli, path=path)
-        unknown = call(tools(env, "default"), cli, path="stravia://tool-executions/" + "z" * 28)
+        missing = "stravia://tool-executions/" + "z" * 28
+        unknown = call(tools(env, "default"), cli, path=missing)
         assert other == unknown and other[0] == 200 and other[1]["is_error"]
         assert "retained page" not in json.dumps(other)
-        assert call(url, {"authorization": "Bearer " + key["key"]}, path=path)[0] == 401
+        assert call(url, {"authorization": "Bearer invalid-project-key"}, path=path)[0] == 401
+        # 同项目 Key 与 OAuth 属于不同主体，不能区分他人的任务和不存在的任务。
+        key_auth = {"authorization": "Bearer " + key["key"]}
+        key_unknown = call(url, key_auth, path=missing)
+        assert key_unknown[0] == 200 and key_unknown[1]["is_error"] is True
+        assert key_unknown[1]["structured_content"] == {
+            "error": {"code": "read_failed", "message": "Tool execution is unavailable"},
+        }
+        assert call(url, key_auth, path=path) == key_unknown
 
         failure = start("failure")
         release["failure"].set()
@@ -321,6 +330,7 @@ def test_cli_task_results_survive_login_cleanup_and_restart(usage_env, stravia_b
     with restarted(usage_env, stravia_binary) as env:
         url = tools(env, project)
         assert call(url, cli, path=path)[1] == result
+        assert call(url, key_auth, path=path) == key_unknown
         assert call(url, cli, path=failure)[1] == failed
         interrupted = call(url, cli, path=pending)[1]
         assert not interrupted["is_error"] and interrupted["structured_content"]["status"] == "interrupted"

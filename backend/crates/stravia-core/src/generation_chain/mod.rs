@@ -1403,7 +1403,7 @@ impl GenerationChain {
         for (index, item) in triggers {
             source_request.items.insert(index, item);
         }
-        write.request = Arc::new(source_request);
+        write.observe_effective(source_request);
         let mut parent = self
             .store
             .source_parent(&write.principal, &source_id, workspace)

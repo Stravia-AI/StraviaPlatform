@@ -40,7 +40,9 @@ const PROJECTION:&str="WITH t AS (SELECT clock_timestamp() AS ts)
            coalesce(h.held,false) AS held,CASE WHEN h.held THEN h.reason END AS reason,l.backoff_until,
            coalesce((SELECT jsonb_agg(jsonb_build_array(model_id,source_kind,presence,selection_policy,lifecycle_status,
                          jsonb_build_object('modalities',metadata_json->'modalities','cost',metadata_json->'cost',
-                                            'selector',metadata_json->'selector','capabilities',metadata_json->'capabilities')))
+                                            'selector',metadata_json->'selector','capabilities',metadata_json->'capabilities')
+                         || CASE WHEN metadata_json ? 'schema_version' THEN jsonb_build_object('schema_version',metadata_json->'schema_version') ELSE '{}'::jsonb END
+                         || CASE WHEN jsonb_typeof(metadata_json->'operations') = 'array' THEN jsonb_build_object('operations',metadata_json->'operations') ELSE '{}'::jsonb END))
                      FROM provider_models WHERE provider_id=p.id),'[]') AS models,
            coalesce((SELECT jsonb_agg(jsonb_build_array(model_id,lower(effective_range),upper(effective_range),
                                                         triggered_keys,earliest_reset_at))
@@ -374,6 +376,47 @@ impl RoutingAvailability {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn legacy_operations_projection_matches_storage_and_counts() -> anyhow::Result<()> {
+    use super::Pg18DomainStore;
+    use crate::{db::models::RoutePurpose, storage::traits::ProviderModelStore};
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let store = Pg18DomainStore::new(db.pool().clone());
+    let pool = db.pool().primary();
+    sqlx::query("INSERT INTO providers (id,name,protocol,base_url,api_key) VALUES ('p','p','openai','https://example.com','key')").execute(pool).await?;
+    sqlx::query("INSERT INTO provider_models(provider_id,model_id,source_kind,presence,metadata_json) VALUES ('p','m','manual','present','{}')").execute(pool).await?;
+    for (raw, expected) in [
+        (
+            serde_json::json!({"operations":null}),
+            vec![RoutePurpose::WebSearch],
+        ),
+        (
+            serde_json::json!({"operations":"infer"}),
+            vec![RoutePurpose::WebSearch],
+        ),
+        (serde_json::json!({"schema_version":2}), vec![]),
+        (
+            serde_json::json!({"schema_version":2,"operations":{}}),
+            vec![],
+        ),
+    ] {
+        sqlx::query("UPDATE provider_models SET metadata_json=$1::jsonb WHERE provider_id='p'")
+            .bind(raw.to_string())
+            .execute(pool)
+            .await?;
+        assert_eq!(
+            store.count_by_provider().await?["p"].route_purposes(true),
+            expected
+        );
+        let record = store.get("p", "m").await?.expect("stored model");
+        assert_eq!(record.route_purposes(true), expected);
+        let index = RoutingAvailabilityIndex::reload(db.pool()).await?;
+        let projected = index.model("p", "m").expect("projected model");
+        assert_eq!(projected.metadata.operations, record.metadata.operations);
+    }
+    db.cleanup().await
 }
 
 impl Drop for RoutingAvailability {

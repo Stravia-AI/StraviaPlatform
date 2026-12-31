@@ -4198,6 +4198,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
     {
       id: 'gpt-existing',
       name: 'GPT Existing',
+      route_purposes: ['inference'],
       available: true,
       source_kind: 'discovered',
       snapshot_state: { type: 'imported', source: { type: 'discovery' }, pinned: [] },
@@ -4208,6 +4209,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
     {
       id: 'gpt-new',
       name: 'GPT New',
+      route_purposes: ['inference'],
       available: true,
       source_kind: 'discovered',
       snapshot_state: { type: 'imported', source: { type: 'discovery' }, pinned: [] },
@@ -4220,6 +4222,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
     {
       id: 'route-existing',
       model_id: 'gpt-existing',
+      purpose: 'inference',
       display_name: null,
       balance: 'weighted',
       target_provider: 'provider-secondary',
@@ -5433,6 +5436,80 @@ const compactModel = (id: string, name: string, specification: Record<string, un
   selection_policy: 'auto',
   specification,
   revision: 1,
+})
+
+test('missing purposes require a declaration, skip batch binding and retry only the binding', async ({ page }) => {
+  const provider = detailProvider('declaration')
+  const modalities = { input: ['image'], output: ['audio'] }
+  const model = { ...compactModel('unset', 'Unset', { modalities }), route_purposes: [] as string[] }
+  await mockProviderDetail(page, [provider], { models: [model] })
+  const writes: unknown[] = []
+  await page.route('**/api/v1/providers/declaration/model*', async (route) => {
+    if (!new URL(route.request().url()).pathname.endsWith('/model')) return route.fallback()
+    if (route.request().method() === 'PATCH') {
+      writes.push(route.request().postDataJSON())
+      if (writes.length > 1) model.route_purposes = ['inference']
+    }
+    await route.fulfill({ json: { data: { ...model, metadata: { modalities, features: ['vision'] } } } })
+  })
+  await page.route('**/api/v1/models/actions/bind', async (route) => {
+    writes.push(route.request().postDataJSON())
+    if (writes.length === 3) return route.fulfill({ status: 409, json: { error: 'Conflict' } })
+    await route.fulfill({ json: { data: { model_id: model.id } } })
+  })
+  await page.setViewportSize({ width: 1600, height: 900 })
+  await page.goto(`/providers/${provider.id}?view=models`)
+  await expect(page.getByRole('link', { name: 'Unset unset' }).getByText('Purpose needed')).toBeVisible()
+  for (const width of [1600, 390]) {
+    await page.setViewportSize({ width, height: 900 })
+    const cell = page.getByRole('button', { name: 'Modalities unset' })
+    for (const name of ['Input', 'Output']) {
+      const label = cell.getByText(name, { exact: true })
+      await expect(label).toBeVisible()
+      expect(await label.evaluate((el) => el.clientHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1)).toBe(
+        true,
+      )
+    }
+  }
+  await page.getByRole('button', { name: 'Batch bind', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Models skipped because no purpose is set: 1.')
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Bind unset to a model' }).click()
+  await expect(dialog.getByRole('button', { name: 'Save and bind' })).toBeDisabled()
+  await expect(dialog.getByRole('checkbox', { name: 'Web search' })).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Chat only' }).click()
+  const routeId = dialog.getByRole('textbox', { name: 'New model ID' })
+  await routeId.fill('custom-route')
+  const image = dialog.getByRole('checkbox', { name: 'Image Generation' })
+  await image.check()
+  await expect(routeId).toHaveValue('custom-route')
+  expect(writes).toEqual([])
+  await dialog.getByRole('button', { name: 'Save and bind' }).click()
+  await expect(dialog).toContainText('Purposes saved, but this channel cannot bind the selected purpose.')
+  await image.uncheck()
+  await expect(routeId).toHaveValue('custom-route')
+  await dialog.getByRole('button', { name: 'Save and bind' }).click()
+  await expect(dialog).toContainText('Purposes saved, but binding failed.')
+  await dialog.getByRole('button', { name: 'Retry' }).click()
+  await expect(dialog).toBeHidden()
+  const bind = {
+    backend_kind: 'provider',
+    provider_id: provider.id,
+    model: model.id,
+    purpose: 'inference',
+    route_id: 'custom-route',
+  }
+  expect(writes).toEqual([
+    {
+      model_id: model.id,
+      revision: 1,
+      changes: { operations: ['infer', 'image_generation'], 'modalities.output': ['audio', 'text', 'image'] },
+    },
+    { model_id: model.id, revision: 1, changes: { operations: ['infer'], 'modalities.output': ['audio', 'text'] } },
+    bind,
+    bind,
+  ])
 })
 
 test('batch binding skips refresh on rejection and refreshes after navigating during retry', async ({ page }) => {

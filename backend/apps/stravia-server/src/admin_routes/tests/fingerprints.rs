@@ -1,6 +1,6 @@
 use super::*;
 use stravia_core::provider_models::{
-    NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
+    ModelOperation, NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
     ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
 };
 
@@ -168,6 +168,7 @@ async fn fingerprint_slash_model_revision_and_single_flight() -> anyhow::Result<
                 presence: ProviderModelPresence::Present,
                 selection_policy: ProviderModelSelectionPolicy::Auto,
                 metadata: ProviderModelMetadata {
+                    operations: vec![ModelOperation::Infer],
                     modalities: Some(stravia_core::provider_models::ModelModalities::text_only()),
                     ..ProviderModelMetadata::bare(id)
                 },

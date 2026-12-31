@@ -14,7 +14,7 @@ from tests.common.helpers import (
 from tests.e2e.storage.test_cli_files import frame
 from tests.e2e.admin.test_observations import _wait_for
 from tests.e2e.storage.test_cli_task_results import restarted
-from tests.e2e.storage.test_cli_tools import call, login, tools
+from tests.e2e.storage.test_cli_tools import assert_limit, assert_tool_error, call, login, tools
 from tests.e2e.storage.test_cost_and_billing import admin, priced_route
 from tests.e2e.storage.test_usage_statistics import usage_env  # noqa: F401
 
@@ -39,7 +39,7 @@ def test_cli_extension_refresh_scope_and_admission(usage_env, stravia_binary):
     project = create_scoped_project(env["admin"], env["auth"], [])
     url, cli = tools(env, project), login(env)
     # A scope the host never registered must not silently fall back to the unified catalog.
-    assert http_request("GET", url + "?scope=missing", headers=cli)[0] == 403
+    assert_tool_error(http_request("GET", url + "?scope=missing", headers=cli), 404, "scope_not_found")
     catalog = env["data_dir"] / "test-catalog.json"
     user = http_request("GET", env["admin"] + "/api/v1/cli/me", headers=cli)[1]["user"]["id"]
     entry = {"name": "extension.count", "parameter": "text", "project_id": project, "user_id": user}
@@ -83,10 +83,10 @@ def test_cli_extension_refresh_scope_and_admission(usage_env, stravia_binary):
         assert not any(arg["name"] == "wait" for arg in actions["tools call"])
         assert post(text="wrong scope")[0] == 404
         assert post(suffix=scoped, text="abcd")[1]["structured_content"] == {"characters": 4}
-        assert post(suffix=scoped, text="again") == (429, {"error": "project_rpm_limit"})
+        assert_limit(post(suffix=scoped, text="again"), "project_rpm_limit")
         publish({**entry, "user_id": "another-user"})
         assert "extension.count" not in names() and post(text="revoked")[0] == 404
-        assert http_request("GET", commands, headers=cli)[0] == 403
+        assert_tool_error(http_request("GET", commands, headers=cli), 404, "scope_not_found")
         publish({**entry, "name": "extension.renamed"})
         assert "extension.renamed" in names() and post(text="removed")[0] == 404
         publish()
@@ -209,7 +209,7 @@ def test_host_handoff_keeps_original_scope_and_checks_revocation(usage_env, stra
             assert call(url, cli, path=task) == (200, terminal)
             assert http_request("POST", endpoint, {"arguments": {"text": "abc"}}, cli)[0] == 429
             catalog.write_text("invalid private catalog", encoding="utf-8")
-            assert call(url, cli, path=task) == (503, {"error": "configuration_unavailable"})
+            assert_tool_error(call(url, cli, path=task), 503, "configuration_unavailable")
             catalog.write_text(json.dumps([entry]), encoding="utf-8")
             assert call(url, cli, path=task) == (200, terminal)
             catalog.write_text(json.dumps([{**entry, "scope": "unified"}]), encoding="utf-8")

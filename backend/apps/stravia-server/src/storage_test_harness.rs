@@ -315,6 +315,19 @@ async fn main() -> anyhow::Result<()> {
                 .all(|c| c.is_ascii_alphanumeric() || c == '_'),
             "invalid schema: {schema}"
         );
+        if let Some(day) = action.strip_prefix("prepare-observation-day:") {
+            let day = day.parse::<chrono::NaiveDate>()?;
+            let db = stravia_db::DbPool::connect(stravia_db::PgPoolConfig::server(pg_url)).await?;
+            let maintainer = db.partition_maintainer();
+            for spec in stravia_db::CE_DAILY_PARTITION_SPECS {
+                maintainer.ensure_daily_partitions(spec, day, day).await?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string(stravia_db::CE_DAILY_PARTITION_TABLES)?
+            );
+            return Ok(());
+        }
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .connect(&pg_url)
@@ -330,7 +343,7 @@ async fn main() -> anyhow::Result<()> {
                     .execute(&pool)
                     .await?;
             }
-            "stats-attempt-fault-install" | "stats-attempt-fault-remove" => {
+            "stats-attempt-fault-install" | "stats-run-fault-install" | "stats-fault-remove" => {
                 ensure!(
                     !schema.is_empty()
                         && schema != "public"
@@ -367,13 +380,19 @@ async fn main() -> anyhow::Result<()> {
                     has_stats_table,
                     "stats fault table is missing from schema: {schema}"
                 );
-                if action == "stats-attempt-fault-install" {
+                if action != "stats-fault-remove" {
+                    // Attempt 的增量与计费同事务；独立的 Run 终态汇总才能模拟结算成功后的统计缺口。
+                    let condition = if action == "stats-attempt-fault-install" {
+                        "NEW.source_kind = 3 AND NEW.payload->>'status' = 'completed'"
+                    } else {
+                        "NEW.source_kind = 1 AND NEW.payload->>'terminal' = 'true'"
+                    };
                     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                         "CREATE FUNCTION \"{schema}\".stravia_test_stats_attempt_fault() RETURNS trigger
                          LANGUAGE plpgsql AS $$
                          BEGIN
-                             IF NEW.source_kind = 3 AND NEW.payload->>'status' = 'completed' THEN
-                                 RAISE EXCEPTION 'isolated stats attempt persistence fault' USING ERRCODE = 'P0001';
+                             IF {condition} THEN
+                                 RAISE EXCEPTION 'isolated stats persistence fault' USING ERRCODE = 'P0001';
                              END IF;
                              RETURN NEW;
                          END;

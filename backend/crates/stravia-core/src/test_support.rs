@@ -8,6 +8,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use stravia_core_test_support::{self as fixtures, shared_test_cache_root};
 
+/// 仅用于独占测试库的单轮回收断言。用 FrozenTransactionId 表示已老化的正文，
+/// 避免其他测试库的长事务压住集群 xmin；引用、脏标和实际 GC 仍走产品路径。
+#[cfg(test)]
+pub(crate) async fn age_fixture_contents(pool: &PgPool) -> anyhow::Result<()> {
+    sqlx::query("UPDATE contents SET created_xid='2'::xid8")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// 只绑定 Core 自有的迁移路径，不把私有迁移器或网关字段暴露给测试夹具。
 #[derive(Default)]
 pub struct CoreMigrations;

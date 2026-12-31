@@ -516,6 +516,26 @@ impl WebSocket {
         self.0.close(continuation_id).map_err(net_error)
     }
 }
+impl crate::codec::BodyHandle {
+    pub fn http_start(
+        self,
+        method: &str,
+        url: &str,
+        headers: Fields,
+        options: &Options,
+    ) -> Result<HttpResponse, PluginError> {
+        crate::codec::inference_http::start(
+            method,
+            url,
+            &headers.into_wit(),
+            self.0,
+            &options.host()?,
+        )
+        .map(HttpResponse)
+        .map_err(net_error)
+    }
+}
+
 pub(crate) fn start(request: Request, options: &Options) -> Result<HttpResponse, PluginError> {
     let opts = options.host()?;
     http::start(

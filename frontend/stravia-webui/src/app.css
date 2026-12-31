@@ -100,6 +100,13 @@
     outline-offset: -2px;
   }
 
+  /* 详情链接和凭据页签附有计数，列宽不足时按整项换行，避免把操作藏在横向滚动区。 */
+  .provider-detail .route-tab-bar nav.route-tabs,
+  .workspace-toolbar.route-tab-bar > .route-tabs[role='tablist'] {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
   .route-tab-bar .route-tabs > [role='tab']:focus-visible {
     box-shadow: none;
   }
@@ -123,6 +130,11 @@
     .route-tabs [data-slot='badge'] {
       padding-inline: 0.25rem;
     }
+  }
+
+  /* 日志列表在工作区内滚动，窄屏也由壳层分配剩余高度。 */
+  .logs-page.route-page[data-variant='canvas'] {
+    flex-basis: 0;
   }
 
   .auth-page > [data-stage='setup'] > .grid:has(#setup-admin-title) {

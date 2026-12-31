@@ -15,7 +15,15 @@ import ReasoningEffortSelect from '#lib/components/reasoning-effort-select.svelt
 import { validOutputLimit } from '#lib/provider-model-editing.js'
 import { providerModelSelectionPolicyLabel } from '#lib/provider-model-labels.js'
 import { inputValue } from '#lib/utils.js'
-import type { ProviderModelDetail, ProviderModelSelectionPolicy, ProviderModelSummary } from '#lib/types.js'
+import type {
+  ProviderModelChanges,
+  ProviderModelDetail,
+  ProviderModelModalities,
+  ProviderModelOperation,
+  ProviderModelSelectionPolicy,
+  ProviderModelSummary,
+  VendorCapability,
+} from '#lib/types.js'
 import { normalizeProviderModelEfforts } from '../provider-model-form.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
@@ -25,7 +33,11 @@ import * as Field from '#lib/components/ui/field/index.js'
 import * as Popover from '#lib/components/ui/popover/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 
+import OperationSelect from './operation-select.svelte'
+import { modalityCellChanges } from './operations.js'
+
 interface Props {
+  channelCapabilities?: readonly VendorCapability[]
   paused: boolean
   providerId: string
   model: ProviderModelSummary
@@ -34,7 +46,7 @@ interface Props {
   compact?: boolean
   children: Snippet
 }
-let { providerId, model, field, paused, compact = false, children }: Props = $props()
+let { providerId, model, field, paused, compact = false, children, channelCapabilities = [] }: Props = $props()
 const queryClient = useQueryClient()
 const uid = $props.id()
 const targets = ['input', 'output'] as const
@@ -44,8 +56,8 @@ let saving = $state(false)
 let detail = $state.raw<ProviderModelDetail>()
 let error = $state('')
 let limit = $state('')
-let input = $state<string[]>([])
-let output = $state<string[]>([])
+let operations = $state<ProviderModelOperation[]>()
+let modalities = $state<ProviderModelModalities>({})
 let efforts = $state<string[]>([])
 let policy = $state<ProviderModelSelectionPolicy>('auto')
 let generation = 0
@@ -104,8 +116,8 @@ async function load(id = providerId, modelId = model.id, currentField = field): 
     if (currentField === 'context' || currentField === 'output') {
       limit = String(result.metadata.limit?.[currentField] ?? '')
     }
-    input = [...(result.metadata.modalities?.input ?? [])]
-    output = [...(result.metadata.modalities?.output ?? [])]
+    operations = undefined
+    modalities = { ...result.metadata.modalities }
     efforts = normalizeProviderModelEfforts(result.metadata.reasoning_efforts ?? [])
     policy = result.selection_policy
   } catch (cause) {
@@ -136,7 +148,7 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
       await admin.providers.updateModelSelection(id, snapshot.id, selection, snapshot.revision)
     } else {
       // 单元格保存只提交实际变化的字段；出现的字段由服务端固定。
-      const changes: Record<string, unknown> = {}
+      const changes: ProviderModelChanges = {}
       if (currentField === 'context' || currentField === 'output') {
         const next = limit === '' ? null : Number(limit)
         if (currentField === 'output' && !validOutputLimit(next)) {
@@ -145,12 +157,7 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
         }
         if (next !== (snapshot.metadata.limit?.[currentField] ?? null)) changes[`limit.${currentField}`] = next
       } else if (currentField === 'modalities') {
-        if (JSON.stringify(input) !== JSON.stringify(snapshot.metadata.modalities?.input ?? [])) {
-          changes['modalities.input'] = [...input]
-        }
-        if (JSON.stringify(output) !== JSON.stringify(snapshot.metadata.modalities?.output ?? [])) {
-          changes['modalities.output'] = [...output]
-        }
+        Object.assign(changes, modalityCellChanges(snapshot.metadata.modalities, modalities, operations))
       } else {
         const next = normalizeProviderModelEfforts(efforts)
         if (
@@ -201,7 +208,8 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
         type="button"
         variant="ghost"
         class={[
-          'h-auto min-h-6 w-fit max-w-full justify-start rounded-md px-1.5 py-0.5 text-left whitespace-normal focus-visible:outline-offset-1',
+          'h-auto min-h-6 w-fit max-w-full justify-start rounded-md px-1.5 py-0.5 text-left focus-visible:outline-offset-1',
+          field !== 'modalities' && 'whitespace-normal',
           compact ? 'min-h-7 gap-1.5' : '-mx-1.5',
         ]}
         aria-label={`${label} ${model.id}`}>
@@ -210,9 +218,12 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
       </Button>
     {/snippet}
   </Popover.Trigger>
+  <!-- 异步详情加载前浮层较矮。至少给出上下两侧可用空间的均值，让碰撞检测能在加载后翻到更宽裕的一侧。 -->
   <Popover.Content
     align="start"
-    class="flex max-h-[min(80vh,40rem)] w-80 max-w-[calc(100vw-2rem)] flex-col p-0"
+    collisionPadding={8}
+    class="flex w-80 max-w-[calc(100vw-2rem)] flex-col p-0"
+    style="max-height: min(80vh, 40rem, max(calc(50dvh - var(--bits-popover-anchor-height) / 2 - 1rem), var(--bits-popover-content-available-height)))"
     role="dialog">
     <!-- 字段名已由表单标签给出；标题只交代正在编辑哪个模型，避免「字段 · ID」与标签重复。 -->
     <Popover.Header class="border-b border-border/60 px-4 py-3">
@@ -257,6 +268,11 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
                 placeholder={m.model_specification_not_registered()} />
             </Field.Field>
           {:else if field === 'modalities'}
+            <OperationSelect
+              {channelCapabilities}
+              disabled={saving || locked}
+              value={operations ?? detail.metadata.operations ?? []}
+              onChange={(next: ProviderModelOperation[]) => (operations = next)} />
             {#each targets as target (target)}
               <Field.Field>
                 <Field.Label for={`${uid}-${target}`}>
@@ -264,21 +280,12 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
                     ? m.provider_model_editor_accepted_input_types()
                     : m.provider_model_editor_generated_output_types()}
                 </Field.Label>
-                {#if target === 'input'}
-                  <ModalitySelect
-                    id={`${uid}-${target}`}
-                    {target}
-                    registered={registeredModalities}
-                    disabled={saving || locked}
-                    bind:value={input} />
-                {:else}
-                  <ModalitySelect
-                    id={`${uid}-${target}`}
-                    {target}
-                    registered={registeredModalities}
-                    disabled={saving || locked}
-                    bind:value={output} />
-                {/if}
+                <ModalitySelect
+                  id={`${uid}-${target}`}
+                  {target}
+                  registered={registeredModalities}
+                  disabled={saving || locked}
+                  bind:value={() => modalities[target] ?? [], (values: string[]) => (modalities[target] = values)} />
               </Field.Field>
             {/each}
           {:else if field === 'efforts'}

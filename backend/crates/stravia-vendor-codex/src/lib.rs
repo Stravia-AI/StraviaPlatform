@@ -550,6 +550,8 @@ fn codex_image_model() -> DiscoveredModel {
     let mut metadata = BTreeMap::new();
     // Explicitly declare active lifecycle so OpenAI Platform API catalog's
     // deprecation of `gpt-image-2` does not mark Codex's built-in image model unavailable.
+    metadata.insert("schema_version".into(), 2.into());
+    metadata.insert("operations".into(), serde_json::json!(["image_generation"]));
     metadata.insert("status".into(), Value::Null);
     metadata.insert(
         "modalities".into(),
@@ -638,7 +640,6 @@ fn discovered_model(entry: &Value) -> Option<DiscoveredModel> {
             .map(str::to_owned),
         capabilities: entry
             .get("capabilities")
-            .or_else(|| entry.get("supported_endpoints"))
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -668,21 +669,6 @@ fn apply_declared_specifications(model: &mut DiscoveredModel) {
         model
             .metadata
             .insert("context_window".into(), Value::from(maximum));
-    }
-    let input = declared_string_list(model.metadata.get("input_modalities"));
-    let output = declared_string_list(model.metadata.get("output_modalities"));
-    if input.is_some() || output.is_some() {
-        let declared = model.metadata.get("modalities");
-        let input = input
-            .or_else(|| declared_string_list(declared.and_then(|value| value.get("input"))))
-            .unwrap_or_else(|| vec!["text".into()]);
-        let output = output
-            .or_else(|| declared_string_list(declared.and_then(|value| value.get("output"))))
-            .unwrap_or_else(|| vec!["text".into()]);
-        model.metadata.insert(
-            "modalities".into(),
-            serde_json::json!({ "input": input, "output": output }),
-        );
     }
     let efforts = model
         .metadata
@@ -714,93 +700,29 @@ fn apply_declared_specifications(model: &mut DiscoveredModel) {
     }
 }
 
-fn declared_string_list(value: Option<&Value>) -> Option<Vec<String>> {
-    let values = value?.as_array()?;
-    let list = values
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    Some(list)
-}
-
 fn decorate_discovered_model(model: &mut DiscoveredModel) {
-    let has_supplier_capabilities = model
-        .capabilities
-        .iter()
-        .any(|capability| !capability.trim().is_empty());
-    let is_codex_image_model = model.id == media_generation::IMAGE_MODEL;
-    if is_codex_image_model && !model.metadata.contains_key("status") {
-        model.metadata.insert("status".into(), Value::Null);
-    }
-    if is_codex_image_model
-        && !has_supplier_capabilities
-        && !model.metadata.contains_key("modalities")
+    if model.id == media_generation::IMAGE_MODEL && !model.metadata.contains_key("operations") {
+        let builtin = codex_image_model();
+        for (key, value) in builtin.metadata {
+            model.metadata.entry(key).or_insert(value);
+        }
+        model.capabilities.extend(builtin.capabilities);
+    } else if !model.metadata.contains_key("operations")
+        && model.capabilities.iter().all(|tag| tag.trim().is_empty())
+        && model
+            .metadata
+            .get("modalities")
+            .and_then(|m| m.get("output"))
+            .and_then(Value::as_array)
+            .is_none_or(|output| output.iter().any(|item| item == "text"))
     {
+        // Codex 主通道的对话清单支持完整搜索；不覆盖供应商声明或非文本清单。
         model.metadata.insert(
-            "modalities".into(),
-            serde_json::json!({"input": ["text", "image"], "output": ["image"]}),
+            "operations".into(),
+            serde_json::json!(["infer", "web_search"]),
         );
     }
     thinking::decorate_discovered_model(CATALOG_ID, model);
-    let output = model
-        .metadata
-        .get("modalities")
-        .and_then(|value| value.get("output"));
-    let has_image_output = output
-        .and_then(Value::as_array)
-        .is_some_and(|output| output.iter().any(|modality| modality == "image"));
-    let has_text_output = output
-        .and_then(Value::as_array)
-        .is_none_or(|output| output.iter().any(|modality| modality == "text"));
-    let has_image_capability = model
-        .capabilities
-        .iter()
-        .any(|capability| capability == Capability::MediaImage.as_str());
-    if !has_supplier_capabilities && has_text_output {
-        model.capabilities.push(Capability::Infer.as_str().into());
-        model.capabilities.push(Capability::Search.as_str().into());
-    }
-    if !(has_image_output || has_image_capability || is_codex_image_model) {
-        return;
-    }
-
-    if !model
-        .capabilities
-        .iter()
-        .any(|capability| capability == Capability::MediaImage.as_str())
-    {
-        model
-            .capabilities
-            .push(Capability::MediaImage.as_str().into());
-    }
-    let modalities = model
-        .metadata
-        .entry("modalities".into())
-        .or_insert_with(|| {
-            if is_codex_image_model && !has_text_output {
-                serde_json::json!({"input": ["text", "image"], "output": ["image"]})
-            } else {
-                serde_json::json!({"input": ["text"], "output": ["text"]})
-            }
-        });
-    if !modalities.is_object() {
-        *modalities = serde_json::json!({"input": ["text"], "output": ["text"]});
-    }
-    let output = modalities
-        .as_object_mut()
-        .expect("normalized model modalities")
-        .entry("output")
-        .or_insert_with(|| serde_json::json!(["text"]));
-    if let Value::Array(output) = output {
-        if !output.iter().any(|modality| modality == "image") {
-            output.push(serde_json::json!("image"));
-        }
-    } else {
-        *output = serde_json::json!(["text", "image"]);
-    }
 }
 
 fn validate_config(options: &BTreeMap<String, Value>) -> Vec<ValidationIssue> {
@@ -1341,6 +1263,23 @@ mod tests {
     }
 
     #[test]
+    fn codex_dialogue_inventory_supports_search_unless_explicitly_restricted() {
+        for (entry, expected) in [
+            (json!({"slug":"future"}), json!(["infer", "web_search"])),
+            (
+                json!({"slug":"restricted", "operations":["infer"]}),
+                json!(["infer"]),
+            ),
+            (json!({"slug":"disabled", "operations":[]}), json!([])),
+        ] {
+            assert_eq!(
+                discovered_model(&entry).unwrap().metadata["operations"],
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn discovered_model_translates_declared_specifications() {
         let entry = json!({
             "slug": "gpt-6-luna",
@@ -1363,7 +1302,11 @@ mod tests {
         assert_eq!(model.id, "gpt-6-luna");
         assert_eq!(
             model.metadata["modalities"],
-            json!({"input": ["text", "image"], "output": ["text", "image"]})
+            json!({"input": ["text", "image"]})
+        );
+        assert_eq!(
+            model.metadata["operations"],
+            json!(["image_generation", "infer", "web_search"])
         );
         assert_eq!(model.metadata["context_window"], json!(272000));
         assert_eq!(model.metadata["limit"]["output"], 128000);
@@ -1430,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn discovered_model_registers_hosted_image_output() {
+    fn discovered_model_keeps_image_operation_and_output_independent() {
         for entry in [
             json!({"slug": "future-capability", "capabilities": ["media_image"]}),
             json!({"slug": "future-output", "output_modalities": ["text", "image"]}),
@@ -1440,24 +1383,26 @@ mod tests {
                 "modalities": {"input": ["text"], "output": ["text", "image"]}}),
         ] {
             let model = discovered_model(&entry).expect("listed model");
+            if entry.get("capabilities").is_some() {
+                assert!(
+                    model.metadata["operations"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("image_generation"))
+                );
+            } else {
+                assert_eq!(model.metadata["operations"], json!(["infer", "web_search"]));
+            }
+            let output = entry
+                .get("output_modalities")
+                .or_else(|| entry.pointer("/modalities/output"));
             assert_eq!(
                 model
-                    .capabilities
-                    .iter()
-                    .filter(|capability| capability.as_str() == Capability::MediaImage.as_str())
-                    .count(),
-                1,
-                "{} must declare the hosted image adapter exactly once",
-                model.id
+                    .metadata
+                    .get("modalities")
+                    .and_then(|m| m.get("output")),
+                output
             );
-            let output = model.metadata["modalities"]["output"]
-                .as_array()
-                .expect("registered output modalities");
-            assert!(output.contains(&json!("text")), "{}", model.id);
-            assert!(output.contains(&json!("image")), "{}", model.id);
-            if model.id == "future-mixed" {
-                assert!(output.contains(&json!("audio")));
-            }
         }
     }
 
@@ -1497,7 +1442,8 @@ mod tests {
                     .any(|capability| capability == Capability::MediaImage.as_str()),
                 "{id}"
             );
-            assert_eq!(model.metadata["modalities"]["output"], json!(["text"]));
+            assert!(model.metadata["modalities"].get("output").is_none());
+            assert_eq!(model.metadata["operations"], json!(["infer", "web_search"]));
         }
     }
 
@@ -1513,7 +1459,8 @@ mod tests {
         assert_eq!(model.id, "future-image-only");
         assert_eq!(model.selector.as_deref(), Some("exact/upstream/selection"));
         assert_eq!(model.metadata["modalities"]["output"], json!(["image"]));
-        assert_eq!(model.capabilities, vec![Capability::MediaImage.as_str()]);
+        assert!(model.capabilities.is_empty());
+        assert!(!model.metadata.contains_key("operations"));
     }
 
     #[test]
@@ -1538,6 +1485,7 @@ mod tests {
         }))
         .expect("listed model");
         assert_eq!(model.metadata["modalities"]["output"], json!([]));
+        assert!(!model.metadata.contains_key("operations"));
         assert!(model.capabilities.is_empty());
     }
 

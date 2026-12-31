@@ -15,7 +15,7 @@ struct Fixture {
 
 enum Cleanup {
     Sqlite(sqlx::SqlitePool),
-    Postgres(stravia_db::test_harness::IsolatedTestDb, sqlx::PgPool),
+    Postgres(Box<stravia_db::test_harness::IsolatedTestDb>, sqlx::PgPool),
 }
 
 impl Fixture {
@@ -54,7 +54,7 @@ impl Fixture {
         .await;
         Ok(Self {
             observation,
-            cleanup: Cleanup::Postgres(isolated, pool),
+            cleanup: Cleanup::Postgres(Box::new(isolated), pool),
             _directory: directory,
         })
     }

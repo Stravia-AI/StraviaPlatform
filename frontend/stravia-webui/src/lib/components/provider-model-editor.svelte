@@ -11,7 +11,15 @@ import ReasoningEffortSelect from '#lib/components/reasoning-effort-select.svelt
 import { localeState } from '#lib/localization.svelte.js'
 import { setModelLimit } from '#lib/provider-model-editing.js'
 import { providerModelSelectionPolicyLabel } from '#lib/provider-model-labels.js'
-import type { ProviderModelDetail, ProviderModelMetadata, ProviderModelSelectionPolicy } from '#lib/types.js'
+import type {
+  ProviderModelDetail,
+  ProviderModelMetadata,
+  ProviderModelOperation,
+  ProviderModelSelectionPolicy,
+  VendorCapability,
+} from '#lib/types.js'
+import OperationSelect from './provider-model-catalog/operation-select.svelte'
+import { withDeclaredOperations } from './provider-model-catalog/operations.js'
 import {
   buildProviderModelMetadataJson,
   normalizeProviderModelEfforts,
@@ -32,6 +40,7 @@ import FingerprintPanel from './provider-model-fingerprint/panel.svelte'
 import { inputValue } from '#lib/utils.js'
 
 interface Props {
+  channelCapabilities: readonly VendorCapability[]
   providerId?: string
   capabilities?: readonly string[]
   detail: ProviderModelDetail
@@ -62,6 +71,7 @@ const stringFields: Array<{ key: StringField; label: () => string; multiline?: b
 ]
 let {
   providerId,
+  channelCapabilities,
   capabilities = [],
   detail,
   draft = false,
@@ -148,7 +158,7 @@ function addStringField(key: StringField): void {
 }
 
 function addModalities(): void {
-  metadata.modalities = { input: [], output: [] }
+  metadata.modalities = {}
   void focusControl('provider-model-input-modalities')
 }
 
@@ -173,7 +183,7 @@ function setStringField(key: StringField, value: string): void {
 }
 
 function setModalityValues(target: 'input' | 'output', values: string[]): void {
-  metadata.modalities ??= { input: [], output: [] }
+  metadata.modalities ??= {}
   metadata.modalities[target] = values
   touch(`modalities.${target}`)
 }
@@ -188,7 +198,12 @@ function setEfforts(values: string[]): void {
 export function submit(): void {
   if (disabled) return
   if (draft) {
-    const result = buildProviderModelMetadataJson(detail.id, $state.snapshot(metadata), $state.snapshot(cost))
+    const snapshot = $state.snapshot(metadata)
+    const result = buildProviderModelMetadataJson(
+      detail.id,
+      touched.includes('operations') ? withDeclaredOperations(snapshot, snapshot.operations ?? []) : snapshot,
+      $state.snapshot(cost),
+    )
     structuralErrors = result.errors
     if (result.json) onSave({ kind: 'create', metadataJson: result.json })
     return
@@ -338,6 +353,16 @@ export function submit(): void {
               registered={detail.metadata.reasoning_efforts}
               bind:value={() => metadata.reasoning_efforts ?? [], setEfforts} />
           </Field.Field>
+          <OperationSelect
+            {channelCapabilities}
+            {disabled}
+            value={metadata.operations ?? []}
+            onChange={(operations: ProviderModelOperation[]) => {
+              metadata.operations = operations
+              touch('operations')
+            }}>
+            {#snippet pinned()}{@render pinnedControl('operations', m.provider_declaration_purposes())}{/snippet}
+          </OperationSelect>
           {#if hasField('modalities') && metadata.modalities}
             {#each modalityTargets as target (target)}
               {@const label =

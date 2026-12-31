@@ -351,6 +351,34 @@ test('max output can be set from the inventory, cleared and restored independent
 })
 
 for (const surface of ['detail', 'cell'] as const) {
+  test(`${surface} submits only final operation requirements and explicitly cleared directions`, async ({ page }) => {
+    const fixture = await setup(page)
+    fixture.details['model-a'].metadata.modalities = {}
+    if (surface === 'detail') await openModel(page, 'Alpha Model')
+    else await page.getByRole('button', { name: 'Modalities model-a', exact: true }).click()
+
+    const purposes = page.getByRole('combobox', { name: 'Model purposes', exact: true })
+    await purposes.press('Enter')
+    const inference = page.getByRole('option', { name: 'Inference', exact: true })
+    await inference.click()
+    await expect(inference).toHaveAttribute('aria-selected', 'true')
+    await inference.click()
+    await expect(inference).not.toHaveAttribute('aria-selected', 'true')
+    await page.getByRole('option', { name: 'Image Generation', exact: true }).click()
+    await page.keyboard.press('Escape')
+    await expect(purposes).toBeFocused()
+    await expect(purposes).toHaveText('Image Generation')
+    await page.locator('[data-modality-select="input"]').click()
+    const audio = page.getByRole('option', { name: 'Audio', exact: true })
+    await audio.click()
+    await audio.click()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: surface === 'detail' ? 'Save model' : 'Save', exact: true }).click()
+    await expect
+      .poll(() => fixture.writes.map((write) => write.changes))
+      .toEqual([{ operations: ['image_generation'], 'modalities.input': [], 'modalities.output': ['image'] }])
+  })
+
   test(`${surface} modality editing keeps custom choices available and saves independent directions`, async ({
     page,
   }) => {

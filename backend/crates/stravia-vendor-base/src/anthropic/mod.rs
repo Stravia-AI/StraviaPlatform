@@ -274,6 +274,10 @@ fn discover(
     let bytes = stravia_vendor_sdk::read_http_body(&response, MAX_MODELS_BODY)?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| retryable("Anthropic model discovery returned invalid JSON"))?;
+    parse_discovery(&value, official_models)
+}
+
+fn parse_discovery(value: &Value, official_models: bool) -> Result<OperationOutput, PluginError> {
     let entries = value
         .get("data")
         .and_then(Value::as_array)
@@ -294,6 +298,11 @@ fn discover(
                 .as_object()
                 .map(stravia_vendor_common::thinking::source_metadata)
                 .unwrap_or_default();
+            if official_models {
+                metadata
+                    .entry("operations".into())
+                    .or_insert_with(|| serde_json::json!(["infer"]));
+            }
             if let Some(caps_obj) = entry.get("capabilities").filter(|value| value.is_object()) {
                 metadata.insert("anthropic_capabilities".into(), caps_obj.clone());
                 if !metadata.contains_key("reasoning_efforts") {
@@ -352,6 +361,21 @@ fn discover(
         models,
         next_cursor,
     }))
+}
+
+#[test]
+fn official_inventory_declares_dialogue_only_for_official_models() {
+    let data = serde_json::json!({"data":[{"id":"new", "capabilities":{"thinking":{"supported":true}}}, {"id":"disabled", "operations":[]}]});
+    for official in [true, false] {
+        let OperationOutput::Discover(page) = parse_discovery(&data, official).unwrap() else {
+            panic!("expected discovery")
+        };
+        assert_eq!(
+            page.models[0].metadata.get("operations").cloned(),
+            official.then(|| serde_json::json!(["infer"]))
+        );
+        assert_eq!(page.models[1].metadata["operations"], serde_json::json!([]));
+    }
 }
 
 /// Read the standard models endpoint at the configured base URL, ignoring

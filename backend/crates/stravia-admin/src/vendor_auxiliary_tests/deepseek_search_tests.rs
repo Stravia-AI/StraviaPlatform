@@ -33,8 +33,8 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
     let mut server = local_tls_server(4, |request| match request.path.as_str() {
         "/models" => LocalResponse::json(json!({
             "data": [
-                {"id": "deepseek-flash"},
-                {"id": "deepseek-chat"}
+                {"id": "deepseek-flash", "operations": ["infer", "web_search"]},
+                {"id": "deepseek-chat", "operations": ["infer"]}
             ]
         })),
         "/responses" => deepseek_sse_response(),
@@ -78,7 +78,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
         stravia_core::provider_models::ModelChangeOutcome::Success
     );
 
-    // 非 flash 模型不能绑定为 WebSearch 路由目标。
+    // 未声明搜索的模型不能绑定为 WebSearch 路由目标。
     let non_flash_err = gateway
         .admin()
         .create_model(CreateRoute {

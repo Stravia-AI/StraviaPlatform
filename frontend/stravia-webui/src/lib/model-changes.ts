@@ -83,6 +83,8 @@ export function policyLabel(policy: ProviderModelSelectionPolicy): string {
 export function specificationField(field: string): string {
   const labels: Record<string, () => string> = {
     display_name: m.model_changes_display_name,
+    operations: m.provider_declaration_purposes,
+    features: m.provider_declaration_features,
     context: m.model_specification_context,
     input_modalities: m.model_specification_input_modalities,
     output_modalities: m.model_specification_output_modalities,

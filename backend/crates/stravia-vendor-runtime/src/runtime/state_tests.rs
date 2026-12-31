@@ -58,6 +58,7 @@ async fn state_open_rejects_invalid_and_unsupported_contexts() {
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         upstream_starts: 0,
         received_check_response: false,
+        handles: None,
         codec_resources: 0,
     };
     let invalid = wit_state::Host::open(&mut state, wit_state::Scope::Provider, "x".repeat(129))
@@ -111,6 +112,7 @@ async fn state_cell_preserves_conflict_tombstone_cancellation_and_cleanup() {
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         upstream_starts: 0,
         received_check_response: false,
+        handles: None,
         codec_resources: 0,
     };
     let resource = state.table.push(StateCellResource(cell.clone())).unwrap();

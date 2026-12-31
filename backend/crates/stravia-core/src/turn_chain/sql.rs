@@ -250,6 +250,7 @@ pub(super) enum Backend {
 // 需要单独规划。按去重后的 (指纹,长度) 驱动点查，避免重复项复制候选。
 const PG_PREFIX_BATCH: usize = 16;
 type PrefixRows = Vec<(String, i64, i64)>;
+type GenerationPrefixBatch = (Vec<ReusablePrefixCandidate>, Vec<ReusablePrefixCandidate>);
 type ProjectionQuery = stravia_runtime_contract::turn_chain::ReusablePrefixProjectionQuery;
 
 enum PrefixLookup<'a> {
@@ -606,8 +607,7 @@ impl SqlTurnChainStore {
         principal: &Principal,
         exact: &ReusablePrefixQuery,
         session_namespace: &str,
-    ) -> Result<Option<(Vec<ReusablePrefixCandidate>, Vec<ReusablePrefixCandidate>)>, TurnUnavailable>
-    {
+    ) -> Result<Option<GenerationPrefixBatch>, TurnUnavailable> {
         let (Backend::Postgres(pool), Some(projection)) = (&self.backend, &exact.projection) else {
             return Ok(None);
         };

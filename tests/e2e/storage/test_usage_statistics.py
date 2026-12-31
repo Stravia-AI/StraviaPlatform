@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from tests.common.postgres import isolated_postgres, suspend_provider_allowance
+from tests.e2e.storage.conftest import age_observations
 from tests.common.helpers import save_setting
 from tests.common.observation_contents import input_text
 from tests.common.helpers import (
@@ -240,15 +241,30 @@ def usage_env_shared(request, stravia_binary: Path, storage_runtime: dict[str, A
 
 
 @contextmanager
-def terminal_attempt_stats_fault(env):
-    """Reject only the real summary credit for successful upstream attempts."""
+def terminal_stats_fault(env, source):
+    """仅拒绝指定终态的汇总增量，区分计费原子提交与异步观测。"""
     runtime = env["storage_runtime"]
     arguments = {"pg_url": runtime["pg_url"], "schema": env["schema"]}
-    runtime["run_schema_action"]("stats-attempt-fault-install", **arguments)
+    runtime["run_schema_action"](f"stats-{source}-fault-install", **arguments)
     try:
         yield
     finally:
-        runtime["run_schema_action"]("stats-attempt-fault-remove", **arguments)
+        runtime["run_schema_action"]("stats-fault-remove", **arguments)
+
+
+def test_attempt_outbox_failure_rolls_back_charge(usage_env):
+    from tests.e2e.storage.test_cost_and_billing import admin, priced_route
+
+    env = usage_env
+    _, route, key = priced_route(env, "usage-charge-failure", billing={
+        "mode": "per_call", "amount": "0.02", "currency": "usd",
+    })
+    with terminal_stats_fault(env, "attempt"):
+        status, body = _proxy(env, key["key"], route["model_id"], [{"role": "user", "content": "known"}])
+        assert status == 502 and body["error"]["code"] == "billing_failed", body
+    assert admin(env, "GET", f"api-keys/{key['id']}")["spend"]["spent"] == "0"
+    with psycopg.connect(env["dsn"]) as db:
+        assert db.execute("SELECT count(*) FROM billing_entries").fetchone() == (0,)
 
 
 def test_stats_write_failure_rejects_public_purge_and_preserves_history(usage_env):
@@ -262,8 +278,8 @@ def test_stats_write_failure_rejects_public_purge_and_preserves_history(usage_en
     ), None))
     before = _wait_for("baseline terminal usage", lambda: _finished_detail(env, baseline["id"]))
     assert before["interaction"]["usage"]["output_tokens"] == 7
-    with terminal_attempt_stats_fault(env):
-        # 先确认请求已落库，再允许上游返回；否则 SQLite 可能把准入和失败的终态一起回滚。
+    with terminal_stats_fault(env, "run"):
+        # 先确认准入已落库，再放行上游，确保故障发生在独立的 Run 终态投影。
         with ThreadPoolExecutor(max_workers=1) as executor:
             pending = executor.submit(_proxy, env, key, "usage-failure-purge", [{"role": "user", "content": "blocked"}])
             try:
@@ -276,6 +292,10 @@ def test_stats_write_failure_rejects_public_purge_and_preserves_history(usage_en
                 env["release"].set()
             status, body = pending.result(timeout=15)
         assert status == 200 and body["choices"][0]["message"]["content"] == "ok", body
+        with psycopg.connect(env["dsn"]) as db:
+            assert db.execute(
+                "SELECT count(*) FROM billing_entries WHERE interaction_id=%s", (failed["id"],),
+            ).fetchone() == (1,)
         _wait_for("stats transaction persistence gap", lambda: next((
             item for item in _route_interactions(env, route_id)
             if item["id"] == failed["id"] and item["observation_gap"]
@@ -422,16 +442,6 @@ def _run_sql(env, statements):
         for sql, params in statements:
             cursor.execute(sql, params)
         connection.commit()
-
-
-def age_observations(env):
-    """把观察明细的时间推到保留期外；统计桶按原始起点保留，不受影响。"""
-    old = int(time.time() * 1000) - 2 * 86_400_000
-    _run_sql(env, [
-        ("UPDATE interaction_observations SET last_active_at=to_timestamp(%s / 1000.0)", (old,)),
-        ("UPDATE inference_run_observations SET last_active_at=to_timestamp(%s / 1000.0)", (old,)),
-        ("UPDATE rejected_request_observations SET occurred_at=to_timestamp(%s / 1000.0)", (old,)),
-    ])
 
 
 def set_retention_days(env, days):
@@ -1265,7 +1275,7 @@ def test_rpm_unsent_request_contributes_no_upstream_attempt(usage_env):
 def test_split_counters_survive_retention_expiry_and_clear(usage_env):
     env = usage_env
     model = "usage-retention-split"
-    _, key = _create_route(env, model, retry_budget=1)
+    route_id, key = _create_route(env, model, retry_budget=1)
     status, body = _proxy(env, key, model, [{"role": "user", "content": "recovered"}])
     assert status == 200, body
     status, body = _proxy(env, key, model, [{"role": "user", "content": "failed"}])
@@ -1278,7 +1288,9 @@ def test_split_counters_survive_retention_expiry_and_clear(usage_env):
     assert before["total_requests"] == 2
     assert_split(before, terminal=2, failed=1, upstream=4, errors=3, recovered=1)
 
-    age_observations(env)
+    ids = [row["id"] for row in _route_interactions(env, route_id)]
+    assert len(ids) == 2
+    age_observations(env, 2, ids)
     set_retention_days(env, 1)
     for view in ("client-errors", "upstream-errors"):
         status, body = http_request("GET", f"{env['admin']}/api/v1/observations/{view}", headers=env["auth"])

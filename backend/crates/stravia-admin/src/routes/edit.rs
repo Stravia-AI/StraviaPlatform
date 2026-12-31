@@ -1,5 +1,5 @@
 use super::*;
-use stravia_core::provider_models::{CreateManualProviderModel, ModelModalities};
+use stravia_core::provider_models::CreateManualProviderModel;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,8 +73,8 @@ impl AdminService {
                         &provider,
                         &model,
                         CreateManualProviderModel {
-                            // 与手动登记的默认规格一致。用途校验只读已声明模态，不能把展示回退当作能力。
-                            metadata: serde_json::json!({"id": model, "name": model, "modalities": ModelModalities::text_only()}),
+                            // 快照只登记身份；用途由明确的模板或预设声明决定。
+                            metadata: serde_json::json!({"id": model, "name": model}),
                             template_id: None,
                         },
                     )

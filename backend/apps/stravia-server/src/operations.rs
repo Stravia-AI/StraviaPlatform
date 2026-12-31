@@ -1500,6 +1500,28 @@ mod tests {
             "#/components/schemas/ProviderModelChanges"
         );
         assert!(schemas["ProviderModelChanges"]["properties"]["limit.output"].is_object());
+        for key in ["schema_version", "operations", "features", "modalities"] {
+            assert!(
+                schemas["ProviderModelSpecification"]["properties"][key].is_object(),
+                "{key}"
+            );
+        }
+        for key in ["operations", "modalities.input", "modalities.output"] {
+            assert!(
+                schemas["ProviderModelChanges"]["properties"][key].is_object(),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            schemas["ProviderModelOperation"]["enum"],
+            serde_json::json!([
+                "infer",
+                "image_generation",
+                "web_search",
+                "audio_speech",
+                "audio_transcription"
+            ])
+        );
         Ok(())
     }
 

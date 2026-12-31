@@ -1,6 +1,9 @@
 import { expect, test } from 'bun:test'
 import {
   projectSpines,
+  spineSession,
+  expandGroup,
+  collapseGroup,
   turnGraph,
   turnPath,
   capsuleSummary,
@@ -42,6 +45,25 @@ function chain(length: number): InteractionSummary[] {
   }))
 }
 const options = { revealed: new Set<string>(), filtering: false, pins: new Set<string>(), expandAll: false }
+test('short heartbeats do not replace a usable active path or a deeper completed path', () => {
+  const items = chain(6)
+  const short = { ...items[0], id: 'b', root_id: 'b', status: 'running' as const, last_active_at: 99 }
+  const second = { ...short, id: 'c', parent_interaction_id: 'b', last_active_at: 100 }
+  items[3].status = 'running'
+  items[2].status = 'running'
+  expect(turnGraph([...items, short, second]).endpoint?.item.id).toBe('a3')
+  expect(turnGraph([...chain(6), short]).endpoint?.item.id).toBe('a5')
+  expect(turnGraph([...chain(2), short]).endpoint?.item.id).toBe('b')
+})
+test('cycle members and descendants cannot win either endpoint ranking', () => {
+  const items = chain(3)
+  items[0].parent_interaction_id = 'a1'
+  items[0].status = items[2].status = 'running'
+  const graph = turnGraph(items)
+  expect([...graph.turns.values()].map((turn) => turn.depth)).toEqual([0, 0, 0])
+  expect(graph.active).toBeUndefined()
+  expect(graph.deepest).toBeUndefined()
+})
 test('reverse navigation falls back to the path end for an expired or off-branch highlight', () => {
   const graph = turnGraph(chain(4))
   const path = turnPath(graph.deepest)
@@ -120,6 +142,45 @@ test('native and inferred visual links survive across roots and protect their en
     { source: 'a9', target: 'a10', kind: 'native' },
   ])
   expect(p.capsules.size).toBe(3)
+})
+test('group collapse retains other pins, including turns made visible by live appends', () => {
+  const items = chain(17)
+  items[8].failed_request = true
+  const graph = turnGraph(items)
+  let session = spineSession(0)
+  const initial = projectSpines(graph, { ...options, ...session })
+  expect(initial.hasExpanded).toBe(false)
+  expect(initial.capsules.size).toBe(2)
+  updateVisiblePins(session.pins, graph.turns, initial.hidden)
+  session = expandGroup(session, initial.hidden.get('a1')!)
+  const partial = projectSpines(graph, { ...options, ...session, selectedId: 'a4' })
+  expect(partial.selectedWillFold).toBe(true)
+  expect(partial.hasExpanded).toBe(true)
+  expect(partial.capsules.size).toBe(1)
+  expect([...partial.expanded]).toEqual([['a1', { start: 2, end: 8 }]])
+  session = expandGroup(session, partial.hidden.get('a9')!)
+  const appended = chain(21)
+  appended[8].failed_request = true
+  appended[4].status = 'running'
+  const live = turnGraph(appended)
+  const next = projectSpines(live, { ...options, ...session })
+  expect([...next.hidden.keys()]).toEqual(['a17', 'a18', 'a19'])
+  updateVisiblePins(session.pins, live.turns, next.hidden)
+  session = collapseGroup(session, 'a1')
+  const folded = projectSpines(live, { ...options, ...session })
+  expect([...folded.expanded.keys()]).toEqual(['a9'])
+  expect([...folded.hidden.keys()]).toEqual(['a1', 'a2', 'a3', 'a5', 'a6', 'a7', 'a17', 'a18', 'a19'])
+  expect(projectSpines(graph, { ...options, ...spineSession(1) }).hidden.size).toBe(initial.hidden.size)
+  expect(projectSpines(graph, { ...options, ...spineSession(0, true) }).expanded.size).toBe(0)
+})
+test('selection can split the minimum foldable segment and a global reset can restore it', () => {
+  const graph = turnGraph(chain(5))
+  const selected = projectSpines(graph, { ...options, selectedId: 'a2' })
+  expect(selected.selectedWillFold).toBe(true)
+  expect(selected.hasExpanded).toBe(true)
+  expect(selected.capsules.size).toBe(0)
+  expect(projectSpines(graph, options).capsules.size).toBe(1)
+  expect(projectSpines(graph, { ...options, selectedId: 'a4' }).selectedWillFold).toBe(false)
 })
 test('append pins previously visible turns until explicit collapse', () => {
   const pins = new Set(chain(7).map((i) => i.id))

@@ -37,7 +37,40 @@ impl GenerationChainWrite {
     }
 
     pub(crate) fn request_mut(&mut self) -> &mut AiRequest {
+        // 任意可变借用都可能改写历史。在写入入口失效，而非等只读消费者发现失配。
+        if let Some(proof) = &mut self.verified_prefix {
+            proof.effective = None;
+        }
         Arc::make_mut(&mut self.request)
+    }
+
+    fn discard_stale_effective(&mut self) {
+        if let Some(proof) = &mut self.verified_prefix
+            && proof
+                .effective
+                .as_ref()
+                .is_some_and(|view| !view.matches_request(&self.request))
+        {
+            proof.effective = None;
+        }
+    }
+
+    /// 只有补根会话不改变已核验的历史。先释放视图，避免它自身触发整窗 COW；
+    /// 其他分支仍由 Arc 隔离。水合或已失效的请求不能重新取得证明。
+    pub(crate) fn ensure_root_session(&mut self) {
+        self.discard_stale_effective();
+        if self.request.parameters.session.id.is_some() {
+            return;
+        }
+        let root_id = self.root_id().to_owned();
+        let proof = self.verified_prefix.as_mut().and_then(|proof| {
+            proof.effective.take()?;
+            Some(proof)
+        });
+        set_generation_session_id(Arc::make_mut(&mut self.request), root_id);
+        if let Some(proof) = proof {
+            proof.effective = Some(DiscoveryHashCache::new(Arc::clone(&self.request)));
+        }
     }
 
     /// Share the immutable execution snapshot; edits use `request_mut` COW.
@@ -207,6 +240,7 @@ impl GenerationChainWrite {
     pub(crate) fn observe_effective(&mut self, request: impl Into<Arc<AiRequest>>) {
         // The restoration owner supplies the client-shaped effective view.
         self.request = request.into();
+        self.discard_stale_effective();
         self.provider_context = None;
     }
 
@@ -290,6 +324,7 @@ impl GenerationChainWrite {
         if let Some(context) = &self.provider_context {
             // 只采用 Target 映射出的控制；脱敏正文和平台说明不能成为本地历史。
             apply_provider_reasoning(&mut self.request, &context.reasoning);
+            self.discard_stale_effective();
         }
         attach_persisted_profile(response, &self.request, self.parent.parent_id.as_deref());
         let context = self.provider_context.as_ref().map(|context| (context.hash, context.items)).unwrap_or_else(|| {
@@ -620,9 +655,7 @@ impl GenerationChainWrite {
 mod snapshot_ownership_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn discovered_proof_is_bound_to_owner_and_immutable_snapshots() {
-        use stravia_runtime_contract::protocol::ir::canonical;
+    async fn discovered_write() -> (GenerationChainWrite, AiResponse) {
         let chain = test_chain().await;
         let owner = Principal::new("owner");
         let mut question = AiItem::output_text("question");
@@ -645,6 +678,8 @@ mod snapshot_ownership_tests {
             .begin(Principal::new("other"), request.clone())
             .await
             .unwrap();
+        let mut other = other;
+        other.ensure_root_session();
         assert!(other.verified_prefix.is_none());
         let mut reordered = request.clone();
         reordered.items.swap(0, 1);
@@ -656,7 +691,72 @@ mod snapshot_ownership_tests {
                 .verified_prefix
                 .is_none()
         );
-        let mut write = chain.begin(owner, request).await.unwrap();
+        (chain.begin(owner, request).await.unwrap(), response)
+    }
+
+    #[tokio::test]
+    async fn root_session_reissues_only_an_existing_execution_proof() {
+        let (mut write, _) = discovered_write().await;
+        let before = Arc::as_ptr(&write.request);
+        let items = write.request.items.as_ptr();
+        let admission = write.admission_input().clone();
+        let view = write.effective_prefix_view().unwrap();
+        view.history_prefixes();
+        assert!(write.request.parameters.session.id.is_none());
+        write.ensure_root_session();
+        assert_eq!(before, Arc::as_ptr(&write.request));
+        assert_eq!(items, write.request.items.as_ptr());
+        assert!(Arc::ptr_eq(&admission, write.admission_input()));
+        assert_eq!(
+            write.request.parameters.session.id.as_deref(),
+            Some(write.root_id())
+        );
+        let view = write.effective_prefix_view().unwrap().clone();
+        assert!(Arc::ptr_eq(view.request(), &write.request));
+        assert!(view.cached_history_hash(&write.request.items).is_none());
+        view.history_prefixes();
+        write.ensure_root_session();
+        assert!(Arc::ptr_eq(view.request(), &write.request));
+        assert!(
+            write
+                .effective_prefix_view()
+                .unwrap()
+                .cached_history_hash(&write.request.items)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn root_session_isolates_branches_and_never_certifies_changed_history() {
+        let (write, _) = discovered_write().await;
+        let mut branch = write.clone();
+        branch.ensure_root_session();
+        assert!(!Arc::ptr_eq(&write.request, &branch.request));
+        assert!(write.request.parameters.session.id.is_none());
+        assert!(branch.effective_prefix_view().is_some());
+        let mut existing = write.clone();
+        set_generation_session_id(existing.request_mut(), "client-session");
+        existing.ensure_root_session();
+        assert_eq!(
+            existing.request.parameters.session.id.as_deref(),
+            Some("client-session")
+        );
+        let mut changed = write.clone();
+        changed.request_mut().items.clear();
+        changed.ensure_root_session();
+        assert!(changed.effective_prefix_view().is_none());
+        let mut replaced = write;
+        let weak = Arc::downgrade(&replaced.request);
+        replaced.observe_effective(AiRequest::new("model", vec![]));
+        assert!(weak.upgrade().is_none());
+        replaced.ensure_root_session();
+        assert!(replaced.effective_prefix_view().is_none());
+    }
+
+    #[tokio::test]
+    async fn discovered_proof_is_bound_to_owner_and_immutable_snapshots() {
+        use stravia_runtime_contract::protocol::ir::canonical;
+        let (mut write, response) = discovered_write().await;
         let proof = write
             .verified_prefix
             .as_ref()

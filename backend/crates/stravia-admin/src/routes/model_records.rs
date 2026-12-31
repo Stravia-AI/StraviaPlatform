@@ -903,7 +903,7 @@ impl RouteModule<'_> {
             return Ok(false);
         };
         if let Some(cached) =
-            runtime_state_from_gateway(&self.gw, |state| state.remote_compaction.get(&key))
+            runtime_state_from_gateway(self.gw, |state| state.remote_compaction.get(&key))
         {
             return Ok(cached);
         }
@@ -947,7 +947,7 @@ impl RouteModule<'_> {
         .await;
         match selected {
             Ok(supported) => {
-                runtime_state_from_gateway(&self.gw, |state| {
+                runtime_state_from_gateway(self.gw, |state| {
                     state.remote_compaction.put(key, supported)
                 });
                 Ok(supported)

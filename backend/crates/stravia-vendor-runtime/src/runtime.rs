@@ -39,7 +39,10 @@ use stravia_vendor_sdk::state::MAX_PAYLOAD_BYTES;
 mod admission;
 mod compilation_cache;
 mod host_platform;
+mod inference;
 mod residency;
+
+pub use inference::ExecutionInput;
 
 use admission::AdmissionRecords;
 use compilation_cache::CompilationCache;
@@ -75,6 +78,11 @@ const HOST_WIT_PACKAGES: &[HostWitPackage] = &[
         name: "stravia:codec",
         version: "1.0.0",
         min_host_version: "0.7.10-beta.1",
+    },
+    HostWitPackage {
+        name: "stravia:inference",
+        version: "1.0.0",
+        min_host_version: "0.9.0",
     },
     HostWitPackage {
         name: "stravia:platform",
@@ -684,7 +692,7 @@ impl VendorRuntime {
                 self.clone(),
                 digest,
                 descriptor.clone(),
-                Resident::new(component, prepared),
+                Resident::new(component, prepared, &imports),
             ),
             descriptor,
             stravia_runtime_contract::identifier::encode_digest(&digest),
@@ -834,14 +842,16 @@ impl VendorRuntime {
         plugin: &LoadedPlugin,
         channel: &str,
         sdk_operation: stravia_vendor_sdk::wit::types::OperationKind,
-        sdk_input: stravia_vendor_sdk::wit::types::OperationInput,
+        sdk_input: impl Into<ExecutionInput>,
         scope: OperationScope,
     ) -> Result<OperationOutput, RuntimeError> {
         let operation = Operation::from(sdk_operation);
+        let sdk_input = sdk_input.into();
+        let provider = sdk_input.provider(operation)?;
         admit_operation(
             plugin.descriptor(),
-            &sdk_input.provider.provider_id,
-            &sdk_input.provider.channel,
+            &provider.provider_id,
+            &provider.channel,
             channel,
             operation,
         )?;
@@ -856,8 +866,8 @@ impl VendorRuntime {
         }
 
         let wit_operation = convert_operation(operation.into());
-        let wit_input = convert_input(sdk_input);
         let resident = residency::lease(plugin, &scope.cancellation, &scope.deadline).await?;
+        let (wit_input, handles) = sdk_input.prepare(resident.handles)?;
         let _slot = resident
             .runtime()
             .acquire_execution_slot(&scope.cancellation, &scope.deadline)
@@ -882,6 +892,7 @@ impl VendorRuntime {
             result = instantiate => result.map_err(|error| classify_trap(&error))?,
         };
 
+        store.data_mut().handles = handles;
         if let Some(stats) = phase_stats::STATS.as_ref() {
             stats.instrument(&mut store, wit_input.input.body.len());
         }
@@ -1033,6 +1044,7 @@ impl VendorRuntime {
                         | "stravia:state/store"
                         | "stravia:state/volatile"
                         | "stravia:state/journal"
+                        | "stravia:inference/http"
                         | "stravia:codec/transform"
                         | "stravia:codec/open-responses"
                         | "stravia:platform/helpers"
@@ -1184,6 +1196,10 @@ impl VendorRuntime {
         wit_volatile::add_to_linker::<StoreState, HasSelf<StoreState>>(&mut linker, |state| state)?;
         wit_journal::add_to_linker::<StoreState, HasSelf<StoreState>>(&mut linker, |state| state)?;
         wit_codec::add_to_linker::<StoreState, HasSelf<StoreState>>(&mut linker, |state| state)?;
+        bindings::stravia::inference::http::add_to_linker::<StoreState, HasSelf<StoreState>>(
+            &mut linker,
+            |state| state,
+        )?;
         wit_open_responses::add_to_linker::<StoreState, HasSelf<StoreState>>(
             &mut linker,
             |state| state,
@@ -1218,6 +1234,7 @@ impl VendorRuntime {
                 generation: scope.generation,
                 operation,
                 catalog_sync,
+                handles: None,
                 canonical_format_version,
                 upstream_starts: 0,
                 received_check_response: false,
@@ -1244,6 +1261,8 @@ pub(crate) struct StoreState {
     /// admitted under the services' own origin checks while every
     /// connection-scoped import remains rejected.
     catalog_sync: bool,
+    /// 本次推理独占的请求或编码结果，仅在 execute 调用期间存在。
+    handles: Option<inference::Handles>,
     /// Declared canonical IR format version from the loaded component's descriptor.
     /// Host→guest codec serialization projects responses and stream deltas for
     /// this format version so older plugins remain forward-compatible.
@@ -2499,7 +2518,7 @@ mod deadline_tests {
     use super::*;
     use std::time::Duration;
 
-    fn state(deadline: Deadline) -> StoreState {
+    pub(super) fn state(deadline: Deadline) -> StoreState {
         StoreState {
             wasi: WasiCtx::builder().build(),
             table: ResourceTable::new(),
@@ -2511,6 +2530,7 @@ mod deadline_tests {
             upstream_starts: 0,
             received_check_response: false,
             catalog_sync: false,
+            handles: None,
             canonical_format_version: CANONICAL_FORMAT_VERSION,
             codec_resources: 0,
         }
@@ -2672,7 +2692,7 @@ mod profile_admission_tests {
         }
     }
 
-    fn snapshot(provider_id: &str) -> ProviderSnapshot {
+    pub(super) fn snapshot(provider_id: &str) -> ProviderSnapshot {
         ProviderSnapshot {
             provider_id: provider_id.into(),
             channel: "default".into(),

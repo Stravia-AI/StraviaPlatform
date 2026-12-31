@@ -5,6 +5,7 @@ package stravia:vendor@1.0.0;
 /// interfaces remain fully compatible.
 world vendor-with-platform {
     include vendor-with-state;
+    import stravia:inference/http@1.0.0;
     import stravia:codec/transform@1.0.0;
     import stravia:codec/open-responses@1.0.0;
     import stravia:platform/helpers@2.0.0;
@@ -13,6 +14,7 @@ world vendor-with-platform {
 
 /// Opt-in guest imports for host-native protocol codec and streaming accumulator.
 world codec-imports {
+    import stravia:inference/http@1.0.0;
     import stravia:codec/transform@1.0.0;
     import stravia:codec/open-responses@1.0.0;
 }

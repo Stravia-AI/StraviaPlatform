@@ -207,7 +207,24 @@ pub fn encode_request_payload(request: &AiRequest, target_protocol: &str) -> Can
     let _timer = STATS
         .as_ref()
         .map(|stats| Stats::time(&stats.execute_host_ser_us));
-    encode_payload(&RequestView { request, family })
+    encode_payload(&RequestView {
+        request,
+        family,
+        items: &request.items,
+    })
+}
+
+/// 复用 format-1 的工具、参数和元数据投影；历史本身不经过 IR JSON 缓冲区。
+pub(crate) fn projected_head(
+    request: &AiRequest,
+    family: Protocol,
+) -> serde_json::Result<AiRequest> {
+    let bytes = serde_json::to_vec(&RequestView {
+        request,
+        family: Some(family),
+        items: &[],
+    })?;
+    serde_json::from_slice(&bytes)
 }
 
 /// 选择协议和执行共用同一份通道声明。旧 guest 不能反序列化新增的 enum variant。
@@ -309,6 +326,7 @@ pub(crate) fn serialize_delta_for_guest(
     serde_json::to_vec(delta).map_err(|err| format!("failed to serialize AiStreamDelta: {err}"))
 }
 struct RequestView<'a> {
+    items: &'a [ir::AiItem],
     request: &'a AiRequest,
     family: Option<Protocol>,
 }
@@ -325,7 +343,7 @@ impl Serialize for RequestView<'_> {
             };
         }
         field!(model);
-        field!(items);
+        map.serialize_entry("items", self.items)?;
         field!(generation);
         field!(stream);
         map.serialize_entry("tools", &tools)?;

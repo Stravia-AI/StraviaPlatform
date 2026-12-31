@@ -1,5 +1,5 @@
 import { expect, type Page } from '@playwright/test'
-import type { Provider, Route } from '../src/lib/types'
+import type { Provider, ProviderModelDetail, ProviderModelSummary, Route } from '../src/lib/types'
 import { api, test } from './management-fixture'
 
 async function listRoutes(page: Page) {
@@ -28,6 +28,36 @@ async function account(page: Page, origin: string, name: string, ids: string[], 
   }
   return provider
 }
+
+test('declaring a purpose preserves one-sided metadata and binds the saved operation', async ({ page, management }) => {
+  const provider = await account(page, management.origin, 'Declaration pool', [])
+  const base = `/providers/${provider.id}`
+  const id = 'unset'
+  const metadata = { schema_version: 2, operations: [], features: ['vision'], modalities: { input: ['image'] } }
+  await api(page, `${base}/models`, 'POST', { model_id: id, metadata: { id, ...metadata } })
+  const { items } = await api<{ items: ProviderModelSummary[] }>(page, `${base}/models`)
+  expect(items[0].specification).toMatchObject(metadata)
+  expect(items[0].specification.modalities).toEqual({ input: ['image'] })
+  expect(items[0].route_purposes).toEqual([])
+  await page.goto(`${management.origin}/admin${base}?view=models`)
+  const trigger = page.getByRole('button', { name: `Bind ${id} to a model` })
+  await expect(trigger).toHaveText('Set purpose')
+  await trigger.click()
+  const dialog = page.getByRole('dialog', { name: 'Set purposes and bind' })
+  await dialog.getByRole('checkbox', { name: 'Inference' }).click()
+  await dialog.getByRole('button', { name: 'Save and bind' }).click()
+  await expect(dialog).toBeHidden()
+  const detail = await api<ProviderModelDetail>(page, `${base}/model?model_id=${id}`)
+  expect(detail.metadata).toMatchObject({
+    schema_version: 2,
+    operations: ['infer'],
+    features: ['vision'],
+    modalities: { input: ['image'], output: ['text'] },
+  })
+  expect(detail.metadata).not.toHaveProperty('capabilities')
+  expect(detail.route_purposes).toEqual(['inference'])
+  expect(await listRoutes(page)).toMatchObject([{ model_id: id, purpose: 'inference' }])
+})
 
 test('batch binding rejects a stale item without saving any route and retries the corrected selection', async ({
   page,

@@ -719,9 +719,34 @@ pub struct ProviderModelLimit {
     output: Option<u32>,
 }
 
-/// Model metadata is open-ended; these are the shared token limits.
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderModelOperation {
+    Infer,
+    ImageGeneration,
+    WebSearch,
+    AudioSpeech,
+    AudioTranscription,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderModelModalities {
+    #[schema(nullable = false)]
+    input: Option<Vec<String>>,
+    #[schema(nullable = false)]
+    output: Option<Vec<String>>,
+}
+
+/// Fields are optional on creation; responses always include schema_version, operations and features.
 #[derive(Serialize, ToSchema)]
 pub struct ProviderModelSpecification {
+    #[schema(nullable = false)]
+    schema_version: Option<u32>,
+    #[schema(nullable = false)]
+    operations: Option<Vec<ProviderModelOperation>>,
+    #[schema(nullable = false)]
+    features: Option<Vec<String>>,
+    modalities: Option<ProviderModelModalities>,
     limit: Option<ProviderModelLimit>,
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, Value>,
@@ -729,6 +754,13 @@ pub struct ProviderModelSpecification {
 
 #[derive(Serialize, ToSchema)]
 pub struct ProviderModelChanges {
+    /// Replace and pin the complete operation set. An empty array disables all route purposes.
+    #[schema(nullable = false)]
+    operations: Option<Vec<ProviderModelOperation>>,
+    #[serde(rename = "modalities.input")]
+    input_modalities: Option<Vec<String>>,
+    #[serde(rename = "modalities.output")]
+    output_modalities: Option<Vec<String>>,
     #[serde(rename = "limit.context")]
     context: Option<u64>,
     /// Pin this field, or set null to pin an unknown limit. Restore sync to follow the source.

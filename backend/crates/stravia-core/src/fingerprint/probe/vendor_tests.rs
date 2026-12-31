@@ -194,7 +194,13 @@ async fn dedicated_vendors_use_isolated_conversations() -> anyhow::Result<()> {
                 valid: false,
             };
             let output = gw
-                .sample(&model, "test".into(), FingerprintEffort::Low, &mut sample)
+                .sample(
+                    &model,
+                    "test".into(),
+                    FingerprintEffort::Low,
+                    &mut sample,
+                    &gw.lifecycle.cancellation.child_token(),
+                )
                 .await;
             if matches!(vendor, "devin" | "claude-code" | "antigravity") {
                 assert!(output.is_err());

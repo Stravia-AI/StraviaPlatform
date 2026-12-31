@@ -266,9 +266,8 @@ impl RawTraceEvent {
         else {
             return;
         };
-        let mut kinds: BTreeSet<String> = redactions.drain(..).collect();
         if headers.redact_in_place() {
-            kinds.insert("credential_header".to_owned());
+            redactions.push("credential_header".to_owned());
         }
         if transport == "websocket" && matches!(message_type.as_str(), "ping" | "pong") {
             *payload_encoding = "json";
@@ -283,32 +282,26 @@ impl RawTraceEvent {
                 let (redacted_url, changed) = redact_oauth_url(raw_url);
                 if changed {
                     *raw_url = redacted_url;
-                    kinds.insert("oauth_query".to_owned());
+                    redactions.push("oauth_query".to_owned());
                 }
             }
             match payload {
-                WirePayload::Bytes(bytes) => {
+                WirePayload::Bytes(bytes) | WirePayload::Base64(bytes) => {
                     let (redacted, changed) = redact_oauth_body_bytes(bytes);
                     if changed {
                         *bytes = Bytes::from(redacted);
-                        kinds.insert("oauth_body".to_owned());
+                        redactions.push("oauth_body".to_owned());
                     }
                 }
                 WirePayload::Json(value) => {
                     if redact_oauth_json_value(value) {
-                        kinds.insert("oauth_body".to_owned());
-                    }
-                }
-                WirePayload::Base64(bytes) => {
-                    let (redacted, changed) = redact_oauth_body_bytes(bytes);
-                    if changed {
-                        *bytes = Bytes::from(redacted);
-                        kinds.insert("oauth_body".to_owned());
+                        redactions.push("oauth_body".to_owned());
                     }
                 }
             }
         }
-        *redactions = kinds.into_iter().collect();
+        redactions.sort_unstable();
+        redactions.dedup();
     }
 
     pub fn set_sequence(&mut self, seq: i64) {
@@ -1289,6 +1282,12 @@ pub(super) struct ContentLookup<'a> {
     pub max_json_bytes: usize,
 }
 
+impl ContentLookup<'_> {
+    fn strings_only(&self) -> bool {
+        self.digests.is_empty() || self.max_json_bytes < CONTENT_REF_MIN_BYTES
+    }
+}
+
 struct JsonCandidate {
     bytes: Vec<u8>,
     limit: usize,
@@ -1336,6 +1335,21 @@ where
     )
 }
 
+// JSON 字符串解码只会缩短或保持字节长度。若每段不足阈值就有一个确定的
+// 非转义引号，任何字符串都不可能达标。引号前有反斜杠时保守交回解析器。
+fn may_have_long_string(mut raw: &[u8], min_len: usize) -> bool {
+    while raw.len() >= min_len {
+        let Some(i) = memchr::memrchr(b'"', &raw[..min_len]) else {
+            return true;
+        };
+        if i > 0 && raw[i - 1] == b'\\' {
+            return true;
+        }
+        raw = &raw[i + 1..];
+    }
+    false
+}
+
 pub(super) fn substitute_with_lookup<F>(
     raw: &[u8],
     lookup: ContentLookup<'_>,
@@ -1344,16 +1358,24 @@ pub(super) fn substitute_with_lookup<F>(
 where
     F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
 {
-    if raw.len() < CONTENT_REF_MIN_BYTES
-        || (lookup.digests.is_empty()
-            && lookup.artifacts.is_empty()
-            && raw.len() < EMBEDDED_BASE64_MIN_BYTES)
-    {
+    if raw.len() < CONTENT_REF_MIN_BYTES {
         return Ok(None);
     }
+    if lookup.strings_only() {
+        let min_len = if lookup.digests.is_empty() && lookup.artifacts.is_empty() {
+            EMBEDDED_BASE64_MIN_BYTES
+        } else {
+            CONTENT_REF_MIN_BYTES
+        };
+        if !may_have_long_string(raw, min_len) {
+            return Ok(None);
+        }
+    }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if let Some(root) = arena::parse(raw) {
-        return arena::substitute(&root, lookup, store_raw_cas);
+    if let Some(root) = arena::parse(raw)
+        && let Some(doc) = arena::scan(&root, lookup)
+    {
+        return arena::substitute(doc, lookup, store_raw_cas);
     }
     substitute_serde(raw, lookup, store_raw_cas)
 }
@@ -1404,41 +1426,63 @@ mod arena {
     use super::*;
     use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value as Node};
 
-    // 在去重和任何 CAS 副作用前检查所有分支（包括被重复键遮蔽的值）。
-    // serde_json 的保留字段有特殊反序列化语义，交回原路径处理。
-    pub(super) struct Document {
-        root: Node,
-        large_text: bool,
+    pub(super) struct Document<'a> {
+        root: &'a Node,
+        texts: Option<Vec<&'a Node>>,
     }
 
-    fn compatible(node: &Node, depth: usize, large_text: &mut bool) -> bool {
+    pub(super) fn scan<'a>(root: &'a Node, lookup: ContentLookup<'_>) -> Option<Document<'a>> {
+        let mut texts = lookup.strings_only().then(Vec::new);
+        compatible(root, 0, &mut texts).then_some(Document { root, texts })
+    }
+
+    // 在去重和任何 CAS 副作用前检查所有分支（包括被重复键遮蔽的值）。
+    // serde_json 的保留字段有特殊反序列化语义，交回原路径处理。
+    // 文本模式顺便收集长字符串。数组保持原序；对象只有一条含候选的分支且
+    // 未被同名键遮蔽时，候选顺序与 fields 一致。否则回退到完整有序探测。
+    fn compatible<'a>(node: &'a Node, depth: usize, texts: &mut Option<Vec<&'a Node>>) -> bool {
         if let Some(map) = node.as_object() {
+            let mut branch = None;
             depth < 127
                 && map.iter().all(|(key, child)| {
-                    !key.starts_with("$serde_json::private::")
-                        && compatible(child, depth + 1, large_text)
+                    let before = texts.as_ref().map_or(0, Vec::len);
+                    if key.starts_with("$serde_json::private::")
+                        || !compatible(child, depth + 1, texts)
+                    {
+                        return false;
+                    }
+                    let has_candidates = texts.as_ref().is_some_and(|v| v.len() > before);
+                    if branch == Some(key) || (has_candidates && branch.is_some()) {
+                        *texts = None;
+                    } else if has_candidates {
+                        branch = Some(key);
+                    }
+                    true
                 })
         } else if let Some(items) = node.as_array() {
             depth < 127
                 && items
                     .iter()
-                    .all(|child| compatible(child, depth + 1, large_text))
+                    .all(|child| compatible(child, depth + 1, texts))
         } else {
-            *large_text |= depth <= 48
+            if let Some(texts) = texts
+                && depth <= 48
                 && node
                     .as_str()
-                    .is_some_and(|s| s.len() >= CONTENT_REF_MIN_BYTES);
+                    .is_some_and(|s| s.len() >= CONTENT_REF_MIN_BYTES)
+            {
+                texts.push(node);
+            }
             true
         }
     }
 
-    pub(super) fn parse(raw: &[u8]) -> Option<Document> {
+    pub(super) fn parse(raw: &[u8]) -> Option<Node> {
         let mut de =
             sonic_rs::Deserializer::from_str(std::str::from_utf8(raw).ok()?).use_rawnumber();
         let root = de.deserialize().ok()?;
         de.end().ok()?;
-        let mut large_text = false;
-        compatible(&root, 0, &mut large_text).then_some(Document { root, large_text })
+        Some(root)
     }
 
     // 稳定排序后保留同键最后一项；探测、摘要、骨架三处共享同一顺序。
@@ -1450,12 +1494,17 @@ mod arena {
         pairs
     }
 
-    // Arena 在整个遍历期间只读，地址只作身份键，不解引用。
-    type Replacements = HashMap<*const Node, Replacement>;
-    struct View<'a>(&'a Node, &'a Replacements);
+    // 探测与骨架都按 fields 顺序深度优先，命中父节点后不再进入子树。
+    // 骨架只需比较下一处命中，无需为每个节点计算地址哈希；候选摘要始终用原树。
+    type Cursor<'a> = std::cell::Cell<&'a [(&'a Node, Replacement)]>;
+    struct View<'a>(&'a Node, Option<&'a Cursor<'a>>);
     impl Serialize for View<'_> {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            if let Some(value) = self.1.get(&std::ptr::from_ref(self.0)) {
+            if let Some(cursor) = self.1
+                && let Some(((node, value), rest)) = cursor.get().split_first()
+                && std::ptr::eq(*node, self.0)
+            {
+                cursor.set(rest);
                 return value.serialize(serializer);
             }
             match self.0.get_type() {
@@ -1491,12 +1540,12 @@ mod arena {
     struct Probe<'a> {
         lookup: ContentLookup<'a>,
         candidate: JsonCandidate,
-        replacements: Replacements,
+        replacements: Vec<(&'a Node, Replacement)>,
         refs: Vec<ContentRefMeta>,
         chunks: Vec<CasChunkRef>,
     }
-    impl Probe<'_> {
-        fn visit<F>(&mut self, node: &Node, store: &mut F, depth: usize) -> io::Result<()>
+    impl<'a> Probe<'a> {
+        fn visit<F>(&mut self, node: &'a Node, store: &mut F, depth: usize) -> io::Result<()>
         where
             F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
         {
@@ -1505,8 +1554,7 @@ mod arena {
             }
             let replacement = if let Some(text) = node.as_str() {
                 text_replacement(text, self.lookup, &mut self.refs, &mut self.chunks, store)?
-            } else if self.candidate.limit >= CONTENT_REF_MIN_BYTES
-                && !self.lookup.digests.is_empty()
+            } else if !self.lookup.strings_only()
                 && (node.is_array()
                     || node.as_object().is_some_and(|map| {
                         ![CONTENT_REF_KEY, CAS_REF_KEY, ARTIFACT_REF_KEY]
@@ -1514,16 +1562,13 @@ mod arena {
                             .any(|key| map.contains_key(key))
                     }))
             {
-                self.candidate.replacement(
-                    &View(node, &self.replacements),
-                    self.lookup,
-                    &mut self.refs,
-                )
+                self.candidate
+                    .replacement(&View(node, None), self.lookup, &mut self.refs)
             } else {
                 None
             };
             if let Some(value) = replacement {
-                self.replacements.insert(std::ptr::from_ref(node), value);
+                self.replacements.push((node, value));
             } else if let Some(map) = node.as_object() {
                 for (_, child) in fields(map) {
                     self.visit(child, store, depth + 1)?;
@@ -1538,36 +1583,40 @@ mod arena {
     }
 
     pub(super) fn substitute<F>(
-        doc: &Document,
+        Document { root, texts }: Document<'_>,
         lookup: ContentLookup<'_>,
         store: &mut F,
     ) -> io::Result<Option<JsonSubstitutionResult>>
     where
         F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
     {
-        // 只查文本与媒体时无需为短字符串所在的对象排序。
-        if (lookup.digests.is_empty() || lookup.max_json_bytes < CONTENT_REF_MIN_BYTES)
-            && !doc.large_text
-        {
-            return Ok(None);
-        }
-        let root = &doc.root;
         let mut probe = Probe {
             lookup,
             candidate: JsonCandidate {
                 bytes: Vec::new(),
                 limit: lookup.max_json_bytes,
             },
-            replacements: HashMap::new(),
+            replacements: Vec::new(),
             refs: Vec::new(),
             chunks: Vec::new(),
         };
-        probe.visit(root, store, 0)?;
+        if let Some(texts) = texts {
+            for node in texts {
+                probe.visit(node, store, 0)?;
+            }
+        } else {
+            probe.visit(root, store, 0)?;
+        }
         if probe.replacements.is_empty() {
             return Ok(None);
         }
+        let cursor = Cursor::new(&probe.replacements);
+        let skeleton_bytes = serde_json::to_vec(&View(root, Some(&cursor)))?;
+        if !cursor.get().is_empty() {
+            return Err(io::Error::other("unconsumed JSON replacements"));
+        }
         Ok(Some(JsonSubstitutionResult {
-            skeleton_bytes: serde_json::to_vec(&View(root, &probe.replacements))?,
+            skeleton_bytes,
             content_refs: probe.refs,
             embedded_cas_chunks: probe.chunks,
             changed: true,
@@ -2017,6 +2066,71 @@ impl StreamCoalescer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sparse_text_probe_preserves_boundaries_order_and_shadowing() {
+        let first = "x".repeat(CONTENT_REF_MIN_BYTES);
+        let second = "\"".repeat(CONTENT_REF_MIN_BYTES);
+        let digests = HashSet::from([
+            content_digest(ContentFormat::Text, first.as_bytes()),
+            content_digest(ContentFormat::Text, second.as_bytes()),
+        ]);
+        let lookup = ContentLookup {
+            digests: &digests,
+            artifacts: &HashMap::new(),
+            max_json_bytes: 0,
+        };
+        let quoted = serde_json::to_string(&second).unwrap();
+        let padding = r#""short","#.repeat(120);
+        for raw in [
+            format!(r#"[{padding}{{"z":"{first}","a":0}},{{"b":{quoted}}}]"#),
+            format!(r#"{{"z":"{first}","a":{quoted}}}"#),
+            format!(r#"{{"z":["{first}"],"a":0,"z":null}}"#),
+            format!(r#"{{"z":null,"a":0,"z":[{quoted},"{first}"]}}"#),
+            format!(r#"[{padding}null]"#),
+        ] {
+            let mut store = |_: &[u8]| panic!("unexpected CAS");
+            let expected = substitute_serde(raw.as_bytes(), lookup, &mut store).unwrap();
+            let got = substitute_with_lookup(raw.as_bytes(), lookup, &mut store).unwrap();
+            assert_eq!(
+                got.map(|v| (v.skeleton_bytes, v.content_refs)),
+                expected.map(|v| (v.skeleton_bytes, v.content_refs))
+            );
+        }
+    }
+
+    #[test]
+    fn media_probe_does_not_skip_escaped_or_boundary_length_values() {
+        let media = format!(
+            "data:image/jpeg;base64,{}",
+            "x".repeat(EMBEDDED_BASE64_MIN_BYTES - 23)
+        );
+        assert_eq!(media.len(), EMBEDDED_BASE64_MIN_BYTES);
+        for prefix in [0, 1, 13, 511, 4095, 4096] {
+            let raw = format!(
+                r#"["{}","{}"]"#,
+                "a".repeat(prefix),
+                media.replace('/', r#"\/"#)
+            );
+            let mut stored = Vec::new();
+            let result = substitute_json_refs_and_media(
+                raw.as_bytes(),
+                &HashSet::new(),
+                &HashMap::new(),
+                &mut |bytes| {
+                    stored.push(bytes.to_vec());
+                    Ok(CasChunkRef {
+                        digest_hex: "media".into(),
+                        raw_len: bytes.len() as u32,
+                        codec: 0,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(result.is_some());
+            assert_eq!(stored, [media.as_bytes()]);
+        }
+    }
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn arena_matches_serde_candidate_and_skeleton_bytes() {
@@ -2057,9 +2171,8 @@ mod tests {
             let expected = substitute_serde(raw.as_bytes(), lookup, &mut store)
                 .unwrap()
                 .unwrap();
-            let got = arena::substitute(&root, lookup, &mut store)
-                .unwrap()
-                .unwrap();
+            let doc = arena::scan(&root, lookup).unwrap();
+            let got = arena::substitute(doc, lookup, &mut store).unwrap().unwrap();
             assert_eq!(got.skeleton_bytes, expected.skeleton_bytes);
             assert_eq!(got.content_refs, expected.content_refs);
             assert_eq!(got.embedded_cas_chunks, expected.embedded_cas_chunks);
@@ -2075,7 +2188,20 @@ mod tests {
         }
         for depth in [48, 49, 127, 128] {
             let raw = format!("{}{quoted}{}", "[".repeat(depth), "]".repeat(depth));
-            assert_eq!(arena::parse(raw.as_bytes()).is_some(), depth < 128);
+            assert_eq!(
+                arena::parse(raw.as_bytes()).is_some_and(|root| {
+                    arena::scan(
+                        &root,
+                        ContentLookup {
+                            digests: &digests,
+                            artifacts: &artifacts,
+                            max_json_bytes: 0,
+                        },
+                    )
+                    .is_some()
+                }),
+                depth < 128
+            );
             assert_eq!(
                 substitute_known_content_refs(raw.as_bytes(), &digests).is_some(),
                 depth <= 48

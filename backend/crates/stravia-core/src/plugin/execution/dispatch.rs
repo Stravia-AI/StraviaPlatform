@@ -719,8 +719,7 @@ impl Gateway {
             *observer.lock().expect("operation metadata observer lock") =
                 Some(provider.operation_metadata.clone());
         }
-        // Share canonical snapshots through the final host encoding, then
-        // release this call's Arc before guest execution waits on transport.
+        // 在分配句柄前完成通道投影；兼容路径也必须使用同一份快照。
         let mut request = request;
         if let VendorRequest::Infer(snapshot) | VendorRequest::Compact(snapshot) = &mut request
             && let std::borrow::Cow::Owned(projected) =

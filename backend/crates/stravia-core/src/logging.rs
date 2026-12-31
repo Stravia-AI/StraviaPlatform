@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use tracing::level_filters::LevelFilter;
 use tracing::subscriber::Interest;
 use tracing_subscriber::filter::{FilterExt, dynamic_filter_fn, filter_fn};
 use tracing_subscriber::layer::SubscriberExt;
@@ -59,20 +60,7 @@ pub fn init_runtime_logging(
             None
         }
     });
-    // callsite 虽固定，Debug 却可在运行时切换；不能把关闭缓存成 Interest::never。
-    let perf_layer = PerformanceLayer.with_filter(
-        dynamic_filter_fn(|meta, _ctx| {
-            performance::is_performance_target(meta.target()) && performance::enabled()
-        })
-        .with_callsite_filter(|meta| {
-            if performance::is_performance_target(meta.target()) {
-                Interest::sometimes()
-            } else {
-                Interest::never()
-            }
-        })
-        .with_max_level_hint(tracing::level_filters::LevelFilter::INFO),
-    );
+    let perf_layer = PerformanceLayer.with_filter(performance_filter());
     let registry = tracing_subscriber::registry()
         .with(crate::flight_recorder::RingTracingLayer::filtered())
         .with(perf_layer)
@@ -86,6 +74,37 @@ pub fn init_runtime_logging(
         guard._worker = None;
     }
     guard
+}
+
+fn performance_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
+    const MAX_LEVEL: LevelFilter = LevelFilter::INFO;
+    let accepts = |meta: &tracing::Metadata<'_>| {
+        *meta.level() <= MAX_LEVEL && performance::is_performance_target(meta.target())
+    };
+    // callsite 虽固定，Debug 却可在运行时切换；不能把关闭缓存成 Interest::never。
+    dynamic_filter_fn(move |meta, _ctx| accepts(meta) && performance::enabled())
+        .with_callsite_filter(move |meta| {
+            if accepts(meta) {
+                Interest::sometimes()
+            } else {
+                Interest::never()
+            }
+        })
+        .with_max_level_hint(MAX_LEVEL)
+}
+
+#[test]
+fn performance_callsites_respect_level_hint() {
+    use tracing::{Callsite, Level, metadata::Kind};
+    use tracing_subscriber::layer::Filter;
+
+    let filter = performance_filter::<tracing_subscriber::Registry>();
+    let histogram = tracing::callsite!(name: "wait_histogram", kind: Kind::EVENT,
+        target: "stravia::perf", level: Level::DEBUG, fields: phase, bucket, count);
+    let query = tracing::callsite!(name: "sql.query", kind: Kind::SPAN,
+        target: "stravia::sql", level: Level::INFO, fields: status);
+    assert!(filter.callsite_enabled(histogram.metadata()).is_never());
+    assert!(filter.callsite_enabled(query.metadata()).is_sometimes());
 }
 
 fn is_telemetry_target(target: &str) -> bool {

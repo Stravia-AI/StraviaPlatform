@@ -51,6 +51,7 @@ import type {
   Provider,
   Route,
   RoutePurpose,
+  VendorCapability,
   ProviderModelSelectionPolicy,
   ProviderModelSummary,
   ProviderModelSyncSummary,
@@ -81,7 +82,9 @@ import {
   modelResolver,
   needsBindConfirmation,
   unusedPurposesForProviderModel,
-  type BindDestinationMode,
+  confirmProviderBind,
+  needsDeclaration,
+  type BindConfirmation,
 } from './provider-model-catalog/bind-plan.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import AddModelDialog from './provider-model-catalog/add-model-dialog.svelte'
@@ -96,6 +99,7 @@ import RpmForm from './provider-model-catalog/rpm-form.svelte'
 import ModelCellEditor from './provider-model-catalog/model-cell-editor.svelte'
 
 interface Props {
+  channelCapabilities: readonly VendorCapability[]
   provider: Provider
   providers: Provider[]
   routes: Route[]
@@ -110,7 +114,8 @@ type SourceFilter = 'all' | 'discovered' | 'manual'
 type ReferenceFilter = 'all' | 'referenced' | 'unreferenced'
 
 const CATALOG_VIEW_STATE_KEY = 'stravia:provider-model-catalog:view-v1'
-let { provider, connectionHref, providers, routes, routeReferencesReady, onSync, syncing }: Props = $props()
+let { channelCapabilities, provider, connectionHref, providers, routes, routeReferencesReady, onSync, syncing }: Props =
+  $props()
 const providerId = $derived(provider.id)
 const initialProviderId = untrack(() => providerId)
 const savedViewState = restoreCatalogViewState(
@@ -156,6 +161,8 @@ let rpmSession = $state(0)
 let addingRouteModelId = $state('')
 let confirmBindModel = $state<ProviderModelSummary | null>(null)
 let confirmBindPreferredPurpose = $state<RoutePurpose | undefined>(undefined)
+let savedPurposes = $state.raw<RoutePurpose[]>()
+let skippedModels = $state(0)
 let confirmBindError = $state('')
 let batchRows = $state.raw<BatchBindRow[] | null>(null)
 let internalNavigation = false
@@ -323,7 +330,7 @@ const providerModelColumns = $derived(
       id: 'modalities',
       header: () => m.model_specification_modalities(),
       cell: (context) => renderSnippet(providerModelModalitiesCell, context),
-      meta: { label: () => m.model_specification_modalities(), cellClass: 'whitespace-normal', exportable: false },
+      meta: { label: () => m.model_specification_modalities(), width: 'compact', exportable: false },
       size: 230,
     }),
     providerModelColumnHelper.display({
@@ -336,7 +343,7 @@ const providerModelColumns = $derived(
         width: 'fill',
         exportable: false,
       },
-      size: 170,
+      size: 130,
     }),
     providerModelColumnHelper.accessor((model) => (model.available ? 'available' : 'unavailable'), {
       id: 'availability',
@@ -487,6 +494,7 @@ function modelEditorSearch(modelId: string): string {
 
 function openBindConfirmation(model: ProviderModelSummary, preferredPurpose?: RoutePurpose): void {
   if (!routeReferencesReady || addingRouteModelId) return
+  savedPurposes = undefined
   confirmBindModel = model
   confirmBindPreferredPurpose = preferredPurpose
   confirmBindError = ''
@@ -541,15 +549,30 @@ async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
   }
 }
 
-async function confirmAddModelToRoute(
-  input: BindRouteInput,
-  meta: { mode: BindDestinationMode; routeId: string },
-): Promise<void> {
-  if (!routeReferencesReady || !confirmBindModel || addingRouteModelId) return
-  addingRouteModelId = confirmBindModel.id
+async function confirmAddModelToRoute(input: BindRouteInput, meta: BindConfirmation): Promise<void> {
+  if (!routeReferencesReady || !confirmBindModel || addingRouteModelId || !input.purpose) return
+  const modelId = confirmBindModel.id
+  const id = providerId
+  addingRouteModelId = modelId
   confirmBindError = ''
   try {
-    const { value: bound, warning } = await commitRoute(queryClient, () => admin.models.bind(input))
+    const result = await confirmProviderBind({
+      purpose: input.purpose,
+      operations: meta.operations,
+      saved: savedPurposes,
+      load: () => admin.providers.model(id, modelId),
+      update: (changes, revision) => admin.providers.updateModel(id, modelId, changes, revision),
+      onSaved: (purposes) => {
+        savedPurposes = purposes
+        void refreshModelData('save').catch((error) => toast.warning(localizeBackendErrorMessage(error)))
+      },
+      bind: () => commitRoute(queryClient, () => admin.models.bind(input)),
+    })
+    if (!result) {
+      confirmBindError = m.provider_declaration_not_supported()
+      return
+    }
+    const { value: bound, warning } = result
     confirmBindModel = null
     confirmBindPreferredPurpose = undefined
     if (warning || !bound)
@@ -561,7 +584,8 @@ async function confirmAddModelToRoute(
       toast.success(m.provider_model_catalog_model_route_created({ id: displayId }))
     }
   } catch (error) {
-    confirmBindError = localizeBackendErrorMessage(error)
+    const message = localizeBackendErrorMessage(error)
+    confirmBindError = savedPurposes ? m.provider_declaration_bind_failed({ error: message }) : message
   } finally {
     addingRouteModelId = ''
   }
@@ -638,7 +662,12 @@ function clearManualTemplate(): void {
     class="block min-w-0 text-left"
     href={resolve(`admin/providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`)}
     aria-label={`${model.name} ${model.id}`}>
-    <span class="block truncate font-medium">{model.name}</span>
+    <span class="flex min-w-0 items-center gap-1.5">
+      <span class="truncate font-medium">{model.name}</span>
+      {#if needsDeclaration(model)}
+        <Badge variant="outline" size="compact" class="shrink-0">{m.provider_declaration_pending()}</Badge>
+      {/if}
+    </span>
     <span class="block truncate font-technical text-xs text-muted-foreground">{model.id}</span>
   </a>
 {/snippet}
@@ -674,7 +703,7 @@ function clearManualTemplate(): void {
 {#snippet modelModalities(model: ProviderModelSummary, compact = false)}
   {@const modalities = model.specification.modalities}
 
-  <ModelCellEditor paused={modelLocked} {providerId} {model} field="modalities" {compact}>
+  <ModelCellEditor paused={modelLocked} {providerId} {model} {channelCapabilities} field="modalities" {compact}>
     <span class={['flex gap-0.5 text-xs whitespace-nowrap', compact ? 'flex-wrap gap-x-3' : 'min-w-12 flex-col']}>
       <span role="group" aria-label={m.model_specification_input()} class="flex items-center gap-1.5">
         <span class="text-muted-foreground">{m.model_specification_input()}</span>
@@ -789,7 +818,11 @@ function clearManualTemplate(): void {
       disabled={!model.available || Boolean(addingRouteModelId)}
       onclick={() => void addModelToRoute(model)}>
       {#if addingRouteModelId === model.id}<Spinner data-icon="inline-start" />{/if}
-      {matchingRoute ? m.provider_model_catalog_add_destination() : m.provider_model_catalog_create_model()}
+      {needsDeclaration(model)
+        ? m.provider_declaration_action()
+        : matchingRoute
+          ? m.provider_model_catalog_add_destination()
+          : m.provider_model_catalog_create_model()}
     </button>
   {:else}
     <span class="px-2 text-sm text-muted-foreground">{m.provider_model_catalog_not_used()}</span>
@@ -915,6 +948,7 @@ function clearManualTemplate(): void {
         </DropdownMenu.Root>
       </div>
       <ProviderModelEditor
+        {channelCapabilities}
         {providerId}
         {capabilities}
         bind:this={editor}
@@ -993,7 +1027,10 @@ function clearManualTemplate(): void {
               modelsQuery.isPending ||
               modelsQuery.isError ||
               Boolean(addingRouteModelId)}
-            onclick={() => (batchRows = batchBindRows(provider, providers, models, routes))}>
+            onclick={() => {
+              skippedModels = models.filter(needsDeclaration).length
+              batchRows = batchBindRows(provider, providers, models, routes)
+            }}>
             {m.provider_batch_title()}
           </Button>
           <Button data-model-changes-trigger variant="outline" onclick={() => changesSheet.show(providerId)}>
@@ -1144,9 +1181,11 @@ function clearManualTemplate(): void {
                     disabled={!model.available || Boolean(addingRouteModelId)}
                     onclick={() => void addModelToRoute(model)}>
                     {#if addingRouteModelId === model.id}<Spinner data-icon="inline-start" />{/if}
-                    {matchingRoute
-                      ? m.provider_model_catalog_add_destination()
-                      : m.provider_model_catalog_create_model()}
+                    {needsDeclaration(model)
+                      ? m.provider_declaration_action()
+                      : matchingRoute
+                        ? m.provider_model_catalog_add_destination()
+                        : m.provider_model_catalog_create_model()}
                   </Button>
                 {:else}
                   <span class="px-2 text-sm text-muted-foreground">{m.provider_model_catalog_not_used()}</span>
@@ -1222,6 +1261,7 @@ function clearManualTemplate(): void {
 {#if batchRows}
   {@const openedRows = batchRows}
   <BatchBindDialog
+    {skippedModels}
     rows={openedRows}
     {provider}
     {providers}
@@ -1231,18 +1271,21 @@ function clearManualTemplate(): void {
     onSubmit={(inputs: BindRouteInput[]) => batchMutation.mutateAsync(inputs)} />
 {/if}
 
-<AddModelDialog
-  open={Boolean(confirmBindModel)}
-  model={confirmBindModel}
-  {resolveModel}
-  {providerId}
-  {routes}
-  preferredPurpose={confirmBindPreferredPurpose}
-  submitting={Boolean(confirmBindModel && addingRouteModelId === confirmBindModel.id)}
-  submitError={confirmBindError}
-  onOpenChange={(open: boolean) => !open && closeBindConfirmation()}
-  onConfirm={(input: BindRouteInput, meta: { mode: BindDestinationMode; routeId: string }) =>
-    void confirmAddModelToRoute(input, meta)} />
+{#if confirmBindModel}
+  <AddModelDialog
+    {channelCapabilities}
+    {savedPurposes}
+    open
+    model={confirmBindModel}
+    {resolveModel}
+    {providerId}
+    {routes}
+    preferredPurpose={confirmBindPreferredPurpose}
+    submitting={Boolean(confirmBindModel && addingRouteModelId === confirmBindModel.id)}
+    submitError={confirmBindError}
+    onOpenChange={(open: boolean) => !open && closeBindConfirmation()}
+    onConfirm={confirmAddModelToRoute} />
+{/if}
 
 <ManualModelDialog
   open={manualOpen}
@@ -1259,6 +1302,7 @@ function clearManualTemplate(): void {
   onContinue={() => void prepareManualModel()} />
 
 <CatalogEditorDrawer
+  {channelCapabilities}
   open={modelEditing.drawerOpen}
   detail={modelEditing.detail}
   draft={modelEditing.draft}

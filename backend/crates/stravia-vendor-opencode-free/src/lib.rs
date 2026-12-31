@@ -320,6 +320,10 @@ fn discover(host: &GuestHost, provider: &ProviderSnapshot) -> Result<OperationOu
     }
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| common::plugin_error(ErrorKind::Invalid, "model list is not valid JSON"))?;
+    parse_discovery(&value)
+}
+
+fn parse_discovery(value: &Value) -> Result<OperationOutput, PluginError> {
     // 本插件只暴露免费 chat-completions 模型：付费模型走 base 的 `opencode` Profile，
     // 非 chat 协议模型（如 `jev-1.13-free` 的 `systemone` decision 模型）不在此面暴露。
     let models = value
@@ -335,7 +339,7 @@ fn discover(host: &GuestHost, provider: &ProviderSnapshot) -> Result<OperationOu
             family: None,
             selector: None,
             capabilities: Vec::new(),
-            metadata: BTreeMap::new(),
+            metadata: BTreeMap::from([("operations".into(), serde_json::json!(["infer"]))]),
         })
         .collect();
     Ok(OperationOutput::Discover(DiscoverResponse {
@@ -550,6 +554,12 @@ mod tests {
 
     #[test]
     fn discovery_filter_excludes_non_chat_and_paid_models() {
+        let OperationOutput::Discover(page) =
+            parse_discovery(&json!({"data":[{"id":"big-pickle"}]})).unwrap()
+        else {
+            panic!("expected discovery")
+        };
+        assert_eq!(page.models[0].metadata["operations"], json!(["infer"]));
         assert!(is_discoverable_free_chat_model(&json!({
             "id": "big-pickle",
             "type": "chat",

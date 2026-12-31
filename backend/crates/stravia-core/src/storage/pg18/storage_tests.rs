@@ -490,17 +490,24 @@ async fn rollups_cover_global_filtered_and_project_queries() -> Result<()> {
         start_at: None,
         end_at: None,
     };
+    // 新库只预建当前及后续 UTC 月分区；窗口与两张表共用同一个 UTC 日界。
+    let start_secs: i64 =
+        sqlx::query_scalar("SELECT extract(epoch FROM date_trunc('day', now(), 'UTC'))::bigint")
+            .fetch_one(db.pool().primary())
+            .await?;
+    let start_ms = start_secs * 1000;
     let day = StatsWindow {
-        start_at: Some(86400000),
-        end_at: Some(172800000),
+        start_at: Some(start_ms),
+        end_at: Some(start_ms + 86_400_000),
     };
     sqlx::query("INSERT INTO usage_rollups_15m(scope,identity,bucket_start,entity_id,label,request_count,upstream_request_count,last_used_at,owner_user_id)
-        SELECT s,'x',to_timestamp(86400),'x',CASE WHEN s='model' THEN 'Alpha' ELSE 'X' END,3,4,to_timestamp(86405),CASE WHEN s='api_key' THEN 'u' END
-        FROM unnest(ARRAY['global','project','api_key','project_api_key:x','worker','provider','model']) AS s").execute(db.pool().primary()).await?;
+        SELECT s,'x',to_timestamp($1::bigint),'x',CASE WHEN s='model' THEN 'Alpha' ELSE 'X' END,3,4,to_timestamp($1::bigint + 5),CASE WHEN s='api_key' THEN 'u' END
+        FROM unnest(ARRAY['global','project','api_key','project_api_key:x','worker','provider','model']) AS s").bind(start_secs).execute(db.pool().primary()).await?;
     sqlx::query("INSERT INTO model_rollups_15m(filter_scope,filter_id,model_kind,bucket_start,provider_id,model_key,label,request_count)
-        SELECT 'provider','x',kind,to_timestamp(86400),'x','m','M',3 FROM unnest(ARRAY['route','upstream']) AS kind").execute(db.pool().primary()).await?;
+        SELECT 'provider','x',kind,to_timestamp($1::bigint),'x','m','M',3 FROM unnest(ARRAY['route','upstream']) AS kind").bind(start_secs).execute(db.pool().primary()).await?;
     sqlx::query("INSERT INTO usage_rollups_15m(scope,identity,bucket_start,entity_id,label,request_count,last_used_at)
-        VALUES ('model','x',to_timestamp(87300),'x','x',0,to_timestamp(87300))")
+        VALUES ('model','x',to_timestamp($1::bigint),'x','x',0,to_timestamp($1::bigint))")
+        .bind(start_secs + 900)
         .execute(db.pool().primary()).await?;
     assert_eq!(
         stats.stats_by_model(day, StatsFilter::All).await?[0].model,
@@ -524,7 +531,7 @@ async fn rollups_cover_global_filtered_and_project_queries() -> Result<()> {
     for f in [StatsFilter::All, filter] {
         assert_eq!(
             stats.stats_series(all, f.clone(), 900000).await?[0].bucket_start,
-            86400000
+            start_ms
         );
         assert_eq!(
             stats.stats_by_model(day, f.clone()).await?[0].request_count,
@@ -549,7 +556,10 @@ async fn rollups_cover_global_filtered_and_project_queries() -> Result<()> {
             .context("hours")?[0],
         3
     );
-    assert_eq!(stats.stats_by_project(all).await?[0].last_used_at, 86405000);
+    assert_eq!(
+        stats.stats_by_project(all).await?[0].last_used_at,
+        start_ms + 5000
+    );
     for project in [None, Some("x")] {
         assert_eq!(
             stats.stats_by_api_key(day, project).await?[0]

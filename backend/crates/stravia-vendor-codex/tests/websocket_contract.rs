@@ -1351,13 +1351,9 @@ async fn siwc_model_discovery() {
             .collect::<Vec<_>>(),
         ["a", "b"]
     );
-    assert!(explicit.models.iter().all(|m| m.capabilities == ["infer"]));
-    assert!(
-        explicit
-            .models
-            .iter()
-            .all(|m| m.metadata["modalities"] == json!({"input":["text"],"output":["text"]}))
-    );
+    assert!(explicit.models.iter().all(|m| m.capabilities.is_empty()
+        && !m.metadata.contains_key("operations")
+        && !m.metadata.contains_key("modalities")));
     p.operation_metadata.remove("static_models");
     let listed = json!({"slug":"z","visibility":"list","supported_in_api":true});
     let body = json!({"models":[
@@ -1384,20 +1380,15 @@ async fn siwc_model_discovery() {
     assert_eq!(a.capabilities, ["infer"]);
     assert_eq!(a.metadata["context_window"], 128000);
     assert_eq!(a.metadata["limit"]["output"], 32000);
-    assert_eq!(
-        a.metadata["modalities"],
-        json!({"input":["text","image"],"output":["text"]})
-    );
+    assert_eq!(a.metadata["modalities"], json!({"input":["text","image"]}));
     assert_eq!(a.metadata["reasoning_efforts"], json!(["low", "high"]));
     assert_eq!(z.id, "z");
     assert_eq!(z.display_name, "z");
     assert_eq!(b.metadata["context_window"], 1);
     assert_eq!(b.metadata["reasoning_efforts"], json!([]));
     assert!(!z.metadata.contains_key("reasoning_efforts"));
-    assert_eq!(
-        z.metadata["modalities"],
-        json!({"input":["text"],"output":["text"]})
-    );
+    assert!(!z.metadata.contains_key("modalities"));
+    assert_eq!(z.metadata["operations"], json!(["infer"]));
     for body in [
         "{".into(),
         r#"{"models":[],"models":[{"slug":"x","visibility":"list","supported_in_api":true}]}"#.into(),

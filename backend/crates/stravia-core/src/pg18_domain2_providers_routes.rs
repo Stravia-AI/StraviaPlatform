@@ -1130,7 +1130,7 @@ async fn reconciliation_retains_source_limits_and_refreshes_maps_and_cost_rules(
         pinned: Default::default(),
     };
     let mut metadata = imported.metadata.clone();
-    let source = imported.source_metadata.clone();
+    let source = model(id).source_metadata;
     let mut target = CreateTarget::provider(id, "model");
     target.thinking_level_map = generate_thinking_level_map(&metadata);
     models

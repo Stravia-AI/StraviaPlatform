@@ -253,6 +253,7 @@ fn parse_catalog(
         {
             continue;
         }
+        model.metadata.insert("operations".into(), json!(["infer"]));
         if let Some(context) = model.metadata.remove("context_length") {
             model
                 .metadata
@@ -453,6 +454,7 @@ mod tests {
             {"id":"unknown","minimumPlan":"individual-go"}
         ]})).unwrap();
         let models = parse_catalog(catalog, 0, None).unwrap().models;
+        assert_eq!(models[0].metadata["operations"], json!(["infer"]));
         assert_eq!(models[0].metadata["reasoning_efforts"], json!([]));
         assert_eq!(
             models[1].metadata["reasoning_efforts"],

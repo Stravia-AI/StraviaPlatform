@@ -18,6 +18,7 @@ let { data, selected }: NodeProps<InteractionNode> = $props()
 
 const canvas = getInteractionCanvasState()
 const interaction = $derived(data.interaction)
+const group = $derived(canvas?.expanded.get(interaction.id))
 const tier = $derived(canvas?.zoomTier ?? 'detail')
 const previews = $derived(tier !== 'overview')
 let requested = $state<'input' | 'output'>()
@@ -72,6 +73,17 @@ const usage = $derived([
   data-status={displayStatus}
   data-issue={historicalFailure || interaction.observation_gap || undefined}
   aria-label={cardLabel}>
+  {#if group}
+    <button
+      type="button"
+      class="collapse-group nodrag nopan"
+      onclick={(event) => {
+        event.stopPropagation()
+        canvas?.collapse(interaction.id)
+      }}>
+      {m.observation_collapse_group(group)}
+    </button>
+  {/if}
   <header class="flex h-10 min-w-0 shrink-0 items-start justify-between gap-3">
     <div class="min-w-0">
       <div class="flex items-center gap-1.5">
@@ -184,6 +196,38 @@ const usage = $derived([
     border-color 120ms ease,
     opacity 120ms ease,
     box-shadow 120ms ease;
+}
+.collapse-group {
+  flex: none;
+  align-self: center;
+  margin: 8px 0;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+  line-height: 1.1;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--secondary);
+  color: var(--secondary-foreground);
+  cursor: pointer;
+}
+.collapse-group:hover {
+  background: var(--accent);
+}
+[data-zoom-tier='summary'] .collapse-group {
+  margin: 0;
+  height: 48px;
+  font-size: 20px;
+}
+[data-zoom-tier='overview'] .collapse-group {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 88px;
+  font-size: 36px;
+}
+[data-zoom-tier='overview']:has(.collapse-group) .turn {
+  font-size: 32px;
 }
 .turn,
 .duration {

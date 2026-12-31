@@ -39,6 +39,49 @@ pub(crate) fn execute(
     input: OperationInput,
 ) -> Result<OperationOutput, PluginError> {
     match input {
+        OperationInput::InferHandle { provider, handle } if operation == Operation::Infer => {
+            check_channel(vendor_id, channel, &provider)?;
+            let protocol = protocol_for(vendor_id, &provider)?;
+            // 只有不读取历史、不改写 wire 的 custom Responses HTTP 能直接发送。
+            if vendor_id != "custom"
+                || protocol != OPEN_RESPONSES_PROTOCOL
+                || uses_websocket(vendor_id, &provider, &protocol, operation)
+                || stravia_vendor_common::origin::official_openai_origin(&provider.base_url)
+                || crate::parameters::model_control_removals(&provider) != (false, false)
+            {
+                return execute(
+                    vendor_id,
+                    host,
+                    operation,
+                    channel,
+                    OperationInput::Infer {
+                        provider,
+                        request: handle.read()?,
+                    },
+                );
+            }
+            let encoded = handle.encode_from_handle(
+                inference_model(&provider)?,
+                provider.hard_output_limit(),
+                crate::parameters::instruction_capability(
+                    &provider,
+                    OPEN_RESPONSES_2026_04_24,
+                    None,
+                ),
+            )?;
+            let (url, headers) = inference_target(
+                vendor_id,
+                &provider,
+                &protocol,
+                &encoded.path,
+                &encoded.headers,
+            )?;
+            host.emit_started()?;
+            let response = encoded
+                .body
+                .http_start("POST", &url, headers, &crate::net_options())?;
+            decode_responses(host, response, encoded.native_compaction)
+        }
         OperationInput::Infer {
             provider,
             mut request,
@@ -115,12 +158,7 @@ pub(crate) fn execute_inference(
     protocol: &str,
     operation: Operation,
 ) -> Result<OperationOutput, PluginError> {
-    let model = provider
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .ok_or_else(|| common::plugin_error(ErrorKind::Invalid, "inference requires a model"))?;
+    let model = inference_model(provider)?;
     request.model = model.to_owned();
     if !matches!(protocol, COHERE_PROTOCOL | GATEWAY_PROTOCOL) {
         thinking::apply(vendor_id, provider, protocol, &mut request)?;
@@ -135,15 +173,7 @@ pub(crate) fn execute_inference(
     } else {
         None
     };
-    let websocket = vendor_id == "custom"
-        && protocol == OPEN_RESPONSES_PROTOCOL
-        && operation == Operation::Infer
-        && provider.transport_preference() != TransportPreference::HttpOnly
-        && provider
-            .options
-            .get("use_websocket")
-            .and_then(Value::as_bool)
-            == Some(true);
+    let websocket = uses_websocket(vendor_id, provider, protocol, operation);
     let ensure_reasoning = provider.provider_id == "custom"
         && protocol == OPENAI_CHAT_PROTOCOL
         && provider
@@ -155,11 +185,13 @@ pub(crate) fn execute_inference(
     let rewrite_reasoning = ensure_reasoning || reasoning_field != "reasoning_content";
     let keep_wire = !websocket && !rewrite_reasoning && protocol != GEMINI_PROTOCOL;
     let encoded = crate::parameters::encode_deferred(provider, protocol, request, None, keep_wire)?;
-    let mut headers = common::header_pairs(&encoded.headers);
-    set_header(&mut headers, "content-type", "application/json".into());
-    apply_auth_headers(vendor_id, provider, protocol, &mut headers)?;
-    append_official_session_headers(vendor_id, provider, &mut headers);
-    let url = inference_url(vendor_id, provider, protocol, &encoded.path)?;
+    let (url, headers) = inference_target(
+        vendor_id,
+        provider,
+        protocol,
+        &encoded.path,
+        &encoded.headers,
+    )?;
     if websocket {
         let mut url = url::Url::parse(&url)
             .map_err(|_| common::plugin_error(ErrorKind::Invalid, "invalid Responses URL"))?;
@@ -232,29 +264,78 @@ pub(crate) fn execute_inference(
         &crate::net_options(),
     )?;
     if protocol == OPEN_RESPONSES_PROTOCOL {
-        return if preserve_upstream_errors {
-            stravia_vendor_common::common::decode_inference_preserving_upstream_errors(
-                host,
-                protocol,
-                response,
-                common::HttpResponseMode::HeaderDetected,
-                classify_open_responses_error,
-            )
-        } else {
-            stravia_vendor_common::common::decode_inference_with_error_classifier(
-                host,
-                protocol,
-                response,
-                common::HttpResponseMode::HeaderDetected,
-                classify_open_responses_error,
-            )
-        };
+        return decode_responses(host, response, preserve_upstream_errors);
     }
     if let Some(field) = reasoning_source {
         let options = serde_json::json!({ "response_reasoning_field": field });
         return common::decode_inference_with_options(host, protocol, response, Some(&options));
     }
     crate::decode_inference(host, protocol, response)
+}
+
+fn inference_model(provider: &ProviderSnapshot) -> Result<&str, PluginError> {
+    provider
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .ok_or_else(|| common::plugin_error(ErrorKind::Invalid, "inference requires a model"))
+}
+
+fn uses_websocket(
+    vendor_id: &str,
+    provider: &ProviderSnapshot,
+    protocol: &str,
+    operation: Operation,
+) -> bool {
+    vendor_id == "custom"
+        && protocol == OPEN_RESPONSES_PROTOCOL
+        && operation == Operation::Infer
+        && provider.transport_preference() != TransportPreference::HttpOnly
+        && provider
+            .options
+            .get("use_websocket")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn inference_target(
+    vendor_id: &str,
+    provider: &ProviderSnapshot,
+    protocol: &str,
+    path: &str,
+    headers: &[(String, String)],
+) -> Result<(String, Fields), PluginError> {
+    let mut headers = common::header_pairs(headers);
+    set_header(&mut headers, "content-type", "application/json".into());
+    apply_auth_headers(vendor_id, provider, protocol, &mut headers)?;
+    append_official_session_headers(vendor_id, provider, &mut headers);
+    Ok((inference_url(vendor_id, provider, protocol, path)?, headers))
+}
+
+fn decode_responses(
+    host: &GuestHost,
+    response: stravia_vendor_sdk::net::HttpResponse,
+    preserve_upstream_errors: bool,
+) -> Result<OperationOutput, PluginError> {
+    let protocol = OPEN_RESPONSES_PROTOCOL;
+    if preserve_upstream_errors {
+        stravia_vendor_common::common::decode_inference_preserving_upstream_errors(
+            host,
+            protocol,
+            response,
+            common::HttpResponseMode::HeaderDetected,
+            classify_open_responses_error,
+        )
+    } else {
+        stravia_vendor_common::common::decode_inference_with_error_classifier(
+            host,
+            protocol,
+            response,
+            common::HttpResponseMode::HeaderDetected,
+            classify_open_responses_error,
+        )
+    }
 }
 
 fn selected_custom_reasoning_field(options: &BTreeMap<String, Value>) -> Option<&str> {
@@ -1153,6 +1234,32 @@ fn same_origin(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_and_openrouter_discovery_preserve_partial_declarations() {
+        let model = discovered_model(&serde_json::json!({
+            "id":"org/m-zy", "architecture":{"input_modalities":["image"], "output_modalities":[]},
+            "supported_endpoints":["/v1/responses", "/v1/audio/transcriptions"],
+            "capabilities":["reasoning", "future_tag"]
+        }))
+        .unwrap();
+        assert_eq!(model.id, "org/m-zy");
+        assert_eq!(
+            model.metadata["modalities"],
+            serde_json::json!({"input":["image"],"output":[]})
+        );
+        assert_eq!(
+            model.metadata["operations"],
+            serde_json::json!(["audio_transcription", "infer"])
+        );
+        assert_eq!(
+            model.metadata["features"],
+            serde_json::json!(["future_tag", "reasoning"])
+        );
+        let bare = discovered_model(&serde_json::json!({"id":"unknown-zy"})).unwrap();
+        assert!(!bare.metadata.contains_key("operations"));
+        assert!(!bare.metadata.contains_key("modalities"));
+    }
 
     #[test]
     fn connection_check_uses_the_configured_endpoint_and_protocol_auth() {

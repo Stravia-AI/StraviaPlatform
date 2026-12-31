@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import psycopg
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
@@ -19,12 +18,11 @@ from tests.common.helpers import save_setting
 from tests.common.helpers import (
     download_observation_bundle, find_free_port, http_request, minimal_mock_provider, stop_stravia_server,
 )
+from tests.e2e.storage.conftest import age_observations
 from tests.e2e.admin.test_observation_failures import _start_initialized
 from tests.e2e.admin.test_observations import _create_route, _detail, _proxy, _wait_for
 
 pytestmark = [pytest.mark.e2e, pytest.mark.admin]
-
-DAY_MS = 86_400_000
 
 
 def save_retention(env: dict[str, Any], days: str) -> tuple[int, Any]:
@@ -129,10 +127,7 @@ def test_saving_retention_days_sweeps_aged_history_immediately(isolated: dict[st
     )
 
     # 回拨到 N 天之外（默认 N=7），再保存同一个 N：清扫是保存的同步后果，不依赖定时器。
-    old = int(time.time() * 1000) - 40 * DAY_MS
-    gateway_sql(env, "UPDATE interaction_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE id = %s", old, aged_id)
-    gateway_sql(env, "UPDATE inference_run_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE interaction_id = %s", old, aged_id)
-    gateway_sql(env, "UPDATE rejected_request_observations SET occurred_at = to_timestamp(%s / 1000.0)", old)
+    age_observations(env, 40, [aged_id], [row[0] for row in rejections])
     assert interaction_status(env, aged_id) == 200
 
     status, body = save_retention(env, "7")
@@ -160,9 +155,7 @@ def test_longer_retention_keeps_what_the_shorter_one_would_remove(isolated: dict
         "interaction persisted", lambda: gateway_sql(env, "SELECT id, last_active_at FROM interaction_observations") or None,
     )
     settle(env, interaction_id)
-    old = int(time.time() * 1000) - 20 * DAY_MS
-    gateway_sql(env, "UPDATE interaction_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE id = %s", old, interaction_id)
-    gateway_sql(env, "UPDATE inference_run_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE interaction_id = %s", old, interaction_id)
+    age_observations(env, 20, [interaction_id])
 
     status, body = save_retention(env, "30")
     assert status == 200, body

@@ -118,7 +118,8 @@ pub(super) async fn drain(
         let (batch, (observations, receipts)): (Vec<_>, (Vec<_>, Vec<_>)) =
             pending.into_iter().unzip();
         let mut receipts = receipts.into_iter();
-        let mut work = vec![0..batch.len()];
+        let mut work = Vec::new();
+        work.push(0..batch.len());
         while let Some(part) = work.pop() {
             let snapshots = observations[part.clone()]
                 .iter()

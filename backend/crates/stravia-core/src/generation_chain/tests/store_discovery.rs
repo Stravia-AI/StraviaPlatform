@@ -996,9 +996,7 @@ async fn discovery_projection_skips_only_proven_incompatible_corrupt_candidates(
             .discover_parent(&owner, &mut Arc::new(replay), &mut workspace)
             .await;
         if expect_error {
-            let error = result
-                .err()
-                .expect("corrupt generation must fail discovery");
+            let error = result.expect_err("corrupt generation must fail discovery");
             assert_eq!(
                 error,
                 TurnUnavailable::Decode("invalid generation payload".into()),
@@ -3175,6 +3173,24 @@ async fn reuploaded_identical_media_continues_the_persisted_generation() {
     answer.push_output_text("same answer");
     round_one.stage(&mut answer, &generation_source(), None);
     round_one.persist().await.expect("persist first round");
+
+    let mut hydrated = chain
+        .begin(
+            owner.clone(),
+            responses_request(vec![
+                image_item(&first.id),
+                AiItem::output_text("same answer"),
+                image_item(&second.id),
+            ]),
+        )
+        .await
+        .expect("hydrate new input after discovering the parent");
+    assert_eq!(hydrated.parent_id(), Some(round_one.id()));
+    assert!(!store::request_has_response_artifact_references(
+        hydrated.request()
+    ));
+    hydrated.ensure_root_session();
+    assert!(hydrated.effective_prefix_view().is_none());
 
     let mut round_two = chain
         .begin(

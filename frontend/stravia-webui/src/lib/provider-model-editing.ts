@@ -4,6 +4,7 @@ import type { ProviderModelSubmission } from './components/price-form'
 import type {
   PreparedProviderModel,
   ProviderModelDetail,
+  ProviderModelChanges,
   ProviderModelMetadata,
   ProviderModelSelectionPolicy,
 } from './types'
@@ -46,7 +47,7 @@ export interface ProviderModelEditingApi {
   updateModel(
     providerId: string,
     modelId: string,
-    changes: Record<string, unknown>,
+    changes: ProviderModelChanges,
     revision: number,
   ): Promise<ProviderModelDetail>
   updateModelSelection(

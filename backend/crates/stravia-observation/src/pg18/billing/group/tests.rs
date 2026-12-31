@@ -123,6 +123,10 @@ async fn pg18_billing_recovery_before_concurrent_replay() -> Result<()> {
     )
     .await?;
     tx.commit().await?;
+    // 与在线计价请求一致：开始时已冻结成本基准，但尚未收到结算事实。
+    sqlx::query("UPDATE target_attempt_observations SET cost_basis='usage' WHERE id='attempt'")
+        .execute(&pool)
+        .await?;
     // 强制最坏顺序：先恢复，再提交完全相同的 (charged_at,attempt_id)。
     let observation = crate::interaction_observation::InteractionObservation::new(
         None,
@@ -134,11 +138,15 @@ async fn pg18_billing_recovery_before_concurrent_replay() -> Result<()> {
     )
     .await;
     observation.shutdown().await;
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM target_attempt_observations WHERE id='attempt'")
-            .fetch_one(&pool)
-            .await?;
-    assert_eq!(status, "interrupted");
+    let recovered: bool = sqlx::query_scalar(
+        "SELECT status='interrupted' AND cost_basis='usage' AND error_code='process_restarted'
+            AND NOT EXISTS (SELECT FROM billing_entries)
+            AND NOT EXISTS (SELECT FROM stats_rollup_outbox WHERE source_kind=3)
+         FROM target_attempt_observations WHERE id='attempt'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(recovered);
     let workers: Vec<_> = (0..2)
         .map(|_| Arc::new(BillingSettler::start(&pool)))
         .collect();

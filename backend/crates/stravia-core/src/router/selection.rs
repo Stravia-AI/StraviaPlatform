@@ -1625,7 +1625,7 @@ mod tests {
         TargetConfig,
     };
     use crate::provider_models::{
-        ModelCost, NewProviderModelRecord, PriceComponents, ProviderModelMetadata,
+        ModelCost, ModelOperation, NewProviderModelRecord, PriceComponents, ProviderModelMetadata,
         ProviderModelMutation, ProviderModelPresence, ProviderModelReconciliation,
         ProviderModelRecord, ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
     };
@@ -1790,6 +1790,7 @@ mod tests {
                         presence: ProviderModelPresence::Present,
                         selection_policy: ProviderModelSelectionPolicy::Auto,
                         metadata: ProviderModelMetadata {
+                            operations: vec![ModelOperation::Infer, ModelOperation::WebSearch],
                             modalities: Some(crate::provider_models::ModelModalities::text_only()),
                             ..Default::default()
                         },
@@ -3188,6 +3189,7 @@ mod tests {
                         selection_policy: ProviderModelSelectionPolicy::Auto,
                         metadata: ProviderModelMetadata {
                             cost: Some(cost.clone()),
+                            operations: vec![ModelOperation::Infer],
                             modalities: Some(crate::provider_models::ModelModalities::text_only()),
                             ..Default::default()
                         },
