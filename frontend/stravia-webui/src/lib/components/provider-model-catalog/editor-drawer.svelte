@@ -1,6 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import type { ProviderModelDetail, ProviderModelSelectionPolicy } from '#lib/types.js'
+import type { ProviderModelDetail, ProviderModelSelectionPolicy, VendorCapability } from '#lib/types.js'
 import type { ProviderModelSubmission } from '#lib/components/price-form.js'
 
 import ProviderModelEditor from '#lib/components/provider-model-editor.svelte'
@@ -10,6 +10,7 @@ import * as Sheet from '#lib/components/ui/sheet/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 interface Props {
+  channelCapabilities: readonly VendorCapability[]
   open?: boolean
   detail?: ProviderModelDetail
   draft: boolean
@@ -26,6 +27,7 @@ interface Props {
 }
 
 let {
+  channelCapabilities,
   open = false,
   detail,
   draft,
@@ -69,6 +71,7 @@ let editor = $state<{ submit: () => void }>()
           <div class="grid min-h-72 place-items-center"><Spinner /></div>
         {:else}
           <ProviderModelEditor
+            {channelCapabilities}
             bind:this={editor}
             {detail}
             {draft}

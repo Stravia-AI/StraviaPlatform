@@ -21,6 +21,7 @@ import * as Empty from '#lib/components/ui/empty/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 interface Props {
+  skippedModels: number
   rows: BatchBindRow[]
   provider: Provider
   providers: Provider[]
@@ -28,7 +29,7 @@ interface Props {
   onSubmit: (inputs: BindRouteInput[]) => Promise<void>
 }
 
-let { rows, provider, providers, onClose, onSubmit }: Props = $props()
+let { skippedModels, rows, provider, providers, onClose, onSubmit }: Props = $props()
 const errorId = $props.id()
 let disposed = false
 onDestroy(() => {
@@ -138,6 +139,7 @@ async function handleSubmit(): Promise<void> {
       <Dialog.Title>{m.provider_batch_title()}</Dialog.Title>
       <Dialog.Description>
         {m.provider_batch_description({ provider: provider.name })}
+        {#if skippedModels}{m.provider_batch_skipped({ count: skippedModels })}{/if}
       </Dialog.Description>
     {/snippet}
 

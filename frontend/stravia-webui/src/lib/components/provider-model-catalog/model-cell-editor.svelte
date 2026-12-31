@@ -15,7 +15,12 @@ import ReasoningEffortSelect from '#lib/components/reasoning-effort-select.svelt
 import { validOutputLimit } from '#lib/provider-model-editing.js'
 import { providerModelSelectionPolicyLabel } from '#lib/provider-model-labels.js'
 import { inputValue } from '#lib/utils.js'
-import type { ProviderModelDetail, ProviderModelSelectionPolicy, ProviderModelSummary } from '#lib/types.js'
+import type {
+  ProviderModelDetail,
+  ProviderModelSelectionPolicy,
+  ProviderModelSummary,
+  VendorCapability,
+} from '#lib/types.js'
 import { normalizeProviderModelEfforts } from '../provider-model-form.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
@@ -25,7 +30,11 @@ import * as Field from '#lib/components/ui/field/index.js'
 import * as Popover from '#lib/components/ui/popover/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 
+import OperationSelect from './operation-select.svelte'
+import { declarationChanges } from './operations.js'
+
 interface Props {
+  channelCapabilities?: readonly VendorCapability[]
   paused: boolean
   providerId: string
   model: ProviderModelSummary
@@ -34,7 +43,7 @@ interface Props {
   compact?: boolean
   children: Snippet
 }
-let { providerId, model, field, paused, compact = false, children }: Props = $props()
+let { providerId, model, field, paused, compact = false, children, channelCapabilities = [] }: Props = $props()
 const queryClient = useQueryClient()
 const uid = $props.id()
 const targets = ['input', 'output'] as const
@@ -44,6 +53,7 @@ let saving = $state(false)
 let detail = $state.raw<ProviderModelDetail>()
 let error = $state('')
 let limit = $state('')
+let operations = $state<string[]>()
 let input = $state<string[]>([])
 let output = $state<string[]>([])
 let efforts = $state<string[]>([])
@@ -104,6 +114,7 @@ async function load(id = providerId, modelId = model.id, currentField = field): 
     if (currentField === 'context' || currentField === 'output') {
       limit = String(result.metadata.limit?.[currentField] ?? '')
     }
+    operations = undefined
     input = [...(result.metadata.modalities?.input ?? [])]
     output = [...(result.metadata.modalities?.output ?? [])]
     efforts = normalizeProviderModelEfforts(result.metadata.reasoning_efforts ?? [])
@@ -151,6 +162,7 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
         if (JSON.stringify(output) !== JSON.stringify(snapshot.metadata.modalities?.output ?? [])) {
           changes['modalities.output'] = [...output]
         }
+        if (operations) Object.assign(changes, declarationChanges(operations, { input, output }))
       } else {
         const next = normalizeProviderModelEfforts(efforts)
         if (
@@ -201,7 +213,8 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
         type="button"
         variant="ghost"
         class={[
-          'h-auto min-h-6 w-fit max-w-full justify-start rounded-md px-1.5 py-0.5 text-left whitespace-normal focus-visible:outline-offset-1',
+          'h-auto min-h-6 w-fit max-w-full justify-start rounded-md px-1.5 py-0.5 text-left focus-visible:outline-offset-1',
+          field !== 'modalities' && 'whitespace-normal',
           compact ? 'min-h-7 gap-1.5' : '-mx-1.5',
         ]}
         aria-label={`${label} ${model.id}`}>
@@ -257,6 +270,16 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
                 placeholder={m.model_specification_not_registered()} />
             </Field.Field>
           {:else if field === 'modalities'}
+            <OperationSelect
+              {channelCapabilities}
+              disabled={saving || locked}
+              value={operations ?? detail.metadata.operations ?? []}
+              onChange={(next: string[]) => {
+                operations = next
+                const changes = declarationChanges(next, { input, output })
+                input = changes['modalities.input'] ?? input
+                output = changes['modalities.output'] ?? output
+              }} />
             {#each targets as target (target)}
               <Field.Field>
                 <Field.Label for={`${uid}-${target}`}>

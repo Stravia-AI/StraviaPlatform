@@ -424,6 +424,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           </section>
         {/if}
         <ProviderModelCatalog
+          channelCapabilities={channel?.capabilities ?? []}
           {provider}
           providers={providersQuery.data ?? []}
           routes={routesQuery.data ?? []}

@@ -1,5 +1,6 @@
 import { detectBrowserTimeZone } from '@dawnroof/ui/utils/timezone'
 import { validOutputLimit } from '#lib/provider-model-editing.js'
+import { declarationChanges } from './provider-model-catalog/operations.js'
 import * as m from '#lib/paraglide/messages.js'
 import type {
   PeakPricing,
@@ -389,6 +390,9 @@ export function buildProviderModelChanges(
   include('limit.output', metadata.limit?.output ?? null, confirmed.limit?.output ?? null)
   include('modalities.input', modalities(metadata, 'input'), modalities(confirmed, 'input'))
   include('modalities.output', modalities(metadata, 'output'), modalities(confirmed, 'output'))
+  include('operations', metadata.operations ?? [], confirmed.operations ?? [])
+  if ('operations' in changes)
+    Object.assign(changes, declarationChanges(metadata.operations ?? [], metadata.modalities))
   include('reasoning_efforts', normalizedEfforts(metadata), normalizedEfforts(confirmed))
 
   for (const field of basePriceFields) {

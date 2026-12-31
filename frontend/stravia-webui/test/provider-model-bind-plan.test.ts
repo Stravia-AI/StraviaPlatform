@@ -3,6 +3,9 @@ import { describe, expect, test } from 'bun:test'
 import {
   buildProviderBindInput,
   compatibleRoutesForPurpose,
+  confirmProviderBind,
+  findCompatibleMatchingRoute,
+  needsDeclaration,
   initialBindSelection,
   modelResolver,
   needsBindConfirmation,
@@ -10,6 +13,13 @@ import {
   unusedPurposesForProviderModel,
 } from '../src/lib/components/provider-model-catalog/bind-plan.js'
 import { batchBindInput, batchBindRows } from '../src/lib/components/provider-model-catalog/batch-bind-plan.js'
+import {
+  declarationChanges,
+  declarationOptions,
+  selectedPurposes,
+  withDeclaredOperations,
+} from '../src/lib/components/provider-model-catalog/operations.js'
+import { buildProviderModelChanges, emptyPriceForm } from '../src/lib/components/price-form.js'
 import type { Provider, ProviderModelSummary, Route, RoutePurpose } from '../src/lib/types.js'
 
 function makeModel(id: string, route_purposes: RoutePurpose[]): ProviderModelSummary {
@@ -80,7 +90,120 @@ const account: Provider = {
   updated_at: '2026-01-01T00:00:00Z',
 }
 
+describe('provider operation declaration', () => {
+  test('projects only required fields, preserving other modalities and non-routing tags', () => {
+    const metadata = { features: ['vision'], modalities: { input: ['pdf'], output: ['audio'] } }
+    const operations = ['infer', 'audio_transcription', 'audio_speech', 'image_generation']
+    const draft = withDeclaredOperations(metadata, operations)
+    expect(draft.features).toEqual(['vision'])
+    const { changes } = buildProviderModelChanges(metadata, draft, emptyPriceForm(), emptyPriceForm(), new Set())
+    expect(changes).toEqual({
+      operations,
+      'modalities.input': ['pdf', 'text', 'audio'],
+      'modalities.output': ['audio', 'text', 'image'],
+    })
+    expect(metadata.modalities).toEqual({ input: ['pdf'], output: ['audio'] })
+    expect(declarationChanges(['web_search'])).toEqual({ operations: ['web_search'] })
+    expect(declarationChanges(['image_generation'])).toEqual({
+      operations: ['image_generation'],
+      'modalities.output': ['image'],
+    })
+    expect(declarationChanges(['audio_speech'])).toEqual({
+      operations: ['audio_speech'],
+      'modalities.input': ['text'],
+      'modalities.output': ['audio'],
+    })
+    expect(declarationChanges(['audio_transcription'])).toEqual({
+      operations: ['audio_transcription'],
+      'modalities.input': ['audio'],
+      'modalities.output': ['text'],
+    })
+    expect(declarationChanges(['infer'], { input: [], output: ['text'] })).toEqual({
+      operations: ['infer'],
+      'modalities.output': ['text'],
+    })
+  })
+
+  test('filters declaration options by channel and counts only available models with no usable purpose', () => {
+    expect(declarationOptions(['search']).map((item) => item.operation)).toEqual(['web_search'])
+    expect(declarationOptions(['media_image']).map((item) => item.operation)).toEqual(['image_generation'])
+    expect(selectedPurposes(declarationOptions(['infer']).map((item) => item.operation))).toEqual([
+      'inference',
+      'audio_speech',
+      'audio_transcription',
+    ])
+    const models = [
+      makeModel('a', []),
+      makeModel('b', ['rerank']),
+      makeModel('c', ['inference']),
+      { ...makeModel('d', []), available: false },
+    ]
+    expect(models.filter(needsDeclaration).length).toBe(2)
+    expect(batchBindRows(account, [account], models, []).map((row) => row.model.id)).toEqual(['c'])
+  })
+
+  test('binds only after a confirmed save, retrying without another write', async () => {
+    const order: string[] = []
+    let saved: RoutePurpose[] | undefined
+    const attempt = () =>
+      confirmProviderBind({
+        purpose: 'inference',
+        operations: ['infer'],
+        saved,
+        load: () => Promise.resolve({ metadata: { modalities: { input: [], output: ['image'] } }, revision: 3 }),
+        update: (changes, revision) => {
+          expect(revision).toBe(3)
+          expect(changes).toEqual({ operations: ['infer'], 'modalities.output': ['image', 'text'] })
+          order.push('save')
+          return Promise.resolve({ route_purposes: ['inference'] as RoutePurpose[] })
+        },
+        onSaved: (value) => {
+          saved = value
+        },
+        bind: () => {
+          order.push('bind')
+          if (order.length === 2) return Promise.reject(new Error('conflict'))
+          return Promise.resolve('bound')
+        },
+      })
+    expect(await attempt().catch((error: Error) => error.message)).toBe('conflict')
+    expect(await attempt()).toBe('bound')
+    expect(order).toEqual(['save', 'bind', 'bind'])
+  })
+
+  test('no bind on rejected save or when the server excludes the requested purpose', async () => {
+    let rejected = true
+    let binds = 0
+    const attempt = () =>
+      confirmProviderBind({
+        purpose: 'inference',
+        operations: ['infer'],
+        load: () => Promise.resolve({ metadata: {}, revision: 1 }),
+        update: () => {
+          if (rejected) return Promise.reject(new Error('stale'))
+          return Promise.resolve({ route_purposes: ['web_search'] as RoutePurpose[] })
+        },
+        onSaved: (purposes) => expect(purposes).toEqual(['web_search']),
+        bind: () => Promise.resolve(++binds),
+      })
+    expect(await attempt().catch((error: Error) => error.message)).toBe('stale')
+    rejected = false
+    expect(await attempt()).toBeUndefined()
+    expect(binds).toBe(0)
+  })
+})
+
 describe('batch binding', () => {
+  test('a missing purpose never binds even when a route has the exact model ID', () => {
+    const routes = [makeRoute('unknown', 'inference')]
+    for (const model of [makeModel('unknown', []), makeModel('unknown', ['embedding', 'rerank'])]) {
+      expect(findCompatibleMatchingRoute(model, routes)).toBeUndefined()
+      expect(needsBindConfirmation(model, routes)).toBe(true)
+      expect(initialBindSelection(model, routes, account.id, modelResolver([model]))).toBeNull()
+      expect(batchBindRows(account, [account], [model], routes)).toEqual([])
+    }
+  })
+
   test('qualified aliases only use their own namespace in single and batch plans', () => {
     const models = ['a/model', 'b/model'].map((id) => makeModel(id, ['inference', 'web_search']))
     const resolve = modelResolver(models)

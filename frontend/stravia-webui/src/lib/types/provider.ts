@@ -180,6 +180,9 @@ export interface ProviderModelCost extends ProviderModelPrices {
 }
 
 export interface ProviderModelMetadata extends ModelSpecification {
+  schema_version?: number
+  operations?: string[]
+  features?: string[]
   id?: string | null
   name?: string | null
   description?: string | null
