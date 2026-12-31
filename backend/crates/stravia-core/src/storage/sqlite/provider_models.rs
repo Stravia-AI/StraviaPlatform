@@ -118,6 +118,7 @@ impl ProviderModelStore for SqliteStorage {
                 String,
                 Option<String>,
                 Option<String>,
+                Option<String>,
                 i64,
             ),
         >(
@@ -142,9 +143,10 @@ impl ProviderModelStore for SqliteStorage {
                                 AND json_type(metadata_json, '$.capabilities') = 'array'
                            THEN json_extract(metadata_json, '$.capabilities')
                       END AS capabilities,
+                      json_extract(metadata_json, '$.operations') AS operations,
                       COUNT(*)
                FROM provider_models
-               GROUP BY provider_id, source_kind, presence, lifecycle_status, selection_policy, output_modalities, capabilities"#,
+               GROUP BY provider_id, source_kind, presence, lifecycle_status, selection_policy, output_modalities, capabilities, operations"#,
         )
         .fetch_all(&mut *connection)
         .await?;
@@ -157,6 +159,7 @@ impl ProviderModelStore for SqliteStorage {
                 selection_policy,
                 output_modalities,
                 capabilities,
+                operations,
                 count,
             )| {
                 ProviderModelStateGroup {
@@ -167,6 +170,7 @@ impl ProviderModelStore for SqliteStorage {
                     selection_policy,
                     output_modalities,
                     capabilities,
+                    operations,
                     count,
                 }
             },

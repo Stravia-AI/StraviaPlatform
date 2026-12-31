@@ -148,7 +148,7 @@ pub(super) fn parse_canonical_models(body: &[u8]) -> anyhow::Result<BTreeMap<Str
         required_string(object, "name", &id)?;
         models.insert(
             id.clone(),
-            ProviderModelMetadata::from_source_value(&id, value.clone())?.to_value()?,
+            ProviderModelMetadata::from_catalog_value(&id, value.clone())?.to_value()?,
         );
     }
     Ok(models)
@@ -177,10 +177,11 @@ pub(super) fn parse_scope(
                 format!("Provider Catalog Entry {provider_id}/{id} canonical_id")
             })?;
         }
-        let metadata = ProviderModelMetadata::from_scoped_source_value(
+        let metadata = ProviderModelMetadata::resolve_source(
             Some(provider_id),
             &id,
-            metadata.clone(),
+            Some(metadata.clone()),
+            serde_json::json!({}),
         )
         .with_context(|| format!("invalid Provider Catalog Entry {provider_id}/{id}"))?;
         models.push(CatalogModelSource {
@@ -231,6 +232,11 @@ pub(super) fn parse_catalog_model(
         name,
         status: optional_string(object.get("status"))?,
         release_date: optional_string(object.get("release_date"))?,
+        operations: object
+            .get("operations")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?,
         capabilities: Some(CatalogCapabilities {
             input_modalities,
             output_modalities,
