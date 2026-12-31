@@ -1,7 +1,7 @@
 //! 三层 PostgreSQL 18 测试夹具（零额外 crates.io 依赖，通过 `test-harness` feature 按需启用）。
 //!
 //! 分层模型（对齐规格书 §5.1）：
-//! - **Layer 1（[`TemplateDb`]）**：每个测试进程按 `schema_hash` 仅初始化 1 次模板库
+//! - **Layer 1（[`TemplateDb`]）**：按 `schema_hash` 初始化模板库；一次性集群可跨进程复用
 //!   （默认内置 `C.UTF-8` + 社区版迁移 + 可选扩展 SQL），同进程内复用于所有用例；
 //! - **Layer 2（[`IsolatedTestDb`]）**：通过 `CREATE DATABASE ... WITH TEMPLATE ... STRATEGY = FILE_COPY`
 //!   为需要真实并发、多连接、DDL、分区或 `LISTEN/NOTIFY` 的测试瞬时克隆隔离数据库，支持显式
@@ -114,6 +114,7 @@ pub struct TemplateDb {
     admin_url: String,
     template_name: String,
     schema_hash: String,
+    cluster_owned: bool,
     /// 读写锁隔离 `clone_isolated()` 与 `drop_template()`：克隆持读锁，销毁持写锁。
     clone_lock: AsyncRwLock<()>,
 }
@@ -132,11 +133,12 @@ impl TemplateDb {
     /// 获取或创建与社区版迁移及 `extra_sql` 匹配的进程级模板库。
     ///
     /// 同一进程内相同 `(admin_url, schema_hash)` 只会创建并初始化 1 次模板库，后续调用直接复用；
-    /// 模板名使用进程级随机 nonce（`stravia_tpl_<hash12>_<nonce8>`），彻底避免并行 CI 容器同 PID 碰撞。
+    /// 扩展 SQL 模板保留进程级生命周期，支持最后一个句柄显式删库。
     pub async fn get_or_create(admin_url: &str, extra_sql: &[&str]) -> Result<Arc<Self>, DbError> {
         Self::cached(
             admin_url,
             compute_schema_hash(extra_sql),
+            extra_sql.is_empty(),
             |pool| async move {
                 apply_ce_baseline(&pool).await?;
                 for sql in extra_sql.iter().filter(|sql| !sql.trim().is_empty()) {
@@ -157,7 +159,7 @@ impl TemplateDb {
         seed: impl FnOnce(DbPool) -> F,
     ) -> Result<Arc<Self>, DbError> {
         let hash = hex::encode(Sha256::digest(format!("legacy:{migration_key}")));
-        Self::cached(&Self::shared_admin_url()?, hash, seed).await
+        Self::cached(&Self::shared_admin_url()?, hash, true, seed).await
     }
 
     pub async fn shared(extra_sql: &[&str]) -> Result<Arc<Self>, DbError> {
@@ -177,6 +179,7 @@ impl TemplateDb {
     async fn cached<F: Future<Output = Result<(), DbError>>>(
         admin_url: &str,
         schema_hash: String,
+        reusable: bool,
         seed: impl FnOnce(DbPool) -> F,
     ) -> Result<Arc<Self>, DbError> {
         let normalized_admin = with_database_name(admin_url, "postgres")?;
@@ -201,8 +204,19 @@ impl TemplateDb {
         );
         validate_sql_identifier("template_db", &template_name)?;
 
-        create_template_database(&normalized_admin, &template_name, seed).await?;
+        let cluster_owned = reusable
+            && std::env::var("STRAVIA_TEST_PG18_TEMPLATE_CACHE").as_deref() == Ok("1")
+            && std::env::var("STRAVIA_TEST_PG18_URL").as_deref() == Ok(admin_url);
+        let template_name = if cluster_owned {
+            let published = format!("{TEMPLATE_DB_PREFIX}{}", &schema_hash[..48]);
+            publish_template(&normalized_admin, &published, &template_name, seed).await?;
+            published
+        } else {
+            create_template_database(&normalized_admin, &template_name, seed).await?;
+            template_name
+        };
         let tpl = Arc::new(Self {
+            cluster_owned,
             admin_url: normalized_admin,
             template_name,
             schema_hash,
@@ -288,6 +302,10 @@ impl TemplateDb {
     /// - 若进程内仍有其他并行测试持有同一 `Arc<TemplateDb>`，则保留进程缓存与模板库不中断在途克隆，返回 `Ok(false)`；
     /// - 当本调用方为最后一位持有者时，原子摘除进程缓存、等待在途克隆结束并执行 `DROP DATABASE ... WITH (FORCE)`，返回 `Ok(true)`。
     pub async fn drop_template(self: Arc<Self>) -> Result<bool, DbError> {
+        // 进程内引用计数无法覆盖其它 nextest 进程；共享模板随一次性集群一起销毁。
+        if self.cluster_owned {
+            return Ok(false);
+        }
         let key = (self.admin_url.clone(), self.schema_hash.clone());
         let registry = template_registry();
         let key_lock = registry.key_lock(&key);
@@ -641,6 +659,51 @@ impl Drop for LocalPg18Cluster {
     }
 }
 
+async fn published(conn: &mut PgConnection, name: &str) -> Result<bool, DbError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM pg_database WHERE datname = $1 AND NOT datallowconn)",
+    )
+    .bind(name)
+    .fetch_one(conn)
+    .await
+    .map_err(map_sqlx_error)
+}
+
+// 建库不能在事务里运行。锁绑定到专用 postgres 会话，失败或取消时断开即释放。
+// 先在私有名称下迁移并关闭种子池，禁止直连后原子改名；中断不会发布半成品。
+async fn publish_template<F: Future<Output = Result<(), DbError>>>(
+    admin_url: &str,
+    name: &str,
+    staging: &str,
+    seed: impl FnOnce(DbPool) -> F,
+) -> Result<(), DbError> {
+    let mut admin = PgConnection::connect(admin_url)
+        .await
+        .map_err(map_sqlx_error)?;
+    if !published(&mut admin, name).await? {
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+            .bind(name)
+            .execute(&mut admin)
+            .await
+            .map_err(map_sqlx_error)?;
+        if !published(&mut admin, name).await? {
+            create_template_database(admin_url, staging, seed).await?;
+            let staging = quote_pg_ident(staging)?;
+            let name = quote_pg_ident(name)?;
+            for sql in [
+                format!("ALTER DATABASE {staging} ALLOW_CONNECTIONS false"),
+                format!("ALTER DATABASE {staging} RENAME TO {name}"),
+            ] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                    .execute(&mut admin)
+                    .await
+                    .map_err(map_sqlx_error)?;
+            }
+        }
+    }
+    admin.close().await.map_err(map_sqlx_error)
+}
+
 async fn create_template_database<F: Future<Output = Result<(), DbError>>>(
     admin_url: &str,
     template_name: &str,
@@ -863,6 +926,7 @@ mod tests {
                 "postgresql://admin:super_secret_pw@db.example.com:5432/postgres?password=leak"
                     .to_owned(),
             template_name: "stravia_tpl_1234567890ab_deadbeef".to_owned(),
+            cluster_owned: false,
             schema_hash: "0".repeat(64),
             clone_lock: AsyncRwLock::new(()),
         };
