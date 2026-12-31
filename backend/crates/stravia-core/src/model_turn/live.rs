@@ -89,6 +89,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                 result = crate::media::ingest::normalize_shared_request(&self.gateway, &input.principal, &mut input.request, &input.cancellation) => result.map_err(attachment_ingest_error)?,
             }
         }
+        input.root_request = input.root_request.for_admission();
         let admission_cancellation = input.cancellation.clone();
         let admission_deadline = input.deadline.clone();
         let prompt_admissions = self.gateway.storage.prompt_admissions();
@@ -2993,7 +2994,7 @@ impl super::ClientToolPlan {
             .select_with_worker_queue(
                 &gateway.model_cache,
                 &gateway.rpm_admission,
-                &crate::rpm::current_root_request(),
+                &crate::rpm::current_root_request().for_admission(),
                 principal,
                 &route.id,
                 &prefix_view,

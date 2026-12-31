@@ -76,6 +76,8 @@ impl DestinationKey {
 #[derive(Clone, Default)]
 pub(crate) struct RootRequest {
     shared: Arc<RootState>,
+    // 同轮重选、发送共享租约；并行隐藏轮次只共享根预算。
+    admission: Arc<Mutex<Option<AdmissionLease>>>,
     pub(crate) cooldown: crate::router::selector::CooldownAttempts,
     /// Fresh for each Inference Run; clones follow all internal execution tasks.
     pub(crate) confirmed_usage: crate::run_usage::ConfirmedUsageLedger,
@@ -89,6 +91,17 @@ struct RootState {
 }
 
 impl RootRequest {
+    pub(crate) fn for_admission(&self) -> Self {
+        Self {
+            admission: Default::default(),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn finish_admission(&self) {
+        self.admission.lock().take();
+    }
+
     pub(crate) fn bind_key_project(&self, key_id: &str, project_id: &str) {
         assert!(
             self.shared
@@ -118,10 +131,53 @@ pub(crate) async fn scope_if_absent<F: Future>(
 
 #[derive(Default)]
 struct RootWait {
-    // 首次进入等待后，异步资格重查与回队也消耗同一墙钟预算。
-    total_deadline: Option<Instant>,
-    preferred_deadline: Option<Instant>,
+    total: WaitClock,
+    preferred: WaitClock,
     waiters: usize,
+}
+
+// 并发等待只计墙钟并集。结束最后一个活跃周期才暂停，不计生成和工具执行。
+#[derive(Default)]
+struct WaitClock {
+    used: Duration,
+    active_since: Option<Instant>,
+    active: usize,
+}
+
+impl WaitClock {
+    fn deadline(&self, now: Instant, budget_ms: u64) -> Instant {
+        self.active_since.unwrap_or(now)
+            + Duration::from_millis(budget_ms).saturating_sub(self.used)
+    }
+
+    fn start(&mut self, now: Instant) {
+        self.active_since.get_or_insert(now);
+        self.active += 1;
+    }
+
+    fn finish(&mut self, now: Instant) {
+        self.active -= 1;
+        if self.active == 0 {
+            self.used += now - self.active_since.take().expect("active admission");
+        }
+    }
+}
+
+struct AdmissionLease {
+    shared: Arc<RootState>,
+    deadline: Instant,
+    preferred: bool,
+}
+
+impl Drop for AdmissionLease {
+    fn drop(&mut self) {
+        let mut wait = self.shared.wait.lock();
+        let now = Instant::now();
+        wait.total.finish(now);
+        if self.preferred {
+            wait.preferred.finish(now);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +251,7 @@ impl RouteScheduler {
 }
 
 // FIFO 许可随选中的策略存活。发送推进桶时提前归还，不能让上游长流占住队首。
+// 高 RPM 单目标在排队时只允许队首准备发送，吞吐可能受异步准备耗时限制。
 pub(crate) type RecheckTurn = Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
 
 #[derive(Default)]
@@ -672,14 +729,13 @@ impl RouteScheduler {
     ) -> Duration {
         let state = self.inner.lock();
         let wait = root.shared.wait.lock();
-        wait.preferred_deadline.map_or(
-            Duration::from_millis(state.config.preferred_wait_ms),
-            |at| at.saturating_duration_since(now),
-        )
+        wait.preferred
+            .deadline(now, state.config.preferred_wait_ms)
+            .saturating_duration_since(now)
     }
 
     pub(crate) fn rpm_deadline(&self, root: &RootRequest) -> Option<Instant> {
-        root.shared.wait.lock().total_deadline
+        root.admission.lock().as_ref().map(|lease| lease.deadline)
     }
 
     pub(crate) fn wait_exhausted(&self, retry_after: Option<Duration>) -> AdmissionError {
@@ -766,15 +822,26 @@ impl RouteScheduler {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let mut queue = None;
+        let retry_after = |state: &mut State, now| {
+            let at = match &observed {
+                WaitVersion::SingleProvider(_, key) => Self::next_at(state, key, now),
+                _ => Some(next),
+            };
+            at.and_then(|at| at.checked_duration_since(now))
+                .filter(|d| !d.is_zero())
+        };
         let guard = {
+            // 锁顺序：调度器 → 本轮租约 → 根累计时钟。释放租约时不持有根锁。
             let mut state = self.inner.lock();
+            let mut admission = root.admission.lock();
             let mut wait = root.shared.wait.lock();
             let now = Instant::now();
-            let total = *wait
-                .total_deadline
-                .get_or_insert_with(|| now + Duration::from_millis(state.config.total_wait_ms));
+            let total = admission.as_ref().map_or_else(
+                || wait.total.deadline(now, state.config.total_wait_ms),
+                |lease| lease.deadline,
+            );
             if now >= total {
-                return Err(self.wait_exhausted(Some(next.saturating_duration_since(now))));
+                return Err(self.wait_exhausted(retry_after(&mut state, now)));
             }
             // 资格检查和注册通知之间可能发生发布或释放，不能错过唤醒。
             let changed = match observed {
@@ -786,10 +853,9 @@ impl RouteScheduler {
             if changed {
                 return Ok(None);
             }
-            let until = if preferred {
-                let at = *wait.preferred_deadline.get_or_insert_with(|| {
-                    now + Duration::from_millis(state.config.preferred_wait_ms)
-                });
+            // 单目标没有可迁移的备选；偏好到期不能使其退出 FIFO 后重排。
+            let until = if preferred && !matches!(observed, WaitVersion::SingleProvider(..)) {
+                let at = wait.preferred.deadline(now, state.config.preferred_wait_ms);
                 if now >= at {
                     return Ok(None);
                 }
@@ -805,13 +871,25 @@ impl RouteScheduler {
                 state.waiting_roots += 1;
             }
             wait.waiters += 1;
+            let lease = admission.get_or_insert_with(|| {
+                wait.total.start(now);
+                AdmissionLease {
+                    shared: root.shared.clone(),
+                    deadline: total,
+                    preferred: false,
+                }
+            });
             if preferred {
+                if !lease.preferred {
+                    wait.preferred.start(now);
+                    lease.preferred = true;
+                }
                 state.counters.wait.fetch_add(1, Relaxed);
             }
-            if let WaitVersion::SingleProvider(_, key) = observed {
+            if let WaitVersion::SingleProvider(_, ref key) = observed {
                 let gate = state
                     .rechecks
-                    .get(&key)
+                    .get(key)
                     .and_then(|q| q.gate.upgrade())
                     .unwrap_or_else(|| {
                         state.rechecks.retain(|_, q| q.gate.strong_count() != 0);
@@ -819,7 +897,7 @@ impl RouteScheduler {
                         state.rechecks.entry(key.clone()).or_default().gate = Arc::downgrade(&gate);
                         gate
                     });
-                queue = Some((key, gate));
+                queue = Some((key.clone(), gate));
             }
             WaitGuard {
                 admission: self.clone(),
@@ -871,7 +949,7 @@ impl RouteScheduler {
         })?;
         let now = Instant::now();
         if self.rpm_deadline(root).is_some_and(|at| now >= at) {
-            return Err(self.wait_exhausted(Some(next.saturating_duration_since(now))));
+            return Err(self.wait_exhausted(retry_after(&mut self.inner.lock(), now)));
         }
         self.policy.counters.woke.fetch_add(1, Relaxed);
         Ok(permit)
@@ -1189,6 +1267,8 @@ impl SendAdmission {
         if let Some(capture) = self.admission.capture_send.lock().take() {
             let _ = capture.send(self.clone());
         }
+        // 同一上游的后续发送也独立结算，避免并行 FollowUp 互相结束计时。
+        let mut follow_up = None;
         loop {
             if self.cancellation.is_cancelled() {
                 return Err(AdmissionError::Cancelled);
@@ -1216,7 +1296,12 @@ impl SendAdmission {
                     release.notified().await;
                 }
             }
-            let admission = self.commit_send(version, observed_routes.as_ref(), current_key);
+            let admission = self.commit_send(
+                version,
+                observed_routes.as_ref(),
+                current_key,
+                follow_up.as_ref().unwrap_or(&self.root),
+            );
             drop(observed_routes);
             match admission? {
                 SendDecision::Recheck => continue,
@@ -1230,7 +1315,7 @@ impl SendAdmission {
                 SendDecision::WaitUntil(next) => {
                     self.admission
                         .wait(
-                            &self.root,
+                            follow_up.get_or_insert_with(|| self.root.for_admission()),
                             next,
                             false,
                             &self.cancellation,
@@ -1248,6 +1333,7 @@ impl SendAdmission {
         version: u64,
         observed_routes: Option<&Arc<crate::router::RouteCache>>,
         current_key: Result<DestinationKey, AdmissionError>,
+        cycle: &RootRequest,
     ) -> Result<SendDecision, AdmissionError> {
         let mut state = self.admission.inner.lock();
         if state.last_publication > version {
@@ -1302,16 +1388,16 @@ impl SendAdmission {
             SendPhase::Initial
         };
         let now = Instant::now();
-        if phase == SendPhase::Initial
-            && self
-                .admission
-                .rpm_deadline(&self.root)
-                .is_some_and(|at| now >= at)
+        if self
+            .admission
+            .rpm_deadline(cycle)
+            .is_some_and(|at| now >= at)
         {
             return Err(self.admission.wait_exhausted(None));
         }
         let decision = RouteScheduler::admit_send(&mut state, &current_key, now, phase)?;
         if decision == SendDecision::Admitted {
+            cycle.finish_admission();
             self.sent.store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(decision)
@@ -1496,6 +1582,196 @@ mod tests {
         assert!(first.lock().is_none());
         assert!(second.lock().is_some());
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    fn test_send(admission: &RouteScheduler, root: &RootRequest, model: &str) -> SendAdmission {
+        SendAdmission {
+            admission: admission.clone(),
+            root: root.clone(),
+            key: DestinationKey::for_provider("p", model),
+            cancellation: CancellationToken::new(),
+            deadline: Deadline::never(),
+            failure: Default::default(),
+            sent: Default::default(),
+            upstream_state: None,
+            eligibility: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admitted_turn_pauses_budget_across_long_generation_and_followup() {
+        let scheduler = RouteScheduler::default();
+        let root = RootRequest::default();
+        scheduler.apply_provider_limit("p", Some(600));
+        let first = test_send(&scheduler, &root, "a");
+        for _ in 0..60 {
+            RouteScheduler::record_send(&mut scheduler.inner.lock(), &first.key, Instant::now())
+                .unwrap();
+        }
+        let next = Instant::now() + Duration::from_millis(100);
+        scheduler
+            .wait(
+                &root,
+                next,
+                true,
+                &first.cancellation,
+                &first.deadline,
+                WaitVersion::Provider(scheduler.version()),
+            )
+            .await
+            .unwrap();
+        first.acquire_inner().await.unwrap();
+        tokio::time::advance(Duration::from_secs(35)).await;
+        assert_eq!(
+            scheduler.preferred_rpm_wait_remaining(&root, Instant::now()),
+            Duration::from_millis(4900)
+        );
+        assert_eq!(
+            root.shared.wait.lock().total.used,
+            Duration::from_millis(100)
+        );
+        scheduler.apply_provider_limit("p", None);
+        test_send(&scheduler, &root.for_admission(), "b")
+            .acquire_inner()
+            .await
+            .unwrap();
+        scheduler.apply_provider_limit("p", Some(60));
+        for _ in 0..6 {
+            RouteScheduler::record_send(&mut scheduler.inner.lock(), &first.key, Instant::now())
+                .unwrap();
+        }
+        let start = Instant::now();
+        let second = test_send(&scheduler, &root.for_admission(), "limited");
+        let turn = scheduler
+            .wait(
+                &second.root,
+                start + Duration::from_secs(1),
+                false,
+                &second.cancellation,
+                &second.deadline,
+                WaitVersion::SingleProvider(scheduler.version(), second.key.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            scheduler.rpm_deadline(&second.root),
+            Some(start + Duration::from_millis(29900))
+        );
+        second.acquire_inner().await.unwrap();
+        drop(turn);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        first.acquire_inner().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert_eq!(
+            root.shared.wait.lock().total.used,
+            Duration::from_millis(2100)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_cycles_charge_the_union_until_last_drop() {
+        let scheduler = RouteScheduler::default();
+        let root = RootRequest::default();
+        let one = root.for_admission();
+        let two = root.for_admission();
+        for cycle in [&one, &two] {
+            scheduler
+                .wait(
+                    cycle,
+                    Instant::now() + Duration::from_secs(1),
+                    true,
+                    &CancellationToken::new(),
+                    &Deadline::never(),
+                    WaitVersion::Provider(0),
+                )
+                .await
+                .unwrap();
+        }
+        test_send(&scheduler, &one, "a")
+            .acquire_inner()
+            .await
+            .unwrap();
+        assert_eq!(root.shared.wait.lock().total.active, 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(two);
+        tokio::time::advance(Duration::from_secs(35)).await;
+        let wait = root.shared.wait.lock();
+        assert_eq!(wait.total.active, 0);
+        assert_eq!(wait.preferred.active, 0);
+        assert_eq!(wait.total.used, Duration::from_secs(3));
+        assert_eq!(wait.preferred.used, Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_timeout_does_not_block_idle_failover() {
+        let scheduler = RouteScheduler::default();
+        let root = RootRequest::default();
+        let first = test_send(&scheduler, &root, "primary");
+        scheduler
+            .wait(
+                &root,
+                Instant::now() + Duration::from_millis(100),
+                false,
+                &first.cancellation,
+                &first.deadline,
+                WaitVersion::Provider(0),
+            )
+            .await
+            .unwrap();
+        first.acquire_inner().await.unwrap();
+        tokio::time::advance(Duration::from_secs(35)).await;
+        test_send(&scheduler, &root, "backup")
+            .acquire_inner()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_provider_preferred_keeps_fifo_turn_past_five_seconds() {
+        let scheduler = RouteScheduler::default();
+        scheduler.apply_provider_limit("p", Some(10));
+        let key = DestinationKey::for_provider("p", "a");
+        for _ in 0..2 {
+            RouteScheduler::record_send(&mut scheduler.inner.lock(), &key, Instant::now()).unwrap();
+        }
+        let at = Instant::now() + Duration::from_secs(6);
+        let one = RootRequest::default();
+        let two = RootRequest::default();
+        let token = CancellationToken::new();
+        let deadline = Deadline::never();
+        let observed = || WaitVersion::SingleProvider(scheduler.version(), key.clone());
+        let first = scheduler.wait(&one, at, true, &token, &deadline, observed());
+        let second = scheduler.wait(&two, at, false, &token, &deadline, observed());
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        tokio::time::advance(Duration::from_millis(5100)).await;
+        assert!(futures::poll!(&mut first).is_pending());
+        let turn = first.await.unwrap().unwrap();
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(turn);
+        assert!(second.await.unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fifo_timeout_never_reports_expired_retry_after() {
+        let scheduler = RouteScheduler::default();
+        scheduler.apply_provider_limit("p", Some(1));
+        let key = DestinationKey::for_provider("p", "a");
+        RouteScheduler::record_send(&mut scheduler.inner.lock(), &key, Instant::now()).unwrap();
+        let result = scheduler
+            .wait(
+                &RootRequest::default(),
+                Instant::now() + Duration::from_secs(1),
+                false,
+                &CancellationToken::new(),
+                &Deadline::never(),
+                WaitVersion::SingleProvider(scheduler.version(), key),
+            )
+            .await;
+        let error = result.unwrap_err().model_error();
+        assert_eq!(error.code, "target_rpm_exceeded");
+        assert_eq!(error.retry_after_secs, Some(30));
     }
 
     #[test]

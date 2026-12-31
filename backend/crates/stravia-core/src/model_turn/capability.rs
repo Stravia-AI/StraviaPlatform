@@ -377,6 +377,7 @@ impl Gateway {
         );
 
         let prefix = capability_prefix(&request)?;
+        context.root_request = context.root_request.for_admission();
         ProviderRoute {
             gateway: self,
             principal,

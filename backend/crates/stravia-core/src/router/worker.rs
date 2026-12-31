@@ -25,7 +25,7 @@ pub(crate) struct WorkerDispatch<'a, E> {
     gw: &'a Gateway,
     route: &'a RouteConfig,
     principal: &'a Principal,
-    root: &'a RootRequest,
+    root: RootRequest,
     observer: Option<RunObserver>,
     turn_id: String,
     cancellation: CancellationToken,
@@ -131,7 +131,7 @@ impl<'a, E> WorkerDispatch<'a, E> {
             gw,
             route,
             principal,
-            root,
+            root: root.for_admission(),
             observer,
             turn_id,
             cancellation,
@@ -259,7 +259,7 @@ impl<'a, E> WorkerDispatch<'a, E> {
                     .select_independent_with_worker_queue(
                         &gw.model_cache,
                         &gw.rpm_admission,
-                        self.root,
+                        &self.root,
                         self.principal,
                         self.route.id.as_str(),
                         0,
@@ -348,6 +348,7 @@ impl<'a, E> WorkerDispatch<'a, E> {
                         attempt.unsent();
                         continue;
                     }
+                    self.root.finish_admission();
                     return Ok(WorkerReady {
                         attempt,
                         send: WorkerSend { gw, reservation },
