@@ -33,6 +33,7 @@ futures = { workspace = true }
 http = { workspace = true }
 jiff = { workspace = true }
 log = { workspace = true }
+memchr.workspace = true
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 parking_lot = { workspace = true }
@@ -57,6 +58,9 @@ uuid = { workspace = true }
 zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 zstd = { workspace = true }
 stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+sonic-rs = "0.5.12"
 
 [dev-dependencies]
 stravia-db = { workspace = true, features = ["test-harness"] }

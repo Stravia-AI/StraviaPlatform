@@ -422,42 +422,46 @@ enum PrivateSyntaxKind {
     LegacyProjection,
 }
 
+const COMMENT_PREFIXES: [(&str, PrivateSyntaxKind); 6] = [
+    (STRAVIA_HISTORY_REF_MD_PREFIX, PrivateSyntaxKind::MdRef),
+    (STRAVIA_THINKING_MD_PREFIX, PrivateSyntaxKind::MdThinking),
+    (STRAVIA_TEXT_MD_PREFIX, PrivateSyntaxKind::MdText),
+    (MD_TAG_END_PREFIX, PrivateSyntaxKind::MdEnd),
+    (
+        LEGACY_HISTORY_MARKER_PREFIX,
+        PrivateSyntaxKind::LegacyMarker,
+    ),
+    (
+        PROJECTION_DELIMITER_PREFIX,
+        PrivateSyntaxKind::LegacyProjection,
+    ),
+];
+const BADGE_PREFIXES: [(&str, PrivateSyntaxKind); 3] = [
+    (
+        STRAVIA_HISTORY_REF_BADGE_PREFIX,
+        PrivateSyntaxKind::BadgeRef,
+    ),
+    (
+        STRAVIA_THINKING_BADGE_PREFIX,
+        PrivateSyntaxKind::BadgeThinking,
+    ),
+    (STRAVIA_TAG_BADGE_END, PrivateSyntaxKind::BadgeEnd),
+];
+
 fn next_private_syntax(text: &str) -> Option<(usize, PrivateSyntaxKind)> {
-    const PATTERNS: [(&str, PrivateSyntaxKind); 9] = [
-        (STRAVIA_HISTORY_REF_MD_PREFIX, PrivateSyntaxKind::MdRef),
-        (STRAVIA_THINKING_MD_PREFIX, PrivateSyntaxKind::MdThinking),
-        (STRAVIA_TEXT_MD_PREFIX, PrivateSyntaxKind::MdText),
-        (MD_TAG_END_PREFIX, PrivateSyntaxKind::MdEnd),
-        (
-            STRAVIA_HISTORY_REF_BADGE_PREFIX,
-            PrivateSyntaxKind::BadgeRef,
-        ),
-        (
-            STRAVIA_THINKING_BADGE_PREFIX,
-            PrivateSyntaxKind::BadgeThinking,
-        ),
-        (STRAVIA_TAG_BADGE_END, PrivateSyntaxKind::BadgeEnd),
-        (
-            LEGACY_HISTORY_MARKER_PREFIX,
-            PrivateSyntaxKind::LegacyMarker,
-        ),
-        (
-            PROJECTION_DELIMITER_PREFIX,
-            PrivateSyntaxKind::LegacyProjection,
-        ),
-    ];
-    let mut best: Option<(usize, PrivateSyntaxKind)> = None;
-    for (prefix, kind) in PATTERNS {
-        if let Some(pos) = text.find(prefix)
-            && best.is_none_or(|(best_pos, _)| pos < best_pos)
-        {
-            best = Some((pos, kind));
-            if pos == 0 {
-                break;
+    for pos in memchr::memchr2_iter(b'<', b'[', text.as_bytes()) {
+        let prefixes: &[_] = if text.as_bytes()[pos] == b'<' {
+            &COMMENT_PREFIXES
+        } else {
+            &BADGE_PREFIXES
+        };
+        for &(prefix, kind) in prefixes {
+            if text[pos..].starts_with(prefix) {
+                return Some((pos, kind));
             }
         }
     }
-    best
+    None
 }
 
 fn consume_malformed_private_syntax(text: &str) -> &str {
@@ -1940,6 +1944,29 @@ pub fn mark_current_run_projected(items: &mut [AiItem]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_syntax_matches_leftmost_prefix_search() {
+        let patterns = || COMMENT_PREFIXES.into_iter().chain(BADGE_PREFIXES);
+        let check = |text: &str| {
+            let expected = patterns()
+                .filter_map(|(prefix, kind)| text.find(prefix).map(|pos| (pos, kind)))
+                .min_by_key(|pair| pair.0);
+            assert_eq!(next_private_syntax(text), expected, "{text:?}");
+        };
+        for text in ["", "纯文本", "[Stravia] <!-- Strav <[<!--s:"] {
+            check(text);
+        }
+        for (prefix, _) in patterns() {
+            check(prefix);
+            let partial = &prefix[..prefix.char_indices().next_back().unwrap().0];
+            check(partial);
+            for (nested, _) in patterns() {
+                check(&format!("伪[<<{prefix}嵌套{nested}]-->"));
+                check(&format!("{partial}{nested}"));
+            }
+        }
+    }
 
     const REFERENCE: &str = "abcdefghijklmnopqrstuvwxyzab";
 
