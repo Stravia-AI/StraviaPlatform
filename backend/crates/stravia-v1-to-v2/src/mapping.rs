@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 
 // 0014 的全局候选投影没有独立 v1 来源，待两种导入路径写完后统一构建。
 // 0015 两张派生表由日叶触发器维护，不加入 SAME，也不另行插入。
-pub const CE_TARGET_VERSION: i64 = 17;
+pub const CE_TARGET_VERSION: i64 = 18;
 
 pub const PROJECTION_BATCH: usize = 16;
 
@@ -50,10 +50,10 @@ pub const SAME:&str="settings instance_window_counts admin_identity admin_sessio
 providers provider_oauth_credentials provider_models provider_model_fingerprints provider_model_cost_rules provider_model_sync_state provider_cost_plans provider_account_holds provider_allowance_samples provider_allowance_suspensions models project_models agent_definition_configs workers model_backends model_changes web_providers worker_credentials worker_enrollment_tokens worker_models worker_model_download_jobs worker_model_license_acceptances worker_engine_spec_caches worker_telemetry_buckets worker_telemetry_gpu_buckets
 content_scopes contents vendor_plugins vendor_plugin_sources vendor_plugin_catalogs vendor_plugin_seen_digests vendor_private_state vendor_atomic_lineages vendor_atomic_provider_fences vendor_atomic_leases vendor_atomic_cells vendor_atomic_checkpoints vendor_atomic_checkpoint_cells vendor_atomic_journal_nodes vendor_atomic_journal_pins vendor_atomic_boundary_facts
 turn_nodes history_markers history_marker_contents turn_node_markers public_tool_executions tool_child_deliveries native_compactions native_compaction_sources native_compaction_states turn_node_compactions prompt_admission_epoch prompt_admissions history_retention_watermarks artifacts artifact_download_grants worker_transfer_grants credential_custom_rules reversible_redaction_mappings turn_node_redaction_mappings
-interaction_observations inference_run_observations model_turn_observations target_attempt_observations rejected_request_observations observation_events observation_event_contents observation_tail_sources credential_mapping_reuses history_search_segments";
+interaction_observations inference_run_observations model_turn_observations target_attempt_observations rejected_request_observations observation_events observation_tail_sources credential_mapping_reuses history_search_segments";
 // personal_key_owners 同时覆盖已删除的个人 Key，stats_model_breakdown_buckets
 // 即 v1 的 archive UNION ALL 未 folded facts 再按维度聚合，避免第二份统计口径。
-pub const EXTRA: &str = "provider_allowance_guards vendor_data_recovery worker_text_route_spaces model_change_items turn_node_contents turn_node_payloads turn_node_retention turn_node_atomic_checkpoints native_compaction_atomic_checkpoints provider_model_allowance_suspensions instance_window_clock media_derivatives audio_transcript_derivatives history_search_progress observation_delivered_markers observation_pending_tools api_key_spend project_spend user_spend stats_usage_buckets personal_key_owners stats_model_breakdown_buckets vendor_plugin_check_sequence content_gc history_marker_gc turn_node_gc native_compaction_gc redaction_mapping_gc";
+pub const EXTRA: &str = "observation_event_contents provider_allowance_guards vendor_data_recovery worker_text_route_spaces model_change_items turn_node_contents turn_node_payloads turn_node_retention turn_node_atomic_checkpoints native_compaction_atomic_checkpoints provider_model_allowance_suspensions instance_window_clock media_derivatives audio_transcript_derivatives history_search_progress observation_delivered_markers observation_pending_tools api_key_spend project_spend user_spend stats_usage_buckets personal_key_owners stats_model_breakdown_buckets vendor_plugin_check_sequence content_gc history_marker_gc turn_node_gc native_compaction_gc redaction_mapping_gc";
 pub const MERGED: &str = "instance_window_state artifact_derivatives observation_ephemeral_refs history_search_interactions spend_ledgers usage_rollups_15m model_rollups_15m";
 // 退役：artifact_upload{s,_parts}、stats_usage_batch{,_sources}、
 // stats_usage_checkpoints、instance_window_{requests,publications}；其余影子表由上面的视图或序列承接。
@@ -84,17 +84,11 @@ pub async fn prepare(
     db: &mut Pg,
     progress: &mut super::Progress<'_>,
     staging: crate::Staging,
-    src: &mut crate::Source,
 ) -> Result<()> {
     timestamps(db, staging).await?;
     staging
         .ddl(db, include_str!("projection.sql").into())
         .await?;
-    if matches!(src, crate::Source::Pg(_)) {
-        staging
-            .ddl(db, include_str!("pg_projection.sql").into())
-            .await?;
-    }
     let invalid: bool = sqlx::query_scalar(
         "SELECT count(*)<>0 FROM _stravia_v1_turn_refs r
          LEFT JOIN _stravia_v1_turn_nodes n USING(node_pk,scope_id)
@@ -109,7 +103,25 @@ pub async fn prepare(
             "turn_node_contents"
         )
     );
+    let invalid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM _stravia_v1_event_refs WHERE valid IS NOT TRUE)",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    ensure!(
+        !invalid,
+        crate::MigrationError::dirty(
+            "observation_event_contents: invalid ordinal or tool result".into(),
+            "observation_event_contents"
+        )
+    );
     for (child, key, parent, pk) in [
+        (
+            "observation_event_contents",
+            "sequence",
+            "observation_events",
+            "sequence",
+        ),
         (
             "provider_allowance_guards",
             "provider_id",
@@ -209,9 +221,9 @@ fn join(table: &str) -> &'static str {
         }
         "observation_events" => {
             "LEFT JOIN _stravia_v1_event_days d USING(sequence)
+             LEFT JOIN _stravia_v1_event_refs refs ON refs.sequence=s.sequence
              LEFT JOIN _stravia_v1_history_search_progress p ON p.interaction_id=s.interaction_id"
         }
-        "observation_event_contents" => "LEFT JOIN _stravia_v1_event_days d USING(sequence)",
         "inference_run_observations"
         | "model_turn_observations"
         | "target_attempt_observations"
@@ -227,6 +239,9 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         ("interaction_observations", "tool_lineage_tip") => "NULL::text",
         ("inference_run_observations", "parent_partition_day") => "NULL::date",
         ("inference_run_observations", "stats_rolled_up") => "s.finished_at IS NOT NULL",
+        ("observation_events", "content_ids") => "refs.content_ids",
+        ("observation_events", "tool_ids") => "refs.tool_ids",
+        ("observation_events", "tool_is_errors") => "refs.tool_is_errors",
         // FirstNormalTransactionId 只标记已索引的前缀；尾部必须保留实际提交事务。
         ("observation_events", "commit_xid") => {
             "CASE WHEN s.sequence::bigint<=p.last_event_sequence::bigint THEN '3'::xid8 ELSE pg_current_xact_id() END"

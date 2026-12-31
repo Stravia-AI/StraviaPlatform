@@ -199,16 +199,11 @@ impl ObservationStore {
                 remember_deleted_sequences(&mut tx, interaction.as_slice(), rejected_max, day)
                     .await?;
                 if let (Some(id), Some(day)) = (&interaction, day) {
-                    let scopes: Vec<i64> = sqlx::query_scalar(
-                        "SELECT DISTINCT c.scope_id FROM observation_event_contents r JOIN contents c ON c.id=r.content_id WHERE partition_day=$2 AND sequence IN (SELECT sequence FROM observation_events WHERE partition_day=$2 AND interaction_id=$1)",
-                    )
-                    .bind(id).bind(day)
-                    .fetch_all(&mut *tx)
-                    .await?;
+                    let scopes: Vec<i64> = sqlx::query_scalar("SELECT s.id FROM interaction_observations i JOIN content_scopes s ON s.principal='api-key:'||i.principal WHERE i.id=$1 AND i.partition_day=$2")
+                        .bind(id).bind(day).fetch_all(&mut *tx).await?;
                     for sql in [
                         "DELETE FROM history_search_interactions WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM history_search_segments WHERE partition_day=$2 AND interaction_id=$1",
-                        "DELETE FROM observation_event_contents WHERE partition_day=$2 AND sequence IN (SELECT sequence FROM observation_events WHERE partition_day=$2 AND interaction_id=$1)",
                         "DELETE FROM observation_events WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM credential_mapping_reuses WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM observation_ephemeral_refs WHERE partition_day=$2 AND interaction_id=$1",
@@ -384,7 +379,7 @@ impl ObservationStore {
                     .await?;
                 remember_deleted_sequences(&mut tx, &interaction_ids, rejected_max, None).await?;
                 // 级联删除前只提取受影响的作用域，不把整段历史的正文 ID 带回应用。
-                let scopes: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT c.scope_id FROM observation_event_contents r JOIN contents c ON c.id=r.content_id JOIN observation_events e USING(partition_day,sequence) WHERE e.interaction_id = ANY($1)")
+                let scopes: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT s.id FROM interaction_observations i JOIN content_scopes s ON s.principal='api-key:'||i.principal WHERE i.id=ANY($1) ORDER BY s.id")
                     .bind(&interaction_ids)
                     .fetch_all(&mut *tx)
                     .await?;

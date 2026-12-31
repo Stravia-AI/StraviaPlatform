@@ -42,7 +42,7 @@ async fn observation_scope_is_identical_for_cookie_and_oauth() -> anyhow::Result
     for cli in [true, false] {
         for path in [
             "interactions",
-            "contents?ids=1",
+            "contents?ids=1&interaction_ids=missing",
             "interactions/denied?project_id=default",
             "interactions/denied/events?project_id=default",
             "interactions/denied/live?project_id=default",
@@ -106,7 +106,7 @@ async fn observation_oauth_reads_registered_project_and_global_targets() -> anyh
     for project in [None, Some("default")] {
         for (path, expected) in [
             ("interactions", 200),
-            ("contents?ids=1", 200),
+            ("contents?ids=1&interaction_ids=missing", 200),
             ("interactions/missing", 404),
             ("interactions/missing/events", 404),
             // 全局订阅允许监听尚未落库的交互；项目订阅必须先验证历史归属。
@@ -146,9 +146,9 @@ async fn observation_oauth_reads_registered_project_and_global_targets() -> anyh
             if path.starts_with("contents") {
                 assert_eq!(response.headers()["cache-control"], "private, no-cache");
                 let url = if project.is_some() {
-                    "/api/v1/observations/contents?ids=1&project_id=default"
+                    "/api/v1/observations/contents?ids=1&interaction_ids=missing&project_id=default"
                 } else {
-                    "/api/v1/observations/contents?ids=1"
+                    "/api/v1/observations/contents?ids=1&interaction_ids=missing"
                 };
                 let cached = app
                     .clone()
@@ -182,12 +182,16 @@ async fn observation_oauth_reads_registered_project_and_global_targets() -> anyh
 async fn get_contents(
     app: &axum::Router,
     token: &str,
+    interactions: &[String],
     ids: &[i64],
     if_none_match: Option<&str>,
 ) -> anyhow::Result<(StatusCode, Option<String>, serde_json::Value)> {
     let joined = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-    let mut request = Request::get(format!("/api/v1/observations/contents?ids={joined}"))
-        .header("authorization", format!("Bearer {token}"));
+    let mut request = Request::get(format!(
+        "/api/v1/observations/contents?ids={joined}&interaction_ids={}",
+        interactions.join(",")
+    ))
+    .header("authorization", format!("Bearer {token}"));
     if let Some(value) = if_none_match {
         request = request.header("if-none-match", value);
     }
@@ -228,7 +232,7 @@ async fn project_observation_requests_exclude_unattributed_history() -> anyhow::
         ),
         (
             format!(
-                "contents?ids={}&project_id=default",
+                "contents?ids={}&interaction_id={id}&project_id=default",
                 seeded.input_content_ids[0]
             ),
             StatusCode::OK,
@@ -263,13 +267,20 @@ async fn observation_contents_scope_visibility_and_mask_per_owner() -> anyhow::R
     let owner = seed_observation_input(&gateway, "owner-a", &text).await?;
     let other = seed_observation_input(&gateway, "owner-b", &text).await?;
     seed_credential_mapping(&gateway, "owner-a", CONTENT_SECRET).await?;
+    let scope = [owner.interaction_id, other.interaction_id];
     let owner_id = owner.input_content_ids[0];
     let other_id = other.input_content_ids[0];
     assert_ne!(owner_id, other_id, "不同主体的相同正文不共享内容行");
 
     // 未知 id 被静默省略，顺序遵循请求，且不泄露存在性。
-    let (status, _, body) =
-        get_contents(&app, &token, &[other_id, 9_000_000_000, owner_id], None).await?;
+    let (status, _, body) = get_contents(
+        &app,
+        &token,
+        &scope,
+        &[other_id, 9_000_000_000, owner_id],
+        None,
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK);
     let contents = body["data"]["contents"].as_array().expect("contents");
     let ids: Vec<i64> = contents
@@ -289,7 +300,7 @@ async fn observation_contents_scope_visibility_and_mask_per_owner() -> anyhow::R
     );
 
     // 全部不可见时返回空集合而不是 404。
-    let (status, _, body) = get_contents(&app, &token, &[9_000_000_001], None).await?;
+    let (status, _, body) = get_contents(&app, &token, &scope, &[9_000_000_001], None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["contents"], serde_json::json!([]));
     Ok(())
@@ -323,12 +334,18 @@ async fn observation_contents_enforce_owner_before_cache_validation() -> anyhow:
     let denied = seed_observation_input(&gateway, "a", "X-Auth-Token private").await?;
     let other = seed_observation_input(&gateway, "b", "public").await?;
     let ids = denied.input_content_ids;
-    let old = format!("\"{}\"", admin.observation_contents(&ids, None).await?.etag);
-    let (status, etag, body) = get_contents(&app, &token, &ids, Some(&old)).await?;
+    let scope = [denied.interaction_id.clone(), other.interaction_id];
+    let old = format!(
+        "\"{}\"",
+        admin.observation_contents(&ids, &scope, None).await?.etag
+    );
+    let (status, etag, body) = get_contents(&app, &token, &scope, &ids, Some(&old)).await?;
     assert_eq!(status, 200);
     assert_eq!(body["data"]["contents"][0]["body"], "X-Auth-Token private");
     assert_eq!(
-        get_contents(&app, &token, &ids, etag.as_deref()).await?.0,
+        get_contents(&app, &token, &scope, &ids, etag.as_deref())
+            .await?
+            .0,
         304
     );
     let mut auth =
@@ -343,13 +360,13 @@ async fn observation_contents_enforce_owner_before_cache_validation() -> anyhow:
         None,
     );
     assert_eq!(
-        get_contents(&restricted, &token, &other.input_content_ids, None)
+        get_contents(&restricted, &token, &scope, &other.input_content_ids, None)
             .await?
             .0,
         200
     );
     assert_eq!(
-        get_contents(&restricted, &token, &ids, etag.as_deref())
+        get_contents(&restricted, &token, &scope, &ids, etag.as_deref())
             .await?
             .0,
         403
@@ -358,6 +375,7 @@ async fn observation_contents_enforce_owner_before_cache_validation() -> anyhow:
         get_contents(
             &restricted,
             &token,
+            &scope,
             &[other.input_content_ids[0], ids[0]],
             None
         )
@@ -376,36 +394,39 @@ async fn observation_contents_etag_tracks_bodies_and_mapping_version() -> anyhow
         seed_observation_input(&gateway, "owner-a", &format!("use {CONTENT_SECRET}")).await?;
     seed_credential_mapping(&gateway, "owner-a", CONTENT_SECRET).await?;
     let ids = seeded.input_content_ids;
+    let scope = [seeded.interaction_id];
 
-    let (status, etag, first) = get_contents(&app, &token, &ids, None).await?;
+    let (status, etag, first) = get_contents(&app, &token, &scope, &ids, None).await?;
     assert_eq!(status, StatusCode::OK);
     let etag = etag.expect("etag header");
     assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
-    let stale = etag.replace("obs-v4-", "obs-v3-");
+    let stale = etag.replace("obs-v5-", "obs-v4-");
     assert_eq!(
-        get_contents(&app, &token, &ids, Some(&stale)).await?.0,
+        get_contents(&app, &token, &scope, &ids, Some(&stale))
+            .await?
+            .0,
         StatusCode::OK
     );
 
     // 同样的正文与映射：重复请求得到同一 ETag，带 If-None-Match 时 304 且无正文。
-    let (status, again, repeated) = get_contents(&app, &token, &ids, None).await?;
+    let (status, again, repeated) = get_contents(&app, &token, &scope, &ids, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again.as_deref(), Some(etag.as_str()));
     assert_eq!(repeated, first);
-    let (status, _, empty) = get_contents(&app, &token, &ids, Some(&etag)).await?;
+    let (status, _, empty) = get_contents(&app, &token, &scope, &ids, Some(&etag)).await?;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(empty.is_null());
-    let (status, _, _) = get_contents(&app, &token, &ids, Some("\"stale\"")).await?;
+    let (status, _, _) = get_contents(&app, &token, &scope, &ids, Some("\"stale\"")).await?;
     assert_eq!(status, StatusCode::OK, "不匹配的 ETag 必须返回完整响应");
     let listed = format!("\"other\", {etag}");
-    let (status, _, _) = get_contents(&app, &token, &ids, Some(&listed)).await?;
+    let (status, _, _) = get_contents(&app, &token, &scope, &ids, Some(&listed)).await?;
     assert_eq!(
         status,
         StatusCode::NOT_MODIFIED,
         "If-None-Match 列表中任一命中即 304"
     );
     let weak = format!("W/{etag}");
-    let (status, _, empty) = get_contents(&app, &token, &ids, Some(&weak)).await?;
+    let (status, _, empty) = get_contents(&app, &token, &scope, &ids, Some(&weak)).await?;
     assert_eq!(
         status,
         StatusCode::NOT_MODIFIED,
@@ -413,16 +434,16 @@ async fn observation_contents_etag_tracks_bodies_and_mapping_version() -> anyhow
     );
     assert!(empty.is_null());
     let weak_listed = format!("W/\"other\", W/{etag}");
-    let (status, _, _) = get_contents(&app, &token, &ids, Some(&weak_listed)).await?;
+    let (status, _, _) = get_contents(&app, &token, &scope, &ids, Some(&weak_listed)).await?;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
-    let (status, _, _) = get_contents(&app, &token, &ids, Some("W/\"stale\"")).await?;
+    let (status, _, _) = get_contents(&app, &token, &scope, &ids, Some("W/\"stale\"")).await?;
     assert_eq!(status, StatusCode::OK, "不匹配的弱 ETag 必须返回完整响应");
-    let (status, _, _) = get_contents(&app, &token, &ids, Some("*")).await?;
+    let (status, _, _) = get_contents(&app, &token, &scope, &ids, Some("*")).await?;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
 
     // 映射版本变化后，旧 ETag 失效，客户端必须重新拉取遮蔽后的正文。
     seed_credential_mapping(&gateway, "owner-a", CONTENT_SECRET_ROTATED).await?;
-    let (status, changed, _) = get_contents(&app, &token, &ids, Some(&etag)).await?;
+    let (status, changed, _) = get_contents(&app, &token, &scope, &ids, Some(&etag)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_ne!(changed.as_deref(), Some(etag.as_str()));
     Ok(())
@@ -434,8 +455,8 @@ async fn observation_contents_responses_require_revalidation_before_reuse() -> a
     let (gateway, app, token) = contents_fixture(directory.path()).await?;
     let seeded = seed_observation_input(&gateway, "owner-a", "cacheable body").await?;
     let uri = format!(
-        "/api/v1/observations/contents?ids={}",
-        seeded.input_content_ids[0]
+        "/api/v1/observations/contents?ids={}&interaction_id={}",
+        seeded.input_content_ids[0], seeded.interaction_id
     );
     let request = |if_none_match: Option<&str>| -> anyhow::Result<Request<Body>> {
         let mut request = Request::get(&uri).header("authorization", format!("Bearer {token}"));
@@ -483,7 +504,7 @@ async fn observation_contents_accepts_the_id_cap_and_requires_admin() -> anyhow:
     let directory = tempfile::tempdir()?;
     let (_gateway, app, token) = contents_fixture(directory.path()).await?;
     let at_cap: Vec<i64> = (1..=256).collect();
-    let (status, _, body) = get_contents(&app, &token, &at_cap, None).await?;
+    let (status, _, body) = get_contents(&app, &token, &["missing".into()], &at_cap, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["contents"], serde_json::json!([]));
 
@@ -580,6 +601,34 @@ async fn observation_contents_rejects_invalid_ids_with_stable_code() -> anyhow::
     auth.ensure_native_admin().await?;
     let app = desktop_admin_router(gateway, auth.clone());
     let tokens = auth.login_native().await?;
+    for filter in [
+        "",
+        "&interaction_ids=",
+        "&interaction_ids=a,,b",
+        "&interaction_id=bad%20id",
+        "&interaction_ids=a&interaction_id=b",
+        "&interaction_ids=a&interaction_ids=b",
+        &format!(
+            "&interaction_ids={}",
+            (1..=65)
+                .map(|n| format!("i{n}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/observations/contents?ids=1{filter}"))
+                    .header("authorization", format!("Bearer {}", tokens.access_token))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{filter}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(body["code"], "invalid_observation_filter", "{filter}");
+    }
     let too_many = (1..=257)
         .map(|id| id.to_string())
         .collect::<Vec<_>>()
@@ -603,9 +652,12 @@ async fn observation_contents_rejects_invalid_ids_with_stable_code() -> anyhow::
         let response = app
             .clone()
             .oneshot(
-                Request::get(format!("/api/v1/observations/contents{query}"))
-                    .header("authorization", format!("Bearer {}", tokens.access_token))
-                    .body(Body::empty())?,
+                Request::get(format!(
+                    "/api/v1/observations/contents?interaction_ids=missing&{}",
+                    query.trim_start_matches('?')
+                ))
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
             )
             .await?;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");

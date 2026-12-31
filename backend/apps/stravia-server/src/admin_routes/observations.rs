@@ -343,6 +343,8 @@ pub(super) struct EventQuery {
 #[derive(Debug, Deserialize)]
 pub(super) struct ContentQuery {
     ids: Option<String>,
+    interaction_ids: Option<String>,
+    interaction_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -411,22 +413,33 @@ const DETAIL_ERRORS: &[&str] = &[
 #[utoipa::path(get,path="/observations/contents",operation_id="observation_contents",
     extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &["invalid_observation_ids", "invalid_observation_filter", "observation_unavailable"])))),
     tag="observation",
-params(("ids"=String,Query), ("project_id"=Option<String>,Query), ("If-None-Match"=Option<String>,Header)),
+params(("ids"=String,Query), ("interaction_ids"=String,Query,description="Comma-separated interaction IDs (1–64); interaction_id is accepted as an alias"), ("project_id"=Option<String>,Query), ("If-None-Match"=Option<String>,Header)),
 responses((status=200,description="Contents",body=schema::ObservationResult<schema::ContentPage>, headers(("ETag"=String,description="Quoted representation validator"),("Cache-Control"=String,description="private, no-cache"))),(status=304,description="Not modified", headers(("ETag"=String,description="Quoted representation validator"),("Cache-Control"=String,description="private, no-cache"))),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn observation_contents(
     access: ObservationRead,
     State(gateway): State<Gateway>,
     Query(scope): Query<ProjectQuery>,
     request_headers: HeaderMap,
-    Query(query): Query<ContentQuery>,
+    query: Result<Query<ContentQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return observation_query_error(ObservationQueryError::InvalidFilter.into());
+    };
+    let raw = match (query.interaction_ids, query.interaction_id) {
+        (Some(a), Some(b)) if a != b => {
+            return observation_query_error(ObservationQueryError::InvalidFilter.into());
+        }
+        (Some(a), _) | (_, Some(a)) => a,
+        _ => String::new(),
+    };
+    let interactions: Vec<_> = raw.split(',').map(str::to_owned).collect();
     let ids = match parse_content_ids(query.ids.as_deref()) {
         Ok(ids) => ids,
         Err(error) => return observation_query_error(error.into()),
     };
     match gateway
         .admin()
-        .observation_contents(&ids, scope.project_id.as_deref())
+        .observation_contents(&ids, &interactions, scope.project_id.as_deref())
         .await
     {
         Ok(batch) => {
@@ -463,8 +476,8 @@ async fn observation_contents(
                     }
                 }
             }
-            // HTTP 响应边界改变时递增版本；使沿用旧版本（obs-v3）的客户端缓存失效并重取。
-            let etag = format!("\"obs-v4-{}\"", batch.etag);
+            // HTTP 响应边界改变时递增版本；使沿用旧版本（obs-v4）的客户端缓存失效并重取。
+            let etag = format!("\"obs-v5-{}\"", batch.etag);
             let mut response = if super::request_matches_etag(&request_headers, &etag) {
                 StatusCode::NOT_MODIFIED.into_response()
             } else {

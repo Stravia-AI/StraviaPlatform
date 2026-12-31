@@ -134,10 +134,10 @@ async fn bodies(
     let mut out = HashMap::<i64, Vec<Body>>::new();
     if !sequences.is_empty() {
         let rows = sqlx::query_as::<_, (i64, i64, Vec<u8>, i64, i64, Vec<u8>)>(
-            "SELECT r.sequence,r.content_id,c.digest,c.format::bigint,c.raw_len,c.body
-             FROM observation_event_contents r LEFT JOIN contents c ON c.id=r.content_id
+            "SELECT e.sequence,r.content_id,c.digest,c.format::bigint,c.raw_len,c.body
+             FROM observation_events e CROSS JOIN LATERAL unnest(e.content_ids) WITH ORDINALITY r(content_id,ordinal) LEFT JOIN contents c ON c.id=r.content_id
              AND c.scope_id=(SELECT id FROM content_scopes WHERE principal=$1)
-             WHERE r.partition_day=$2 AND r.sequence=ANY($3) ORDER BY r.sequence,r.ordinal",
+             WHERE e.partition_day=$2 AND e.sequence=ANY($3) ORDER BY e.sequence,r.ordinal",
         )
         .bind(stravia_runtime_contract::continuation_key_for(
             key.principal,

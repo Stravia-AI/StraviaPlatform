@@ -383,7 +383,7 @@ async fn load_rows(store: &ObservationStore, sequences: &[i64]) -> anyhow::Resul
 
 /// 池读取与建索引事务读取同一组行；按连接实现，事务内读取才能看到未提交的写入。
 macro_rules! row_loader {
-    ($name:ident, $connection:ty, $db:ty) => {
+    ($name:ident, $connection:ty, $db:ty, $refs:literal) => {
         async fn $name(
             connection: &mut $connection,
             sequences: &[i64],
@@ -422,7 +422,7 @@ macro_rules! row_loader {
                     );
                 }
                 let mut query = sqlx::QueryBuilder::<$db>::new(
-                    "SELECT sequence,content_id,tool_id,is_error FROM observation_event_contents WHERE sequence IN (",
+                    $refs,
                 );
                 let mut separated = query.separated(",");
                 for sequence in chunk {
@@ -451,5 +451,13 @@ macro_rules! row_loader {
     };
 }
 
-row_loader!(load_rows_sqlite, sqlx::SqliteConnection<'_>, sqlx::Sqlite);
-row_loader!(load_rows_postgres, sqlx::PgConnection<'_>, sqlx::Postgres);
+row_loader!(
+    load_rows_sqlite,
+    sqlx::SqliteConnection<'_>,
+    sqlx::Sqlite,
+    "SELECT sequence,content_id,tool_id,is_error FROM observation_event_contents WHERE sequence IN ("
+);
+row_loader!(load_rows_postgres, sqlx::PgConnection<'_>, sqlx::Postgres,
+    "SELECT sequence,t.content_id,t.tool_id,t.is_error FROM observation_events e CROSS JOIN LATERAL
+        unnest(e.content_ids,e.tool_ids,e.tool_is_errors) WITH ORDINALITY t(content_id,tool_id,is_error,ordinal)
+        WHERE e.content_ids IS NOT NULL AND sequence IN (");

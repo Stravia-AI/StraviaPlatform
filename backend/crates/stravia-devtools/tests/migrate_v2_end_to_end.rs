@@ -277,7 +277,7 @@ async fn roundtrip(pg: bool, source: &str) -> Result<()> {
             AND (SELECT call_payload='{"a":[true,null],"b":9007199254740993}'::jsonb FROM history_markers WHERE reference='marker')
             AND (SELECT partition_day='2024-01-31' AND usage_recorded AND cost_usd_nanos=9007199254740993 FROM target_attempt_observations WHERE id='t')
             AND (SELECT partition_day='2024-01-31' AND finished_at IS NULL FROM model_turn_observations WHERE id='turn')
-            AND (SELECT partition_day='2024-01-31' AND is_error AND content_id=101 FROM observation_event_contents WHERE sequence=76)
+            AND (SELECT partition_day='2024-01-31' AND content_ids=ARRAY[101::bigint] AND tool_ids=ARRAY['tool'] AND tool_is_errors=ARRAY[true] FROM observation_events WHERE sequence=76)
             AND (SELECT partition_day='2024-01-31' AND extract(epoch FROM expires_at)*1000=1706745600011 FROM observation_tail_sources WHERE run_id='r')
             AND NOT EXISTS(SELECT FROM pg_class WHERE relnamespace=quote_ident(current_schema())::regnamespace AND starts_with(relname,'_stravia_v1_'))"#).fetch_one(&pool).await?;
         assert!(direct);

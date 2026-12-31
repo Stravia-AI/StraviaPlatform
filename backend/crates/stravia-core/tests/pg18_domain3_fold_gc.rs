@@ -59,15 +59,14 @@ async fn expired_history_day_rolls_back_then_releases_only_exclusive_content() -
     let today = Utc::now().date_naive();
     let day = today.pred_opt().unwrap();
     let cutoff = today.and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let ids: Vec<i64> = sqlx::query_scalar("WITH s AS (INSERT INTO content_scopes(principal) VALUES('reader') RETURNING id)
+    let ids: Vec<i64> = sqlx::query_scalar("WITH s AS (INSERT INTO content_scopes(principal) VALUES('api-key:reader') RETURNING id)
         INSERT INTO contents(scope_id,digest,format,raw_len,body) SELECT id,sha256(body),0,1,body FROM s CROSS JOIN unnest(ARRAY['a'::bytea,'b'::bytea]) AS body RETURNING id")
         .fetch_all(pool).await?;
     for (date, id, refs) in [(day, "old", &ids[..]), (today, "shared", &ids[1..])] {
         sqlx::query("INSERT INTO interaction_observations(partition_day,id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
             VALUES ($1,$2,'reader',$2,$2,'route','completed',$1::date,$1::date)")
             .bind(date).bind(id).execute(pool).await?;
-        sqlx::query("WITH e AS (INSERT INTO observation_events(partition_day,interaction_id,occurred_at,kind) VALUES($1,$2,$1::date,'meta') RETURNING sequence)
-            INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id) SELECT $1,sequence,n-1,content FROM e CROSS JOIN unnest($3::bigint[]) WITH ORDINALITY AS t(content,n)")
+        sqlx::query("INSERT INTO observation_events(partition_day,interaction_id,occurred_at,kind,content_ids) VALUES($1,$2,$1::date,'meta',$3)")
             .bind(date).bind(id).bind(refs).execute(pool).await?;
     }
     stravia_core::content_store::postgres::wait_for_fixture_watermark(&sqlx::PgPool::from_native(
@@ -81,7 +80,7 @@ async fn expired_history_day_rolls_back_then_releases_only_exclusive_content() -
         .await?;
     assert!(drop_day().await.is_err());
     busy.rollback().await?;
-    // 第二张表故障：首张表及正文入队必须一起回滚。
+    // 叶表故障时，分区删除与脏作用域登记必须一起回滚。
     let events = format!("observation_events_p{}", day.format("%Y%m%d"));
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE VIEW pin_events AS SELECT sequence FROM {events}"
@@ -91,9 +90,11 @@ async fn expired_history_day_rolls_back_then_releases_only_exclusive_content() -
     assert!(drop_day().await.is_err());
     sqlx::query("DROP VIEW pin_events").execute(pool).await?;
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM observation_event_contents")
-            .fetch_one(pool)
-            .await?,
+        sqlx::query_scalar::<_, i64>(
+            "SELECT sum(cardinality(content_ids))::bigint FROM observation_events"
+        )
+        .fetch_one(pool)
+        .await?,
         3
     );
     assert_eq!(
@@ -104,10 +105,23 @@ async fn expired_history_day_rolls_back_then_releases_only_exclusive_content() -
         .await?,
         0
     );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM content_gc_dirty_scopes")
+            .fetch_one(pool)
+            .await?,
+        0
+    );
+    let mut reader = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM contents LIMIT 1")
+        .execute(&mut *reader)
+        .await?;
     assert_eq!(drop_day().await?, Some((vec!["old".into()], 0)));
+    reader.rollback().await?;
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT s.principal FROM content_gc_dirty_scopes d JOIN content_scopes s ON s.id=d.scope_id").fetch_one(pool).await?,"api-key:reader");
     assert!(drop_day().await?.is_none());
     let stats = store.collect_domain3(10, Duration::ZERO).await?;
-    assert_eq!((stats.deleted, stats.referenced), (1, 1));
+    // 掉日只标脏 scope；共享正文在初筛已被排除，不再进入旧候选救活计数。
+    assert_eq!((stats.deleted, stats.referenced), (1, 0));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT id FROM contents")
             .fetch_all(pool)

@@ -8,7 +8,7 @@
 //! 1. 从 `pool.direct()` 获取连接后立即 `detach()` 脱离连接池，在独立物理连接上获取会话级
 //!    咨询锁；无论成功、出错、解锁失败还是调用方在 `await` 期间取消 Future，连接均显式关闭
 //!    或随 drop 断连，PostgreSQL 立即自动释放会话级咨询锁，绝不将持锁连接归还连接池。
-//! 2. 常规迁移与账本 `INSERT` 同事务。0013..0016 先在维护锁下分批提交可续跑的准备段，
+//! 2. 常规迁移与账本 `INSERT` 同事务。0013..0016、0018 先在维护锁下分批提交可续跑的准备段，
 //!    最后核验或发布与账本写入同事务；账本仍校验完整文件。
 
 use std::time::Instant;
@@ -33,6 +33,8 @@ const OBS_INDEX_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0015_observation_keys_and_members.sql");
 const TURN_ARRAYS_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0016_turn_content_arrays_and_xid_gc.sql");
+const OBS_ARRAYS_SQL: &str =
+    include_str!("../../../migrations/postgres-v2/0018_fold_obs_event_contents.sql");
 const ATOMIC_LEDGER: &str = "-- CE_ATOMIC_LEDGER";
 
 pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
@@ -136,6 +138,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         version: 17,
         description: "0017_drop_turn_node_contents",
         sql: include_str!("../../../migrations/postgres-v2/0017_drop_turn_node_contents.sql"),
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 18,
+        description: "0018_fold_obs_event_contents",
+        sql: OBS_ARRAYS_SQL,
         sha256: "",
     },
 ];
@@ -361,7 +369,7 @@ async fn run_migrations_on_locked_conn(
         let atomic_sql = if ledger_table == CE_MIGRATION_LEDGER_TABLE
             && matches!(
                 migration.sql,
-                OBS_DETACH_SQL | TAIL_INDEX_SQL | OBS_INDEX_SQL | TURN_ARRAYS_SQL
+                OBS_DETACH_SQL | TAIL_INDEX_SQL | OBS_INDEX_SQL | TURN_ARRAYS_SQL | OBS_ARRAYS_SQL
             ) {
             let (prepare, verify) = migration
                 .sql
@@ -528,6 +536,41 @@ mod tests {
     #[cfg(feature = "test-harness")]
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL 18"]
+    async fn upgrade_0018_preserves_event_xids_across_batches_and_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cluster = crate::test_harness::LocalPg18Cluster::start()?;
+        let pool = DbPool::connect(crate::PgPoolConfig::server(cluster.admin_url())).await?;
+        apply_migrations_under_lock(
+            &pool,
+            CE_MIGRATION_LEDGER_TABLE,
+            CE_MIGRATION_ADVISORY_LOCK_KEY,
+            &CE_MIGRATIONS[..15],
+            Some(&ce_baseline_sha256()),
+        )
+        .await?;
+        let db = pool.primary();
+        sqlx::raw_sql(include_str!("../tests/obs_array_upgrade.sql"))
+            .execute(db)
+            .await?;
+        sqlx::query("ALTER TABLE _stravia_migrations ADD CONSTRAINT stop_fold CHECK(version<18)")
+            .execute(db)
+            .await?;
+        let err = apply_ce_baseline(&pool).await.unwrap_err();
+        assert!(err.to_string().contains("stop_fold"), "{err}");
+        sqlx::query("ALTER TABLE _stravia_migrations DROP CONSTRAINT stop_fold")
+            .execute(db)
+            .await?;
+        apply_ce_baseline(&pool).await?;
+        let preserved:i64=sqlx::query_scalar("SELECT count(*) FROM observation_events e JOIN event_snapshot s USING(partition_day,sequence)
+            WHERE xid8send(e.commit_xid)=s.xid AND e.content_ids=s.ids AND e.tool_ids=ARRAY['first','second'] AND e.tool_is_errors=ARRAY[false,true]
+              AND to_regclass('observation_event_contents') IS NULL").fetch_one(db).await?;
+        assert_eq!(preserved, 16);
+        Ok(())
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL 18"]
     async fn upgrade_0014_backfills_tail_project_by_day_and_rolls_back() {
         let cluster = crate::test_harness::LocalPg18Cluster::start().unwrap();
         let pool = DbPool::connect(crate::PgPoolConfig::server(cluster.admin_url()))
@@ -686,7 +729,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(counts().await.unwrap(), (17, 0, leaves));
+        assert_eq!(counts().await.unwrap(), (18, 0, leaves - 8));
     }
 
     #[cfg(feature = "test-harness")]
@@ -707,7 +750,7 @@ mod tests {
         .await
         .unwrap();
         let state = || {
-            sqlx::query_as::<_,(i64,i64,i64)>("WITH family AS (SELECT to_regclass(t) AS id FROM unnest($1::text[]) t)
+            sqlx::query_as::<_,(i64,i64,i64)>("WITH family AS (SELECT to_regclass(t) AS id FROM unnest($1::text[] || ARRAY['observation_event_contents']) t)
             SELECT (SELECT max(version) FROM _stravia_migrations),
                    count(*) FILTER (WHERE conrelid IN (SELECT id FROM family) AND confrelid IN (SELECT id FROM family)),
                    count(*) FILTER (WHERE conname LIKE 'fk_obs_%' AND convalidated)
@@ -731,7 +774,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(state().await.unwrap(), (17, 0, leaves));
+        assert_eq!(state().await.unwrap(), (18, 0, leaves - 9));
         assert!(pool.check_ce_migrations_applied().await.unwrap());
     }
 
@@ -793,6 +836,7 @@ mod tests {
             TAIL_INDEX_SQL,
             OBS_INDEX_SQL,
             TURN_ARRAYS_SQL,
+            OBS_ARRAYS_SQL,
         ] {
             assert_eq!(sql.matches(ATOMIC_LEDGER).count(), 1);
         }
@@ -805,7 +849,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=17)
+                .eq(1..=18)
         );
     }
 

@@ -51,6 +51,24 @@ CREATE TEMP VIEW _stravia_v1_fold_spend_ledgers AS
 CREATE TEMP TABLE _stravia_v1_interaction_days AS SELECT id,pg_temp._stravia_v1_ms(started_at)::date partition_day FROM _stravia_v1_interaction_observations;
 CREATE UNIQUE INDEX ON _stravia_v1_interaction_days(id);
 ANALYZE _stravia_v1_interaction_days;
+
+ANALYZE _stravia_v1_observation_events(sequence,interaction_id,rejection_id),
+        _stravia_v1_observation_event_contents(sequence);
+CREATE TEMP TABLE _stravia_v1_event_days AS
+ SELECT e.sequence,coalesce(i.partition_day,pg_temp._stravia_v1_ms(r.occurred_at)::date,pg_temp._stravia_v1_ms(e.occurred_at)::date) partition_day
+ FROM _stravia_v1_observation_events e LEFT JOIN _stravia_v1_interaction_days i ON i.id=e.interaction_id
+ LEFT JOIN _stravia_v1_rejected_request_observations r ON r.id=e.rejection_id;
+CREATE UNIQUE INDEX ON _stravia_v1_event_days(sequence);
+ANALYZE _stravia_v1_event_days;
+
+CREATE TEMP TABLE _stravia_v1_event_refs AS
+ SELECT sequence, array_agg(content_id::bigint ORDER BY ordinal::bigint) content_ids,
+        CASE WHEN bool_or(tool_id IS NOT NULL) THEN array_agg(tool_id ORDER BY ordinal::bigint) END tool_ids,
+        CASE WHEN bool_or(tool_id IS NOT NULL) THEN array_agg(is_error::boolean ORDER BY ordinal::bigint) END tool_is_errors,
+        min(ordinal::bigint)=0 AND max(ordinal::bigint)=count(*)-1 AND count(DISTINCT ordinal::bigint)=count(*)
+        AND bool_and((tool_id IS NULL)=(is_error IS NULL) AND content_id IS NOT NULL) AS valid
+ FROM _stravia_v1_observation_event_contents GROUP BY sequence;
+ANALYZE _stravia_v1_event_refs(sequence);
 CREATE TEMP VIEW _stravia_v1_fold_observation_ephemeral_refs AS
  SELECT principal,'1'::text ref_kind,marker_reference ref_key,run_id,interaction_id,expires_at FROM _stravia_v1_observation_delivered_markers
  UNION ALL SELECT principal,'2',tool_id,run_id,interaction_id,expires_at FROM _stravia_v1_observation_pending_tools;

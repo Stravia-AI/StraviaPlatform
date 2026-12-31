@@ -301,8 +301,22 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
             message: "missing or out-of-scope content".into(),
         }
     );
+    let dangling:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM observation_events e CROSS JOIN LATERAL unnest(e.content_ids) r(id)
+        WHERE NOT EXISTS(SELECT FROM contents c WHERE c.id=r.id))").fetch_one(&mut *db).await?;
+    ensure!(
+        !dangling,
+        crate::MigrationError::VerifyFailed {
+            table: "observation_events".into(),
+            message: "missing content".into()
+        }
+    );
     // 独立核对折叠前后的基数，不以投影视图作为唯一证据。
     for (source, target, expression) in [
+        (
+            "observation_event_contents",
+            "observation_events",
+            "coalesce(sum(cardinality(content_ids)),0)",
+        ),
         (
             "turn_node_contents",
             "turn_nodes",
@@ -437,7 +451,7 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
         ok,
         "unvalidated constraints or DEFAULT partitions in target schema"
     );
-    let reserved="replica_leases instance_window_shard_state instance_window_minute_buckets rpm_window_counters ephemeral_auth_flows
+    let reserved="content_gc_dirty_scopes replica_leases instance_window_shard_state instance_window_minute_buckets rpm_window_counters ephemeral_auth_flows
        worker_replica_routes billing_entries stats_rollup_outbox audit_events provider_allowance_samples_v2
        provider_allowance_latest provider_allowance_reset_requests provider_allowance_reset_baselines";
     for table in reserved.split_whitespace() {

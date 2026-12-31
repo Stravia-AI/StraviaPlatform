@@ -140,16 +140,16 @@ async fn sqlite_turn_arrays_preserve_tool_links_and_verify_order() -> Result<()>
         .await?;
     pool.close().await;
     let report = migrate_and_verify(source(), url, &mut progress).await?;
-    assert!(report.tables.contains_key("observation_event_contents"));
+    assert!(!report.tables.contains_key("observation_event_contents"));
     assert!(!report.tables.contains_key("turn_node_contents"));
     let pg = sqlx::PgPool::connect(url).await?;
     let valid: bool = sqlx::query_scalar(
         "SELECT to_regclass('turn_node_contents') IS NULL
         AND array_send(n.content_ids)=array_send(ARRAY[7,4]::bigint[])
         AND n.payload=decode('00ff01','hex') AND n.is_checkpoint AND c.body=decode('00ff','hex')
-        AND r.content_id=4 AND r.ordinal=0 AND r.tool_id='tool-1' AND NOT r.is_error
-        FROM turn_nodes n JOIN observation_event_contents r ON r.content_id=n.content_ids[2]
-        JOIN contents c ON c.id=r.content_id WHERE n.node_pk=1 AND r.sequence=1",
+        AND r.content_ids=ARRAY[4::bigint] AND r.tool_ids=ARRAY['tool-1'] AND r.tool_is_errors=ARRAY[false]
+        FROM turn_nodes n JOIN observation_events r ON r.content_ids[1]=n.content_ids[2]
+        JOIN contents c ON c.id=r.content_ids[1] WHERE n.node_pk=1 AND r.sequence=1",
     )
     .fetch_one(&pg)
     .await?;

@@ -95,7 +95,7 @@ mod tests {
         let maintainer = db.pool().partition_maintainer();
         let config = monthly_and_gin();
         let daily = daily_plan(NonZeroU32::new(365).unwrap());
-        assert_eq!(daily.daily_specs.len(), 12);
+        assert_eq!(daily.daily_specs.len(), 11);
         assert_eq!(config.plan.monthly_specs.len(), 6);
         assert!(config.plan.monthly_detach_order.is_empty());
         for spec in &config.plan.monthly_specs {

@@ -385,11 +385,12 @@ def age_out_mapping(env: dict[str, Any], reference: str) -> None:
     """
     save_retention_days(env, "30")
     old = int(time.time() * 1000) - 20 * 86_400_000
+    # PG18 按候选时间领取节点，再复核 created_at；模拟旧写入时两者必须一起回拨。
     mapping_sql(
         env,
-        "UPDATE turn_nodes SET created_at = to_timestamp(%s / 1000.0) WHERE node_pk IN "
-        "(SELECT node_pk FROM turn_node_redaction_mappings WHERE reference = %s)",
-        old, reference,
+        "UPDATE turn_nodes SET created_at = to_timestamp(%s / 1000.0), gc_candidate_at = to_timestamp(%s / 1000.0) "
+        "WHERE node_pk IN (SELECT node_pk FROM turn_node_redaction_mappings WHERE reference = %s)",
+        old, old, reference,
     )
     mapping_sql(
         env,

@@ -448,18 +448,7 @@ macro_rules! backend {
                 scope_id: i64,
                 ids: &[i64],
             ) -> anyhow::Result<Vec<Body>> {
-                read_filtered(connection, Some(scope_id), ids, None).await
-            }
-
-            /// Read only rows with a visible observation reference in the same SQL
-            /// statement as the body, so an ID cannot be reused between authorization
-            /// and retrieval.
-            pub async fn read_observation_visible(
-                connection: &mut $conn,
-                ids: &[i64],
-                project_id: Option<&str>,
-            ) -> anyhow::Result<Vec<Body>> {
-                read_filtered(connection, None, ids, project_id).await
+                read_filtered(connection, scope_id, ids).await
             }
 
             // 历史逐轮增长时避免为每一种长度缓存一份预编译语句。
@@ -497,9 +486,8 @@ macro_rules! backend {
 
             async fn read_filtered(
                 connection: &mut $conn,
-                scope_id: Option<i64>,
+                scope_id: i64,
                 ids: &[i64],
-                project_id: Option<&str>,
             ) -> anyhow::Result<Vec<Body>> {
                 let mut sorted;
                 let unique = if ids.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -512,7 +500,7 @@ macro_rules! backend {
                 };
                 let mut bodies = Vec::with_capacity(unique.len());
                 for chunk in unique.chunks(READ_BATCH) {
-                    for row in read_encoded_filtered(connection, scope_id, chunk, project_id).await? {
+                    for row in read_encoded_filtered(connection, scope_id, chunk).await? {
                         bodies.push(super::super::decode_body(row)?);
                     }
                 }
@@ -530,32 +518,19 @@ macro_rules! backend {
                 if ids.is_empty() {
                     return Ok(Vec::new());
                 }
-                read_encoded_filtered(connection, Some(scope_id), ids, None).await
+                read_encoded_filtered(connection, scope_id, ids).await
             }
 
             async fn read_encoded_filtered(
                 connection: &mut $conn,
-                scope_id: Option<i64>,
+                scope_id: i64,
                 ids: &[i64],
-                project_id: Option<&str>,
             ) -> anyhow::Result<Vec<super::super::EncodedBody>> {
                 let mut query = sqlx::QueryBuilder::<$db>::new(
                     "SELECT id, digest, CAST(format AS BIGINT), raw_len, body FROM contents WHERE id IN (",
                 );
                 bind_read_ids(&mut query, ids);
-                if let Some(scope_id) = scope_id {
-                    query.push(" AND scope_id = ").push_bind(scope_id);
-                } else {
-                    query.push(" AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence");
-                    if PG { query.push(" AND e.partition_day=ec.partition_day"); }
-                    if let Some(project) = project_id {
-                        query.push(" JOIN interaction_observations i ON i.id=e.interaction_id");
-                        if PG { query.push(" AND i.partition_day=e.partition_day"); }
-                        query.push(" WHERE ec.content_id=contents.id AND i.project_id=").push_bind(project).push(")");
-                    } else {
-                        query.push(" WHERE ec.content_id=contents.id AND e.interaction_id IS NOT NULL)");
-                    }
-                }
+                query.push(" AND scope_id = ").push_bind(scope_id);
                 query.push(" ORDER BY id");
                 Ok(query.build_query_as().fetch_all(&mut *connection).await?)
             }
@@ -865,14 +840,13 @@ pub(crate) mod postgres_gc {
             tx.commit().await?;
             return Ok(None);
         };
-        // 0018 前 observation_event_contents 是权威全集，不能按事件年龄裁剪。
         // 年轻孤儿也必须保留脏标，直到阻挡 xmin 的长事务结束。
         let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
             "WITH live(id) AS (
             SELECT unnest(content_ids) FROM turn_nodes WHERE scope_id=$1
             UNION ALL SELECT content_id FROM history_marker_contents
             UNION ALL SELECT content_id FROM vendor_atomic_journal_nodes
-            UNION ALL SELECT content_id FROM observation_event_contents)
+            UNION ALL SELECT unnest(content_ids) FROM observation_events WHERE content_ids IS NOT NULL)
             SELECT c.id, CASE WHEN c.created_xid<$2::text::xid8 THEN coalesce(octet_length(c.body),0)::bigint END
             FROM contents c WHERE c.scope_id=$1 AND c.gc_candidate_at IS NULL
             AND NOT EXISTS (SELECT FROM live WHERE live.id=c.id) ORDER BY c.id",
@@ -930,12 +904,17 @@ pub(crate) mod postgres_gc {
         let live: HashSet<i64> = sqlx::query_scalar(
             "SELECT unnest(content_ids) FROM turn_nodes
             WHERE scope_id=$1 AND (created_xid::text)::numeric >= ($2::text)::numeric
-            UNION ALL SELECT r.content_id FROM observation_events e JOIN observation_event_contents r
-            USING(partition_day,sequence) WHERE e.commit_xid >= $2::text::xid8
+            UNION ALL SELECT unnest(content_ids) FROM observation_events
+            WHERE content_ids IS NOT NULL AND commit_xid >= $2::text::xid8
             UNION ALL SELECT content_id FROM history_marker_contents
             UNION ALL SELECT content_id FROM vendor_atomic_journal_nodes",
         )
-        .bind(s.scope).bind(&s.xmin).fetch_all(pool).await?.into_iter().collect();
+        .bind(s.scope)
+        .bind(&s.xmin)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
         for Mark { xid, ids } in marks {
             let (rescued, doomed): (Vec<_>, Vec<_>) =
                 ids.into_iter().partition(|id| live.contains(id));

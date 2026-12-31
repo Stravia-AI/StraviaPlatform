@@ -711,6 +711,7 @@ impl super::InteractionObservation {
     pub async fn observation_contents(
         &self,
         ids: &[i64],
+        interactions: &[String],
         project_id: Option<&str>,
     ) -> anyhow::Result<Vec<VisibleContent>> {
         if ids.is_empty()
@@ -719,16 +720,21 @@ impl super::InteractionObservation {
         {
             return Err(ObservationQueryError::InvalidContentIds.into());
         }
-        self.inner.store.observation_contents(ids, project_id).await
-    }
-
-    /// 内容 → 引用它的 Interaction，用于按主体遮蔽正文。
-    pub async fn content_interactions(
-        &self,
-        ids: &[i64],
-        project: Option<&str>,
-    ) -> anyhow::Result<std::collections::HashMap<i64, Vec<String>>> {
-        self.inner.store.content_interactions(ids, project).await
+        if !(1..=MAX_OBSERVATION_CONTENT_INTERACTIONS).contains(&interactions.len())
+            || interactions.iter().any(|id| {
+                id.is_empty()
+                    || id.len() > 256
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            return Err(ObservationQueryError::InvalidFilter.into());
+        }
+        self.inner
+            .store
+            .observation_contents(ids, interactions, project_id)
+            .await
     }
 
     /// 读取已落库的命中记录；排队中的命中可能暂不可见，不等待无关观测写入或 Debug 刷盘。
@@ -1438,29 +1444,18 @@ impl ObservationStore {
                 }
             }
             Self::Postgres(pool, _) => {
-                let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                    "SELECT tr.sequence,tr.content_id FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=",
-                );
-                query
-                    .push_bind(&record.interaction_id)
-                    .push(" AND tr.tool_id=")
-                    .push_bind(tool_id)
-                    .push(" ORDER BY tr.sequence DESC LIMIT 1");
-                let found: Option<(i64, i64)> = query.build_query_as().fetch_optional(pool).await?;
+                let found: Option<(i64,i64)> = sqlx::query_as("SELECT e.sequence,t.content_id FROM observation_events e
+                    CROSS JOIN LATERAL unnest(e.tool_ids,e.content_ids) t(tool_id,content_id)
+                    WHERE e.interaction_id=$1 AND e.tool_ids IS NOT NULL AND e.tool_ids @> ARRAY[$2::text] AND t.tool_id=$2
+                    ORDER BY e.sequence DESC LIMIT 1").bind(&record.interaction_id).bind(tool_id).fetch_optional(pool).await?;
                 if found.is_some() {
                     found
                 } else {
-                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT tr.sequence,tr.content_id FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE tr.tool_id=",
-                    );
-                    query
-                        .push_bind(tool_id)
-                        .push(" AND i.principal=")
-                        .push_bind(&record.principal)
-                        .push(" AND e.sequence<=")
-                        .push_bind(record.sequence)
-                        .push(" ORDER BY tr.sequence DESC LIMIT 1");
-                    query.build_query_as().fetch_optional(pool).await?
+                    sqlx::query_as("SELECT e.sequence,t.content_id FROM observation_events e
+                        JOIN interaction_observations i ON i.id=e.interaction_id AND i.partition_day=e.partition_day
+                        CROSS JOIN LATERAL unnest(e.tool_ids,e.content_ids) t(tool_id,content_id)
+                        WHERE e.tool_ids IS NOT NULL AND e.tool_ids @> ARRAY[$1::text] AND t.tool_id=$1 AND i.principal=$2 AND e.sequence<=$3
+                        ORDER BY e.sequence DESC LIMIT 1").bind(tool_id).bind(&record.principal).bind(record.sequence).fetch_optional(pool).await?
                 }
             }
         };
@@ -3459,9 +3454,9 @@ impl<
                 Self::Postgres(conn) => {
                     // 仅裁剪查询禁用计划复用，不改变外层快照事务的计划策略。
                     let query = if days.is_empty() {
-                        sqlx::query_as("SELECT sequence,content_id FROM observation_event_contents WHERE tool_id IS NULL AND sequence=ANY($1::bigint[]) ORDER BY sequence,ordinal").bind(chunk)
+                        sqlx::query_as("SELECT sequence,content_id FROM observation_events e CROSS JOIN LATERAL unnest(e.content_ids,e.tool_ids) WITH ORDINALITY t(content_id,child_tool,ordinal) WHERE child_tool IS NULL AND sequence=ANY($1::bigint[]) ORDER BY sequence,ordinal").bind(chunk)
                     } else {
-                        sqlx::query_as("SELECT sequence,content_id FROM observation_event_contents WHERE tool_id IS NULL AND partition_day=ANY($1::date[]) AND sequence=ANY($2::bigint[]) ORDER BY sequence,ordinal")
+                        sqlx::query_as("SELECT sequence,content_id FROM observation_events e CROSS JOIN LATERAL unnest(e.content_ids,e.tool_ids) WITH ORDINALITY t(content_id,child_tool,ordinal) WHERE child_tool IS NULL AND partition_day=ANY($1::date[]) AND sequence=ANY($2::bigint[]) ORDER BY sequence,ordinal")
                             .persistent(false).bind(days).bind(chunk)
                     };
                     query.fetch_all(&mut **conn).await?
@@ -3650,40 +3645,6 @@ impl<
 }
 
 impl ObservationStore {
-    /// 内容 → 引用它的 Interaction 列表，用于按主体做正文遮蔽和缓存版本。
-    pub(super) async fn content_interactions(
-        &self,
-        ids: &[i64],
-        project: Option<&str>,
-    ) -> anyhow::Result<std::collections::HashMap<i64, Vec<String>>> {
-        let mut owners = std::collections::HashMap::<i64, Vec<String>>::new();
-        for chunk in ids.chunks(IN_LIST_BATCH) {
-            macro_rules! select {
-                ($db:ty, $pool:expr) => {{
-                    let mut query = QueryBuilder::<$db>::new(
-                        "SELECT DISTINCT ec.content_id,e.interaction_id FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence ",
-                    );
-                    if let Some(project) = project {
-                        query.push("JOIN interaction_observations i ON i.id=e.interaction_id AND i.project_id=").push_bind(project);
-                    }
-                    query.push(" WHERE e.interaction_id IS NOT NULL AND ec.content_id IN (");
-                    let mut separated = query.separated(",");
-                    for id in chunk { separated.push_bind(*id); }
-                    separated.push_unseparated(")");
-                    query.build_query_as().fetch_all($pool).await?
-                }};
-            }
-            let rows: Vec<(i64, String)> = match self {
-                Self::Sqlite(pool, _) => select!(sqlx::Sqlite, pool),
-                Self::Postgres(pool, _) => select!(sqlx::Postgres, pool),
-            };
-            for (id, owner) in rows {
-                owners.entry(id).or_default().push(owner);
-            }
-        }
-        Ok(owners)
-    }
-
     /// 最新可见块展开后的正文；供 Bundle 摘要的 `latest_output_text` 使用。
     pub(super) async fn latest_visible_block_text(
         &self,
@@ -3719,30 +3680,41 @@ impl ObservationStore {
     pub(super) async fn observation_contents(
         &self,
         ids: &[i64],
+        interactions: &[String],
         project_id: Option<&str>,
     ) -> anyhow::Result<Vec<VisibleContent>> {
-        let bodies = match self {
-            Self::Sqlite(pool, _) => {
-                let mut connection = pool.acquire().await?;
-                crate::content_store::sqlite::read_observation_visible(
-                    &mut connection,
-                    ids,
-                    project_id,
-                )
-                .await?
-            }
-            Self::Postgres(pool, _) => {
-                let mut connection = pool.acquire().await?;
-                crate::content_store::postgres::read_observation_visible(
-                    &mut connection,
-                    ids,
-                    project_id,
-                )
-                .await?
-            }
+        // 引用、授权归属和正文共用一份快照，避免两次查询间删除或复用 ID。
+        type Row = (
+            i64,
+            Vec<u8>,
+            i64,
+            i64,
+            Vec<u8>,
+            sqlx::types::Json<Vec<String>>,
+        );
+        let bodies: Vec<Row> = match self {
+            Self::Sqlite(pool, _) => sqlx::query_as("WITH owners AS (
+                SELECT r.content_id,json_group_array(DISTINCT i.id) AS ids
+                FROM observation_event_contents r JOIN observation_events e ON e.sequence=r.sequence
+                JOIN interaction_observations i ON i.id=e.interaction_id
+                WHERE r.content_id IN (SELECT value FROM json_each(?1))
+                AND i.id IN (SELECT value FROM json_each(?2)) AND (?3 IS NULL OR i.project_id=?3)
+                GROUP BY r.content_id)
+                SELECT c.id,c.digest,c.format,c.raw_len,c.body,o.ids FROM owners o JOIN contents c ON c.id=o.content_id")
+                .bind(serde_json::to_string(ids)?).bind(serde_json::to_string(interactions)?).bind(project_id).fetch_all(pool).await?,
+            Self::Postgres(pool, _) => sqlx::query_as("WITH allowed AS MATERIALIZED (
+                SELECT partition_day,id FROM observation_member_index WHERE id=ANY($2::text[])
+                AND ($3::text IS NULL OR project_id=$3)), owners AS (
+                SELECT cid,json_agg(DISTINCT a.id) AS ids FROM allowed a CROSS JOIN LATERAL (
+                    SELECT content_ids FROM observation_events WHERE partition_day=a.partition_day
+                    AND interaction_id=a.id AND content_ids IS NOT NULL OFFSET 0
+                ) e CROSS JOIN LATERAL unnest(e.content_ids) cid WHERE cid=ANY($1::bigint[]) GROUP BY cid)
+                SELECT c.id,c.digest,c.format::bigint,c.raw_len,c.body,o.ids FROM owners o JOIN contents c ON c.id=o.cid")
+                .persistent(false).bind(ids).bind(interactions).bind(project_id).fetch_all(pool).await?,
         };
         let mut by_id = std::collections::HashMap::with_capacity(bodies.len());
-        for body in bodies {
+        for (id, digest, format, len, encoded, owners) in bodies {
+            let body = crate::content_store::decode_body((id, digest, format, len, encoded))?;
             let content = ObservationContent {
                 content_id: body.id,
                 format: body.format.into(),
@@ -3752,6 +3724,7 @@ impl ObservationStore {
             by_id.insert(
                 body.id,
                 VisibleContent {
+                    owners: owners.0,
                     content,
                     digest: body.digest,
                 },

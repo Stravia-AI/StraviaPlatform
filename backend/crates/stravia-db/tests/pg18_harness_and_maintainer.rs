@@ -56,9 +56,9 @@ async fn pg18_billing_detach_guards() {
     let spec = PartitionMaintenancePlan::ce_default()
         .daily_specs
         .into_iter()
-        .find(|s| s.parent_table == "observation_event_contents")
+        .find(|s| s.parent_table == "observation_events")
         .unwrap();
-    let child = "observation_event_contents_p20250131";
+    let child = "observation_events_p20250131";
     let pool = db.pool().primary();
     sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload) VALUES (3,'attempt','2025-01-31 23:45:00+00','{}')").execute(pool).await.unwrap();
     assert!(
@@ -309,7 +309,7 @@ async fn pg18_partition_maintainer_preserves_same_day_foreign_keys() {
             .fetch_all(pool.direct())
     };
     let migrated = edges(today).await.unwrap();
-    assert_eq!(migrated.len(), 17);
+    assert_eq!(migrated.len(), 16);
     assert_eq!(edges(future).await.unwrap(), migrated);
     assert_eq!(edges(history).await.unwrap(), migrated);
     // 旧维护器留下无 FK 的现有表，IF NOT EXISTS 不得将其视为预建成功。

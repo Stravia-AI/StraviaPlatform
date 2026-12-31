@@ -184,16 +184,23 @@ impl AdminService {
     pub async fn observation_contents(
         &self,
         ids: &[i64],
+        interactions: &[String],
         project_id: Option<&str>,
     ) -> anyhow::Result<ObservationContentBatch> {
         let visible = self
             .gw
             .observation
-            .observation_contents(ids, project_id)
+            .observation_contents(ids, interactions, project_id)
             .await?;
         let digests: Vec<_> = visible.iter().map(|visible| visible.digest).collect();
-        let mut contents: Vec<_> = visible.into_iter().map(|visible| visible.content).collect();
-        let owners = self.gw.observation.content_interactions(ids, None).await?;
+        let mut owners = std::collections::HashMap::new();
+        let mut contents: Vec<_> = visible
+            .into_iter()
+            .map(|visible| {
+                owners.insert(visible.content.content_id, visible.owners);
+                visible.content
+            })
+            .collect();
         let interactions: Vec<String> = owners.values().flatten().cloned().collect();
         let masker = self.observation_masker(interactions).await?;
         masker.mask_contents(&mut contents, &owners);
@@ -205,15 +212,6 @@ impl AdminService {
             hasher.update(digest);
         }
         let etag = stravia_core::interaction_observation::hex(&hasher.finalize());
-        // 遮蔽仍覆盖所有引用主体；授权只能使用本次可见范围中的引用。
-        let owners = if project_id.is_some() && !contents.is_empty() {
-            self.gw
-                .observation
-                .content_interactions(ids, project_id)
-                .await?
-        } else {
-            owners
-        };
         Ok(ObservationContentBatch {
             contents,
             etag,

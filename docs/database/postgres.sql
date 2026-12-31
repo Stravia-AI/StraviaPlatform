@@ -1,5 +1,5 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0017
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0018
 -- (backend/migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
@@ -956,23 +956,6 @@ PARTITION BY RANGE (partition_day);
 
 
 --
--- Name: observation_event_contents; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.observation_event_contents (
-    partition_day date NOT NULL,
-    sequence bigint NOT NULL,
-    ordinal bigint NOT NULL,
-    content_id bigint NOT NULL,
-    tool_id text,
-    is_error boolean,
-    CONSTRAINT observation_event_contents_check CHECK (((tool_id IS NULL) = (is_error IS NULL))),
-    CONSTRAINT observation_event_contents_ordinal_check CHECK ((ordinal >= 0))
-)
-PARTITION BY RANGE (partition_day);
-
-
---
 -- Name: observation_event_keys; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1003,6 +986,10 @@ CREATE TABLE public.observation_events (
     item_ordinal bigint,
     complete boolean,
     envelope bytea,
+    content_ids bigint[],
+    tool_ids text[],
+    tool_is_errors boolean[],
+    CONSTRAINT obs_events_content_arrays_chk CHECK ((((content_ids IS NULL) OR (cardinality(content_ids) > 0)) AND ((tool_ids IS NULL) = (tool_is_errors IS NULL)) AND ((tool_ids IS NULL) OR ((content_ids IS NOT NULL) AND (cardinality(tool_ids) = cardinality(content_ids)) AND (cardinality(tool_is_errors) = cardinality(content_ids)))))),
     CONSTRAINT observation_events_check CHECK ((((item_ordinal IS NULL) AND (complete IS NULL) AND (model_turn_id IS NULL) AND (attempt_id IS NULL) AND (envelope IS NULL)) OR ((item_ordinal IS NOT NULL) AND (item_ordinal >= 0) AND (complete IS NOT NULL) AND (interaction_id IS NOT NULL) AND (run_id IS NOT NULL) AND (kind = ANY (ARRAY['model_thinking'::text, 'client_visible_content'::text])))))
 )
 PARTITION BY RANGE (partition_day);
@@ -2912,14 +2899,6 @@ ALTER TABLE ONLY public.observation_ephemeral_refs
 
 
 --
--- Name: observation_event_contents observation_event_contents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.observation_event_contents
-    ADD CONSTRAINT observation_event_contents_pkey PRIMARY KEY (sequence, ordinal, partition_day);
-
-
---
 -- Name: observation_event_keys observation_event_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4067,20 +4046,6 @@ CREATE INDEX idx_observation_ephemeral_refs_run ON ONLY public.observation_ephem
 
 
 --
--- Name: idx_observation_event_contents_content; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_observation_event_contents_content ON ONLY public.observation_event_contents USING btree (content_id);
-
-
---
--- Name: idx_observation_event_contents_tool; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_observation_event_contents_tool ON ONLY public.observation_event_contents USING btree (tool_id, sequence) WHERE (tool_id IS NOT NULL);
-
-
---
 -- Name: idx_observation_event_keys_day; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4141,6 +4106,13 @@ CREATE INDEX idx_observation_events_run ON ONLY public.observation_events USING 
 --
 
 CREATE INDEX idx_observation_events_tool ON ONLY public.observation_events USING btree (tool_id, sequence) WHERE (tool_id IS NOT NULL);
+
+
+--
+-- Name: idx_observation_events_tool_ids; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_observation_events_tool_ids ON ONLY public.observation_events USING gin (tool_ids) WITH (fastupdate=off) WHERE (tool_ids IS NOT NULL);
 
 
 --
@@ -4929,14 +4901,6 @@ ALTER TABLE ONLY public.native_compactions
 
 ALTER TABLE ONLY public.native_compactions
     ADD CONSTRAINT native_compactions_source_generation_id_fkey FOREIGN KEY (source_generation_id) REFERENCES public.turn_nodes(id) ON DELETE RESTRICT;
-
-
---
--- Name: observation_event_contents observation_event_contents_content_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_event_contents
-    ADD CONSTRAINT observation_event_contents_content_id_fkey FOREIGN KEY (content_id) REFERENCES public.contents(id) ON DELETE RESTRICT;
 
 
 --

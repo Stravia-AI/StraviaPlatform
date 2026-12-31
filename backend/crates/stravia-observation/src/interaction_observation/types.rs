@@ -1119,6 +1119,7 @@ impl ContentSummary {
 
 /// 内容端点一次请求允许的最大 id 数。
 pub const MAX_OBSERVATION_CONTENT_IDS: usize = 256;
+pub const MAX_OBSERVATION_CONTENT_INTERACTIONS: usize = 64;
 
 /// 内容端点的结果：遮蔽后的正文与供条件请求使用的 ETag（不含引号）。
 pub struct ObservationContentBatch {
@@ -1159,6 +1160,7 @@ pub struct ObservationContent {
 
 /// 读取侧的内部结果：对外正文加上只用于 ETag 的内容摘要，摘要不进入响应。
 pub struct VisibleContent {
+    pub owners: Vec<String>,
     pub content: ObservationContent,
     pub digest: crate::content_store::ContentDigest,
 }

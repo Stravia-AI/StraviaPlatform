@@ -147,9 +147,13 @@ async fn project_history(observation: &InteractionObservation) -> anyhow::Result
         );
         ids.push(member.input.refs[0].content_id);
     }
-    let owners = observation.content_interactions(&ids, Some("b")).await?;
-    assert_eq!(owners.len(), 1);
-    assert_eq!(owners[&ids[0]], [b.roots[0].interactions[0].id.clone()]);
+    let interactions = first
+        .roots
+        .iter()
+        .chain(&second.roots)
+        .chain(&b.roots)
+        .map(|r| r.interactions[0].id.clone())
+        .collect::<Vec<_>>();
     let targets = observation
         .target_ids(ObservationTarget::Interaction, None, None)
         .await?;
@@ -160,7 +164,10 @@ async fn project_history(observation: &InteractionObservation) -> anyhow::Result
             .count(),
         1
     );
-    let visible = observation.observation_contents(&ids, Some("b")).await?;
+    let visible = observation
+        .observation_contents(&ids, &interactions, Some("b"))
+        .await?;
+    assert_eq!(visible[0].owners, [b.roots[0].interactions[0].id.clone()]);
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].content.body, json!("new"));
     // The same principal sent a request in A before B. Replay must skip its events,
@@ -519,6 +526,7 @@ async fn contents_are_visible_only_through_observation_refs(
     let contents = observation
         .observation_contents(
             &[output_id, orphan, private, input_id, missing, output_id],
+            std::slice::from_ref(&a.id),
             None,
         )
         .await?;
@@ -536,15 +544,11 @@ async fn contents_are_visible_only_through_observation_refs(
     assert_eq!(contents[0].content.format, ObservationContentFormat::Text);
     assert_eq!(contents[1].content.body, json!(seeded.input));
 
-    let owners = observation
-        .content_interactions(&[input_id, output_id, orphan], None)
-        .await?;
-    assert_eq!(owners[&input_id], vec![a.id.clone()]);
-    assert_eq!(owners[&output_id], vec![a.id.clone()]);
-    assert!(!owners.contains_key(&orphan));
+    assert_eq!(contents[0].owners, vec![a.id.clone()]);
+    assert_eq!(contents[1].owners, vec![a.id.clone()]);
 
     let none = observation
-        .observation_contents(&[orphan, missing], None)
+        .observation_contents(&[orphan, missing], std::slice::from_ref(&a.id), None)
         .await?;
     assert!(none.is_empty());
     Ok(())
@@ -557,7 +561,7 @@ async fn content_ids_are_validated_by_the_query(
     let too_many: Vec<i64> = (1..=MAX_OBSERVATION_CONTENT_IDS as i64 + 1).collect();
     for ids in [&[][..], &[1, 0], &[-3], &too_many] {
         let error = observation
-            .observation_contents(ids, None)
+            .observation_contents(ids, &["missing".into()], None)
             .await
             .err()
             .expect("非法 id 必须被拒绝");
@@ -576,7 +580,7 @@ async fn content_ids_are_validated_by_the_query(
         .collect();
     assert!(
         observation
-            .observation_contents(&at_cap, None)
+            .observation_contents(&at_cap, &["missing".into()], None)
             .await?
             .is_empty()
     );
@@ -644,7 +648,9 @@ async fn client_tool_results_are_batched(
         assert_eq!(wanted.len(), 2);
         wanted
     };
-    let bodies = observation.observation_contents(&result_ids, None).await?;
+    let bodies = observation
+        .observation_contents(&result_ids, std::slice::from_ref(&id), None)
+        .await?;
     assert_eq!(bodies.len(), 2);
     let formats: Vec<ObservationContentFormat> = bodies
         .iter()
@@ -670,7 +676,7 @@ async fn observation_tool_result_content_ids(
         .fetch_all(pool)
         .await?,
         store::ObservationStore::Postgres(pool, _) => sqlx::query_scalar(
-            "SELECT tr.content_id FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=$1 AND tr.tool_id IS NOT NULL ORDER BY tr.sequence,tr.ordinal",
+            "SELECT t.content_id FROM observation_events e CROSS JOIN LATERAL unnest(e.content_ids,e.tool_ids) WITH ORDINALITY t(content_id,tool_id,ordinal) WHERE e.interaction_id=$1 AND t.tool_id IS NOT NULL ORDER BY e.sequence,t.ordinal",
         )
         .bind(interaction_id)
         .fetch_all(pool)
@@ -981,7 +987,11 @@ async fn branch_child_detail_carries_its_own_input_text(
         .expect("child detail");
     assert_eq!(detail.input_text, "branch edited question");
     let contents = observation
-        .observation_contents(&[summary.input.refs[0].content_id], None)
+        .observation_contents(
+            &[summary.input.refs[0].content_id],
+            std::slice::from_ref(&summary.id),
+            None,
+        )
         .await?;
     assert_eq!(contents[0].content.body, json!(detail.input_text));
     Ok(())
@@ -1113,7 +1123,9 @@ async fn output_summary_includes_all_visible_blocks_in_order(
         .iter()
         .map(|reference| reference.content_id)
         .collect();
-    let contents = observation.observation_contents(&ids, None).await?;
+    let contents = observation
+        .observation_contents(&ids, std::slice::from_ref(&summary.id), None)
+        .await?;
     let by_id: std::collections::HashMap<i64, Value> = contents
         .into_iter()
         .map(|item| (item.content.content_id, item.content.body))

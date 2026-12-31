@@ -735,7 +735,7 @@ async fn execute_connected(
         let mut tx = sqlx::Connection::begin(&mut *db).await?;
         preflight::constraints(&mut tx, staging).await?;
         progress.check()?;
-        mapping::prepare(&mut tx, progress, staging, &mut src)
+        mapping::prepare(&mut tx, progress, staging)
             .await
             .context("preparing v1 folds")?;
         let mut plan = Vec::new();

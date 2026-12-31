@@ -1847,6 +1847,8 @@ async fn pg18_marker_reclaims_only_after_pending_or_published_floor() -> anyhow:
     );
     assert_eq!(store.sweep(now + 8 * 86_400_000, Duration::ZERO).await?, 1);
     assert!(store.resolve_public_execution(&owner, &id).await?.is_none());
+    // 其他隔离测试库的写事务也会压住集群 xmin；此处验证水位通过后的回收。
+    crate::content_store::postgres::wait_for_fixture_watermark(&pool).await?;
     assert!(crate::content_store::sweep_postgres(&pool).await? > 0);
     db.cleanup().await?;
     Ok(())

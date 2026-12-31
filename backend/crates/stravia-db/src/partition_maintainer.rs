@@ -40,7 +40,7 @@ const TARGET_ATTEMPT_OBSERVATIONS_SKEWED_COLS: &[&str] = &["provider_id", "upstr
 const BILLING_ENTRIES_SKEWED_COLS: &[&str] = &["tenant_id", "project_id", "api_key_id"];
 const AUDIT_EVENTS_SKEWED_COLS: &[&str] = &["tenant_id", "project_id", "action"];
 
-/// 社区版 12 张按日共分区表名清单（`PARTITION BY RANGE (partition_day)`）。
+/// 社区版 11 张按日共分区表名清单（`PARTITION BY RANGE (partition_day)`）。
 pub const CE_DAILY_PARTITION_TABLES: &[&str] = &[
     "interaction_observations",
     "inference_run_observations",
@@ -48,7 +48,6 @@ pub const CE_DAILY_PARTITION_TABLES: &[&str] = &[
     "target_attempt_observations",
     "rejected_request_observations",
     "observation_events",
-    "observation_event_contents",
     "observation_ephemeral_refs",
     "observation_tail_sources",
     "credential_mapping_reuses",
@@ -56,7 +55,7 @@ pub const CE_DAILY_PARTITION_TABLES: &[&str] = &[
     "history_search_segments",
 ];
 
-/// 社区版 12 张按日共分区完整规格（含高倾斜列统计目标声明，供 `ensure_daily_partitions` 消费）。
+/// 社区版 11 张按日共分区完整规格（含高倾斜列统计目标声明，供 `ensure_daily_partitions` 消费）。
 pub const CE_DAILY_PARTITION_SPECS: &[PartitionSpec] = &[
     PartitionSpec::daily("interaction_observations", "partition_day", 7, Some(30), "")
         .with_skewed_columns(INTERACTION_OBSERVATIONS_SKEWED_COLS),
@@ -85,13 +84,6 @@ pub const CE_DAILY_PARTITION_SPECS: &[PartitionSpec] = &[
     ),
     PartitionSpec::daily("observation_events", "partition_day", 7, Some(30), ""),
     PartitionSpec::daily(
-        "observation_event_contents",
-        "partition_day",
-        7,
-        Some(30),
-        "",
-    ),
-    PartitionSpec::daily(
         "observation_ephemeral_refs",
         "partition_day",
         7,
@@ -116,9 +108,8 @@ pub const CE_DAILY_PARTITION_SPECS: &[PartitionSpec] = &[
     PartitionSpec::daily("history_search_segments", "partition_day", 7, Some(30), ""),
 ];
 
-/// 社区版 12 张按日分区表的逆向 FK 安全卸载顺序（子表先于父表卸载）。
+/// 社区版 11 张按日分区表的逆向 FK 安全卸载顺序（子表先于父表卸载）。
 pub const CE_DAILY_DETACH_ORDER: &[&str] = &[
-    "observation_event_contents",
     "observation_events",
     "history_search_segments",
     "history_search_interactions",
@@ -1362,14 +1353,6 @@ fn observation_leaf_constraints(parent: &str, suffix: &str) -> Vec<(&'static str
             run,
             ("rejection_id", "rejected_request_observations"),
         ],
-        "observation_event_contents" => {
-            return vec![(
-                "sequence",
-                format!(
-                    "FOREIGN KEY (sequence, partition_day) REFERENCES observation_events_p{suffix}(sequence, partition_day) ON DELETE CASCADE"
-                ),
-            )];
-        }
         _ => return Vec::new(),
     };
     links.iter().map(|&(key, target)| (key,format!(
@@ -1549,9 +1532,9 @@ mod tests {
 
     #[test]
     fn daily_and_monthly_detach_orders_respect_foreign_key_topology() {
-        assert_eq!(CE_DAILY_PARTITION_TABLES.len(), 12);
-        assert_eq!(CE_DAILY_PARTITION_SPECS.len(), 12);
-        assert_eq!(CE_DAILY_DETACH_ORDER.len(), 12);
+        assert_eq!(CE_DAILY_PARTITION_TABLES.len(), 11);
+        assert_eq!(CE_DAILY_PARTITION_SPECS.len(), 11);
+        assert_eq!(CE_DAILY_DETACH_ORDER.len(), 11);
         assert_eq!(CE_MONTHLY_PARTITION_TABLES.len(), 6);
         assert_eq!(CE_MONTHLY_DETACH_ORDER.len(), 6);
         assert_eq!(CE_GIN_PARTITION_TABLES.len(), 2);

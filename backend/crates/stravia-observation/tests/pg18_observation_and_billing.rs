@@ -357,14 +357,19 @@ async fn cross_midnight(pool: &DbPool, midnight: DateTime<Utc>) -> Result<Run> {
     assert!(sqlx::query_scalar::<_,bool>("SELECT interaction_id='i' AND principal='p' AND project_id IS NULL AND last_unit_hash='hash' AND expires_at=$2
         FROM observation_tail_source_index WHERE partition_day=$1 AND run_id='r'")
         .bind(key.partition_day()).bind(end).fetch_one(pool.primary()).await?);
-    let (attrs,envelope,at):(Vec<u8>,Vec<u8>,DateTime<Utc>)=sqlx::query_as("SELECT e.attrs,e.envelope,i.last_active_at FROM interaction_observations i
+    let (attrs, envelope, at): (Vec<u8>, Vec<u8>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT e.attrs,e.envelope,i.last_active_at FROM interaction_observations i
         JOIN observation_events e ON (i.partition_day,i.id)=(e.partition_day,e.interaction_id)
-        JOIN observation_event_contents c ON (c.sequence,c.partition_day)=(e.sequence,e.partition_day) WHERE i.partition_day=$1 AND e.sequence=$2")
-        .bind(key.partition_day()).bind(sequence).fetch_one(pool.primary()).await?;
+        WHERE e.content_ids IS NOT NULL AND i.partition_day=$1 AND e.sequence=$2",
+    )
+    .bind(key.partition_day())
+    .bind(sequence)
+    .fetch_one(pool.primary())
+    .await?;
     assert_eq!(at, end);
     assert_eq!(storage_codec::decode(&attrs)?.as_ref(), raw);
     assert_eq!(storage_codec::decode(&envelope)?.as_ref(), raw);
-    assert_eq!(CE_DAILY_DETACH_ORDER.len(), 12);
+    assert_eq!(CE_DAILY_DETACH_ORDER.len(), 11);
     for table in CE_DAILY_DETACH_ORDER {
         let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE partition_day=$1"
@@ -381,6 +386,14 @@ async fn cross_midnight(pool: &DbPool, midnight: DateTime<Utc>) -> Result<Run> {
             "{table}"
         );
     }
+    // xmin 是集群水位，其他库尚未提交的写入也会阻挡本库已提交的事件。
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !sqlx::query_scalar::<_, bool>("SELECT commit_xid < pg_snapshot_xmin(pg_current_snapshot()) FROM observation_events WHERE sequence=$1")
+            .bind(sequence).fetch_one(pool.primary()).await? {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, sqlx::Error>(())
+    }).await??;
     let watermarks:(i64,i64,DateTime<Utc>,bool)=sqlx::query_as("SELECT i.last_event_sequence,r.last_event_sequence,r.last_active_at,h.last_commit_xid=e.commit_xid AND h.last_commit_xid < pg_snapshot_xmin(pg_current_snapshot()) FROM interaction_observations i CROSS JOIN inference_run_observations r CROSS JOIN history_search_interactions h CROSS JOIN observation_events e WHERE e.sequence=$1").bind(sequence).fetch_one(pool.primary()).await?;
     assert_eq!(watermarks, (sequence, sequence, end, true));
     let mut tx = ObservationTx::begin(pool).await?;

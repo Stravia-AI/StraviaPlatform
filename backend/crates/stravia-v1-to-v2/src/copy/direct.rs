@@ -20,20 +20,12 @@ pub const DIRECT: &[&str] = &[
     "model_turn_observations",
     "target_attempt_observations",
     "observation_tail_sources",
-    "observation_events",
-    "observation_event_contents",
 ];
 
 fn joins(table: &str) -> &'static str {
     match table {
         "model_turn_observations" | "target_attempt_observations" | "observation_tail_sources" => {
             "LEFT JOIN interaction_observations i ON i.id=s.interaction_id"
-        }
-        "observation_events" => {
-            "LEFT JOIN interaction_observations i ON i.id=s.interaction_id LEFT JOIN rejected_request_observations r ON r.id=s.rejection_id LEFT JOIN history_search_progress h ON h.interaction_id=s.interaction_id"
-        }
-        "observation_event_contents" => {
-            "LEFT JOIN observation_events e ON e.sequence=s.sequence LEFT JOIN interaction_observations i ON i.id=e.interaction_id LEFT JOIN rejected_request_observations r ON r.id=e.rejection_id"
         }
         _ => "",
     }
@@ -48,16 +40,7 @@ fn expression(table: &str, col: &str, source: &[String]) -> Result<String> {
         ("history_markers", "gc_candidate_at") => {
             "CASE WHEN s.reference IN (SELECT reference FROM history_marker_gc) THEN 1 END"
         }
-        ("observation_events", "partition_day") => {
-            "coalesce(i.started_at,r.occurred_at,s.occurred_at)"
-        }
-        ("observation_event_contents", "partition_day") => {
-            "coalesce(i.started_at,r.occurred_at,e.occurred_at)"
-        }
         (_, "partition_day") => "i.started_at",
-        ("observation_events", "commit_xid") => {
-            "CASE WHEN s.sequence<=h.last_event_sequence THEN 0 ELSE 1 END"
-        }
         _ => {
             let name = mapping::source_column(source, col)
                 .ok_or_else(|| anyhow::anyhow!("missing mapping: {table}.{col}"))?;
@@ -79,7 +62,6 @@ struct Encoder<'a> {
     table: &'a str,
     cols: Vec<(String, String)>,
     now: i64,
-    xid: i64,
 }
 impl Encoder<'_> {
     fn encode(
@@ -96,13 +78,8 @@ impl Encoder<'_> {
         for (i, (name, ty)) in self.cols.iter().enumerate() {
             let is_null = row.try_get_raw(i)?.is_null();
             // 与 fingerprint 的 SELECT 保持原列序；摘要只比较跨事务稳定的状态。
-            if name == "gc_candidate_at" || name == "commit_xid" {
-                let (flag, value) = if name == "commit_xid" {
-                    let tail = row.try_get::<i64, _>(i)? == 1;
-                    (tail, Some(if tail { self.xid } else { 3 }))
-                } else {
-                    (!is_null, (!is_null).then_some(self.now))
-                };
+            if name == "gc_candidate_at" {
+                let (flag, value) = (!is_null, (!is_null).then_some(self.now));
                 generated = Some((buf.len(), value));
                 field(buf, Some(&[u8::from(flag)]))?;
                 continue;
@@ -160,7 +137,7 @@ impl Encoder<'_> {
         }
         fp.add(&buf[start..]);
         if let Some((offset, value)) = generated {
-            // 将摘要用的 1 字节布尔字段替换成 COPY 用的时间戳、xid8 或 NULL。
+            // 将摘要用的 1 字节布尔字段替换成 COPY 用的时间戳 或 NULL。
             if let Some(value) = value {
                 buf[offset..offset + 4].copy_from_slice(&8i32.to_be_bytes());
                 buf.splice(offset + 4..offset + 5, value.to_be_bytes());
@@ -251,19 +228,7 @@ pub async fn direct(
     }
     let columns = names.join(",");
     let (now,plain):(i64,bool)=sqlx::query_as("SELECT (extract(epoch FROM now())*1000000)::bigint-946684800000000,relkind='r' FROM pg_class WHERE oid=to_regclass($1)").bind(table).fetch_one(&mut *db).await?;
-    let xid = if table == "observation_events" && migrate {
-        sqlx::query_scalar("SELECT pg_current_xact_id()::text::bigint")
-            .fetch_one(&mut *db)
-            .await?
-    } else {
-        0
-    };
-    let encoder = Encoder {
-        table,
-        cols,
-        now,
-        xid,
-    };
+    let encoder = Encoder { table, cols, now };
     // PostgreSQL 禁止在分区父表上使用 COPY FREEZE。
     let freeze = if plain { ", FREEZE" } else { "" };
     let sql =

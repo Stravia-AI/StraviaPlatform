@@ -13,19 +13,21 @@ WITH RECURSIVE lineage AS (
       AND i.principal=child.principal
     WHERE child.parent_partition_day=$2 OR child.parent_partition_day IS NULL
 ), matched AS (
-    SELECT item.*,e.kind,e.sequence,l.principal
+    SELECT item.*, e.kind, e.sequence, l.principal
     FROM lineage l CROSS JOIN LATERAL (
-        SELECT kind,sequence,tool_id FROM observation_events
-        WHERE partition_day=$2 AND run_id=l.id AND kind IN ('client_tool_handoff','client_tool_result')
+        SELECT kind, sequence, tool_id, tool_ids, tool_is_errors, content_ids
+        FROM observation_events
+        WHERE partition_day=$2 AND run_id=l.id
+          AND kind IN ('client_tool_handoff','client_tool_result')
         OFFSET 0
     ) e CROSS JOIN LATERAL (
-        WITH tools AS MATERIALIZED (
-            SELECT tool_id,is_error,content_id,ordinal FROM observation_event_contents
-            WHERE partition_day=$2 AND sequence=e.sequence AND tool_id IS NOT NULL
-        )
-        SELECT * FROM tools WHERE tool_id=ANY($3::text[])
+        SELECT t.tool_id, t.is_error, t.content_id, (t.ord - 1)::bigint AS ordinal
+        FROM unnest(e.tool_ids, e.tool_is_errors, e.content_ids) WITH ORDINALITY
+             AS t(tool_id, is_error, content_id, ord)
+        WHERE e.tool_ids IS NOT NULL AND t.tool_id = ANY($3::text[])
         UNION ALL
-        SELECT e.tool_id,NULL,NULL,NULL WHERE e.tool_id=ANY($3) AND NOT EXISTS(TABLE tools)
+        SELECT e.tool_id, NULL::boolean, NULL::bigint, NULL::bigint
+        WHERE e.tool_ids IS NULL AND e.tool_id = ANY($3::text[])
     ) item
 ), boundary AS (
     SELECT l.parent_run_id,l.principal,l.parent_partition_day FROM lineage l

@@ -332,50 +332,30 @@ impl EventWrites<'_> {
         let day = self
             .day
             .ok_or_else(|| anyhow::anyhow!("missing event partition day"))?;
+        let mut groups = std::collections::HashMap::<_, Vec<RefRow>>::new();
+        for r in self.refs.drain(..) {
+            groups.entry(r.sequence).or_default().push(r);
+        }
         for event in self.events.drain(..) {
-            if event.attrs.is_none() && event.block.is_none() {
+            let refs = groups.remove(&event.sequence).unwrap_or_default();
+            let tools = refs.iter().any(|r| r.tool.is_some());
+            if event.attrs.is_none() && event.block.is_none() && refs.is_empty() {
                 continue;
             }
             let b = event.block;
-            sqlx::query("UPDATE observation_events SET attrs=$2,tool_id=$3,operation_id=$4,model_turn_id=$5,attempt_id=$6,item_ordinal=$7,complete=$8,envelope=$9 WHERE sequence=$1 AND run_id=$10 AND partition_day=$11 RETURNING sequence")
-              .bind(event.sequence).bind(event.attrs).bind(event.tool_id).bind(event.operation_id).bind(b.as_ref().and_then(|b|b.model_turn_id.as_deref())).bind(b.as_ref().and_then(|b|b.attempt_id.as_deref())).bind(b.as_ref().map(|b|b.item_ordinal)).bind(b.as_ref().map(|b|b.complete)).bind(b.as_ref().and_then(|b|b.envelope.as_deref())).bind(self.run_id).bind(day).fetch_one(&mut *tx).await?;
+            sqlx::query("UPDATE observation_events SET attrs=$2,tool_id=$3,operation_id=$4,model_turn_id=$5,attempt_id=$6,item_ordinal=$7,complete=$8,envelope=$9,
+                content_ids=$12,tool_ids=$13,tool_is_errors=$14,commit_xid=pg_current_xact_id()
+                WHERE sequence=$1 AND run_id=$10 AND partition_day=$11 RETURNING sequence")
+              .bind(event.sequence).bind(event.attrs).bind(event.tool_id).bind(event.operation_id).bind(b.as_ref().and_then(|b|b.model_turn_id.as_deref())).bind(b.as_ref().and_then(|b|b.attempt_id.as_deref())).bind(b.as_ref().map(|b|b.item_ordinal)).bind(b.as_ref().map(|b|b.complete)).bind(b.as_ref().and_then(|b|b.envelope.as_deref())).bind(self.run_id).bind(day)
+              .bind((!refs.is_empty()).then(||refs.iter().map(|r|r.content_id).collect::<Vec<_>>()))
+              .bind(tools.then(||refs.iter().map(|r|r.tool.as_ref().map(|t|t.0.as_str())).collect::<Vec<_>>()))
+              .bind(tools.then(||refs.iter().map(|r|r.tool.as_ref().map(|t|t.1)).collect::<Vec<_>>()))
+              .fetch_one(&mut *tx).await?;
         }
-        if !self.refs.is_empty() {
-            // PG 按列绑定，保留跨事件的原 sequence、ordinal 和可空工具位。
-            for refs in self.refs.chunks(4096) {
-                let (sequences, ordinals, ids, tools, errors): (
-                    Vec<_>,
-                    Vec<_>,
-                    Vec<_>,
-                    Vec<_>,
-                    Vec<_>,
-                ) = refs
-                    .iter()
-                    .map(|r| {
-                        (
-                            r.sequence,
-                            r.ordinal,
-                            r.content_id,
-                            r.tool.as_ref().map(|t| t.0.as_str()),
-                            r.tool.as_ref().map(|t| t.1),
-                        )
-                    })
-                    .collect();
-                sqlx::query(
-                    "INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id,tool_id,is_error) \
-                     SELECT $1,* FROM unnest($2::bigint[],$3::bigint[],$4::bigint[],$5::text[],$6::boolean[])",
-                )
-                .bind(day)
-                .bind(sequences)
-                .bind(ordinals)
-                .bind(ids)
-                .bind(tools)
-                .bind(errors)
-                .execute(&mut *tx)
-                .await?;
-            }
-            self.refs.clear();
-        }
+        anyhow::ensure!(
+            groups.is_empty(),
+            "missing observation event for content references"
+        );
         let Some(progress) = progress else {
             return Ok(());
         };

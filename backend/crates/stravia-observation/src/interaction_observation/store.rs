@@ -739,11 +739,9 @@ impl ObservationStore {
                     for day in partition::candidates(interaction_id) {
                         let keys: Vec<_> = pending.iter().copied().collect();
                         let hits: Vec<Vec<u8>> = sqlx::query_scalar(
-                            "SELECT DISTINCT c.digest FROM contents c WHERE c.digest=ANY($1::bytea[])
-                             AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e
-                               ON e.sequence=ec.sequence AND ec.partition_day=e.partition_day
-                               WHERE ec.content_id=c.id AND e.interaction_id=$2
-                                 AND ($3::date IS NULL OR e.partition_day=$3))",
+                            "SELECT DISTINCT c.digest FROM observation_events e CROSS JOIN LATERAL unnest(e.content_ids) cid
+                             JOIN contents c ON c.id=cid WHERE c.digest=ANY($1::bytea[]) AND e.interaction_id=$2
+                               AND ($3::date IS NULL OR e.partition_day=$3)",
                         ).bind(keys).bind(interaction_id).bind(day).persistent(false).fetch_all(pool).await?;
                         for hit in hits {
                             pending.remove(hit.as_slice());
@@ -1189,18 +1187,14 @@ impl ObservationStore {
                     FROM observation_events e
                     JOIN inference_run_observations r ON r.id=e.run_id AND r.partition_day=e.partition_day
                     JOIN interaction_observations i ON i.id=r.interaction_id AND i.partition_day=r.partition_day
-                    JOIN observation_event_contents tr ON tr.sequence=e.sequence AND tr.partition_day=e.partition_day AND tr.tool_id IS NOT NULL
                     WHERE e.kind='client_tool_result' AND i.principal=");
                 builder.push_bind(principal);
                 builder
                     .push(" AND i.project_id IS NOT DISTINCT FROM ")
                     .push_bind(project_id);
-                builder.push(" AND tr.tool_id IN (");
-                let mut separated = builder.separated(", ");
-                for id in tool_ids {
-                    separated.push_bind(id);
-                }
-                separated.push_unseparated(")");
+                builder
+                    .push(" AND e.tool_ids IS NOT NULL AND e.tool_ids && ")
+                    .push_bind(tool_ids);
                 builder.push(" ORDER BY r.id LIMIT ");
                 builder.push(super::tail::MAX_CANDIDATES + 1);
                 builder.build_query_as().fetch_all(conn).await?
@@ -6304,16 +6298,9 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         let maintainer = db.pool().partition_maintainer();
-        for (parent, read) in [
-            (
-                "observation_event_contents",
-                "SELECT 1 FROM contents LIMIT 1",
-            ),
-            (
-                "observation_events",
-                "SELECT 1 FROM inference_run_observations LIMIT 1",
-            ),
-        ] {
+        {
+            let parent = "observation_events";
+            let read = "SELECT 1 FROM inference_run_observations LIMIT 1";
             let child = format!("{parent}_p{suffix}");
             let mut reader = pool.begin().await?;
             sqlx::query(read).execute(&mut *reader).await?;
@@ -6322,13 +6309,6 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(busy.to_string().contains("55P03"), "{busy}");
-            if parent == "observation_event_contents" {
-                assert!(
-                    busy.to_string()
-                        .contains("could not obtain lock on relation \"contents\""),
-                    "{busy}"
-                );
-            }
             assert!(
                 maintainer
                     .list_child_partitions(parent)
@@ -7335,7 +7315,7 @@ mod tests {
                 .len(),
             1
         );
-        let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM spend_ledgers WHERE spent_custom_nanos=7),(SELECT count(*) FROM stats_rollup_outbox),(SELECT count(*) FROM observation_event_contents)").fetch_one(&pool).await?;
+        let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM spend_ledgers WHERE spent_custom_nanos=7),(SELECT count(*) FROM stats_rollup_outbox),(SELECT coalesce(sum(cardinality(content_ids)),0)::bigint FROM observation_events)").fetch_one(&pool).await?;
         assert_eq!(counts, (3, 3, 1));
         let worker = crate::pg18::rollup_worker::StatsRollupWorker::from_pool(pool.clone());
         assert_eq!(worker.fold_once().await?, 3);
@@ -7506,10 +7486,30 @@ mod tests {
                 "user_input_recorded"
             ]
         );
-        let rows: Vec<(String, Option<String>)> = sqlx::query_as("SELECT e.kind,c.tool_id FROM observation_events e LEFT JOIN observation_event_contents c ON c.partition_day=e.partition_day AND c.sequence=e.sequence WHERE e.interaction_id=$1 AND e.kind IN ('client_tool_result','user_input_recorded') ORDER BY e.sequence").bind("tools-first-pg").fetch_all(&pool).await?;
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as("SELECT e.kind,c.tool_id FROM observation_events e LEFT JOIN LATERAL unnest(e.tool_ids) c(tool_id) ON true WHERE e.interaction_id=$1 AND e.kind IN ('client_tool_result','user_input_recorded') ORDER BY e.sequence").bind("tools-first-pg").fetch_all(&pool).await?;
         assert_eq!(rows[0].0, "client_tool_result");
         assert_eq!(rows[0].1.as_deref(), Some("call"));
         assert_eq!(rows[1].0, "user_input_recorded");
+        let ids:Vec<i64>=sqlx::query_scalar("SELECT unnest(content_ids) FROM observation_events WHERE interaction_id='tools-first-pg' ORDER BY sequence").fetch_all(&pool).await?;
+        assert_eq!(ids.len(), 2);
+        let owners = ["tools-first-pg".to_owned()];
+        let visible = store.observation_contents(&ids, &owners, None).await?;
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].owners, owners);
+        assert_eq!(visible[0].content.body, serde_json::json!("result"));
+        assert_eq!(visible[1].content.body, serde_json::json!("question"));
+        assert!(
+            store
+                .observation_contents(&ids, &["unrelated".into()], None)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            store
+                .observation_contents(&ids, &owners, Some("unrelated"))
+                .await?
+                .is_empty()
+        );
         db.cleanup().await?;
         Ok(())
     }
@@ -7753,7 +7753,7 @@ mod tests {
                 let locked: Vec<String> = pg_read!(pool, |conn| {
                     sqlx::query_scalar("SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
                         JOIN pg_inherits h ON h.inhrelid=c.oid WHERE l.pid=pg_backend_pid()
-                        AND h.inhparent IN ('interaction_observations'::regclass,'inference_run_observations'::regclass,'observation_events'::regclass,'observation_event_contents'::regclass)
+                        AND h.inhparent IN ('interaction_observations'::regclass,'inference_run_observations'::regclass,'observation_events'::regclass)
                         AND right(c.relname,8)<>to_char($1::date,'YYYYMMDD')")
                         .bind(day).fetch_all(conn).await?
                 });
@@ -7764,6 +7764,8 @@ mod tests {
             commit?;
             partition::remember(id, tomorrow);
             store.persist_run_event(id, id, &content, after_midnight + 1).await?;
+            // 首批事件与新正文同事务，必须先跨过集群 xmin，历史消费者才可见。
+            crate::content_store::postgres::wait_for_fixture_watermark(&pool).await?;
             partition::remember(id, tomorrow);
             crate::history_recall::index::index_postgres(&pool, id).await?;
             let counts: (i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM observation_events WHERE partition_day=$1 AND run_id=$2 AND kind='client_visible_content'), (SELECT count(*) FROM history_search_interactions WHERE partition_day=$1 AND interaction_id=$2)").bind(day).bind(id).fetch_one(&pool).await?;
@@ -7801,7 +7803,7 @@ mod tests {
                     text: text.into(), parts: Vec::new(), block_id: "block:item:0".into(), item: Value::Null, complete: true,
                 }, at+1).await?;
                 let (seq, bytes): (i64, Vec<u8>) = sqlx::query_as("SELECT e.sequence,c.digest FROM observation_events e
-                    JOIN observation_event_contents ec USING(partition_day,sequence) JOIN contents c ON c.id=ec.content_id
+                    CROSS JOIN LATERAL unnest(e.content_ids) cid JOIN contents c ON c.id=cid
                     WHERE e.partition_day=$1 AND e.interaction_id=$2 AND e.kind='client_visible_content'")
                     .bind(day).bind(id).fetch_one(&pool).await?;
                 digests.push(<[u8;32]>::try_from(bytes).unwrap());
@@ -8251,7 +8253,7 @@ mod tests {
             );
         });
         // 破坏测试库中的正文：若回表读取，解码失败或不再相等。
-        assert_eq!(sqlx::query("UPDATE contents SET body='\\x00' WHERE id IN (SELECT content_id FROM observation_event_contents WHERE tool_id='early')").execute(&pool).await?.rows_affected(),1);
+        assert_eq!(sqlx::query("UPDATE contents SET body='\\x00' WHERE id IN (SELECT t.content_id FROM observation_events e CROSS JOIN LATERAL unnest(e.content_ids,e.tool_ids) t(content_id,tool_id) WHERE t.tool_id='early')").execute(&pool).await?.rows_affected(),1);
         let filter = || store.filter_client_tool_results("root", "tip", vec![result.clone()], now);
         assert!(filter().await?.is_empty());
         // 另一连接迟到的重新调用仅在提交后可见；不能复用旧结果。

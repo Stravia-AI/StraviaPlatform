@@ -10,7 +10,7 @@ import json
 from argparse import Namespace
 from pathlib import Path
 
-from tests.common.protocol_history_audit import _connect
+from tests.common.protocol_history_audit import _connect, folded_references
 
 QUERIES = {
     "scopes": "SELECT id, principal FROM content_scopes ORDER BY id",
@@ -49,10 +49,12 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     namespace = Namespace(backend="postgres" if args.database_url else "sqlite", database_url=args.database_url)
-    connection, _, backend = _connect(namespace, args.data_dir)
+    connection, placeholder, backend = _connect(namespace, args.data_dir)
     report = {"backend": backend, "queries": {}}
     try:
+        projections = folded_references(connection, placeholder)
         for name, sql in QUERIES.items():
+            sql = projections + sql
             rows = [list(row) for row in connection.execute(sql).fetchall()]
             report["queries"][name] = {"sql": sql, "rows": rows}
     finally:
