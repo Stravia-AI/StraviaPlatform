@@ -2110,6 +2110,49 @@ async fn sqlite_child_prefixes_contract() {
 }
 
 #[tokio::test]
+async fn pg18_agent_definitions_read_both_sides_of_a_fork() -> anyhow::Result<()> {
+    use stravia_runtime_contract::agent::AgentDefinitionId;
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let store = SqlTurnChainStore::postgres(
+        pool.clone(),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("agent-fork");
+    let commit = |parent_id, definition: &str| TurnCommit {
+        atomic_checkpoint_id: None,
+        id: TurnNodeId::agent(),
+        kind: TurnNodeKind::Agent,
+        parent_id,
+        principal: owner.clone(),
+        payload_version: 1,
+        payload: serde_json::json!({"definition_id":definition}),
+        marker_references: vec![],
+        redaction_references: vec![],
+        compaction_record_ids: vec![],
+        reusable_prefix: None,
+    };
+    let root = store.commit(commit(None, "root")).await?;
+    let left = store.commit(commit(Some(root.clone()), "left")).await?;
+    let right = store.commit(commit(Some(root), "right")).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT is_checkpoint AND parent_pk IS NOT NULL FROM turn_nodes WHERE id=$1"
+        )
+        .bind(right.as_str())
+        .fetch_one(&pool)
+        .await?
+    );
+    let defs = store
+        .agent_definitions(&owner, &[left.clone(), right.clone()])
+        .await?;
+    assert_eq!(defs.len(), 2);
+    assert!(defs.contains(&(left, AgentDefinitionId::new("left"))));
+    assert!(defs.contains(&(right, AgentDefinitionId::new("right"))));
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn pg18_checkpoints_preserve_logical_nodes_and_independent_mutations() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = sqlx::PgPool::from_native(db.pool().primary().clone());

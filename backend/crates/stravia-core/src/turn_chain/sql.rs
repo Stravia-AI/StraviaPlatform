@@ -1844,7 +1844,7 @@ impl TurnChainStore for SqlTurnChainStore {
         let ids = serde_json::to_string(ids).map_err(storage)?;
         macro_rules! query {
             ($pool:expr, $sql:literal) => {
-                sqlx::query_as::<_, (String, Option<Vec<u8>>)>($sql)
+                sqlx::query_as::<_, (String, Option<Vec<u8>>, bool)>($sql)
                     .bind(&principal)
                     .bind(cutoff)
                     .bind(&ids)
@@ -1853,16 +1853,19 @@ impl TurnChainStore for SqlTurnChainStore {
             };
         }
         let rows = match &self.backend {
-            Backend::Sqlite(pool) => query!(pool, "SELECT n.id,p.payload FROM turn_nodes n JOIN content_scopes s ON s.id=n.scope_id LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk WHERE n.kind='agent' AND s.principal=$1 AND n.created_at>$2 AND n.id IN (SELECT value FROM json_each($3)) AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)"),
-            Backend::Postgres(pool) => query!(pool, "SELECT n.id,n.payload FROM turn_nodes n JOIN content_scopes s ON s.id=n.scope_id WHERE n.kind='agent' AND s.principal=$1 AND n.created_at>to_timestamp($2::bigint/1000.0) AND n.id IN (SELECT jsonb_array_elements_text($3::text::jsonb)) AND NOT n.deleting"),
+            Backend::Sqlite(pool) => query!(pool, "SELECT n.id,p.payload,FALSE FROM turn_nodes n JOIN content_scopes s ON s.id=n.scope_id LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk WHERE n.kind='agent' AND s.principal=$1 AND n.created_at>$2 AND n.id IN (SELECT value FROM json_each($3)) AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)"),
+            Backend::Postgres(pool) => query!(pool, "SELECT n.id,n.payload,n.is_checkpoint AND n.parent_pk IS NOT NULL FROM turn_nodes n JOIN content_scopes s ON s.id=n.scope_id WHERE n.kind='agent' AND s.principal=$1 AND n.created_at>to_timestamp($2::bigint/1000.0) AND n.id IN (SELECT jsonb_array_elements_text($3::text::jsonb)) AND NOT n.deleting"),
         }
         .map_err(storage)?;
         rows.into_iter()
-            .map(|(id, payload)| {
-                let descriptor = crate::content_store::decode_descriptor(
-                    &payload.ok_or_else(|| storage("Missing Agent Turn payload"))?,
-                )
-                .map_err(storage)?;
+            .map(|(id, payload, packed)| {
+                let mut payload = payload.ok_or_else(|| storage("Missing Agent Turn payload"))?;
+                if packed {
+                    let checkpoint = Checkpoint::decode(&payload).map_err(restore_error)?;
+                    payload = STANDARD.decode(checkpoint.head).map_err(storage)?;
+                }
+                let descriptor =
+                    crate::content_store::decode_descriptor(&payload).map_err(storage)?;
                 let definition = descriptor
                     .data
                     .get("definition_id")
