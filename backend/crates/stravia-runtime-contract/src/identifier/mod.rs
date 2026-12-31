@@ -32,7 +32,7 @@ pub use vocab::{
 pub const LEGACY_ID_LEN: usize = 28;
 pub const LEGACY_DIGEST_ID_LEN: usize = 55;
 pub const ID_LEN: usize = LEGACY_ID_LEN;
-pub const DIGEST_ID_LEN: usize = LEGACY_DIGEST_ID_LEN;
+pub const DIGEST_ID_LEN: usize = 52;
 
 /// 生成新的 LLM 可见紧凑标识（7 词 `CamelCase`，77-bit 熵）。
 #[inline]
@@ -119,31 +119,30 @@ pub fn valid_id(id: &str) -> bool {
     is_valid_legacy_id(id)
 }
 
-/// 将完整 256-bit 大端摘要无损编码为定长 base26，不截断内容身份。
+/// 按大端整数编码完整 256 位摘要；最高位左补 4 个零，与 TypeID 共用小写 Crockford 字母表。
 pub fn encode_digest(digest: &[u8; 32]) -> String {
-    let mut value = *digest;
-    let mut encoded = [b'a'; DIGEST_ID_LEN];
-    let mut first = 0;
-    for digit in encoded.iter_mut().rev() {
-        let mut remainder = 0_u16;
-        for byte in &mut value[first..] {
-            let dividend = (remainder << 8) | u16::from(*byte);
-            *byte = (dividend / 26) as u8;
-            remainder = dividend % 26;
-        }
-        *digit += remainder as u8;
-        while first < value.len() && value[first] == 0 {
-            first += 1;
-        }
-        if first == value.len() {
-            break;
+    let mut encoded = String::with_capacity(DIGEST_ID_LEN);
+    let mut bits = 4;
+    let mut buffer = 0u16;
+    for byte in digest {
+        buffer = (buffer << 8) | u16::from(*byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            encoded.push(char::from(
+                typeid::BASE32_ALPHABET[((buffer >> bits) & 31) as usize],
+            ));
         }
     }
-    String::from_utf8(encoded.to_vec()).expect("base26 alphabet is ASCII")
+    encoded
 }
 
 pub fn valid_digest_id(id: &str) -> bool {
-    is_valid_legacy_digest_id(id)
+    id.len() == DIGEST_ID_LEN
+        && matches!(id.as_bytes()[0], b'0' | b'1')
+        && id
+            .bytes()
+            .all(|byte| typeid::decode_base32_char(byte).is_some())
 }
 
 #[cfg(test)]
@@ -152,14 +151,14 @@ mod tests {
 
     #[test]
     fn digest_encoding_preserves_leading_zeroes_and_full_width() {
-        assert_eq!(encode_digest(&[0; 32]), "a".repeat(DIGEST_ID_LEN));
+        assert_eq!(encode_digest(&[0; 32]), "0".repeat(DIGEST_ID_LEN));
         assert_eq!(
             encode_digest(&[u8::MAX; 32]),
-            "ennjuuzflkeenzhszxamvlrnusvcpknavbgzllukzllrkvatszirbkp"
+            format!("1{}", "z".repeat(51))
         );
         assert_eq!(
             encode_digest(&std::array::from_fn(|index| index as u8)),
-            "aaabftwgwbyxfikpnfciasblwwqpvgdidgzcaualksxmxnspqssxiah"
+            "0001081g81860w40j2gb1g6gw3rg2491650n2rbhg68t3ce1t7gz"
         );
     }
 
@@ -170,7 +169,15 @@ mod tests {
         let tid = new_type_id(prefix::KEY);
         let upl = new_type_id(prefix::UPL);
         let legacy28 = new_id();
-        let legacy55 = encode_digest(&[7u8; 32]);
+        let legacy55 = "a".repeat(LEGACY_DIGEST_ID_LEN);
+        let digest = encode_digest(&[7; 32]);
+        assert!(valid_digest_id(&digest));
+        assert!(!valid_digest_id(&legacy55));
+        assert!(!valid_digest_id(&"2".repeat(52)));
+        for invalid in ['i', 'l', 'o', 'u', 'A', '/'] {
+            assert!(!valid_digest_id(&format!("{}{invalid}", &digest[..51])));
+        }
+        assert!(!is_accepted_artifact_id(&digest));
 
         assert!(is_valid_llm_id(&llm));
         assert!(!is_valid_legacy_id(&llm));

@@ -67,6 +67,25 @@ pub(crate) fn sha256_slices(chunks: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// 内部内容身份。外部 SHA-256 校验继续使用 [`hash_bytes`]。
+#[inline]
+pub fn blake3_digest(bytes: &[u8]) -> [u8; 32] {
+    blake3::hash(bytes).into()
+}
+
+/// 按序哈希拼接字节，不隐式添加边界；调用者负责领域分隔和可变长字段的长度前缀。
+#[inline]
+pub fn blake3_slices(chunks: &[&[u8]]) -> [u8; 32] {
+    if let [bytes] = chunks {
+        return blake3_digest(bytes);
+    }
+    let mut hasher = blake3::Hasher::new();
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    hasher.finalize().into()
+}
+
 const SCRATCH_MAX_RETAIN: usize = 256 * 1024;
 
 std::thread_local! {
@@ -98,8 +117,7 @@ pub(super) fn with_serialized_json<R>(
 }
 
 fn json_hash(value: &(impl serde::Serialize + ?Sized)) -> [u8; 32] {
-    with_serialized_json(value, |bytes| sha256_slices(&[bytes]))
-        .expect("canonical JSON value must serialize")
+    with_serialized_json(value, blake3_digest).expect("canonical JSON value must serialize")
 }
 
 /// Produces the stable Provider prompt material used by cache routing.
@@ -718,7 +736,7 @@ pub fn history_context_hash(items: &[AiItem]) -> [u8; 32] {
 
 /// Internal workspace projection for immutable history snapshots.
 pub fn history_context_hash_with_count(items: &[AiItem]) -> ([u8; 32], usize) {
-    let mut digest = hash_bytes(b"stravia-generation-chain-history-v1");
+    let mut digest = blake3_digest(b"stravia-generation-chain-history-v1");
     let mut count = 0;
     for item in items {
         let (next, units) = append_history_context_hash_with_count(&digest, item);
@@ -782,7 +800,7 @@ fn history_unit_hash(unit: &HistoryUnit<'_>) -> [u8; 32] {
         && !needs_json_escape(text.as_bytes())
     {
         let (prefix, suffix) = assistant_text_json_envelope();
-        return sha256_slices(&[prefix.as_bytes(), text.as_bytes(), suffix.as_bytes()]);
+        return blake3_slices(&[prefix.as_bytes(), text.as_bytes(), suffix.as_bytes()]);
     }
     json_hash(unit)
 }
@@ -795,7 +813,7 @@ fn append_history_unit_hash(previous: [u8; 32], unit: &HistoryUnit<'_>) -> [u8; 
         let (prefix, suffix) = assistant_text_json_envelope();
         let total_len = prefix.len() + text.len() + suffix.len();
         let len = (total_len as u64).to_be_bytes();
-        return sha256_slices(&[
+        return blake3_slices(&[
             b"stravia-generation-chain-history-v1\0",
             &previous,
             &len,
@@ -814,7 +832,7 @@ fn append_history_serialized_hash(
     // 长度前缀属于既有持久化指纹契约；单次序列化到复用缓冲后直接给出长度并整块散列。
     with_serialized_json(value, |bytes| {
         let len = (bytes.len() as u64).to_be_bytes();
-        sha256_slices(&[
+        blake3_slices(&[
             b"stravia-generation-chain-history-v1\0",
             &previous,
             &len,
@@ -836,10 +854,8 @@ pub fn history_request_controls_hash(request: &AiRequest) -> [u8; 32] {
 }
 
 fn request_controls_hash(request: &AiRequest, cache: bool) -> [u8; 32] {
-    with_serialized_json(&RequestControls { request, cache }, |bytes| {
-        sha256_slices(&[bytes])
-    })
-    .expect("request controls must serialize as JSON")
+    with_serialized_json(&RequestControls { request, cache }, blake3_digest)
+        .expect("request controls must serialize as JSON")
 }
 
 struct RequestControls<'a> {
@@ -1264,7 +1280,7 @@ mod tests {
     }
 
     fn assert_borrowed_history_matches_owned(items: &[AiItem]) {
-        let mut expected = hash_bytes(b"stravia-generation-chain-history-v1");
+        let mut expected = blake3_digest(b"stravia-generation-chain-history-v1");
         let mut count = 0;
         let mut hashes = Vec::new();
         for item in items {
@@ -1278,13 +1294,12 @@ mod tests {
                 json_hash(&serde_json::Value::Array(owned.clone()))
             );
             for value in owned {
-                // Original persisted contract: hash the length-prefixed owned
-                // projection bytes, independently of the new streaming writer.
+                // 用独立的完整 JSON 字节验证流式投影、长度与顺序。
                 let bytes = serde_json::to_vec(&value).unwrap();
-                let mut hasher = Sha256::new();
+                let mut hasher = blake3::Hasher::new();
                 hasher.update(b"stravia-generation-chain-history-v1\0");
-                hasher.update(expected);
-                hasher.update((bytes.len() as u64).to_be_bytes());
+                hasher.update(&expected);
+                hasher.update(&(bytes.len() as u64).to_be_bytes());
                 hasher.update(&bytes);
                 expected = hasher.finalize().into();
                 hashes.push(json_hash(&value));
@@ -1293,7 +1308,7 @@ mod tests {
         }
         assert_eq!(history_context_hash(items), expected);
         assert_eq!(history_context_hash_with_count(items), (expected, count));
-        let mut incremental = hash_bytes(b"stravia-generation-chain-history-v1");
+        let mut incremental = blake3_digest(b"stravia-generation-chain-history-v1");
         let mut incremental_count = 0;
         for item in items {
             let (next, units) = append_history_context_hash_with_count(&incremental, item);
@@ -1510,22 +1525,35 @@ mod tests {
     }
 
     #[test]
+    fn internal_digest_and_external_checksum_are_separate() {
+        assert_eq!(
+            hash_hex(&hash_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hash_hex(&blake3_slices(&[b"a", b"", b"bc"])),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
+        assert_eq!(blake3_slices(&[]), blake3_digest(b""));
+    }
+
+    #[test]
     fn persisted_history_hash_preserves_json_byte_contract() {
         let previous = history_context_hash(&[]);
         for (value, expected) in [
             (
                 serde_json::Value::Null,
-                "50ad83999d56ad8c839dd3ff6536fc7cfb1a4d87ca8f7ef6b993099f85465b11",
+                "1821367f948dde33200e5bf95aabd503a9d6e8baad4e9a85be9b917d63ae6bc4",
             ),
             (
                 serde_json::Value::String("\n🙂".repeat(16_384)),
-                "931b9183b5e5db73b8982f96bb77df3ae0970d10fe864dc8d16d84a7ae53633f",
+                "451c83632371cc95fcb1fd7dc93073bea16d2eebb30ffb67a3514d6be5e08f1e",
             ),
             (
                 serde_json::Value::String(
                     "quote:\" slash:\\ controls:\u{8}\u{c}\r\t\0 中文".into(),
                 ),
-                "e5e34a9c7c0a532c566f892b4638382501a80f51034f91d025a90334d5debaff",
+                "e84bda3a74b3589a7fab5118732dbc61e2b68afad41d3df4185f9b043f556493",
             ),
         ] {
             assert_eq!(
@@ -2163,7 +2191,7 @@ mod tests {
             );
         }
 
-        let seed = hash_bytes(b"stravia-generation-chain-history-v1");
+        let seed = blake3_digest(b"stravia-generation-chain-history-v1");
         for sample in [
             "",
             "plain ascii 0123456789 !#$%&'()*+,-./:;<=>?@[]^_`{|}~",

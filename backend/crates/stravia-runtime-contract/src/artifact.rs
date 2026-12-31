@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn artifact_reference_uses_exact_stravia_uri() {
-        let id = "a".repeat(crate::identifier::DIGEST_ID_LEN);
+        let id = "a".repeat(crate::identifier::LEGACY_DIGEST_ID_LEN);
         let path = format!("stravia://artifacts/{id}");
         assert_eq!(ArtifactId::from_reference(&path).unwrap().as_str(), id);
         assert_eq!(ArtifactId::new(&id).reference(), path);
@@ -430,7 +430,7 @@ mod tests {
             format!("stravia://artifacts/{id}#fragment"),
             format!(
                 "stravia://artifacts/{}",
-                "A".repeat(crate::identifier::DIGEST_ID_LEN)
+                "A".repeat(crate::identifier::LEGACY_DIGEST_ID_LEN)
             ),
         ] {
             assert!(
