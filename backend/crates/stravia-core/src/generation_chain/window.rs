@@ -43,6 +43,7 @@ pub(crate) struct SourceHistoryProof {
 
 /// Fingerprint the complete effective source before redaction, excluding only
 /// the operation trigger. No source prompt content is persisted in this proof.
+#[cfg(test)]
 pub(crate) fn source_history_proof(
     request: &stravia_runtime_contract::protocol::ir::AiRequest,
 ) -> SourceHistoryProof {

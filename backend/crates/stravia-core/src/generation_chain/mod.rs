@@ -78,7 +78,7 @@ impl stravia_observation::seam::AncestorHistorySource for GenerationChain {
     }
 }
 #[cfg(not(test))]
-use window::{history_boundary_candidate, project_history_boundaries};
+use window::project_history_boundaries;
 #[cfg(test)]
 pub(crate) use window::{
     history_boundary_candidate, project_history_boundaries, source_history_proof,
@@ -1577,6 +1577,7 @@ impl GenerationChainState {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn from_request(
         request: &AiRequest,
         target_namespace: &str,
