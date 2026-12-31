@@ -133,6 +133,7 @@ const ROUTE_SCHEDULING_SQL: &str =
 
 // Display buckets start at the selected boundary and retain the final partial bucket.
 #[tokio::test]
+#[ignore = "pg18"]
 async fn route_scheduling_ignores_missing_metric_samples() -> anyhow::Result<()> {
     use sqlx::Row;
     let isolated = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;

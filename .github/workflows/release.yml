@@ -275,7 +275,7 @@ jobs:
             target/vendor-test-fixtures
             .task/checksum/build-vendors
             .task/checksum/build-vendors-all
-            .task/checksum/build-vendor-fixtures
+            .task/checksum/build-vendor-marketplace-fixtures
           key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
 
       - name: Build WebUI dist and bundled base Wasm vendor once

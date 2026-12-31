@@ -445,6 +445,7 @@ impl Pg18DomainStore {
 
 #[cfg(test)]
 #[tokio::test]
+#[ignore = "pg18"]
 async fn allowance_stale_history_and_missing_provider() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let store = Pg18DomainStore::new(db.pool().clone());

@@ -2393,6 +2393,7 @@ async fn memory_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage: DynStorage = Arc::new(crate::storage::pg18::Pg18DomainStore::new(
@@ -2406,6 +2407,7 @@ async fn pg18_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_admission_distinguishes_missing_checkpoint_and_stale_writers() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage: DynStorage = Arc::new(crate::storage::pg18::Pg18DomainStore::new(

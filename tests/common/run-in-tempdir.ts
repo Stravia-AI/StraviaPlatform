@@ -18,8 +18,13 @@ for (const wrapper of [process.env.RUSTC_WRAPPER, process.env.RUSTC_WORKSPACE_WR
 const directory = mkdtempSync(join(tmpdir(), 'stravia-test-'))
 let exitCode = 1
 try {
+  const env: NodeJS.ProcessEnv = { ...process.env, TMP: directory, TEMP: directory, TMPDIR: directory }
+  // nextest 的默认缓存跟随 TMPDIR；独立 profile 和下一轮测试仍应复用受信目录。
+  if (command === 'cargo' && args[0] === 'nextest') {
+    env.STRAVIA_TEST_CACHE_DIR ||= join(import.meta.dir, '../../target/test-runtime-cache')
+  }
   const result = spawnSync(command, args, {
-    env: { ...process.env, TMP: directory, TEMP: directory, TMPDIR: directory },
+    env,
     stdio: 'inherit',
   })
   if (result.error) throw result.error

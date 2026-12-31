@@ -1,6 +1,7 @@
 //! Self-contained SQLite / PostgreSQL test database harness for `stravia-observation` unit tests.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -8,7 +9,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteOwnedBuf, Sqli
 use sqlx::{PgConnection, PgPool, SqlitePool};
 use tokio::sync::{OnceCell, Semaphore};
 
-static SQLITE_TEMPLATE: OnceCell<Vec<u8>> = OnceCell::const_new();
+static SQLITE_TEMPLATE: OnceCell<Arc<[u8]>> = OnceCell::const_new();
 static PG_SCHEMA_DROP_SEMAPHORE: Semaphore = Semaphore::const_new(4);
 
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator =
@@ -16,7 +17,7 @@ static SQLITE_MIGRATOR: sqlx::migrate::Migrator =
 static POSTGRES_MIGRATOR: sqlx::migrate::Migrator =
     sqlx::migrate!("../stravia-core/migrations/postgres");
 
-fn sqlite_template_cache_path() -> std::path::PathBuf {
+fn sqlite_template_cache_key() -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"stravia-observation-sqlite-v1");
     for m in SQLITE_MIGRATOR.iter() {
@@ -29,45 +30,35 @@ fn sqlite_template_cache_path() -> std::path::PathBuf {
         .take(12)
         .map(|b| format!("{b:02x}"))
         .collect();
-    std::env::temp_dir().join(format!("stravia-obs-sqlite-template-{hex}.db"))
+    format!("obs-{hex}")
 }
 
 async fn sqlite_template() -> anyhow::Result<&'static [u8]> {
     let bytes = SQLITE_TEMPLATE
-        .get_or_try_init(|| async {
-            let cache_path = sqlite_template_cache_path();
-            if let Ok(cached) = std::fs::read(&cache_path)
-                && !cached.is_empty()
-            {
-                return Ok::<Vec<u8>, anyhow::Error>(cached);
-            }
-            let pool = SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect("sqlite::memory:")
-                .await?;
-            SQLITE_MIGRATOR.run(pool.migration_pool()).await?;
-            let mut conn = pool.acquire().await?;
-            // Match `content_upgrade::run_sqlite`: migration 0037 leaves `turn_scopes`
-            // for the Rust upgrade hook to rename under foreign_keys=ON.
-            sqlx::query("PRAGMA foreign_keys = ON")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("ALTER TABLE turn_scopes RENAME TO content_scopes")
-                .execute(&mut *conn)
-                .await?;
-            let snapshot = conn.serialize(None).await?;
-            drop(conn);
-            pool.close().await;
-            let raw = snapshot.as_ref().to_vec();
-            let tmp = cache_path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-            if std::fs::write(&tmp, &raw).is_ok() {
-                let _ = std::fs::rename(&tmp, &cache_path);
-                let _ = std::fs::remove_file(&tmp);
-            }
-            Ok(raw)
+        .get_or_try_init(|| {
+            stravia_core_test_support::cached_sqlite_template(sqlite_template_cache_key(), async {
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect("sqlite::memory:")
+                    .await?;
+                SQLITE_MIGRATOR.run(pool.migration_pool()).await?;
+                let mut conn = pool.acquire().await?;
+                // Match `content_upgrade::run_sqlite`: migration 0037 leaves `turn_scopes`
+                // for the Rust upgrade hook to rename under foreign_keys=ON.
+                sqlx::query("PRAGMA foreign_keys = ON")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("ALTER TABLE turn_scopes RENAME TO content_scopes")
+                    .execute(&mut *conn)
+                    .await?;
+                let snapshot = conn.serialize(None).await?;
+                drop(conn);
+                pool.close().await;
+                Ok(Arc::from(snapshot.as_ref()))
+            })
         })
         .await?;
-    Ok(bytes.as_slice())
+    Ok(bytes.as_ref())
 }
 
 pub async fn run_sqlite_migrations(pool: &SqlitePool) -> anyhow::Result<()> {

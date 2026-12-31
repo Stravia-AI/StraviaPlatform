@@ -362,6 +362,7 @@ async fn common_ingestion_reserves_staging_and_releases_completed_slots() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_staging_quota_and_cleanup() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
@@ -1000,6 +1001,7 @@ async fn cancelled_retention_excludes_cleanup_until_its_sql_write_settles() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_download_lifecycle_survives_reconstruction() {
     let isolated = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[])
         .await

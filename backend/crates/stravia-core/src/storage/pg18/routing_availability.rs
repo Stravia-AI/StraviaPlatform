@@ -379,6 +379,7 @@ impl RoutingAvailability {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn legacy_operations_projection_matches_storage_and_counts() -> anyhow::Result<()> {
     use super::Pg18DomainStore;
     use crate::{db::models::RoutePurpose, storage::traits::ProviderModelStore};

@@ -1,4 +1,6 @@
-import { spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { watchInterrupts, withLocalPg18, type Interrupt } from "./local-pg18";
+import { clearPostgresEnvironment } from "./test-environment";
 import { randomUUID } from "node:crypto";
 import {
   createWriteStream,
@@ -7,7 +9,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
+import { createServer } from "node:net";
+import { availableParallelism, constants, tmpdir, totalmem } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { finished } from "node:stream/promises";
 import {
@@ -44,6 +47,10 @@ const logDirectory = join(
 const temporaryDirectory = mkdtempSync(join(tmpdir(), "stravia-test-all-"));
 mkdirSync(logDirectory, { recursive: true });
 const cpuCount = availableParallelism();
+const cargoJobs = Math.max(
+  1,
+  Math.min(cpuCount, 16, Math.floor(totalmem() / (1.5 * 2 ** 30))),
+);
 const rustThreads = Math.max(1, Math.min(8, Math.floor(cpuCount / 4)));
 const rustProcesses = Math.max(1, Math.min(3, Math.floor(cpuCount / 8)));
 const pythonWorkers = Math.max(1, Math.min(6, Math.floor(cpuCount / 4)));
@@ -58,7 +65,7 @@ const environment: NodeJS.ProcessEnv = {
   NO_COLOR: "1",
   FORCE_COLOR: "0",
   CARGO_TERM_COLOR: "never",
-  CARGO_BUILD_JOBS: "4",
+  CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || String(cargoJobs),
   RAYON_NUM_THREADS: String(Math.max(1, Math.min(4, Math.floor(cpuCount / 8)))),
 };
 // 聚合入口只使用它自己创建的数据库，不继承可能指向非测试环境的连接。
@@ -67,6 +74,7 @@ delete environment.DATABASE_URL;
 delete environment.STRAVIA_TEST_POSTGRES_URL;
 delete environment.STRAVIA_TEST_PG18_URL;
 delete environment.STRAVIA_STORAGE_TEST_POSTGRES_URLS;
+clearPostgresEnvironment(environment);
 delete environment.STRAVIA_STORAGE_HARNESS_BINARY;
 delete environment.STRAVIA_DESKTOP_E2E_RUN_ROOT;
 
@@ -87,12 +95,21 @@ interface RustManifest {
 const results: Result[] = [];
 const rustManifest: RustManifest[] = [];
 const preparationFailures: unknown[] = [];
+const children = new Set<ChildProcess>();
+let interrupted: Interrupt | undefined;
+let cleaning = false;
+
+function interrupt(signal: Interrupt) {
+  interrupted ??= signal;
+  if (!cleaning) for (const child of children) child.kill(signal);
+}
 
 async function run(
   name: string,
   command: string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv; capture?: boolean } = {},
 ): Promise<string> {
+  if (interrupted && !cleaning) throw new Error(`Interrupted by ${interrupted}`);
   const begin = performance.now();
   const log = join(
     logDirectory,
@@ -104,6 +121,8 @@ async function run(
     env: { ...environment, ...options.env },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  // 等待服务启动命令返回，避免清理与守护进程创建并发。
+  if (name !== "postgres-start") children.add(child);
   let captured = "";
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
@@ -118,6 +137,7 @@ async function run(
       child.once("close", (code) => resolveExit(code ?? 1));
     });
   } finally {
+    children.delete(child);
     output.end();
     await finished(output);
     const seconds = (performance.now() - begin) / 1000;
@@ -186,6 +206,7 @@ async function runRustBinaries(
         DB_URL: postgresUrls[worker],
         STRAVIA_TEST_POSTGRES_URL: postgresUrls[worker],
         STRAVIA_TEST_PG18_URL: postgresUrls[worker],
+        STRAVIA_TEST_PG18_TEMPLATE_CACHE: "1",
         STRAVIA_TEST_PG_BIN: pgBin,
         STRAVIA_TEST_CACHE_DIR: join(repository, "target", "test-runtime-cache"),
       };
@@ -254,19 +275,25 @@ const compose = [
   "--file",
   composeFile,
 ];
-let ownsPostgres = false;
+let ownsCompose = false;
+// Linux 用 /dev/stdin 给 initdb 传随机口令；Windows 保留 Compose 服务。
+const localBin = process.platform === "linux" ? environment.STRAVIA_TEST_PG_BIN : undefined;
+async function reserveLoopbackPort() {
+  const probe = createServer();
+  await new Promise<void>((ok, fail) =>
+    probe.once("error", fail).listen(0, "127.0.0.1", ok),
+  );
+  const address = probe.address();
+  await new Promise<void>((ok, fail) =>
+    probe.close((err) => (err ? fail(err) : ok())),
+  );
+  if (!address || typeof address === "string")
+    throw new Error("Expected loopback TCP port");
+  return address.port;
+}
 let failure: unknown;
 
-async function runMatrix() {
-  if (process.platform !== "win32" && process.platform !== "linux")
-    throw new Error(
-      "The complete native desktop matrix currently requires Windows or Linux",
-    );
-  console.log(`Full matrix: ${logDirectory}`);
-  console.log(
-    `Workers: Rust ${rustProcesses} x ${rustThreads}, Python ${pythonWorkers}, Chromium ${browserWorkers}`,
-  );
-  const password = randomUUID().replaceAll("-", "");
+async function startCompose(password: string) {
   writeFileSync(
     composeFile,
     JSON.stringify({
@@ -290,16 +317,7 @@ async function runMatrix() {
           },
           ports: ["127.0.0.1::5432"],
           healthcheck: {
-            test: [
-              "CMD",
-              "pg_isready",
-              "-h",
-              "127.0.0.1",
-              "-U",
-              "stravia",
-              "-d",
-              "stravia_test",
-            ],
+            test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "stravia", "-d", "stravia_test"],
             interval: "1s",
             timeout: "3s",
             retries: 30,
@@ -309,7 +327,7 @@ async function runMatrix() {
     }),
     { mode: 0o600 },
   );
-  ownsPostgres = true;
+  ownsCompose = true;
   // Compose 等待真实 PostgreSQL 健康；镜像预装，不连接既有服务。
   await run("postgres-start", [
     ...compose,
@@ -319,11 +337,32 @@ async function runMatrix() {
     "--wait-timeout",
     "60",
   ]);
-  const address = (
-    await run("postgres-port", [...compose, "port", "postgres", "5432"], {
-      capture: true,
-    })
-  ).trim();
+}
+
+async function runMatrix() {
+  if (process.platform !== "win32" && process.platform !== "linux")
+    throw new Error(
+      "The complete native desktop matrix currently requires Windows or Linux",
+    );
+  console.log(`Full matrix: ${logDirectory}`);
+  console.log(
+    `Workers: Rust ${rustProcesses} x ${rustThreads}, Python ${pythonWorkers}, Chromium ${browserWorkers}`,
+  );
+  const password = randomUUID().replaceAll("-", "");
+  if (localBin) {
+    const port = await reserveLoopbackPort();
+    return withLocalPg18(() => runServices(password, `127.0.0.1:${port}`), {
+      port,
+      password,
+      log: join(logDirectory, "postgres.log"),
+    });
+  }
+  await startCompose(password);
+  const address = await run("postgres-port", [...compose, "port", "postgres", "5432"], { capture: true });
+  return runServices(password, address.trim());
+}
+
+async function runServices(password: string, address: string) {
   const port = /^127\.0\.0\.1:(\d+)$/.exec(address)?.[1];
   if (!port)
     throw new Error(
@@ -363,21 +402,25 @@ async function runMatrix() {
     );
     return `postgres://stravia:${password}@127.0.0.1:${port}/${database}`;
   });
-  // 只向本次新建的私有容器发无密码 SQL；每个 -c 独立提交 CREATE DATABASE。
-  await run("postgres-test-databases", [
-    ...compose,
-    "exec",
-    "-T",
-    "postgres",
-    "psql",
-    "-U",
-    "stravia",
-    "-d",
-    "stravia_test",
-    "-v",
-    "ON_ERROR_STOP=1",
-    ...postgresDatabaseCommands,
-  ]);
+  // 每个 -c 独立提交 CREATE DATABASE；本机实例也只连接本轮生成的随机端口。
+  const psql = localBin
+    ? [join(localBin, "psql"), "-X", "-h", "127.0.0.1", "-p", port]
+    : [...compose, "exec", "-T", "postgres", "psql"];
+  await run(
+    "postgres-test-databases",
+    [
+      ...psql,
+      "-U",
+      "stravia",
+      "-d",
+      localBin ? "postgres" : "stravia_test",
+      "-v",
+      "ON_ERROR_STOP=1",
+      ...(localBin ? ["-c", "CREATE DATABASE stravia_test OWNER stravia"] : []),
+      ...postgresDatabaseCommands,
+    ],
+    localBin ? { env: { PGPASSWORD: password } } : {},
+  );
 
   if (mode === "--rust-ignored") {
     // 两个构建任务自行准备 Web 与 Vendor 依赖；CI 不重复跑默认单测及 E2E。
@@ -436,37 +479,26 @@ async function runMatrix() {
         return { vendorsReady, fixturesReady };
       })(),
     ]);
-  const workspaceReady = await prepare(
-    "rust-build-tests",
-    ["task", "--color=false", "build:test:workspace"],
-    webReady && fixturesReady,
-  );
-  const desktopTestsReady = await prepare(
-    "desktop-unit-build",
-    ["task", "--color=false", "build:test:desktop-tests"],
-    webReady && vendorsReady,
-  );
+  // 同一 debug 目录按顺序构建与保存；另一道使用独立 profile 或 target。
+  // Windows 仍串行，避免多组大型 Core rlib 同时 mmap 耗尽 commit limit。
+  const lanes = process.platform === "win32" || cargoJobs < 4 ? 1 : 2;
+  const build = (label: string, target: string, ready: boolean) =>
+    prepare(label, ["task", "--color=false", `build:test:${target}`], ready, {
+      env: {
+        CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || String(Math.floor(cargoJobs / lanes)),
+      },
+    });
+  const debug = (async () => [
+    await build("rust-build-tests", "workspace", webReady && fixturesReady),
+    await build("desktop-unit-build", "desktop-tests", webReady && vendorsReady),
+    await build("desktop-build", "desktop-native", desktopWebReady && vendorsReady),
+  ] as const)();
+  if (lanes === 1) await debug;
+  const servicesReady = await build("release-server-and-harness", "services", webReady && vendorsReady);
+  const releaseReady = await build("release-server", "release", webReady && vendorsReady);
+  const developmentReady = await build("development-server-build", "development", webReady && vendorsReady);
+  const [workspaceReady, desktopTestsReady, desktopReady] = await debug;
   const binaries = await loadRustBinaries(workspaceReady, desktopTestsReady);
-  const servicesReady = await prepare(
-    "release-server-and-harness",
-    ["task", "--color=false", "build:test:services"],
-    webReady && vendorsReady,
-  );
-  const releaseReady = await prepare(
-    "release-server",
-    ["task", "--color=false", "build:test:release"],
-    webReady && vendorsReady,
-  );
-  const desktopReady = await prepare(
-    "desktop-build",
-    ["task", "--color=false", "build:test:desktop-native"],
-    desktopWebReady && vendorsReady,
-  );
-  const developmentReady = await prepare(
-    "development-server-build",
-    ["task", "--color=false", "build:test:development"],
-    webReady && vendorsReady,
-  );
 
   const serviceServer = join(
     repository,
@@ -752,13 +784,15 @@ async function loadRustBinaries(
   );
 }
 
+const unwatch = watchInterrupts(interrupt);
 try {
   await runMatrix();
 } catch (error) {
   failure = error;
 } finally {
+  cleaning = true;
   try {
-    if (ownsPostgres)
+    if (ownsCompose)
       await run("postgres-cleanup", [
         ...compose,
         "down",
@@ -797,7 +831,7 @@ try {
       {
         seconds,
         budgetSeconds: 300,
-        passed: !failure && seconds <= 300,
+        passed: !interrupted && !failure && seconds <= 300,
         results,
         rustManifest,
       },
@@ -816,4 +850,9 @@ try {
 if (failure) {
   console.error(failure);
   process.exitCode = 1;
+}
+unwatch();
+if (interrupted) {
+  process.exitCode = 128 + constants.signals[interrupted];
+  if (process.platform !== "win32") process.kill(process.pid, interrupted);
 }

@@ -179,6 +179,7 @@ async fn sqlite_concurrent_theme_reports_conflict() -> anyhow::Result<()> {
     .await
 }
 #[tokio::test]
+#[ignore = "pg18"]
 async fn postgres_rejected_preference_write_preserves_both_keys() -> anyhow::Result<()> {
     use stravia_core::storage::pg18::Pg18DomainStore;
     let isolated = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;

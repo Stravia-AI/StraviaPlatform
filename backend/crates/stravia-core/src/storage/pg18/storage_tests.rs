@@ -27,6 +27,7 @@ async fn fixture() -> Result<(Pg18V2TestDb, Pg18DomainStore)> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_outbound_proxy_default_and_custom_upgrade() -> Result<()> {
     use crate::outbound_proxy::{OutboundProxySettings, SETTINGS_KEY};
 
@@ -52,6 +53,7 @@ async fn pg18_outbound_proxy_default_and_custom_upgrade() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_allowance_snapshot_roundtrip() -> Result<()> {
     use super::provider_allowances::AllowanceSample;
     let (db, _) = fixture().await?;
@@ -100,6 +102,7 @@ async fn pg18_allowance_snapshot_roundtrip() -> Result<()> {
     db.cleanup().await
 }
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_definition_synchronization() -> Result<()> {
     let (db, _) = fixture().await?;
     let registry = crate::agent::AgentDefinitionRegistry::postgres(sqlx::PgPool::from_native(
@@ -133,6 +136,7 @@ async fn pg18_definition_synchronization() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_credential_roundtrip() -> Result<()> {
     use stravia_credential_protection::{
         CustomRuleInput, CustomRuleSpec, SqlCustomRuleStore,
@@ -188,6 +192,7 @@ async fn pg18_credential_roundtrip() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn injected_pg18_storage_supplies_gateway_domains() -> Result<()> {
     let (db, store) = fixture().await?;
     let runtime = crate::storage::PersistenceRuntime::new(std::sync::Arc::new(store)).await?;
@@ -208,6 +213,7 @@ async fn injected_pg18_storage_supplies_gateway_domains() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn plugin_package_and_private_state() -> Result<()> {
     let (db, store) = fixture().await?;
     let plugins = store.vendor_plugins();
@@ -263,6 +269,7 @@ async fn plugin_package_and_private_state() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn fingerprints_keep_results_across_config_cas() -> Result<()> {
     let (db, store) = fixture().await?;
     let fp = store.fingerprints();
@@ -293,6 +300,7 @@ async fn fingerprints_keep_results_across_config_cas() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn cli_exchange_rotate_and_revoke() -> Result<()> {
     let (db, store) = fixture().await?;
     let grants = store.cli_grants().context("grants")?;
@@ -360,6 +368,7 @@ async fn cli_exchange_rotate_and_revoke() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn transcript_round_trip() -> Result<()> {
     let (db, store) = fixture().await?;
     let audio = store.audio_transcript_derivatives();
@@ -405,6 +414,7 @@ async fn transcript_round_trip() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn missing_spend_owners_are_not_found() -> Result<()> {
     let (db, store) = fixture().await?;
     let money = store.money();
@@ -424,6 +434,7 @@ async fn missing_spend_owners_are_not_found() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn currency_plans_and_ledger_resets() -> Result<()> {
     let (db, store) = fixture().await?;
     let pool = db.pool().primary();
@@ -483,6 +494,7 @@ async fn currency_plans_and_ledger_resets() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn rollups_cover_global_filtered_and_project_queries() -> Result<()> {
     let (db, store) = fixture().await?;
     let stats = store.usage_stats();

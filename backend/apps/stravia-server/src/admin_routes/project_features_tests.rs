@@ -77,6 +77,7 @@ async fn send_json(
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn provider_rpm_http_contract() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let mut config = GatewayConfig::default();

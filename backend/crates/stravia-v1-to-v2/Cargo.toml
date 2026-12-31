@@ -34,5 +34,5 @@ rustix = { workspace = true, features = ["fs"] }
 sysinfo = { workspace = true, features = ["disk"] }
 
 [dev-dependencies]
-stravia-core.workspace = true
+stravia-core = { workspace = true, features = ["test-support"] }
 stravia-db = { workspace = true, features = ["test-harness"] }

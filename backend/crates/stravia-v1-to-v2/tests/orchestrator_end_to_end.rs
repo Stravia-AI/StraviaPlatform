@@ -13,6 +13,7 @@ use std::{
 use stravia_core::{
     data_paths::{DataPaths, sqlite_sidecar},
     migrations::{V1SqliteUpgrade, run_sqlite_migrator},
+    test_support::seed_sqlite_file_through,
 };
 use stravia_db::test_harness::LocalPg18Cluster;
 use stravia_v1_to_v2::{MigrationError, MigrationStage, Progress, orchestrator::*};
@@ -191,22 +192,14 @@ fn snapshot(db: &Path) -> Result<[String; 2]> {
 
 // 保持连接空闲，不让最后一个连接关闭时的隐式 checkpoint 消去 WAL。
 async fn legacy(db: &Path) -> Result<SqlitePool> {
+    // 只复用 0111 的空库；WAL、回滚日志和升级都在本例独立文件上真实执行。
+    seed_sqlite_file_through(db, 111).await?;
     let pool = SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename(db)
-            .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal),
     )
     .await?;
-    let migrations = sqlx::migrate!("../stravia-core/migrations/sqlite");
-    let prefix = sqlx::migrate::Migrator::with_migrations(
-        migrations
-            .iter()
-            .filter(|m| m.version <= 111)
-            .cloned()
-            .collect(),
-    );
-    run_sqlite_migrator(&pool, &prefix, None).await?;
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(&pool)
         .await?;

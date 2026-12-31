@@ -6,6 +6,7 @@ use crate::db::models::{
 use crate::storage::traits::{ProviderConnectionCheckWrite, ProviderStore};
 use stravia_core_test_support::Pg18V2TestDb;
 #[tokio::test]
+#[ignore = "pg18"]
 async fn oauth_binding_generation() -> anyhow::Result<()> {
     let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage = Pg18DomainStore::new(isolated.pool().clone());
@@ -21,6 +22,7 @@ async fn oauth_binding_generation() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn oauth_refresh_recovery_storage_contract() -> anyhow::Result<()> {
     let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage = Pg18DomainStore::new(isolated.pool().clone());
@@ -37,6 +39,7 @@ async fn oauth_refresh_recovery_storage_contract() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn appeal_hold_storage_contract() -> anyhow::Result<()> {
     let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage = Pg18DomainStore::new(isolated.pool().clone());
@@ -51,6 +54,7 @@ async fn appeal_hold_storage_contract() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn model_allowance_suspension_storage_contract() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage = Pg18DomainStore::new(db.pool().clone());
@@ -71,6 +75,7 @@ async fn model_allowance_suspension_storage_contract() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn allowance_suspension_storage_contract() -> anyhow::Result<()> {
     let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage = Pg18DomainStore::new(isolated.pool().clone());
@@ -107,6 +112,7 @@ async fn create_provider(store: &dyn ProviderStore, name: &str) -> anyhow::Resul
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn provider_rpm_patch_and_orphan_cleanup() -> anyhow::Result<()> {
     let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage = Pg18DomainStore::new(isolated.pool().clone());
@@ -150,6 +156,7 @@ async fn provider_rpm_patch_and_orphan_cleanup() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn postgres_credential_invalid_lifecycle() -> anyhow::Result<()> {
     let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage = Pg18DomainStore::new(isolated.pool().clone());
@@ -351,6 +358,7 @@ async fn postgres_credential_invalid_lifecycle() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn project_readback_failure_rolls_back_write() -> anyhow::Result<()> {
     let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let storage = Pg18DomainStore::new(isolated.pool().clone());

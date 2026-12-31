@@ -152,35 +152,64 @@ fn main() -> anyhow::Result<()> {
     let packages = serde_json::from_slice::<Metadata>(&metadata.stdout)?.packages;
     let versions: BTreeMap<_, _> = packages.into_iter().map(|p| (p.name, p.version)).collect();
 
-    // 每次只构建一个 guest，确保摘要不受同批其他包的 feature 影响。
+    // 独立 Cargo 进程保持 guest feature 隔离；分道避免争用 target 锁。
+    // 只并发编译，仍按清单顺序校验与发布。
+    let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
+    let lane_target = |lane: usize| {
+        if lane == 0 {
+            guest_target.clone()
+        } else {
+            guest_target.join(format!("lane-{lane}"))
+        }
+    };
+    let build = |lane: usize| -> anyhow::Result<()> {
+        let target = lane_target(lane);
+        for entry in selected.iter().skip(lane).step_by(lanes) {
+            let mut command = Command::new(&cargo);
+            command
+                .current_dir(root)
+                .args([
+                    "build",
+                    "--locked",
+                    "--profile",
+                    "wasm-release",
+                    "--lib",
+                    "--target",
+                    "wasm32-wasip2",
+                    "--target-dir",
+                ])
+                .arg(&target)
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS");
+            command.args(["--package", &entry.package]);
+            let status = command
+                .status()
+                .context("cannot start vendor component build")?;
+            ensure!(
+                status.success(),
+                "vendor component build failed: {}",
+                entry.package
+            );
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..lanes.min(selected.len()))
+            .map(|lane| scope.spawn(move || build(lane)))
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("vendor build worker panicked"))??;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
     let mut records = Vec::with_capacity(selected.len());
-    for entry in selected {
+    for (index, entry) in selected.into_iter().enumerate() {
         let version = versions
             .get(&entry.package)
             .with_context(|| format!("unknown workspace package {}", entry.package))?;
-        let mut command = Command::new(&cargo);
-        command
-            .current_dir(root)
-            .args([
-                "build",
-                "--locked",
-                "--profile",
-                "wasm-release",
-                "--lib",
-                "--target",
-                "wasm32-wasip2",
-                "--target-dir",
-            ])
-            .arg(&guest_target)
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS");
-        command.args(["--package", &entry.package]);
-        let status = command
-            .status()
-            .context("cannot start vendor component build")?;
-        ensure!(status.success(), "vendor component build failed");
-
-        let source = guest_target
+        let source = lane_target(index % lanes)
             .join("wasm32-wasip2/wasm-release")
             .join(format!("{}.wasm", entry.package.replace('-', "_")));
         let artifact_digest = digest(&source)?;
