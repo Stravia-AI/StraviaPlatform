@@ -4,6 +4,8 @@ export interface InteractionCanvasState {
   readonly chainNames: ReadonlyMap<string, string>
   readonly zoomTier: import('./interaction-node-geometry').ZoomTier
   readonly turns: ReadonlyMap<string, import('./interaction-spine-collapse').Turn>
+  readonly expanded: ReadonlyMap<string, { start: number; end: number }>
+  collapse(first: string): void
   readonly highlightedId?: string
   readonly suppressPreviewHover: boolean
   lockPreview(): () => void
