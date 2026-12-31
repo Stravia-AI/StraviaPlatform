@@ -156,25 +156,7 @@ fn add_allowance_capabilities(mut descriptor: ProviderDescriptor) -> ProviderDes
 
 /// Returns the single fallback manifest exported by this component.
 pub fn descriptor() -> VendorDescriptor {
-    let providers = catalog::provider_set(
-        metadata::bundled_catalog_profiles()
-            .iter()
-            .map(|profile| {
-                metadata::catalog_profile_descriptor(
-                    profile.id,
-                    profile.name,
-                    profile.npm,
-                    profile.api,
-                )
-                .unwrap_or_else(|| {
-                    panic!(
-                        "bundled Catalog profile `{}` uses unsupported implementation `{}`",
-                        profile.id, profile.npm
-                    )
-                })
-            })
-            .collect(),
-    );
+    let providers = catalog::provider_set(catalog::bootstrap_profiles());
 
     VendorDescriptor {
         supports_tool_feedback: false,
@@ -620,6 +602,10 @@ struct BaseVendor;
 impl VendorGuest for BaseVendor {
     fn descriptor() -> VendorDescriptor {
         descriptor()
+    }
+
+    fn provider_descriptor(provider_id: &str) -> Option<ProviderDescriptor> {
+        catalog::static_profile(provider_id)
     }
 
     fn check_connection(
