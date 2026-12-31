@@ -677,6 +677,7 @@ impl RouteScheduler {
         let mut queue_started: Option<Instant> = None;
         let mut preferred_started: Option<Instant> = None;
         let mut queue_guard: Option<crate::rpm::WorkerWaitSlotGuard> = None;
+        let mut recheck = None;
         loop {
             if cancellation.is_cancelled() {
                 return Err(ModelTurnError::new("cancelled", "Request cancelled"));
@@ -707,39 +708,54 @@ impl RouteScheduler {
             }
             .ok_or_else(|| ModelTurnError::new("model_unavailable", "Route is unavailable"))?;
 
-            let mut policy = match request {
-                ScheduleRequest::Inference {
-                    prefix,
-                    media_plan,
-                    parent_target,
-                } => selector
-                    .select(
-                        principal,
-                        &route,
+            let select = async {
+                let mut policy = match request {
+                    ScheduleRequest::Inference {
                         prefix,
                         media_plan,
-                        observer,
-                        estimated_input_tokens,
-                        &root.cooldown,
                         parent_target,
-                    )
-                    .await
-                    .map_err(SelectionError::into_model_error)?,
-                ScheduleRequest::Independent { requires_image } => selector
-                    .select_independent(
-                        principal,
-                        &route,
-                        estimated_input_tokens,
-                        requires_image,
-                        observer,
-                        &root.cooldown,
-                    )
-                    .await
-                    .map_err(SelectionError::into_model_error)?,
+                    } => selector
+                        .select(
+                            principal,
+                            &route,
+                            prefix,
+                            media_plan,
+                            observer,
+                            estimated_input_tokens,
+                            &root.cooldown,
+                            parent_target,
+                        )
+                        .await
+                        .map_err(SelectionError::into_model_error)?,
+                    ScheduleRequest::Independent { requires_image } => selector
+                        .select_independent(
+                            principal,
+                            &route,
+                            estimated_input_tokens,
+                            requires_image,
+                            observer,
+                            &root.cooldown,
+                        )
+                        .await
+                        .map_err(SelectionError::into_model_error)?,
+                };
+                selector
+                    .retain_non_excluded_vendors(&mut policy, excluded_vendors)
+                    .await;
+                Ok::<_, ModelTurnError>(policy)
             };
-            selector
-                .retain_non_excluded_vendors(&mut policy, excluded_vendors)
-                .await;
+            let mut policy = if let Some(at) = self.rpm_deadline(root) {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return Err(AdmissionError::Cancelled.model_error()),
+                    () = deadline.wait() => return Err(AdmissionError::Deadline.model_error()),
+                    () = tokio::time::sleep_until(at) => return Err(self.wait_exhausted(None).model_error()),
+                    policy = select => policy?,
+                }
+            } else {
+                select.await?
+            };
+            let turn = recheck.take();
             policy.retain_eligible(excluded);
             if policy.is_empty() {
                 return Err(SelectionError::NoEligibleTarget.into_model_error());
@@ -779,16 +795,18 @@ impl RouteScheduler {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                self.wait(
-                    root,
-                    pref_rpm_at,
-                    true,
-                    cancellation,
-                    deadline,
-                    WaitVersion::for_route(rpm_version, &route),
-                )
-                .await
-                .map_err(|error| error.model_error())?;
+                drop(turn);
+                recheck = self
+                    .wait(
+                        root,
+                        pref_rpm_at,
+                        true,
+                        cancellation,
+                        deadline,
+                        WaitVersion::for_route(rpm_version, &route),
+                    )
+                    .await
+                    .map_err(|error| error.model_error())?;
                 continue;
             }
 
@@ -825,6 +843,8 @@ impl RouteScheduler {
                     self.is_target_rpm_blocked(target, now).is_some()
                 });
                 if !policy.is_empty() {
+                    // 发送前还有异步资格校验。提前放行下一位会让整队重复查询而争抢同一槽。
+                    policy.rpm_recheck = turn;
                     return Ok(policy);
                 }
                 // 文本目标从可派发变成全不可用：旧快照不含刚耗尽的 RPM 或槽位。
@@ -834,6 +854,7 @@ impl RouteScheduler {
                 }
             }
 
+            drop(turn);
             if dispatch.any_busy_workers {
                 let budget_ms = dispatch
                     .busy_wait_budget_ms
@@ -873,16 +894,17 @@ impl RouteScheduler {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                self.wait(
-                    root,
-                    rpm_at,
-                    false,
-                    cancellation,
-                    deadline,
-                    WaitVersion::for_route(rpm_version, &route),
-                )
-                .await
-                .map_err(|error| error.model_error())?;
+                recheck = self
+                    .wait(
+                        root,
+                        rpm_at,
+                        false,
+                        cancellation,
+                        deadline,
+                        WaitVersion::for_route(rpm_version, &route),
+                    )
+                    .await
+                    .map_err(|error| error.model_error())?;
                 continue;
             }
 

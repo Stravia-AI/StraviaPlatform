@@ -962,6 +962,7 @@ pub struct RouteAttemptPolicy {
     current_exception: bool,
     preferred: Option<String>,
     preferred_source: Option<&'static str>,
+    pub(super) rpm_recheck: Option<crate::rpm::runtime::RecheckTurn>,
     preferred_prefix_source: Option<&'static str>,
 }
 
@@ -1121,6 +1122,7 @@ impl RouteAttemptPolicy {
             current_exception: false,
             preferred,
             preferred_source,
+            rpm_recheck: None,
             preferred_prefix_source,
         }
     }
