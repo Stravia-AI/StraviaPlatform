@@ -1397,6 +1397,10 @@ pub struct ConnectionCheckResponse {
 /// no plugin-facing arbitrary byte escape hatch exists.
 #[derive(Debug, Clone)]
 pub enum OperationInput {
+    InferHandle {
+        provider: ProviderSnapshot,
+        handle: crate::codec::RequestHandle,
+    },
     Infer {
         provider: ProviderSnapshot,
         request: AiRequest,
@@ -1438,7 +1442,7 @@ pub enum OperationInput {
 impl OperationInput {
     pub fn operation(&self) -> Operation {
         match self {
-            Self::Infer { .. } => Operation::Infer,
+            Self::Infer { .. } | Self::InferHandle { .. } => Operation::Infer,
             Self::Compact { .. } => Operation::Compact,
             Self::Search { .. } => Operation::Search,
             Self::MediaImage { .. } => Operation::MediaImage,
@@ -1452,7 +1456,8 @@ impl OperationInput {
 
     pub fn provider(&self) -> &ProviderSnapshot {
         match self {
-            Self::Infer { provider, .. }
+            Self::InferHandle { provider, .. }
+            | Self::Infer { provider, .. }
             | Self::Compact { provider, .. }
             | Self::Search { provider, .. }
             | Self::MediaImage { provider, .. }
@@ -1469,6 +1474,7 @@ impl OperationInput {
         &self,
     ) -> Result<(types::OperationKind, types::OperationInput), PluginError> {
         let (provider, payload) = match self {
+            Self::InferHandle { provider, handle } => (provider, encode_canonical(&handle.0)?),
             Self::Infer { provider, request } | Self::Compact { provider, request } => {
                 (provider, encode_canonical(request)?)
             }
@@ -1503,6 +1509,12 @@ impl OperationInput {
             ));
         }
         Ok(match operation {
+            Operation::Infer if input.input.body.first().is_some_and(u8::is_ascii_digit) => {
+                Self::InferHandle {
+                    provider,
+                    handle: crate::codec::RequestHandle(decode_body(&input.input)?),
+                }
+            }
             Operation::Infer => Self::Infer {
                 provider,
                 request: decode_request(&input.input)?,
@@ -1687,7 +1699,7 @@ fn decode_body<T: DeserializeOwned>(payload: &types::CanonicalPayload) -> Result
     Ok(decode_payload(payload)?.body)
 }
 
-fn decode_request(payload: &types::CanonicalPayload) -> Result<AiRequest, PluginError> {
+pub(crate) fn decode_request(payload: &types::CanonicalPayload) -> Result<AiRequest, PluginError> {
     let mut request: AiRequest = decode_body(payload)?;
     request.normalize_parameters();
     Ok(request)

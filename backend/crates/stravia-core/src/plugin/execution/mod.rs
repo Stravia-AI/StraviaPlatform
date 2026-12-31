@@ -74,7 +74,7 @@ impl VendorRequest {
     ) -> Result<
         (
             stravia_vendor_sdk::wit::types::OperationKind,
-            stravia_vendor_sdk::wit::types::OperationInput,
+            stravia_vendor_runtime::ExecutionInput,
         ),
         stravia_vendor_sdk::PluginError,
     > {
@@ -88,11 +88,20 @@ impl VendorRequest {
                         Arc::make_mut(&mut request).generation.max_tokens = Some(capped);
                     }
                 }
+                if operation == Operation::Infer {
+                    return Ok((
+                        operation.into(),
+                        stravia_vendor_runtime::ExecutionInput::Inference {
+                            provider: provider.encode_for_host()?,
+                            request,
+                        },
+                    ));
+                }
                 let (provider, input) =
                     stravia_vendor_runtime::encode_protocol_selection(&provider, &request)?;
                 return Ok((
                     operation.into(),
-                    stravia_vendor_sdk::wit::types::OperationInput { provider, input },
+                    stravia_vendor_sdk::wit::types::OperationInput { provider, input }.into(),
                 ));
             }
             Self::Search(request) => OperationInput::Search { provider, request },
@@ -105,7 +114,9 @@ impl VendorRequest {
             }
             Self::ConnectionCheck(request) => OperationInput::ConnectionCheck { provider, request },
         };
-        input.encode_for_host()
+        input
+            .encode_for_host()
+            .map(|(op, input)| (op, input.into()))
     }
 
     pub(crate) fn operation(&self) -> Operation {

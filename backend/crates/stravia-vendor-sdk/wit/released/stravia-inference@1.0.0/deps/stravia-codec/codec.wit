@@ -1,0 +1,157 @@
+// Stravia host-native protocol codec contract, version 1.0.0.
+//
+// `transform` provides protocol-agnostic canonical encoding, decoding, streaming
+// wire decoders, response accumulation, and request pruning from the Stravia
+// host runtime. Protocol-specific extensions (such as `open-responses` native
+// compaction) live in dedicated opt-in interfaces so core codecs stay stable.
+package stravia:codec@1.0.0;
+
+/// Core protocol-agnostic canonical codec, streaming decoder, and accumulator.
+///
+/// Structured canonical IR payloads (`AiRequest`, `AiResponse`, `AiStreamDelta`)
+/// cross the boundary as canonical JSON bytes projected for the guest's declared
+/// `canonical-format` version. Stateful decoders and accumulators are host-owned
+/// resources bounded per operation.
+interface transform {
+    /// Structured codec failure returned by host protocol operations.
+    record codec-error {
+        /// Stable machine classification:
+        /// - "invalid"              -> caller/input validation failure
+        /// - "unsupported"          -> protocol or feature unsupported
+        /// - "invalid-response"     -> upstream payload violated protocol
+        /// - "server-error"         -> upstream returned malformed/unexpected data
+        /// - "resource-exhausted"   -> codec resource or payload size limit exceeded
+        /// - "model-error"          -> typed AiError (see `model-error-kind`)
+        code: string,
+        message: string,
+        /// Optional canonical AiErrorKind wire name when `code == "model-error"`.
+        model-error-kind: option<string>,
+        /// Optional serialized raw upstream error JSON bytes when available.
+        raw-error: option<list<u8>>,
+    }
+
+    /// Encoded upstream HTTP request produced by a protocol adapter.
+    record encoded-request {
+        /// Relative endpoint path (e.g. "/v1/chat/completions", "/v1/responses").
+        path: string,
+        /// Protocol-required HTTP headers as ordered `(name, value)` pairs.
+        headers: list<tuple<string, string>>,
+        /// JSON-encoded upstream request body bytes.
+        body: list<u8>,
+        /// Optional JSON object carrying protocol- or option-specific metadata
+        /// (e.g. `{"input_gaps": [...]}` when requested via `encode-request` options).
+        metadata-json: option<list<u8>>,
+    }
+
+    /// Protocol endpoint descriptor resolved from the host registry.
+    record protocol-endpoint {
+        /// Canonical protocol identifier (e.g. "openai-compatible.chat-completions.v1").
+        protocol: string,
+        /// Default relative path for this protocol (e.g. "/v1/chat/completions").
+        default-path: string,
+    }
+
+    /// One decoded canonical stream delta framed with its discriminant `kind`
+    /// (`AiStreamDelta`'s snake_case `kind` wire tag) and opaque canonical JSON
+    /// payload bytes. Callers that do not inspect a delta can forward `payload`
+    /// opaquely to `response-accumulator.push-raw-deltas` and `stravia:vendor/host`
+    /// without deserializing unknown future `AiStreamDelta` variants.
+    record decoded-delta {
+        /// Discriminant tag (e.g. "text_delta", "tool_call_start", "stream_error", "unexpected_eof").
+        kind: string,
+        /// Serialized `AiStreamDelta` JSON bytes projected for the guest's canonical format.
+        payload: list<u8>,
+    }
+
+    /// Stateful host-side wire stream decoder (SSE / NDJSON / protocol stream).
+    resource stream-decoder {
+        /// Decode one chunk of wire bytes into framed canonical deltas.
+        decode-chunk: func(chunk: list<u8>) -> result<list<decoded-delta>, codec-error>;
+
+        /// Flush remaining buffered state at EOF into framed canonical deltas.
+        finish: func() -> result<list<decoded-delta>, codec-error>;
+    }
+
+    /// Stateful host-side canonical `StreamResponseAccumulator`.
+    resource response-accumulator {
+        /// Push one or more serialized `AiStreamDelta` JSON payloads into the accumulator.
+        push-raw-deltas: func(deltas: list<list<u8>>) -> result<_, codec-error>;
+
+        /// Finalize and return serialized `AiResponse` JSON bytes projected for the
+        /// guest's canonical format.
+        finish: func() -> result<list<u8>, codec-error>;
+    }
+
+    /// Resolve a protocol name or alias to its canonical protocol identifier and default path.
+    resolve-protocol: func(protocol: string) -> option<protocol-endpoint>;
+
+    /// Check whether the host can strictly encode `request-json` (`AiRequest`) for `egress-protocol`.
+    can-encode-request: func(egress-protocol: string, request-json: list<u8>) -> bool;
+
+    /// Encode canonical `AiRequest` JSON bytes into an upstream request for `egress-protocol`.
+    /// `options-json`: optional JSON object of encoder options
+    /// (e.g. `{"include_input_gaps": true}`).
+    encode-request: func(
+        egress-protocol: string,
+        request-json: list<u8>,
+        options-json: option<list<u8>>,
+    ) -> result<encoded-request, codec-error>;
+
+    /// Decode a unary (non-streaming) JSON response body for `egress-protocol` into
+    /// canonical `AiResponse` JSON bytes projected for the guest's canonical format.
+    /// `options-json`: optional JSON object of decoder overrides
+    /// (e.g. `{"response_reasoning_field": "reasoning"}`).
+    decode-response: func(
+        egress-protocol: string,
+        body: list<u8>,
+        options-json: option<list<u8>>,
+    ) -> result<list<u8>, codec-error>;
+
+    /// Open a streaming wire decoder for `egress-protocol`.
+    open-stream-decoder: func(
+        egress-protocol: string,
+        options-json: option<list<u8>>,
+    ) -> result<stream-decoder, codec-error>;
+
+    /// Open a host-owned canonical `StreamResponseAccumulator`.
+    open-accumulator: func() -> result<response-accumulator, codec-error>;
+
+    /// Normalize tool-call/tool-result correlation on canonical `AiRequest` JSON bytes.
+    normalize-request-tool-results: func(
+        request-json: list<u8>,
+    ) -> result<list<u8>, codec-error>;
+
+    /// Prune a canonical `AiRequest` against custom adapter capabilities (`EndpointCapabilities` JSON)
+    /// for plugin-owned non-standard wire adapters.
+    prune-request: func(
+        egress-protocol: string,
+        capabilities-json: list<u8>,
+        request-json: list<u8>,
+    ) -> result<list<u8>, codec-error>;
+
+    /// Normalize reasoning blocks on a decoded canonical `AiResponse` JSON payload.
+    normalize-response-reasoning: func(
+        response-json: list<u8>,
+    ) -> result<list<u8>, codec-error>;
+}
+
+/// Optional Open Responses protocol helpers (native compaction).
+/// Isolated from `transform` so protocol-specific features can evolve or be
+/// retired independently without bloating core protocol-agnostic codecs.
+interface open-responses {
+    use transform.{codec-error};
+
+    /// Parse a terminal Open Responses compaction SSE byte buffer into serialized
+    /// `NativeCompactionResponse` JSON bytes.
+    parse-compaction-stream: func(
+        body: list<u8>,
+    ) -> result<list<u8>, codec-error>;
+
+    /// Prepare canonical `AiRequest` JSON bytes for Open Responses native compaction.
+    prepare-compaction-request: func(
+        request-json: list<u8>,
+    ) -> result<list<u8>, codec-error>;
+
+    /// Check whether canonical `AiRequest` JSON bytes request native compaction.
+    compaction-requested: func(request-json: list<u8>) -> bool;
+}

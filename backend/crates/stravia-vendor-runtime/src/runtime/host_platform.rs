@@ -33,11 +33,11 @@ use std::sync::atomic::Ordering::Relaxed;
 const MAX_CODEC_RESOURCES: usize = 16;
 // 请求侧对齐 HTTP 入口（140 MiB）并留出 AiRequest 包装余量，避免 Bedrock 等
 // 必须在 guest 内签名 body 的 eager 路径撞上更低的宿主 Codec 门禁。
-const MAX_CODEC_REQUEST_PAYLOAD_BYTES: usize = 144 * 1024 * 1024;
+pub(super) const MAX_CODEC_REQUEST_PAYLOAD_BYTES: usize = 144 * 1024 * 1024;
 const MAX_CODEC_RESPONSE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PLATFORM_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
-fn codec_err(code: &str, message: impl Into<String>) -> wit_codec::CodecError {
+pub(super) fn codec_err(code: &str, message: impl Into<String>) -> wit_codec::CodecError {
     wit_codec::CodecError {
         code: code.into(),
         message: message.into(),
@@ -317,6 +317,33 @@ fn decode_request(bytes: &[u8]) -> Result<AiRequest, wit_codec::CodecError> {
         .map_err(|err| codec_err("invalid", format!("invalid AiRequest JSON: {err}")))
 }
 
+impl StoreState {
+    pub(super) fn encode_wire(
+        &self,
+        egress_protocol: &str,
+        request: AiRequest,
+        options: Option<&Value>,
+        buffer: Vec<u8>,
+    ) -> Result<wit_codec::EncodedRequest, wit_codec::CodecError> {
+        let _codec = STATS
+            .as_ref()
+            .map(|stats| Stats::time(&stats.hostcall_encode_codec_us));
+        let (encoded, diagnostics) =
+            codec::encode_request_with_diagnostics(egress_protocol, request, options)
+                .map_err(to_wit_codec_error)?;
+        if let Some(count) = diagnostics.mid_conv_system_downgraded_count {
+            self.services.record_mid_conv_system_downgraded(count);
+        }
+        let wire = to_wit_encoded_request(encoded, buffer)?;
+        if let Some(stats) = STATS.as_ref() {
+            stats
+                .hostcall_encode_body_bytes
+                .fetch_add(wire.body.len() as u64, Relaxed);
+        }
+        Ok(wire)
+    }
+}
+
 impl wit_codec::Host for StoreState {
     async fn resolve_protocol(
         &mut self,
@@ -378,24 +405,7 @@ impl wit_codec::Host for StoreState {
             None => None,
         };
         drop(timer);
-        let _codec = STATS
-            .as_ref()
-            .map(|stats| Stats::time(&stats.hostcall_encode_codec_us));
-        match codec::encode_request_with_diagnostics(&egress_protocol, request, options.as_ref()) {
-            Ok((encoded, diagnostics)) => {
-                if let Some(count) = diagnostics.mid_conv_system_downgraded_count {
-                    self.services.record_mid_conv_system_downgraded(count);
-                }
-                let result = to_wit_encoded_request(encoded, request_json);
-                if let (Some(stats), Ok(wire)) = (STATS.as_ref(), &result) {
-                    stats
-                        .hostcall_encode_body_bytes
-                        .fetch_add(wire.body.len() as u64, Relaxed);
-                }
-                Ok(result)
-            }
-            Err(err) => Ok(Err(to_wit_codec_error(err))),
-        }
+        Ok(self.encode_wire(&egress_protocol, request, options.as_ref(), request_json))
     }
 
     async fn decode_response(
