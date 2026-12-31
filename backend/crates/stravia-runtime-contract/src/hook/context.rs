@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-use crate::protocol::ir::canonical::{hash_hex, sha256_slices};
+use crate::protocol::ir::canonical::{blake3_slices, hash_hex};
 use crate::protocol::ir::{
     AiItem, AiRequest, CacheControl, ContentBlock, MessageContent, Role, ToolCall,
     ToolResultContentKind,
 };
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContextItemId(String);
@@ -21,8 +19,13 @@ impl ContextItemId {
         &self.0
     }
 
+    // 只在 normalized_context_items 内部使用；index_items 会在发布前分配稳定 ID。
+    fn pending() -> Self {
+        Self(String::new())
+    }
+
     fn original_digest(canonical: &[u8], occurrence: usize) -> [u8; 32] {
-        sha256_slices(&[
+        blake3_slices(&[
             b"stravia-context-item-v1\0",
             canonical,
             &(occurrence as u64).to_be_bytes(),
@@ -127,7 +130,26 @@ impl ContextItem {
         }
     }
 
-    fn canonical_bytes(&self) -> Vec<u8> {
+    // 只对完整匹配的纯文本走快捷路径；新增字段会迫使这里重新审查。
+    fn plain_text(&self) -> Option<(Role, &str)> {
+        match self {
+            Self::Message {
+                message:
+                    AiItem {
+                        role,
+                        content: MessageContent::Text(text),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        meta: None,
+                    },
+                ..
+            } => Some((*role, text)),
+            _ => None,
+        }
+    }
+
+    fn write_canonical(&self, bytes: &mut Vec<u8>) {
+        bytes.clear();
         let canonical = match self {
             Self::Message { message, .. } => serde_json::json!({
                 "type": "message",
@@ -177,7 +199,7 @@ impl ContextItem {
                 "meta": meta,
             }),
         };
-        serde_json::to_vec(&canonical).expect("ContextItem serialization is infallible")
+        serde_json::to_writer(bytes, &canonical).expect("ContextItem serialization is infallible")
     }
 }
 
@@ -215,7 +237,7 @@ pub enum ContextPatchError {
 }
 
 fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(messages.len());
     for message in messages {
         if message.role == Role::Tool
             && message.tool_call_id.is_some()
@@ -224,7 +246,7 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
         {
             // 绑定同一次调用的业务 JSON 和附件必须一起重写，不能拆成重复工具结果。
             items.push(ContextItem::Message {
-                id: ContextItemId::new(),
+                id: ContextItemId::pending(),
                 message: message.clone(),
             });
             continue;
@@ -237,7 +259,7 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
                 if message.role == Role::Tool && message.tool_call_id.is_some() =>
             {
                 items.push(ContextItem::ToolResult {
-                    id: ContextItemId::new(),
+                    id: ContextItemId::pending(),
                     role: message.role,
                     tool_use_id: message.tool_call_id.clone().unwrap_or_default(),
                     content: serde_json::Value::String(text.as_ref().clone()),
@@ -264,7 +286,7 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
                     plain.tool_calls = None;
                     plain.meta = message_meta.take();
                     items.push(ContextItem::Message {
-                        id: ContextItemId::new(),
+                        id: ContextItemId::pending(),
                         message: plain,
                     });
                 }
@@ -277,7 +299,7 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
                             thinking,
                             signature,
                         } => Some(ContextItem::Reasoning {
-                            id: ContextItemId::new(),
+                            id: ContextItemId::pending(),
                             role: message.role,
                             text: thinking.clone(),
                             signature: signature.clone(),
@@ -291,7 +313,7 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
                         } => {
                             seen_tool_calls.insert(id.clone());
                             Some(ContextItem::ToolCall {
-                                id: ContextItemId::new(),
+                                id: ContextItemId::pending(),
                                 role: message.role,
                                 call: ToolCall::json(
                                     id.clone(),
@@ -310,7 +332,7 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
                             is_error,
                             cache_control,
                         } => Some(ContextItem::ToolResult {
-                            id: ContextItemId::new(),
+                            id: ContextItemId::pending(),
                             role: message.role,
                             tool_use_id: tool_use_id.clone(),
                             content: content.clone(),
@@ -347,7 +369,7 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
         for call in message.tool_calls.iter().flatten() {
             if seen_tool_calls.insert(call.id.clone()) {
                 items.push(ContextItem::ToolCall {
-                    id: ContextItemId::new(),
+                    id: ContextItemId::pending(),
                     role: message.role,
                     call: call.clone(),
                     cache_control: None,
@@ -357,7 +379,7 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
         }
         if items.len() == first_item {
             items.push(ContextItem::Message {
-                id: ContextItemId::new(),
+                id: ContextItemId::pending(),
                 message: message.clone(),
             });
         }
@@ -379,7 +401,7 @@ fn push_message_segment(
     message.tool_calls = None;
     message.meta = message_meta.take();
     items.push(ContextItem::Message {
-        id: ContextItemId::new(),
+        id: ContextItemId::pending(),
         message,
     });
 }
@@ -423,12 +445,13 @@ impl ContextSnapshot {
         end: &ContextItemId,
     ) -> Result<String, ContextPatchError> {
         let (start, end) = self.resolve_span(start, end)?;
-        let mut hasher = Sha256::new();
+        let mut hasher = blake3::Hasher::new();
         hasher.update(b"stravia-context-span-v1\0");
+        let mut canonical = Vec::new();
         for item in &self.items[start..=end] {
-            let canonical = item.canonical_bytes();
-            hasher.update((canonical.len() as u64).to_be_bytes());
-            hasher.update(canonical);
+            item.write_canonical(&mut canonical);
+            hasher.update(&(canonical.len() as u64).to_be_bytes());
+            hasher.update(&canonical);
         }
         Ok(hash_hex(&hasher.finalize().into()))
     }
@@ -576,37 +599,57 @@ impl ContextSnapshot {
 
     // 来自请求的条目按出现次序分配 ID；应用改写后（None）必须保留调用方指定的 ID。
     fn index_items(&mut self, previous: Option<&[ContextItem]>) {
+        let mut canonical = Vec::new();
+        let old = previous.unwrap_or_default();
+        let common = self
+            .items
+            .iter()
+            .zip(old)
+            .take_while(|(item, prior)| {
+                item.plain_text()
+                    .is_some_and(|text| Some(text) == prior.plain_text())
+            })
+            .count();
+        // 只索引分叉点后的旧条目。倒序压栈，正序消费；前缀仍计入新增重复项的序号。
         let mut occurrences = HashMap::<[u8; 32], Occurrences<'_>>::new();
-        for item in previous.unwrap_or_default() {
-            let key = ContextItemId::original_digest(&item.canonical_bytes(), 0);
-            occurrences.entry(key).or_default().previous.push(item.id());
+        if common < self.items.len() {
+            for item in old[common..].iter().rev() {
+                item.write_canonical(&mut canonical);
+                let key = ContextItemId::original_digest(&canonical, 0);
+                occurrences.entry(key).or_default().previous.push(item.id());
+            }
         }
+        let needs_occurrences = previous.is_some() && common < self.items.len();
         self.checkpoints.clear();
         self.checkpoints.reserve(self.items.len());
         let initial = initial_digest(self.system.as_deref());
-        for item in &mut self.items {
-            let canonical = item.canonical_bytes();
-            if previous.is_some() {
-                // 首次出现的完整 SHA-256 同时作为分组键，避免持有整段历史的序列化副本。
+        for (index, item) in self.items.iter_mut().enumerate() {
+            item.write_canonical(&mut canonical);
+            if index < common {
+                *item.id_mut() = old[index].id().clone();
+            }
+            if needs_occurrences {
                 let first = ContextItemId::original_digest(&canonical, 0);
                 let group = occurrences.entry(first).or_default();
-                *item.id_mut() = if let Some(&id) = group.previous.get(group.seen) {
-                    id.clone()
-                } else {
-                    let digest = if group.seen == 0 {
-                        first
+                if index >= common {
+                    *item.id_mut() = if let Some(id) = group.previous.pop() {
+                        id.clone()
                     } else {
-                        ContextItemId::original_digest(&canonical, group.seen)
+                        let digest = if group.seen == 0 {
+                            first
+                        } else {
+                            ContextItemId::original_digest(&canonical, group.seen)
+                        };
+                        ContextItemId(crate::identifier::encode_digest(&digest))
                     };
-                    ContextItemId(crate::identifier::encode_digest(&digest))
-                };
+                }
                 group.seen += 1;
             }
             let prefix = self
                 .checkpoints
                 .last()
                 .map_or(&initial, |last| &last.digest);
-            let digest = sha256_slices(&[
+            let digest = blake3_slices(&[
                 CHECKPOINT_DOMAIN,
                 prefix.as_bytes(),
                 &(canonical.len() as u64).to_be_bytes(),
@@ -624,8 +667,8 @@ const CHECKPOINT_DOMAIN: &[u8] = b"stravia-context-checkpoint-v1\0";
 
 fn initial_digest(system: Option<&str>) -> String {
     hash_hex(&match system {
-        None => sha256_slices(&[CHECKPOINT_DOMAIN, &[0]]),
-        Some(system) => sha256_slices(&[
+        None => blake3_slices(&[CHECKPOINT_DOMAIN, &[0]]),
+        Some(system) => blake3_slices(&[
             CHECKPOINT_DOMAIN,
             &[1],
             &(system.len() as u64).to_be_bytes(),
@@ -656,6 +699,25 @@ mod tests {
                 .map(|index| message(&format!("m{index}")))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn matched_text_prefix_counts_duplicates_and_recomputes_checkpoints() {
+        let mut request =
+            AiRequest::new("model", vec![message(""), message("same"), message("tail")]);
+        let mut snapshot = ContextSnapshot::from_request(&request, ContextCompleteness::Full);
+        let initial = snapshot.fingerprint();
+        request.instructions = Some("new system".into());
+        snapshot.update_from_request(&request, ContextCompleteness::Full);
+        assert_ne!(initial, snapshot.fingerprint());
+        request.items.insert(2, message("same"));
+        snapshot.update_from_request(&request, ContextCompleteness::Full);
+        assert_ne!(snapshot.items[1].id(), snapshot.items[2].id());
+        let fresh = ContextSnapshot::from_request(&request, ContextCompleteness::Full);
+        assert_eq!(snapshot.checkpoints, fresh.checkpoints);
+        request.items.truncate(1);
+        snapshot.update_from_request(&request, ContextCompleteness::Full);
+        assert_eq!(snapshot.checkpoints, fresh.checkpoints[..1]);
     }
 
     #[test]
@@ -702,26 +764,27 @@ mod tests {
         updated.instructions = Some("系统".into());
         snapshot.update_from_request(&updated, ContextCompleteness::Full);
         assert_eq!(snapshot.items[0].id(), &custom_id);
-        let bytes = snapshot.items[0].canonical_bytes();
-        let mut prefix = Sha256::new();
+        let mut bytes = Vec::new();
+        snapshot.items[0].write_canonical(&mut bytes);
+        let mut prefix = blake3::Hasher::new();
         prefix.update(b"stravia-context-checkpoint-v1\0\x01");
-        prefix.update(6u64.to_be_bytes());
+        prefix.update(&6u64.to_be_bytes());
         prefix.update("系统".as_bytes());
         let mut prefix = hash_hex(&prefix.finalize().into());
         for (i, item) in snapshot.items.iter().enumerate() {
-            let mut next = Sha256::new();
+            let mut next = blake3::Hasher::new();
             next.update(b"stravia-context-checkpoint-v1\0");
             next.update(prefix.as_bytes());
-            next.update((bytes.len() as u64).to_be_bytes());
+            next.update(&(bytes.len() as u64).to_be_bytes());
             next.update(&bytes);
             prefix = hash_hex(&next.finalize().into());
             assert_eq!(snapshot.checkpoints[i].after.as_ref(), Some(item.id()));
             assert_eq!(snapshot.checkpoints[i].digest, prefix);
         }
-        let mut second = Sha256::new();
+        let mut second = blake3::Hasher::new();
         second.update(b"stravia-context-item-v1\0");
         second.update(&bytes);
-        second.update(1u64.to_be_bytes());
+        second.update(&1u64.to_be_bytes());
         assert_eq!(
             snapshot.items[1].id().as_str(),
             crate::identifier::encode_digest(&second.finalize().into())
@@ -935,17 +998,12 @@ mod tests {
         let mut rebuilt = AiRequest::new("model", Vec::new());
         snapshot.write_to_request(&mut rebuilt);
         let rebuilt_snapshot = ContextSnapshot::from_request(&rebuilt, ContextCompleteness::Full);
-        assert_eq!(
-            snapshot
-                .items
-                .iter()
-                .map(ContextItem::canonical_bytes)
-                .collect::<Vec<_>>(),
-            rebuilt_snapshot
-                .items
-                .iter()
-                .map(ContextItem::canonical_bytes)
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(snapshot.items.len(), rebuilt_snapshot.items.len());
+        let (mut original, mut round_trip) = (Vec::new(), Vec::new());
+        for (before, after) in snapshot.items.iter().zip(&rebuilt_snapshot.items) {
+            before.write_canonical(&mut original);
+            after.write_canonical(&mut round_trip);
+            assert_eq!(original, round_trip);
+        }
     }
 }

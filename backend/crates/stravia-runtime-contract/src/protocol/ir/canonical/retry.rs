@@ -1,7 +1,7 @@
 //! 重试身份读取整个 canonical 请求，仅排除本次请求的关联 ID。
 //! 每个叶值直接写入摘要；无序对象只保留固定大小的键/值摘要，不复制历史正文。
 
-use super::{AiRequest, sha256_slices, with_serialized_json};
+use super::{AiRequest, blake3_digest, blake3_slices, with_serialized_json};
 use serde::Serialize;
 use serde::ser::{
     SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
@@ -26,7 +26,7 @@ struct Keys {
 }
 
 fn scalar(value: &(impl Serialize + ?Sized)) -> Result<Hash> {
-    with_serialized_json(value, |bytes| sha256_slices(&[b"scalar:", bytes]))
+    with_serialized_json(value, |bytes| blake3_slices(&[b"scalar:", bytes]))
 }
 
 pub(super) fn request_hash(request: &AiRequest) -> Result<Hash> {
@@ -201,7 +201,7 @@ impl<'a> Sequence<'a> {
 
     fn finish(mut self) -> Result<Hash> {
         self.buf.extend_from_slice(&self.count.to_le_bytes());
-        let hash = sha256_slices(&[&self.buf]);
+        let hash = blake3_digest(&self.buf);
         match self.variant {
             Some(variant) => variant_hash(variant, hash),
             None => Ok(hash),
@@ -277,16 +277,16 @@ impl<'a> Object<'a> {
         // 只排序摘要，HashMap 顺序及 serde_json preserve_order 特性不影响重试身份。
         self.entries.sort_unstable();
         let name = self.name.unwrap_or_default();
-        let mut buf = Vec::with_capacity(7 + 8 + name.len() + 8 + self.entries.len() * 64);
-        buf.extend_from_slice(b"object:");
-        buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
-        buf.extend_from_slice(name.as_bytes());
-        buf.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"object:");
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&(self.entries.len() as u64).to_le_bytes());
         for (key, value) in self.entries {
-            buf.extend_from_slice(&key);
-            buf.extend_from_slice(&value);
+            hasher.update(&key);
+            hasher.update(&value);
         }
-        let hash = sha256_slices(&[&buf]);
+        let hash = hasher.finalize().into();
         match self.variant {
             Some(variant) => variant_hash(variant, hash),
             None => Ok(hash),
@@ -296,7 +296,7 @@ impl<'a> Object<'a> {
 
 fn variant_hash(variant: &str, value: Hash) -> Result<Hash> {
     let variant_digest = scalar(variant)?;
-    Ok(sha256_slices(&[b"variant:", &variant_digest, &value]))
+    Ok(blake3_slices(&[b"variant:", &variant_digest, &value]))
 }
 
 impl SerializeMap for Object<'_> {

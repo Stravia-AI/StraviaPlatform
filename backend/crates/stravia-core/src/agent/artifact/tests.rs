@@ -132,7 +132,7 @@ fn artifact_reference_requires_an_exact_digest_identity() {
     let compact_id = ArtifactId::from_reference(&format!("stravia://artifacts/{compact}")).unwrap();
     assert_eq!(compact_id.as_str(), compact);
 
-    let digest = "a".repeat(stravia_runtime_contract::identifier::DIGEST_ID_LEN);
+    let digest = "a".repeat(stravia_runtime_contract::identifier::LEGACY_DIGEST_ID_LEN);
     let id = ArtifactId::from_reference(&format!("stravia://artifacts/{digest}")).unwrap();
     assert_eq!(id.as_str(), digest);
     for reference in [
