@@ -998,6 +998,7 @@ async fn sqlite_temporary_journal_cleanup() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_temporary_journal_cleanup() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let result = temporary_journal_scenario(Database::Postgres(Arc::new(db.pool().clone()))).await;

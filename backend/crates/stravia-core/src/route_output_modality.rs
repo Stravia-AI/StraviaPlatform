@@ -267,6 +267,7 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn postgres_upgrade_defaults_unconfigured_routes_to_text_and_preserves_identity()
 -> anyhow::Result<()> {
     let (v20, v21) = tokio::join!(postgres_upgrade(20), postgres_upgrade(21));

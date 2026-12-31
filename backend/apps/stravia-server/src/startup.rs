@@ -305,6 +305,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn listener_precedes_migration_and_preserves_entry_policy_through_cutover()
     -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;

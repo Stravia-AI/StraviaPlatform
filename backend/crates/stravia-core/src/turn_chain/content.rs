@@ -1151,6 +1151,7 @@ mod envelope_tests {
     use serde_json::json;
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn pg18_thin_tool_envelopes_share_bodies_and_round_trip() -> anyhow::Result<()> {
         let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let pool = sqlx::PgPool::from_native(db.pool().primary().clone());

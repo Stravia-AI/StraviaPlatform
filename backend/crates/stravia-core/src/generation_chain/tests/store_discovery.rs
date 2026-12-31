@@ -5342,6 +5342,7 @@ async fn commit_observation_node(
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_save_publishes_only_committed_heads_and_retires_the_parent() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let backend = Arc::new(crate::turn_chain::SqlTurnChainStore::postgres(

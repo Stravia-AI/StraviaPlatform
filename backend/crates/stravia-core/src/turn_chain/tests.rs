@@ -2110,6 +2110,7 @@ async fn sqlite_child_prefixes_contract() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_atomic_checkpoint_publication_is_insert_only_and_rolls_back() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -2190,6 +2191,7 @@ async fn pg18_atomic_checkpoint_publication_is_insert_only_and_rolls_back() -> a
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_legacy_full_checkpoint_is_a_segment_anchor() -> anyhow::Result<()> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
@@ -2242,6 +2244,7 @@ async fn pg18_legacy_full_checkpoint_is_a_segment_anchor() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_agent_definitions_read_both_sides_of_a_fork() -> anyhow::Result<()> {
     use stravia_runtime_contract::agent::AgentDefinitionId;
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
@@ -2304,6 +2307,7 @@ async fn pg18_agent_definitions_read_both_sides_of_a_fork() -> anyhow::Result<()
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_checkpoints_preserve_logical_nodes_and_independent_mutations() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
@@ -2488,6 +2492,7 @@ async fn pg18_checkpoints_preserve_logical_nodes_and_independent_mutations() -> 
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_large_history_keeps_ordinals_and_shared_bodies_across_batches() -> anyhow::Result<()>
 {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
@@ -2538,6 +2543,7 @@ async fn pg18_large_history_keeps_ordinals_and_shared_bodies_across_batches() ->
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_inline_contents_reread_conflicts_and_replace_deleted_rows() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
@@ -2614,6 +2620,7 @@ async fn pg18_inline_contents_reread_conflicts_and_replace_deleted_rows() -> any
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_shortened_retention_collects_existing_turn() -> anyhow::Result<()> {
     use crate::history_retention::{HistoryRetention, MIN_RETENTION_DAYS};
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
@@ -2647,6 +2654,7 @@ async fn pg18_shortened_retention_collects_existing_turn() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn pg18_reusable_prefix_store_contract() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let store = SqlTurnChainStore::postgres(

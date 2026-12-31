@@ -1641,6 +1641,7 @@ async fn artifact_lock_pool_has_an_explicit_budget() {
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn delayed_pg_sweep_releases_primary_and_serializes_renewal() -> anyhow::Result<()> {
     use stravia_runtime_contract::Principal;
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
@@ -1708,6 +1709,7 @@ async fn delayed_pg_sweep_releases_primary_and_serializes_renewal() -> anyhow::R
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn profile_lookup_with_one_lock_connection() -> anyhow::Result<()> {
     use crate::storage::pg18::Pg18DomainStore;
     use stravia_media::store::MediaDerivativeStore;

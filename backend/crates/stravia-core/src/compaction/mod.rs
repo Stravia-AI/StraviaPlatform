@@ -401,6 +401,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn pg18_compaction_roundtrip() -> anyhow::Result<()> {
         let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
@@ -444,6 +445,7 @@ mod tests {
         db.cleanup().await
     }
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn pg18_compaction_storage_diagnostic_omits_database_message() -> anyhow::Result<()> {
         let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let pool = sqlx::PgPool::from_native(db.pool().primary().clone());

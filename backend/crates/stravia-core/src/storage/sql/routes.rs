@@ -271,6 +271,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn postgres_drifted_text_route_can_stop_before_repair() -> anyhow::Result<()> {
         let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let result = verify_drifted_route_stop(&Pg18DomainStore::new(db.pool().clone())).await;

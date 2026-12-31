@@ -1709,6 +1709,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "pg18"]
     async fn pg18_key_delete_hook_runs_under_lock_and_rolls_back() -> anyhow::Result<()> {
         use stravia_runtime_contract::{db::DbValue, usage::HookError};
 

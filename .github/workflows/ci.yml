@@ -553,7 +553,8 @@ jobs:
         env:
           STRAVIA_TEST_PG18_URL: postgresql://postgres:${{ github.run_id }}@postgres:5432/postgres
         run: |
-          bun tests/common/run-in-tempdir.ts cargo nextest run --locked --workspace \
+          run_suite() {
+            bun tests/common/run-in-tempdir.ts cargo nextest run "$@" --locked --workspace \
             --exclude stravia-desktop \
             --exclude stravia-vendor-capability-contract-fixture \
             --exclude stravia-vendor-lifecycle-contract-fixture \
@@ -562,6 +563,11 @@ jobs:
             --exclude stravia-vendor-net-1-0-compat-fixture \
             --exclude stravia-vendor-state-contract-fixture \
             --no-fail-fast --status-level fail --final-status-level slow
+          }
+          result=0
+          run_suite --profile ci || result=1
+          run_suite --profile pg18 --run-ignored only || result=1
+          if [ "$result" -ne 0 ]; then exit "$result"; fi
           bun tests/common/run-in-tempdir.ts cargo test --locked --doc --workspace \
             --exclude stravia-desktop \
             --exclude stravia-vendor-capability-contract-fixture \

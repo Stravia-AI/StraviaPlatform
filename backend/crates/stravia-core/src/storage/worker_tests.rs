@@ -201,6 +201,7 @@ async fn sqlite_worker_storage_contract_and_on_delete_restrict() -> anyhow::Resu
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn postgres_worker_storage_contract_and_on_delete_restrict() -> anyhow::Result<()> {
     let isolated = worker_db().await?;
     let result = async {
@@ -983,6 +984,7 @@ async fn sqlite_route_worker_engine_and_seven_purposes_roundtrip() -> anyhow::Re
 }
 
 #[tokio::test]
+#[ignore = "pg18"]
 async fn postgres_route_worker_engine_and_seven_purposes_roundtrip() -> anyhow::Result<()> {
     let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let result = verify_polymorphic_route_roundtrip(
