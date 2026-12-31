@@ -168,7 +168,7 @@ impl AdminService {
     ) -> anyhow::Result<ApiKeyWithBindings> {
         self.find_scoped_api_key(id, scope)
             .await?
-            .with_context(|| crate::AdminErrorKind::NotFound.plain("api key not found"))
+            .with_context(crate::AdminError::missing_api_key)
     }
 
     /// 缺失与越界都返回 None，保留实际存储错误，避免把暂时不可用误判为凭据失效。
@@ -308,7 +308,7 @@ impl AdminService {
             .find_scoped_api_key(id, scope)
             .await
             .context(RevealReadFailed)?
-            .with_context(|| crate::AdminErrorKind::NotFound.plain("api key not found"))?;
+            .with_context(crate::AdminError::missing_api_key)?;
         if principal.user_id.trim().is_empty()
             || principal
                 .project_scopes

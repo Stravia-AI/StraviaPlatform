@@ -292,6 +292,9 @@ pub(super) async fn list_api_keys_handler(
     {
         return cli::failure(CliError::Forbidden);
     }
+    if project.is_none() && principal.project_scopes.as_ref().is_some_and(Vec::is_empty) {
+        return Json(serde_json::json!({"data":{"items":[], "total":0}})).into_response();
+    }
     // 全局搜索先按实际归属过滤，再计算总数和分页，不能泄露被拒项目的匹配数。
     let filter = project.is_none() && query.limit != Some(0);
     match gw
@@ -351,13 +354,22 @@ pub(super) async fn get_api_key_handler(
     Query(query): Query<ListApiKeysQuery>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match gw
-        .admin()
-        .scoped_api_key(&id, query.project_id.as_deref())
-        .await
-    {
-        Ok(v) if !can_read_key(&principal, authorizer.as_ref(), &v.project_id, Some(&id)).await => {
-            cli::failure(CliError::Forbidden)
+    let project = query.project_id.as_deref();
+    if let Some(scope) = project {
+        if scope.is_empty() || scope.trim() != scope {
+            return cli::failure(CliError::InvalidRequest);
+        }
+        if !can_read_key(&principal, authorizer.as_ref(), scope, Some(&id)).await {
+            return cli::failure(CliError::Forbidden);
+        }
+    }
+    match gw.admin().scoped_api_key(&id, project).await {
+        Ok(v)
+            if project.is_none()
+                && !can_read_key(&principal, authorizer.as_ref(), &v.project_id, Some(&id))
+                    .await =>
+        {
+            err(stravia_admin::AdminError::missing_api_key().into())
         }
         Ok(v) => match gw.admin().api_key_json(&v).await {
             Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),

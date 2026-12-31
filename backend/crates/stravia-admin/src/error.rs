@@ -53,6 +53,9 @@ impl AdminErrorKind {
 }
 
 impl AdminError {
+    pub fn missing_api_key() -> Self {
+        AdminErrorKind::NotFound.plain("api key not found")
+    }
     pub(crate) fn missing_provider(id: &str) -> Self {
         Self {
             batch_code: Some("PROVIDER_NOT_FOUND"),

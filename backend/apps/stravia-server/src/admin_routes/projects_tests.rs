@@ -2531,12 +2531,14 @@ async fn project_reads_filter_before_paging_and_delete_requires_global_permissio
         async fn authorize(
             &self,
             _: &AdminPrincipal,
-            _: AdminAction,
+            action: AdminAction,
             resource: &AdminResourceRef<'_>,
         ) -> Result<(), AuthorizationDenied> {
             if self.0.is_some()
-                && resource.project_id == self.0.as_deref()
-                && resource.kind != "http_route"
+                && ((resource.project_id == self.0.as_deref() && resource.kind != "http_route")
+                    || (resource.kind == "project"
+                        && action == AdminAction::Write
+                        && resource.project_id.is_none()))
             {
                 return Err(AuthorizationDenied::forbidden("denied", "Access denied"));
             }
@@ -2602,6 +2604,47 @@ async fn project_reads_filter_before_paging_and_delete_requires_global_permissio
         }))
         .layer(Extension(Arc::new(Policy(None)) as Arc<dyn AdminAuthorizer>))
     };
+    for (method, suffix) in [
+        (Method::GET, ""),
+        (Method::PATCH, ""),
+        (Method::POST, "/spend/reset"),
+        (Method::GET, "/models"),
+        (Method::GET, "/capabilities"),
+        (Method::PUT, "/features/web-fetch"),
+        (Method::GET, "/redaction/custom-rules"),
+        (Method::POST, "/redaction/custom-rules"),
+    ] {
+        let path = format!("{projects}/{other}{suffix}");
+        assert_eq!(
+            send_json(&restricted, &token, method, &path, None).await?.0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        send_json(&restricted, &token, Method::POST, projects, None)
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    for (method, suffix, input) in [
+        (Method::GET, "", None),
+        (Method::GET, "/capabilities", None),
+        (
+            Method::PUT,
+            "/features/web-fetch",
+            Some(json!({"mode":"inherit"})),
+        ),
+    ] {
+        let path = format!("{projects}/def%61ult{suffix}");
+        assert_eq!(
+            send_json(&restricted, &token, method, &path, input)
+                .await?
+                .0,
+            StatusCode::OK,
+            "{path}"
+        );
+    }
     for app in [&restricted, &scoped(vec![DEFAULT_PROJECT_ID.into()])] {
         for path in [projects, list] {
             let (status, page) = send_json(app, &token, Method::GET, path, None).await?;
@@ -2616,9 +2659,29 @@ async fn project_reads_filter_before_paging_and_delete_requires_global_permissio
             send_json(app, &token, Method::GET, &keys[0], None).await?.0,
             StatusCode::OK
         );
-        for path in [&keys[1], &format!("/api/v1/api-keys?project_id={other}")] {
+        let missing = "/api/v1/api-keys/missing";
+        let absent = send_json(app, &token, Method::GET, missing, None).await?;
+        assert_eq!(absent.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            send_json(app, &token, Method::GET, &keys[1], None).await?,
+            absent
+        );
+        assert_eq!(
+            send_json(
+                app,
+                &token,
+                Method::GET,
+                &format!("{}?project_id=", keys[0]),
+                None
+            )
+            .await?
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        for path in [&keys[0][..], &keys[1], missing, "/api/v1/api-keys"] {
+            let path = format!("{path}?project_id={other}");
             assert_eq!(
-                send_json(app, &token, Method::GET, path, None).await?.0,
+                send_json(app, &token, Method::GET, &path, None).await?.0,
                 StatusCode::FORBIDDEN
             );
         }

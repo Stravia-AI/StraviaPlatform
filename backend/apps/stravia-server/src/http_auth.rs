@@ -252,16 +252,29 @@ pub(crate) async fn require_admin(
     }
 
     use crate::admin_routes::cli::catalog::{Catalog, SessionAccess};
-    let access = request
-        .extensions()
-        .get::<Arc<Catalog>>()
+    let catalog = request.extensions().get::<Arc<Catalog>>().cloned();
+    let access = catalog
+        .as_deref()
         .zip(request.extensions().get::<axum::extract::MatchedPath>())
         .map_or_else(
             || SessionAccess::Route(admin_action(request.method())),
             |(catalog, template)| catalog.session(request.method(), template.as_str()),
         );
+    let params = if matches!(access, SessionAccess::Project(_)) {
+        request.extract_parts::<RawPathParams>().await.ok()
+    } else {
+        None
+    };
+    let project = params
+        .as_ref()
+        .and_then(|params| route_param(params, "project_id"));
     if let Err(response) = access
-        .authorize(request.uri(), &principal, state.authorizer.as_ref())
+        .authorize(
+            request.uri(),
+            &principal,
+            state.authorizer.as_ref(),
+            project,
+        )
         .await
     {
         return response;

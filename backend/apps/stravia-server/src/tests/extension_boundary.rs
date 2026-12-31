@@ -250,20 +250,26 @@ async fn scoped_sessions_cannot_use_unfiltered_reports_even_with_global_opt_in()
         .with_admin_auth_provider(Arc::new(ProjectAdmin))
         .with_admin_authorizer(Arc::new(Allow));
     let (app, token, _dir) = desktop_gateway_and_token(routes).await;
-    for path in [
-        "stats/overview",
-        "stats/projects",
-        "stats/overview?project_id=default",
-        "observations/interactions",
-        "observations/events",
-        "observations/interactions?project_id=default",
-        "projects/proj_a",
+    for (method, path) in [
+        (Method::GET, "stats/overview"),
+        (Method::GET, "stats/projects"),
+        (Method::GET, "stats/overview?project_id=default"),
+        (Method::GET, "observations/interactions"),
+        (Method::GET, "observations/events"),
+        (Method::GET, "observations/interactions?project_id=default"),
+        (Method::DELETE, "projects/proj_a"),
+        (Method::PATCH, "projects/proj_a"),
+        (Method::POST, "projects/proj_a/spend/reset"),
+        (Method::POST, "projects"),
+        (Method::GET, "projects/default"),
+        (Method::PATCH, "projects/default"),
+        (Method::POST, "projects/default/spend/reset"),
+        (Method::GET, "projects/default/models"),
+        (Method::GET, "projects/default/capabilities"),
+        (Method::PUT, "projects/default/features/web-fetch"),
+        (Method::GET, "projects/default/redaction/custom-rules"),
+        (Method::POST, "projects/default/redaction/custom-rules"),
     ] {
-        let method = if path.starts_with("projects/") {
-            Method::DELETE
-        } else {
-            Method::GET
-        };
         let request = Request::builder()
             .method(method)
             .uri(format!("/api/v1/{path}"))
