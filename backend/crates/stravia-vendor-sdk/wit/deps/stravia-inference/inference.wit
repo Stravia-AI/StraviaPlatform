@@ -4,6 +4,7 @@ package stravia:inference@1.0.0;
 /// instead of the canonical object. Handles are single-use and store-local.
 interface http {
     use stravia:net/types@1.1.0.{field, net-error, options};
+    use stravia:net/websocket@1.1.0.{connection};
     use stravia:net/http@1.1.0.{response};
     use stravia:codec/transform@1.0.0.{codec-error};
     type request-handle = u64;
@@ -16,9 +17,18 @@ interface http {
     }
     /// Materialize the original format-1 request for guest-side rewrites.
     read: func(handle: request-handle) -> list<u8>;
-    /// Encode with the selected protocol, replacing only model and capping
-    /// an explicit output budget. Options use the transform encoder schema.
+    /// Encode with the selected protocol and bounded SDK EncodePatch options.
     encode-from-handle: func(handle: request-handle, model: string, output-limit: option<u32>, options-json: list<u8>) -> result<encoded, codec-error>;
+    /// Optional transform diagnostics (e.g. input gaps), never the encoded body.
+    metadata-json: func(body: body-handle) -> option<list<u8>>;
+    record continuation {
+        previous-response-id: string,
+        store: option<bool>,
+    }
+    /// Read the encoded continuation hint without consuming the body.
+    response-continuation: func(body: body-handle) -> option<continuation>;
+    /// Consume a UTF-8 frame through the existing net/websocket connection.
+    ws-send: func(socket: borrow<connection>, body: body-handle) -> result<_, net-error>;
     /// Same authorization, observation and response resource as net/http.start.
     start: func(method: string, url: string, headers: list<field>, body: body-handle, opts: borrow<options>) -> result<response, net-error>;
 }

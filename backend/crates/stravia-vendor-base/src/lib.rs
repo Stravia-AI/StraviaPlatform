@@ -8,6 +8,7 @@ mod connection_check;
 mod deepseek;
 mod generic;
 mod image_models;
+mod inference;
 mod metadata;
 mod minimax;
 mod parameters;

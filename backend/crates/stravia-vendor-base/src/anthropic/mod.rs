@@ -1,6 +1,8 @@
+use crate::inference::Inference;
 use stravia_vendor_common::common;
 use stravia_vendor_common::connection_check as common_check;
 use stravia_vendor_common::origin::ANTHROPIC;
+use stravia_vendor_sdk::codec::{EncodePatch, RequestAdjustment};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,7 +108,10 @@ pub(crate) fn execute(
     }
     match (channel, input) {
         (DEFAULT_CHANNEL, OperationInput::Infer { provider, request }) => {
-            infer(host, provider, request)
+            infer(host, provider, Inference::Request(Box::new(request)))
+        }
+        (DEFAULT_CHANNEL, OperationInput::InferHandle { provider, handle }) => {
+            infer(host, provider, Inference::Handle(handle))
         }
         (DEFAULT_CHANNEL, OperationInput::Discover { provider, request }) => {
             discover(host, provider, request)
@@ -135,10 +140,9 @@ pub(crate) fn execute(
 fn infer(
     host: &GuestHost,
     provider: ProviderSnapshot,
-    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
+    request: Inference,
 ) -> Result<OperationOutput, PluginError> {
     let model = required_model(&provider)?;
-    request.model = model.into();
     let selected_protocol = common::endpoint(&provider.protocol)
         .map_err(|_| unsupported("Anthropic provider protocol is not registered"))?;
     if selected_protocol != ANTHROPIC_MESSAGES_2023_06_01 {
@@ -146,40 +150,19 @@ fn infer(
             "Anthropic requires the Anthropic Messages protocol",
         ));
     }
-    // Only the confirmed Anthropic API adapter adds this display default.
-    // Messages-compatible vendors retain their natural return behavior.
-    if provider.provider_id == VENDOR_ID
-        && request.reasoning.summary.is_none()
-        && request.reasoning.level != Some(stravia_protocol_contract::thinking::ThinkingLevel::Off)
-        && request
-            .reasoning
-            .target_control
-            .as_ref()
-            .is_some_and(|control| !control.is_hidden() && !control.is_off())
-    {
-        request.reasoning.summary =
-            Some(stravia_protocol_contract::protocol::ir::ReasoningSummary::Auto);
-    }
-    let display = match request.reasoning.summary {
-        Some(stravia_protocol_contract::protocol::ir::ReasoningSummary::None) => Some("omitted"),
-        Some(_) => Some("summarized"),
-        None => None,
+    let patch = EncodePatch {
+        adjustment: Some(RequestAdjustment::AnthropicDisplay),
+        ..Default::default()
     };
-    let encoded = crate::parameters::encode(
-        &provider,
-        &ANTHROPIC_MESSAGES_2023_06_01.to_string(),
-        request,
-    )?;
-    let mut body = encoded.body;
-    if let Some(thinking) = body.get_mut("thinking").and_then(Value::as_object_mut)
-        && !matches!(
-            thinking.get("type").and_then(Value::as_str),
-            Some("disabled" | "between_tools")
-        )
-        && let Some(display) = display
-    {
-        thinking.insert("display".into(), Value::String(display.into()));
-    }
+    let protocol = selected_protocol.to_string();
+    let (encoded, _) =
+        request.encode(&provider, &protocol, model, None, patch, |mut request| {
+            let display =
+                stravia_vendor_common::parameters::anthropic_display(&provider, &mut request);
+            let mut encoded = crate::parameters::encode(&provider, &protocol, request)?;
+            stravia_vendor_common::parameters::apply_anthropic_display(&mut encoded.body, display);
+            Ok((encoded, false))
+        })?;
     let codec_headers = encoded.headers;
     let egress_path = encoded.path;
     let mut headers = common::header_pairs(&codec_headers);
@@ -196,18 +179,7 @@ fn infer(
         headers.append("x-api-key", api_key.as_bytes());
     }
     let url = common::endpoint_url(&provider.base_url, &egress_path)?;
-    let body =
-        serde_json::to_vec(&body).map_err(|_| invalid("Anthropic request could not be encoded"))?;
-    host.emit_started()?;
-    let response = host.http_start(
-        stravia_vendor_sdk::net::Request {
-            method: "POST".into(),
-            url,
-            headers,
-            body,
-        },
-        &crate::net_options(),
-    )?;
+    let response = encoded.body.post(host, &url, headers)?;
     ensure_success(
         &response,
         "Anthropic inference",

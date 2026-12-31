@@ -1,3 +1,4 @@
+use crate::inference::{Body, Inference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stravia_vendor_common::common;
@@ -63,12 +64,20 @@ pub(crate) fn execute(
     }
     match operation {
         Operation::Infer => {
-            let OperationInput::Infer { provider, request } = input else {
-                return Err(input_mismatch());
+            let (provider, request) = match input {
+                OperationInput::Infer { provider, request } => {
+                    (provider, Inference::Request(Box::new(request)))
+                }
+                OperationInput::InferHandle { provider, handle } => {
+                    (provider, Inference::Handle(handle))
+                }
+                _ => return Err(input_mismatch()),
             };
             match vendor_id {
                 "azure" if channel == "default" => infer_azure(host, &provider, request),
-                "amazon-bedrock" if channel == "default" => infer_bedrock(host, &provider, request),
+                "amazon-bedrock" if channel == "default" => {
+                    infer_bedrock(host, &provider, request.private_request()?)
+                }
                 "google-vertex" if matches!(channel, "native" | "openai") => {
                     infer_vertex(host, channel, &provider, request)
                 }
@@ -77,7 +86,9 @@ pub(crate) fn execute(
                 }
                 "sap-ai-core" if channel == "default" => infer_sap(host, &provider, request),
                 "gitlab" if channel == "default" => infer_gitlab(host, &provider, request),
-                "watsonx" if channel == "default" => infer_watsonx(host, &provider, request),
+                "watsonx" if channel == "default" => {
+                    infer_watsonx(host, &provider, request.private_request()?)
+                }
                 _ => Err(common::unsupported(operation.as_str(), vendor_id, channel)),
             }
         }
@@ -122,12 +133,33 @@ pub(crate) fn execute(
     }
 }
 
+fn encode_standard(
+    provider: &ProviderSnapshot,
+    protocol: &str,
+    request: Inference,
+) -> Result<stravia_vendor_common::EncodedRequest<Body>, PluginError> {
+    let model = snapshot_model(provider)?;
+    let (encoded, _) = request.encode(
+        provider,
+        protocol,
+        model,
+        None,
+        Default::default(),
+        |request| {
+            Ok((
+                crate::parameters::encode(provider, protocol, request)?,
+                false,
+            ))
+        },
+    )?;
+    Ok(encoded)
+}
+
 fn infer_azure(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
+    request: Inference,
 ) -> Result<OperationOutput, PluginError> {
-    apply_snapshot_model(provider, &mut request)?;
     let protocol = common::endpoint(&provider.protocol)?;
     if protocol != OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1 {
         return Err(common::plugin_error(
@@ -136,7 +168,7 @@ fn infer_azure(
         ));
     }
     let protocol = protocol.to_string();
-    let encoded = crate::parameters::encode(provider, &protocol, request)?;
+    let encoded = encode_standard(provider, &protocol, request)?;
     let endpoint = common::endpoint_url(&provider.base_url, &encoded.path)?;
     let mut url = Url::parse(&endpoint)
         .map_err(|_| common::plugin_error(ErrorKind::Invalid, "Azure base URL is invalid"))?;
@@ -145,14 +177,7 @@ fn infer_azure(
     let api_key = required_string(provider, "apiKey", "Azure API key is required")?;
     let mut headers = common::header_pairs(&encoded.headers);
     headers.set("api-key", api_key);
-    send_inference(
-        host,
-        &protocol,
-        "POST",
-        url.as_str(),
-        headers,
-        json_body(encoded.body)?,
-    )
+    send_inference(host, &protocol, url.as_str(), headers, encoded.body)
 }
 
 fn infer_bedrock(
@@ -160,7 +185,7 @@ fn infer_bedrock(
     provider: &ProviderSnapshot,
     mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
-    apply_snapshot_model(provider, &mut request)?;
+    request.model = snapshot_model(provider)?.to_owned();
     let encoded = crate::parameters::encode(provider, "bedrock-converse", request)?;
     let url = common::endpoint_url(&provider.base_url, &encoded.path)?;
     let body = json_body(encoded.body)?;
@@ -171,22 +196,22 @@ fn infer_bedrock(
     } else {
         sign_bedrock(provider, &url, &body, &mut headers)?;
     }
-    send_inference(host, "bedrock-converse", "POST", &url, headers, body)
+    let response = Body::post_bytes(host, &url, headers, body)?;
+    crate::decode_inference(host, "bedrock-converse", response)
 }
 
 fn infer_vertex(
     host: &GuestHost,
     channel: &str,
     provider: &ProviderSnapshot,
-    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
+    request: Inference,
 ) -> Result<OperationOutput, PluginError> {
-    apply_snapshot_model(provider, &mut request)?;
     let protocol = if channel == "native" {
         "google-generate-content"
     } else {
         "openai-chat-completions"
     };
-    let encoded = crate::parameters::encode(provider, protocol, request)?;
+    let encoded = encode_standard(provider, protocol, request)?;
     let base = vertex_base_url(provider)?;
     let url = if channel == "native" {
         vertex_google_url(&base, &encoded.path)
@@ -196,31 +221,26 @@ fn infer_vertex(
     let (token, _) = vertex_access_token(host, provider, true)?;
     let mut headers = common::header_pairs(&encoded.headers);
     headers.set("authorization", format!("Bearer {token}"));
-    send_inference(
-        host,
-        protocol,
-        "POST",
-        &url,
-        headers,
-        json_body(encoded.body)?,
-    )
+    send_inference(host, protocol, &url, headers, encoded.body)
 }
 
 fn infer_vertex_anthropic(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
+    request: Inference,
 ) -> Result<OperationOutput, PluginError> {
-    apply_snapshot_model(provider, &mut request)?;
-    let stream = request.stream.enabled;
-    let encoded = crate::parameters::encode(provider, "anthropic-messages", request)?;
-    let model = provider
-        .model
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            common::plugin_error(ErrorKind::Invalid, "Vertex Anthropic model is required")
-        })?;
+    let stream = match &request {
+        Inference::Request(request) => request.stream.enabled,
+        Inference::Handle(_) => provider
+            .operation_metadata
+            .get("inference_stream")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                common::plugin_error(ErrorKind::Invalid, "missing inference stream hint")
+            })?,
+    };
+    let encoded = encode_standard(provider, "anthropic-messages", request)?;
+    let model = snapshot_model(provider)?;
     let action = if stream {
         "streamRawPredict"
     } else {
@@ -233,23 +253,15 @@ fn infer_vertex_anthropic(
     let (token, _) = vertex_access_token(host, provider, true)?;
     let mut headers = common::header_pairs(&encoded.headers);
     headers.set("authorization", format!("Bearer {token}"));
-    send_inference(
-        host,
-        "anthropic-messages",
-        "POST",
-        &url,
-        headers,
-        json_body(encoded.body)?,
-    )
+    send_inference(host, "anthropic-messages", &url, headers, encoded.body)
 }
 
 fn infer_sap(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
+    request: Inference,
 ) -> Result<OperationOutput, PluginError> {
-    apply_snapshot_model(provider, &mut request)?;
-    let encoded = crate::parameters::encode(provider, "openai-chat-completions", request)?;
+    let encoded = encode_standard(provider, "openai-chat-completions", request)?;
     let path = encoded.path.strip_prefix("/v1").unwrap_or(&encoded.path);
     let url = common::endpoint_url(&provider.base_url, path)?;
     let token = sap_access_token(host, provider, true)?;
@@ -258,25 +270,16 @@ fn infer_sap(
     if let Some(group) = string_value(provider, "resourceGroup") {
         headers.set("AI-Resource-Group", group);
     }
-    send_inference(
-        host,
-        "openai-chat-completions",
-        "POST",
-        &url,
-        headers,
-        json_body(encoded.body)?,
-    )
+    send_inference(host, "openai-chat-completions", &url, headers, encoded.body)
 }
 
 fn infer_gitlab(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
+    request: Inference,
 ) -> Result<OperationOutput, PluginError> {
-    apply_snapshot_model(provider, &mut request)?;
-    let encoded = crate::parameters::encode(provider, "openai-chat-completions", request)?;
+    let encoded = encode_standard(provider, "openai-chat-completions", request)?;
     let url = common::endpoint_url(&provider.base_url, &encoded.path)?;
-    let body = json_body(encoded.body)?;
     let mut headers = common::header_pairs(&encoded.headers);
 
     let access = gitlab_direct_access(host, provider, false, true)?;
@@ -284,16 +287,7 @@ fn infer_gitlab(
     for (name, value) in &access.headers {
         headers.set(name.as_str(), value.as_bytes());
     }
-    host.emit_started()?;
-    let response = host.http_start(
-        Request {
-            method: "POST".into(),
-            url,
-            headers,
-            body,
-        },
-        &crate::net_options(),
-    )?;
+    let response = encoded.body.post(host, &url, headers)?;
     let status = response.status()?;
     if status == 401 {
         // A model request may already have executed. Return the typed fact to
@@ -308,7 +302,7 @@ fn infer_watsonx(
     provider: &ProviderSnapshot,
     mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
-    apply_snapshot_model(provider, &mut request)?;
+    request.model = snapshot_model(provider)?.to_owned();
     let stream = request.stream.enabled;
     let encoded = crate::parameters::encode(provider, "watsonx-text-chat", request)?;
     let Value::Object(mut object) = encoded.body else {
@@ -344,34 +338,23 @@ fn infer_watsonx(
     send_inference(
         host,
         "watsonx-text-chat",
-        "POST",
         url.as_str(),
         headers,
-        json_body(Value::Object(object))?,
+        Body::Local(Value::Object(object)),
     )
 }
 
 fn send_inference(
     host: &GuestHost,
     protocol: &str,
-    method: &str,
     url: &str,
     mut headers: stravia_vendor_sdk::net::Fields,
-    body: Vec<u8>,
+    body: Body,
 ) -> Result<OperationOutput, PluginError> {
     if headers.get("content-type").is_none() {
         headers.append("content-type", "application/json");
     }
-    host.emit_started()?;
-    let response = host.http_start(
-        Request {
-            method: method.into(),
-            url: url.into(),
-            headers,
-            body,
-        },
-        &crate::net_options(),
-    )?;
+    let response = body.post(host, url, headers)?;
     crate::decode_inference(host, protocol, response)
 }
 
@@ -387,17 +370,12 @@ fn http_error(response: stravia_vendor_sdk::HttpResponse, status: u16) -> Plugin
     common::upstream_error(status, &headers, &body)
 }
 
-fn apply_snapshot_model(
-    provider: &ProviderSnapshot,
-    request: &mut stravia_protocol_contract::protocol::ir::AiRequest,
-) -> Result<(), PluginError> {
-    let model = provider
+fn snapshot_model(provider: &ProviderSnapshot) -> Result<&str, PluginError> {
+    provider
         .model
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| common::plugin_error(ErrorKind::Invalid, "an upstream model is required"))?;
-    request.model = model.to_string();
-    Ok(())
+        .ok_or_else(|| common::plugin_error(ErrorKind::Invalid, "an upstream model is required"))
 }
 
 /// A connection check performs the provider's existing read-only inventory

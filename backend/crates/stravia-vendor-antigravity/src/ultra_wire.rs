@@ -2161,6 +2161,15 @@ mod tests {
         let (wire_body, map) =
             build_request_body(&provider, &req, "gemini-3.5-flash-lite", true).unwrap();
 
+        // system_instruction 含当日日期，单独校验净化和桥接后的 input 字节。
+        assert_eq!(
+            serde_json::to_string(&wire_body.input).unwrap(),
+            concat!(
+                r#"[{"content":[{"text":"You are a coding assistant. Follow user rules.","type":"text"}],"type":"user_input"},"#,
+                r#"{"content":[{"text":"Confirmed.","type":"text"}],"type":"model_output"},"#,
+                r#"{"content":[{"text":"Say hi","type":"text"}],"type":"user_input"}]"#
+            )
+        );
         let raw_json = serde_json::to_string(&wire_body).unwrap();
         let expected_keys = [
             "\"model\":",

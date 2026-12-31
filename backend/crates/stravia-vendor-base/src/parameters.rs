@@ -5,13 +5,14 @@
 //! https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CachePointBlock.html .
 //! Model `compat` gates follow omp's resolved model contract, not protocol identity:
 //! https://github.com/can1357/oh-my-pi/blob/v18.10.4/packages/ai/src/providers/openai-shared.ts .
-mod wire;
-
-use serde_json::{Map, Value};
+use serde_json::Value;
 use stravia_protocol_contract::protocol::ids::{MidConversationSystem, Protocol, ProtocolEndpoint};
 use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_common::EncodedRequest;
-use stravia_vendor_common::origin::{ANTHROPIC, official_openai_origin, official_openai_transport};
+#[cfg(test)]
+use stravia_vendor_common::origin::official_openai_origin;
+use stravia_vendor_common::origin::{ANTHROPIC, official_openai_transport};
+use stravia_vendor_common::parameters::TargetControls;
 use stravia_vendor_sdk::codec::EncodedBody;
 use stravia_vendor_sdk::{PluginError, ProviderSnapshot};
 
@@ -83,25 +84,12 @@ pub(crate) fn encode_deferred(
     keep_wire: bool,
 ) -> Result<EncodedRequest<EncodedBody>, PluginError> {
     request.normalize_parameters();
-    legalize_model_controls(provider, &mut request);
     let endpoint = stravia_vendor_common::common::endpoint(protocol).ok();
-    let sampling = compatible_sampling(provider, endpoint, &mut request);
-    let official = matches!(
-        provider.provider_id.as_str(),
-        "openai" | "azure" | "azure-cognitive-services"
-    ) || official_openai_origin(&provider.base_url);
-    let reasoning_model = official && official_reasoning_model(&request.model);
-    let sampling_authorized = provider
-        .model_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.extensions.get("compat"))
-        .and_then(|compat| compat.get("supportsSamplingParams"))
-        .and_then(Value::as_bool)
-        == Some(true);
+    let controls = TargetControls::prepare(provider, endpoint, &mut request);
     if endpoint == Some(stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01) {
         stravia_vendor_common::common::apply_anthropic_egress_metadata(provider, &mut request);
     }
-    let mut encoded = match endpoint {
+    let encoded = match endpoint {
         Some(id)
             if matches!(
                 id.protocol,
@@ -118,155 +106,7 @@ pub(crate) fn encode_deferred(
         _ => crate::encode_inference_request(protocol, request, provider.model_metadata.as_ref())?
             .map_body(EncodedBody::Json),
     };
-    let deepseek_chat = provider.provider_id == "deepseek"
-        && endpoint
-            == Some(
-                stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
-            );
-    let official_responses = official
-        && endpoint == Some(stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24);
-    if sampling.is_empty() && !deepseek_chat && !official_responses && !reasoning_model {
-        return Ok(encoded);
-    }
-    let apply = |body: &mut Map<String, Value>| {
-        body.extend(sampling.clone());
-        if deepseek_chat
-            && body.get("tool_choice").is_some_and(|choice| {
-                choice == "required"
-                    || choice.get("type").and_then(Value::as_str) == Some("function")
-            })
-        {
-            // DeepSeek defaults to thinking even without an effort. Forced tools
-            // take precedence after codec and vendor overrides have been applied.
-            body.remove("reasoning_effort");
-            body.insert("thinking".into(), serde_json::json!({"type": "disabled"}));
-        }
-        if official_responses {
-            body.remove("frequency_penalty");
-            body.remove("presence_penalty");
-        }
-        if reasoning_model {
-            if !sampling_authorized {
-                body.remove("temperature");
-                body.remove("top_p");
-            }
-            if endpoint
-                == Some(
-                    stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
-                )
-                && let Some(cap) = body.remove("max_tokens")
-            {
-                body.insert("max_completion_tokens".into(), cap);
-            }
-        }
-    };
-    if keep_wire
-        && let EncodedBody::Wire(bytes) = &mut encoded.body
-        && wire::rewrite(bytes, &apply).is_some()
-    {
-        return Ok(encoded);
-    }
-    let mut encoded = encoded
-        .into_json()
-        .map_err(|err| err.into_request_plugin_error())?;
-    if let Some(body) = encoded.body.as_object_mut() {
-        apply(body);
-    }
-    Ok(encoded.map_body(EncodedBody::Json))
-}
-
-fn compatible_sampling(
-    provider: &ProviderSnapshot,
-    endpoint: Option<ProtocolEndpoint>,
-    request: &mut AiRequest,
-) -> Map<String, Value> {
-    let mut projected = Map::new();
-    // Compatibility is not authority: only advertised, known wire controls qualify.
-    // In particular, the official OpenAI and Azure contracts do not define these.
-    if endpoint
-        != Some(stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1)
-        || matches!(
-            provider.provider_id.as_str(),
-            "openai" | "azure" | "azure-cognitive-services"
-        )
-        || official_openai_origin(&provider.base_url)
-    {
-        return projected;
-    }
-    let supported = provider
-        .model_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.extensions.get("supported_parameters"))
-        .and_then(Value::as_array);
-    let accepts = |name: &str| {
-        supported.is_some_and(|values| values.iter().any(|value| value.as_str() == Some(name)))
-    };
-    if !accepts("logprobs") {
-        request.parameters.logprobs = None;
-    }
-    if accepts("top_k")
-        && let Some(value) = request.parameters.top_k
-    {
-        projected.insert("top_k".into(), value.into());
-    }
-    if accepts("min_p")
-        && let Some(value) = request.parameters.min_p
-    {
-        projected.insert("min_p".into(), value.into());
-    }
-    if accepts("repetition_penalty")
-        && let Some(value) = request.parameters.repetition_penalty
-    {
-        projected.insert("repetition_penalty".into(), value.into());
-    }
-    projected
-}
-
-fn official_reasoning_model(model: &str) -> bool {
-    ["o1", "o3", "o4", "gpt-5"].iter().any(|prefix| {
-        model == *prefix
-            || model
-                .strip_prefix(prefix)
-                .is_some_and(|suffix| suffix.starts_with('-') || suffix.starts_with('.'))
-    })
-}
-
-pub(crate) fn model_control_removals(provider: &ProviderSnapshot) -> (bool, bool) {
-    let metadata = provider
-        .model_metadata
-        .as_ref()
-        .map(|metadata| &metadata.extensions);
-    let compat = metadata.and_then(|metadata| metadata.get("compat"));
-    let disabled = |key: &str| {
-        compat
-            .and_then(|compat| compat.get(key))
-            .and_then(Value::as_bool)
-            == Some(false)
-    };
-    (
-        disabled("supportsSamplingParams"),
-        disabled("supportsPenaltyAndStopParams"),
-    )
-}
-
-fn legalize_model_controls(provider: &ProviderSnapshot, request: &mut AiRequest) {
-    let (remove_sampling, remove_penalty_stop) = model_control_removals(provider);
-    if remove_sampling {
-        request.generation.temperature = None;
-        request.generation.top_p = None;
-        request.parameters.top_k = None;
-        request.parameters.min_p = None;
-    }
-    if remove_penalty_stop {
-        request.generation.frequency_penalty = None;
-        request.generation.presence_penalty = None;
-        request.parameters.repetition_penalty = None;
-        request.generation.stop = None;
-    }
-    // 过去仅 compat.clampOutputToModelMax 启用钳制；已知上限（含仅登记 context）对所有支持的协议生效。
-    if let Some(limit) = provider.hard_output_limit() {
-        request.generation.max_tokens = request.generation.max_tokens.map(|value| value.min(limit));
-    }
+    controls.finish(encoded, keep_wire)
 }
 
 #[cfg(test)]

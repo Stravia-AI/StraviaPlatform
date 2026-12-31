@@ -248,6 +248,7 @@ impl ProtocolEndpoint {
     pub fn from_identifier(value: &str) -> Option<Self> {
         Some(match value.trim() {
             "openai-compatible/chat-completions/v1"
+            | "openai-compatible"
             | "openai/chat/v1"
             | "openai-chat"
             | "openai-chat-completions" => OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
@@ -417,6 +418,24 @@ impl EndpointCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inference_endpoint_identifiers() {
+        for (name, endpoint) in [
+            ("openai-compatible", OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1),
+            (
+                "openai-compatible/chat-completions/v1",
+                OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            ),
+            ("open-responses", OPEN_RESPONSES_2026_04_24),
+            ("anthropic-messages", ANTHROPIC_MESSAGES_2023_06_01),
+        ] {
+            assert_eq!(ProtocolEndpoint::from_identifier(name), Some(endpoint));
+        }
+        for name in ["unknown", "kiro-chat", "google-interactions/v1beta"] {
+            assert_eq!(ProtocolEndpoint::from_identifier(name), None);
+        }
+    }
 
     #[test]
     fn display_canonical_form() {

@@ -517,6 +517,18 @@ impl WebSocket {
     }
 }
 impl crate::codec::BodyHandle {
+    pub fn metadata_json(&self) -> Option<Vec<u8>> {
+        crate::codec::inference_http::metadata_json(self.0)
+    }
+
+    pub fn response_continuation(&self) -> Option<crate::codec::ResponseContinuation> {
+        crate::codec::inference_http::response_continuation(self.0)
+    }
+
+    pub fn ws_send(self, socket: &WebSocket) -> Result<(), PluginError> {
+        crate::codec::inference_http::ws_send(&socket.0, self.0).map_err(net_error)
+    }
+
     pub fn http_start(
         self,
         method: &str,

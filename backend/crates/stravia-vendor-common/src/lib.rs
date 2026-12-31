@@ -10,6 +10,7 @@ pub mod connection_check;
 pub mod gemini;
 pub mod oauth;
 pub mod origin;
+pub mod parameters;
 pub mod plan;
 pub mod thinking;
 

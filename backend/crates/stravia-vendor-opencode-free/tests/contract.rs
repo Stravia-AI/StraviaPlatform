@@ -16,10 +16,11 @@ use stravia_runtime_contract::protocol::ir::request::{ToolChoice, ToolSpec};
 use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
 use stravia_runtime_contract::{CancellationToken, Deadline};
 use stravia_vendor_runtime::{
-    HostFailure, HostHttpResponse, LoadedPlugin, OperationScope, RuntimeError, VendorRuntime,
+    ExecutionInput, HostFailure, HostHttpResponse, LoadedPlugin, OperationScope, RuntimeError,
+    VendorRuntime,
 };
 use stravia_vendor_sdk::net::{self, Field, Options, Request as HttpRequest};
-use stravia_vendor_sdk::{ErrorKind, OperationInput, OperationOutput, ProviderSnapshot};
+use stravia_vendor_sdk::{ErrorKind, Operation, OperationInput, OperationOutput, ProviderSnapshot};
 use stravia_vendor_test_support::{PrivateState, Scenario, host};
 
 const UPSTREAM: &str = "https://opencode.ai/inference/openai/v1";
@@ -212,6 +213,18 @@ async fn infer_once(
     request: AiRequest,
     recorded: &Arc<Recorded>,
 ) -> Result<OperationOutput, RuntimeError> {
+    let (_, input) = OperationInput::Infer { provider, request }
+        .encode_for_host()
+        .map_err(|_| RuntimeError::InvalidOutput)?;
+    execute_inference(runtime, plugin, input.into(), recorded).await
+}
+
+async fn execute_inference(
+    runtime: &VendorRuntime,
+    plugin: &LoadedPlugin,
+    input: ExecutionInput,
+    recorded: &Arc<Recorded>,
+) -> Result<OperationOutput, RuntimeError> {
     let services = Arc::new(MockServices {
         upstream_body: SSE_OK,
         upstream_status: 200,
@@ -223,11 +236,8 @@ async fn infer_once(
         Deadline::from_now(Duration::from_secs(60)),
         0,
     );
-    let (operation, input) = OperationInput::Infer { provider, request }
-        .encode_for_host()
-        .map_err(|_| RuntimeError::InvalidOutput)?;
     runtime
-        .execute(plugin, "default", operation, input, scope)
+        .execute(plugin, "default", Operation::Infer.into(), input, scope)
         .await
 }
 
@@ -242,6 +252,22 @@ fn sent_header(recorded: &Recorded, name: &str) -> Option<String> {
         .headers
         .get(name)
         .map(|bytes| String::from_utf8(bytes.to_vec()).expect("UTF-8 header"))
+}
+
+fn trace_id(request: &HttpRequest) -> &str {
+    let header = |name: &str| std::str::from_utf8(request.headers.get(name).unwrap()).unwrap();
+    let tp = header("traceparent");
+    let b3 = header("b3");
+    let tp_parts: Vec<&str> = tp.split('-').collect();
+    let b3_parts: Vec<&str> = b3.split('-').collect();
+    assert_eq!(tp_parts.len(), 4, "{tp}");
+    assert_eq!(b3_parts.len(), 4, "{b3}");
+    assert_eq!(tp_parts[0], "00");
+    assert_eq!(tp_parts[3], "01");
+    assert_eq!(b3_parts[2], "1");
+    assert_eq!(tp_parts[1], b3_parts[0]);
+    assert_eq!(tp_parts[2], b3_parts[1]);
+    tp_parts[1]
 }
 
 fn sent_tool_names(body: &Value) -> Vec<String> {
@@ -270,6 +296,60 @@ fn assistant_text(items: &[AiItem]) -> String {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn inference_matches_encoded_wire_for_free_and_paid_models() {
+    let (runtime, plugin) = load_plugin().await;
+    for model in ["big-pickle", "gpt-5.5"] {
+        let mut provider = provider(model);
+        // 使用选定的完整协议 ID，让宿主按组件实际导入决定是否分配句柄。
+        provider.protocol = "openai-compatible/chat-completions/v1".into();
+        let mut request = request("source");
+        request.instructions = Some("保留客户指令。".repeat(1000));
+        request.tools = Some(vec![client_tool("read"), client_tool("lookup")]);
+        request.tool_choice = Some(ToolChoice::Required);
+        request.generation.max_tokens = Some(2048);
+        let recorded = Arc::new(Recorded::default());
+        infer_once(
+            &runtime,
+            &plugin,
+            provider.clone(),
+            request.clone(),
+            &recorded,
+        )
+        .await
+        .unwrap();
+        let input = ExecutionInput::Inference {
+            provider: provider.encode_for_host().unwrap(),
+            request: Arc::new(request),
+        };
+        execute_inference(&runtime, &plugin, input, &recorded)
+            .await
+            .unwrap();
+
+        let requests = recorded.requests.lock();
+        let [encoded, inference] = requests.as_slice() else {
+            panic!("expected one upstream request per execution");
+        };
+        assert_eq!(encoded.method, inference.method);
+        assert_eq!(encoded.url, inference.url);
+        assert_eq!(encoded.body, inference.body, "{model}");
+        assert_eq!(
+            encoded.headers.iter().count(),
+            inference.headers.iter().count()
+        );
+        assert_eq!(trace_id(encoded), trace_id(inference));
+        for (a, b) in encoded.headers.iter().zip(inference.headers.iter()) {
+            assert_eq!(a.name, b.name);
+            // 每次 HTTP 调用必须生成独立 span；同一 prompt 的 trace ID 不变。
+            match a.name.as_str() {
+                "traceparent" | "b3" => assert_ne!(a.bytes, b.bytes),
+                _ => assert!(a.bytes == b.bytes, "{} differs", a.name),
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -361,20 +441,7 @@ async fn prompt_and_session_identity_survive_component_stores_without_private_st
             .map(|bytes| std::str::from_utf8(bytes).expect("UTF-8 header"))
             .expect("native identity header")
     };
-    let trace_id = |index: usize| {
-        let tp = header(index, "traceparent");
-        let b3 = header(index, "b3");
-        let tp_parts: Vec<&str> = tp.split('-').collect();
-        let b3_parts: Vec<&str> = b3.split('-').collect();
-        assert_eq!(tp_parts.len(), 4, "{tp}");
-        assert_eq!(b3_parts.len(), 4, "{b3}");
-        assert_eq!(tp_parts[0], "00");
-        assert_eq!(tp_parts[3], "01");
-        assert_eq!(b3_parts[2], "1");
-        assert_eq!(tp_parts[1], b3_parts[0]);
-        assert_eq!(tp_parts[2], b3_parts[1]);
-        tp_parts[1]
-    };
+    let trace_id = |index: usize| trace_id(&requests[index]);
     assert_eq!(
         header(0, "x-opencode-session"),
         header(1, "x-opencode-session")
