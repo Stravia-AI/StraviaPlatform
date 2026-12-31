@@ -12,10 +12,17 @@ test-group = "migrations"
 [profile.ci]
 retries = 0
 
+[test-groups.pg18]
+max-threads = 10
+
+[[profile.pg18.overrides]]
+filter = 'all()'
+test-group = "pg18"
+
 # 配合 --run-ignored only：只选原 CI 默认套件的 PG18 测试。
 # 其余需要本地二进制等能力的用例由 run-all.ts 按 ignore 理由分派。
 [profile.pg18]
-test-threads = 4
+test-threads = "num-cpus"
 retries = 0
 # 按二进制和完整函数名筛选；run-all.test.ts 对照声明校验，避免模块移动或改名漏跑。
 default-filter = '''

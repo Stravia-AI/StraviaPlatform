@@ -568,7 +568,8 @@ jobs:
           }
           result=0
           run_suite --profile ci || result=1
-          run_suite --profile pg18 --run-ignored only || result=1
+          # CI 使用服务容器的默认连接预算，维持 4 路。
+          run_suite --profile pg18 --run-ignored only --test-threads 4 || result=1
           if [ "$result" -ne 0 ]; then exit "$result"; fi
           bun tests/common/run-in-tempdir.ts cargo test --locked --doc --workspace \
             --exclude stravia-desktop \
