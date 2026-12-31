@@ -1,7 +1,7 @@
 //! 重试身份读取整个 canonical 请求，仅排除本次请求的关联 ID。
 //! 每个叶值直接写入摘要；无序对象只保留固定大小的键/值摘要，不复制历史正文。
 
-use super::{AiRequest, blake3_digest, blake3_slices, with_serialized_json};
+use super::AiRequest;
 use serde::Serialize;
 use serde::ser::{
     SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
@@ -19,206 +19,216 @@ enum Path {
     Other,
 }
 
-struct Keys {
-    parameters: Hash,
-    session: Hash,
-    request_id: Hash,
-}
-
-fn scalar(value: &(impl Serialize + ?Sized)) -> Result<Hash> {
-    with_serialized_json(value, |bytes| blake3_slices(&[b"scalar:", bytes]))
+fn digest(value: &(impl Serialize + ?Sized), path: Path) -> Result<Hash> {
+    let mut hasher = blake3::Hasher::new();
+    value.serialize(Identity {
+        path,
+        hasher: &mut hasher,
+    })?;
+    Ok(hasher.finalize().into())
 }
 
 pub(super) fn request_hash(request: &AiRequest) -> Result<Hash> {
-    let keys = Keys {
-        parameters: scalar("parameters")?,
-        session: scalar("session")?,
-        request_id: scalar("request_id")?,
-    };
-    request.serialize(Identity {
-        path: Path::Request,
-        keys: &keys,
-    })
+    digest(request, Path::Request)
 }
 
 struct Identity<'a> {
     path: Path,
-    keys: &'a Keys,
+    hasher: &'a mut blake3::Hasher,
 }
 
-impl<'a> Identity<'a> {
-    fn other(keys: &'a Keys) -> Self {
-        Self {
-            path: Path::Other,
-            keys,
-        }
+// 每个值从非零类型标签开始。定长标量直接跟字节，变长值带长度，容器以 0 结束。
+impl Identity<'_> {
+    fn bytes(&mut self, tag: u8, value: &[u8]) {
+        self.hasher.update(&[tag]);
+        self.hasher.update(&(value.len() as u64).to_le_bytes());
+        self.hasher.update(value);
+    }
+
+    fn field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        let path = match (self.path, key) {
+            (Path::Session, "request_id") => return Ok(()),
+            (Path::Request, "parameters") => Path::Parameters,
+            (Path::Parameters, "session") => Path::Session,
+            _ => Path::Other,
+        };
+        self.bytes(b'k', key.as_bytes());
+        value.serialize(Identity {
+            path,
+            hasher: self.hasher,
+        })
+    }
+
+    fn end_container(self) -> Result<()> {
+        self.hasher.update(&[0]);
+        Ok(())
     }
 }
 
 macro_rules! scalar_methods {
-    ($($name:ident($ty:ty)),* $(,)?) => {
-        $(fn $name(self, value: $ty) -> Result<Hash> { scalar(&value) })*
+    ($($name:ident($ty:ty) => $tag:literal),* $(,)?) => {
+        $(fn $name(self, value: $ty) -> Result<()> {
+            self.hasher.update(&[$tag]);
+            self.hasher.update(&value.to_le_bytes());
+            Ok(())
+        })*
     };
 }
 
 impl<'a> serde::Serializer for Identity<'a> {
-    type Ok = Hash;
+    type Ok = ();
     type Error = serde_json::Error;
-    type SerializeSeq = Sequence<'a>;
-    type SerializeTuple = Sequence<'a>;
-    type SerializeTupleStruct = Sequence<'a>;
-    type SerializeTupleVariant = Sequence<'a>;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
     type SerializeMap = Object<'a>;
-    type SerializeStruct = Object<'a>;
-    type SerializeStructVariant = Object<'a>;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
 
     scalar_methods! {
-        serialize_bool(bool), serialize_i8(i8), serialize_i16(i16), serialize_i32(i32),
-        serialize_i64(i64), serialize_i128(i128), serialize_u8(u8), serialize_u16(u16),
-        serialize_u32(u32), serialize_u64(u64), serialize_u128(u128), serialize_f32(f32),
-        serialize_f64(f64), serialize_char(char), serialize_str(&str),
+        serialize_i8(i8) => 1, serialize_i16(i16) => 2, serialize_i32(i32) => 3,
+        serialize_i64(i64) => 4, serialize_i128(i128) => 5, serialize_u8(u8) => 6,
+        serialize_u16(u16) => 7, serialize_u32(u32) => 8, serialize_u64(u64) => 9,
+        serialize_u128(u128) => 10, serialize_f32(f32) => 11, serialize_f64(f64) => 12,
     }
 
-    fn serialize_bytes(self, value: &[u8]) -> Result<Hash> {
-        let mut sequence = Sequence::new(self.keys, None);
-        for value in value {
-            sequence.element(value)?;
-        }
-        sequence.finish()
+    fn serialize_bool(self, value: bool) -> Result<()> {
+        self.hasher.update(&[b'b', u8::from(value)]);
+        Ok(())
     }
 
-    fn serialize_none(self) -> Result<Hash> {
-        scalar(&())
+    fn serialize_char(self, value: char) -> Result<()> {
+        self.hasher.update(&[b'c']);
+        self.hasher.update(&(value as u32).to_le_bytes());
+        Ok(())
     }
 
-    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Hash> {
+    fn serialize_str(mut self, value: &str) -> Result<()> {
+        self.bytes(b's', value.as_bytes());
+        Ok(())
+    }
+
+    fn serialize_bytes(mut self, value: &[u8]) -> Result<()> {
+        self.bytes(b'x', value);
+        Ok(())
+    }
+
+    fn serialize_none(self) -> Result<()> {
+        self.serialize_unit()
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<()> {
         value.serialize(self)
     }
 
-    fn serialize_unit(self) -> Result<Hash> {
-        scalar(&())
+    fn serialize_unit(self) -> Result<()> {
+        self.hasher.update(b"n");
+        Ok(())
     }
 
-    fn serialize_unit_struct(self, _name: &'static str) -> Result<Hash> {
-        scalar(&())
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<()> {
+        self.serialize_unit()
     }
 
     fn serialize_unit_variant(
-        self,
+        mut self,
         _name: &'static str,
         _index: u32,
         variant: &'static str,
-    ) -> Result<Hash> {
-        scalar(variant)
+    ) -> Result<()> {
+        self.bytes(b'u', variant.as_bytes());
+        Ok(())
     }
 
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
         self,
         _name: &'static str,
         value: &T,
-    ) -> Result<Hash> {
+    ) -> Result<()> {
         value.serialize(self)
     }
 
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
-        self,
+        mut self,
         _name: &'static str,
         _index: u32,
         variant: &'static str,
         value: &T,
-    ) -> Result<Hash> {
-        let value = value.serialize(Self::other(self.keys))?;
-        variant_hash(variant, value)
+    ) -> Result<()> {
+        self.bytes(b'v', variant.as_bytes());
+        value.serialize(Self {
+            path: Path::Other,
+            ..self
+        })
     }
 
-    fn serialize_seq(self, _len: Option<usize>) -> Result<Sequence<'a>> {
-        Ok(Sequence::new(self.keys, None))
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self> {
+        self.hasher.update(b"[");
+        Ok(Self {
+            path: Path::Other,
+            ..self
+        })
     }
 
-    fn serialize_tuple(self, _len: usize) -> Result<Sequence<'a>> {
-        Ok(Sequence::new(self.keys, None))
+    fn serialize_tuple(self, _len: usize) -> Result<Self> {
+        self.serialize_seq(None)
     }
 
-    fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Sequence<'a>> {
-        Ok(Sequence::new(self.keys, None))
+    fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self> {
+        self.serialize_seq(None)
     }
 
     fn serialize_tuple_variant(
-        self,
+        mut self,
         _name: &'static str,
         _index: u32,
         variant: &'static str,
         _len: usize,
-    ) -> Result<Sequence<'a>> {
-        Ok(Sequence::new(self.keys, Some(variant)))
+    ) -> Result<Self> {
+        self.bytes(b't', variant.as_bytes());
+        Ok(self)
     }
 
     fn serialize_map(self, len: Option<usize>) -> Result<Object<'a>> {
-        Ok(Object::new(self, len.unwrap_or(0), None, None))
+        Ok(Object {
+            hasher: self.hasher,
+            entries: Vec::with_capacity(len.unwrap_or_default()),
+            pending_key: None,
+        })
     }
 
-    fn serialize_struct(self, name: &'static str, len: usize) -> Result<Object<'a>> {
+    fn serialize_struct(mut self, name: &'static str, _len: usize) -> Result<Self> {
         // 类型域也区分 serde 的私有 Number 表示与同形业务 JSON，避免身份碰撞。
-        Ok(Object::new(self, len, Some(name), None))
+        self.bytes(b'{', name.as_bytes());
+        Ok(self)
     }
 
     fn serialize_struct_variant(
-        self,
+        mut self,
         name: &'static str,
         _index: u32,
         variant: &'static str,
         len: usize,
-    ) -> Result<Object<'a>> {
-        Ok(Object::new(self, len, Some(name), Some(variant)))
-    }
-}
-
-struct Sequence<'a> {
-    buf: Vec<u8>,
-    count: u64,
-    keys: &'a Keys,
-    variant: Option<&'static str>,
-}
-
-impl<'a> Sequence<'a> {
-    fn new(keys: &'a Keys, variant: Option<&'static str>) -> Self {
-        let mut buf = Vec::with_capacity(9 + 64);
-        buf.extend_from_slice(b"sequence:");
-        Self {
-            buf,
-            count: 0,
-            keys,
-            variant,
-        }
-    }
-
-    fn element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
-        let digest = value.serialize(Identity::other(self.keys))?;
-        self.buf.extend_from_slice(&digest);
-        self.count += 1;
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<Hash> {
-        self.buf.extend_from_slice(&self.count.to_le_bytes());
-        let hash = blake3_digest(&self.buf);
-        match self.variant {
-            Some(variant) => variant_hash(variant, hash),
-            None => Ok(hash),
-        }
+    ) -> Result<Self> {
+        self.bytes(b'e', variant.as_bytes());
+        self.serialize_struct(name, len)
     }
 }
 
 macro_rules! sequence_impl {
     ($trait:ident, $method:ident) => {
-        impl $trait for Sequence<'_> {
-            type Ok = Hash;
+        impl $trait for Identity<'_> {
+            type Ok = ();
             type Error = serde_json::Error;
             fn $method<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
-                self.element(value)
+                value.serialize(Identity {
+                    path: Path::Other,
+                    hasher: self.hasher,
+                })
             }
-            fn end(self) -> Result<Hash> {
-                self.finish()
+            fn end(self) -> Result<()> {
+                self.end_container()
             }
         }
     };
@@ -230,77 +240,13 @@ sequence_impl!(SerializeTupleStruct, serialize_field);
 sequence_impl!(SerializeTupleVariant, serialize_field);
 
 struct Object<'a> {
-    identity: Identity<'a>,
+    hasher: &'a mut blake3::Hasher,
     entries: Vec<(Hash, Hash)>,
     pending_key: Option<Hash>,
-    name: Option<&'static str>,
-    variant: Option<&'static str>,
-}
-
-impl<'a> Object<'a> {
-    fn new(
-        identity: Identity<'a>,
-        len: usize,
-        name: Option<&'static str>,
-        variant: Option<&'static str>,
-    ) -> Self {
-        Self {
-            identity,
-            entries: Vec::with_capacity(len),
-            pending_key: None,
-            name,
-            variant,
-        }
-    }
-
-    fn field<T: Serialize + ?Sized>(&mut self, key: Hash, value: &T) -> Result<()> {
-        let keys = self.identity.keys;
-        if self.identity.path == Path::Session && key == keys.request_id {
-            return Ok(());
-        }
-        let path = match self.identity.path {
-            Path::Request if key == keys.parameters => Path::Parameters,
-            Path::Parameters if key == keys.session => Path::Session,
-            _ => Path::Other,
-        };
-        self.entries
-            .push((key, value.serialize(Identity { path, keys })?));
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<Hash> {
-        if self.pending_key.is_some() {
-            return Err(serde::ser::Error::custom(
-                "retry identity map value is missing",
-            ));
-        }
-        // 只排序摘要，HashMap 顺序及 serde_json preserve_order 特性不影响重试身份。
-        self.entries.sort_unstable();
-        let name = self.name.unwrap_or_default();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"object:");
-        hasher.update(&(name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
-        hasher.update(&(self.entries.len() as u64).to_le_bytes());
-        for (key, value) in self.entries {
-            hasher.update(&key);
-            hasher.update(&value);
-        }
-        let hash = hasher.finalize().into();
-        match self.variant {
-            Some(variant) => variant_hash(variant, hash),
-            None => Ok(hash),
-        }
-    }
-}
-
-fn variant_hash(variant: &str, value: Hash) -> Result<Hash> {
-    let variant_digest = scalar(variant)?;
-    Ok(blake3_slices(&[b"variant:", &variant_digest, &value]))
 }
 
 impl SerializeMap for Object<'_> {
-    type Ok = Hash;
+    type Ok = ();
     type Error = serde_json::Error;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
@@ -309,7 +255,7 @@ impl SerializeMap for Object<'_> {
                 "retry identity map key is repeated",
             ));
         }
-        self.pending_key = Some(scalar(key)?);
+        self.pending_key = Some(digest(key, Path::Other)?);
         Ok(())
     }
 
@@ -317,55 +263,48 @@ impl SerializeMap for Object<'_> {
         let key = self.pending_key.take().ok_or_else(|| {
             <serde_json::Error as serde::ser::Error>::custom("retry identity map key is missing")
         })?;
-        self.field(key, value)
+        self.entries.push((key, digest(value, Path::Other)?));
+        Ok(())
     }
 
-    fn serialize_entry<K: Serialize + ?Sized, V: Serialize + ?Sized>(
-        &mut self,
-        key: &K,
-        value: &V,
-    ) -> Result<()> {
-        self.field(scalar(key)?, value)
-    }
-
-    fn end(self) -> Result<Hash> {
-        self.finish()
-    }
-}
-
-impl SerializeStruct for Object<'_> {
-    type Ok = Hash;
-    type Error = serde_json::Error;
-
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        key: &'static str,
-        value: &T,
-    ) -> Result<()> {
-        self.field(scalar(key)?, value)
-    }
-
-    fn end(self) -> Result<Hash> {
-        self.finish()
+    fn end(mut self) -> Result<()> {
+        if self.pending_key.is_some() {
+            return Err(serde::ser::Error::custom(
+                "retry identity map value is missing",
+            ));
+        }
+        self.entries.sort_unstable();
+        self.hasher.update(b"m");
+        self.hasher
+            .update(&(self.entries.len() as u64).to_le_bytes());
+        for (key, value) in self.entries {
+            self.hasher.update(&key);
+            self.hasher.update(&value);
+        }
+        Ok(())
     }
 }
 
-impl SerializeStructVariant for Object<'_> {
-    type Ok = Hash;
-    type Error = serde_json::Error;
-
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        key: &'static str,
-        value: &T,
-    ) -> Result<()> {
-        self.field(scalar(key)?, value)
-    }
-
-    fn end(self) -> Result<Hash> {
-        self.finish()
-    }
+macro_rules! struct_impl {
+    ($trait:ident) => {
+        impl $trait for Identity<'_> {
+            type Ok = ();
+            type Error = serde_json::Error;
+            fn serialize_field<T: Serialize + ?Sized>(
+                &mut self,
+                key: &'static str,
+                value: &T,
+            ) -> Result<()> {
+                self.field(key, value)
+            }
+            fn end(self) -> Result<()> {
+                self.end_container()
+            }
+        }
+    };
 }
+struct_impl!(SerializeStruct);
+struct_impl!(SerializeStructVariant);
 
 #[cfg(test)]
 mod tests {
@@ -374,6 +313,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn scalar_tags_and_stream_boundaries_are_unambiguous() {
+        let hashes = [
+            digest(&1u8, Path::Other),
+            digest(&1i8, Path::Other),
+            digest(&true, Path::Other),
+            digest("1", Path::Other),
+            digest(&["a\0", "b"], Path::Other),
+            digest(&["a", "\0b"], Path::Other),
+            digest(&[vec![1], vec![2]], Path::Other),
+            digest(&[vec![1, 2], vec![]], Path::Other),
+        ]
+        .map(Result::unwrap);
+        for (i, hash) in hashes.iter().enumerate() {
+            assert!(!hashes[i + 1..].contains(hash));
+        }
+    }
 
     #[test]
     fn unordered_business_schema_and_parameter_maps_have_one_identity() {

@@ -38,6 +38,7 @@ struct CanonicalPrefixViewInner {
     request: Arc<AiRequest>,
     leading_control_items: usize,
     leading_control_units: OnceLock<usize>,
+    has_compaction_trigger: OnceLock<bool>,
     total_units: OnceLock<usize>,
     controls_hash: OnceLock<[u8; 32]>,
     history_controls_hash: OnceLock<[u8; 32]>,
@@ -86,6 +87,7 @@ impl CanonicalPrefixView {
                 request,
                 leading_control_items,
                 leading_control_units: OnceLock::new(),
+                has_compaction_trigger: OnceLock::new(),
                 total_units: OnceLock::new(),
                 controls_hash: OnceLock::new(),
                 history_controls_hash: OnceLock::new(),
@@ -116,6 +118,20 @@ impl CanonicalPrefixView {
     #[inline]
     pub fn matches_request(&self, request: &Arc<AiRequest>) -> bool {
         Arc::ptr_eq(&self.inner.request, request)
+    }
+
+    /// 借用调用方同样必须指向视图持有的快照，不能按请求 ID 复用。
+    pub fn matches(&self, request: &AiRequest) -> bool {
+        std::ptr::eq(self.request().as_ref(), request)
+    }
+
+    pub fn has_compaction_trigger(&self) -> bool {
+        *self.inner.has_compaction_trigger.get_or_init(|| {
+            self.request()
+                .items
+                .iter()
+                .any(|item| item.is_compaction_trigger())
+        })
     }
 
     /// 当 `request` 发生改写时刷新为新视图，否则零拷贝克隆当前视图。
@@ -198,6 +214,18 @@ impl CanonicalPrefixView {
                 .set(prefixes[self.leading_control_items()].1);
             prefixes
         })
+    }
+
+    /// 仅复用已建立的前缀；相等性回退比为未使用的执行快照算整窗摘要便宜。
+    pub fn cached_history_hash(&self, items: &[super::AiItem]) -> Option<[u8; 32]> {
+        if !std::ptr::eq(items, self.request().items.as_slice()) {
+            return None;
+        }
+        self.inner
+            .history_prefixes
+            .get()?
+            .last()
+            .map(|entry| entry.0)
     }
 
     /// 重试身份覆盖整棵请求树，不能从只含模型可见信息的历史摘要推导。

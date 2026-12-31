@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::protocol::ir::canonical::{blake3_slices, hash_hex};
+use crate::protocol::ir::canonical::{Blake3Writer, blake3_slices, hash_hex, json_insertion_order};
+const ITEM_DOMAIN: &[u8] = b"stravia-context-item-v1\0";
 use crate::protocol::ir::{
     AiItem, AiRequest, CacheControl, ContentBlock, MessageContent, Role, ToolCall,
     ToolResultContentKind,
@@ -25,11 +26,7 @@ impl ContextItemId {
     }
 
     fn original_digest(canonical: &[u8], occurrence: usize) -> [u8; 32] {
-        blake3_slices(&[
-            b"stravia-context-item-v1\0",
-            canonical,
-            &(occurrence as u64).to_be_bytes(),
-        ])
+        blake3_slices(&[ITEM_DOMAIN, canonical, &(occurrence as u64).to_be_bytes()])
     }
 }
 
@@ -149,8 +146,133 @@ impl ContextItem {
     }
 
     fn write_canonical(&self, bytes: &mut Vec<u8>) {
+        // checkpoint 和 span 在正文前写长度，复用同一份序列化结果计算 ID 与重复项。
         bytes.clear();
-        let canonical = match self {
+        self.serialize_canonical(bytes);
+    }
+
+    fn first_digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(ITEM_DOMAIN);
+        self.serialize_canonical(Blake3Writer::new(&mut hasher));
+        hasher.update(&0u64.to_be_bytes());
+        hasher.finalize().into()
+    }
+
+    fn serialize_canonical(&self, writer: impl std::io::Write) {
+        // Value 会递归排序对象。常见形状按键序借用；复杂消息、缓存指令和元数据
+        // 的嵌套对象不能直接按 IR 声明顺序写出，保留原投影。
+        #[derive(Serialize)]
+        struct Text<'a> {
+            content: &'a str,
+            role: Role,
+        }
+        #[derive(Serialize)]
+        struct Call<'a> {
+            arguments: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            format: Option<&'a crate::protocol::ir::ToolArgumentsFormat>,
+            id: &'a str,
+            name: &'a str,
+        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Canonical<'a> {
+            Message {
+                message: Text<'a>,
+                r#type: &'static str,
+            },
+            Reasoning {
+                meta: (),
+                role: Role,
+                signature: &'a Option<String>,
+                text: &'a str,
+                r#type: &'static str,
+            },
+            ToolCall {
+                cache_control: (),
+                call: Call<'a>,
+                meta: (),
+                role: Role,
+                r#type: &'static str,
+            },
+            ToolResult {
+                cache_control: (),
+                content: &'a serde_json::Value,
+                is_error: Option<bool>,
+                meta: (),
+                role: Role,
+                tool_use_id: &'a str,
+                r#type: &'static str,
+            },
+        }
+        let borrowed = match self {
+            Self::Message { .. } => self.plain_text().map(|(role, content)| Canonical::Message {
+                message: Text { content, role },
+                r#type: "message",
+            }),
+            Self::Reasoning {
+                role,
+                text,
+                signature,
+                meta: None,
+                ..
+            } => Some(Canonical::Reasoning {
+                meta: (),
+                role: *role,
+                signature,
+                text,
+                r#type: "reasoning",
+            }),
+            Self::ToolCall {
+                role,
+                call,
+                cache_control: None,
+                meta: None,
+                ..
+            } => Some(Canonical::ToolCall {
+                cache_control: (),
+                call: Call {
+                    arguments: &call.arguments,
+                    format: (!call.format.is_json()).then_some(&call.format),
+                    id: &call.id,
+                    name: &call.name,
+                },
+                meta: (),
+                role: *role,
+                r#type: "tool_call",
+            }),
+            Self::ToolResult {
+                role,
+                tool_use_id,
+                content,
+                is_error,
+                cache_control: None,
+                meta: None,
+                ..
+            } => Some(Canonical::ToolResult {
+                cache_control: (),
+                content,
+                is_error: *is_error,
+                meta: (),
+                role: *role,
+                tool_use_id,
+                r#type: "tool_result",
+            }),
+            _ => None,
+        };
+        if let Some(value) = borrowed
+            && !json_insertion_order()
+        {
+            serde_json::to_writer(writer, &value)
+        } else {
+            serde_json::to_writer(writer, &self.canonical_value())
+        }
+        .expect("ContextItem serialization is infallible")
+    }
+
+    fn canonical_value(&self) -> serde_json::Value {
+        match self {
             Self::Message { message, .. } => serde_json::json!({
                 "type": "message",
                 "message": message,
@@ -198,8 +320,7 @@ impl ContextItem {
                 "cache_control": cache_control,
                 "meta": meta,
             }),
-        };
-        serde_json::to_writer(bytes, &canonical).expect("ContextItem serialization is infallible")
+        }
     }
 }
 
@@ -614,8 +735,7 @@ impl ContextSnapshot {
         let mut occurrences = HashMap::<[u8; 32], Occurrences<'_>>::new();
         if common < self.items.len() {
             for item in old[common..].iter().rev() {
-                item.write_canonical(&mut canonical);
-                let key = ContextItemId::original_digest(&canonical, 0);
+                let key = item.first_digest();
                 occurrences.entry(key).or_default().previous.push(item.id());
             }
         }
@@ -699,6 +819,36 @@ mod tests {
                 .map(|index| message(&format!("m{index}")))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn borrowed_context_bytes_and_occurrence_digests_match_value_projection() {
+        let mut call = AiItem::output_text("a\n中");
+        call.tool_calls = Some(vec![
+            ToolCall::json("a", "lookup", "{}"),
+            ToolCall::plain_text("b", "edit", "\"x\""),
+        ]);
+        let mut tagged = message("tagged");
+        tagged.meta = Some(crate::protocol::ir::AiItemMetadata::boxed(
+            serde_json::json!({"z":1,"id":"a"}),
+        ));
+        let items = normalized_context_items(&[
+            call,
+            AiItem::thinking("thought", Some("sig".into())),
+            AiItem::function_call_output("a", serde_json::json!("answer")),
+            tagged,
+        ]);
+        assert_eq!(items.len(), 6);
+        for item in items {
+            let expected = serde_json::to_vec(&item.canonical_value()).unwrap();
+            let mut bytes = Vec::new();
+            item.write_canonical(&mut bytes);
+            assert_eq!(bytes, expected);
+            assert_eq!(
+                item.first_digest(),
+                ContextItemId::original_digest(&expected, 0)
+            );
+        }
     }
 
     #[test]
