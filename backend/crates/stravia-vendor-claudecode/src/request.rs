@@ -1336,6 +1336,15 @@ mod tests {
             offset: 1,
             previous_message_id: "msg_thread".into(),
         });
+        // 固定输入的 Off / Create / Continue 原始正文；不能解析后再比较，否则会漏掉顺序与转义。
+        let mut expected = include_str!("../tests/fixtures/thread-bodies-2.1.358.jsonl").lines();
+        for shaped in [&off_shaped, &create_shaped, &continued_shaped] {
+            assert_eq!(
+                std::str::from_utf8(&shaped.body).unwrap(),
+                expected.next().unwrap()
+            );
+        }
+        assert_eq!(expected.next(), None);
         assert!(off.get("thread").is_none());
         assert_eq!(off["diagnostics"]["previous_message_id"], "msg_previous");
         assert!(!betas_of(&off_shaped).contains(&THREADS_BETA));

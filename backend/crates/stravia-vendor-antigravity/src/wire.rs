@@ -2577,7 +2577,7 @@ mod tests {
             native_session_id(&format!("{}尾", "a".repeat(64))),
             "7809677453811392938"
         );
-        let request = json!({});
+        let request = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]});
         let id = uuid::Uuid::parse_str("00112233-4455-4677-8899-aabbccddeeff").unwrap();
         let labels = RequestLabels::new(
             crate::lifecycle::Labels {
@@ -2599,7 +2599,7 @@ mod tests {
             body: &request,
             labels,
         };
-        let envelope = serde_json::to_value(InferenceEnvelope {
+        let bytes = serde_json::to_vec(&InferenceEnvelope {
             project: "synthetic-project",
             model: "synthetic-model",
             request: &request,
@@ -2613,6 +2613,21 @@ mod tests {
             },
         })
         .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            concat!(
+                r#"{"project":"synthetic-project","#,
+                r#""requestId":"agent/conversation/1700000000000/00112233-4455-4677-8899-aabbccddeeff/1","#,
+                r#""request":{"contents":[{"parts":[{"text":"hi"}],"role":"user"}],"#,
+                r#""labels":{"request_id":"00112233-4455-4677-8899-aabbccddeeff-0","#,
+                r#""cascade_id":"conversation","root_cascade_id":"conversation","#,
+                r#""trajectory_id":"00112233-4455-4677-8899-aabbccddeeff","#,
+                r#""trajectory_source":"CORTEX_TRAJECTORY_SOURCE_CLI","last_step_index":"0","#,
+                r#""used_claude":"false","used_claude_conservative":"false","used_non_gemini_model":"false"}},"#,
+                r#""model":"synthetic-model","userAgent":"antigravity","requestType":"agent"}"#
+            )
+        );
+        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             envelope["requestId"],
             "agent/conversation/1700000000000/00112233-4455-4677-8899-aabbccddeeff/1"
