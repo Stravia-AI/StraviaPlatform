@@ -1994,7 +1994,7 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
     store
         .checkpoint_atomic_state("cursor-test", &admission, "cursor-checkpoint", &lease)
         .await?;
-    // 未提交的失败只归还自己占用的分支，保留可重新打开的 lineage。
+    // 尚未分叉时可归还线性名额；观察到第二个子节点后，释放所有租约也不能恢复线性。
     let fork = |id| store.fork_atomic_state("cursor-test", id, Some("cursor-checkpoint"), id);
     let release = |id| store.release_uncommitted_fork("cursor-test", id, "cursor-checkpoint", id);
     let branched = async |id: &str| -> anyhow::Result<bool> {
@@ -2046,7 +2046,7 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
             inherited.mixed_providers,
             inherited.lineage_branched
         ),
-        (0, true, false)
+        (0, true, true)
     );
     let advanced = store
         .register_model_turn(&branch_context, "branch-turn", &provider_b, None)
@@ -2058,7 +2058,7 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
             advanced.mixed_providers,
             advanced.lineage_branched
         ),
-        (1, true, false)
+        (1, true, true)
     );
     store
         .checkpoint_atomic_state("cursor-test", &branch, "child-checkpoint", &branch_lease)
@@ -2068,8 +2068,7 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
             .release_uncommitted_fork("cursor-test", &branch, "cursor-checkpoint", &branch_lease)
             .await?
     );
-    // Second fork from the same checkpoint must mark the new lineage as branched = true
-    // across Memory, mirrored SQLite, SQLite, and PostgreSQL.
+    // Later forks stay branched across Memory, mirrored SQLite, SQLite, and PostgreSQL.
     let second_branch =
         stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let second_branch_lease =
