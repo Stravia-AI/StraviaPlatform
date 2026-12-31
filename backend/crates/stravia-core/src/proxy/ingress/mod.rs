@@ -3,6 +3,8 @@ pub(crate) mod admission;
 mod admission_tests;
 pub(crate) mod anthropic_messages;
 pub mod google_generative;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod host_json;
 pub(crate) mod observation;
 pub mod open_responses;
 pub mod openai_compatible;
@@ -25,10 +27,26 @@ use stravia_runtime_contract::protocol::ids::Protocol;
 /// 让 axum 校验媒体类型、字节上限与语法；取得请求观测器后才交付拒绝。
 pub struct ProtocolJson<T>(Result<T, ProtocolErrorEnvelope>);
 
-impl<S: Send + Sync, T: serde::de::DeserializeOwned> FromRequest<S> for ProtocolJson<T> {
+impl<S: Send + Sync, T: serde::de::DeserializeOwned + 'static> FromRequest<S> for ProtocolJson<T> {
     type Rejection = std::convert::Infallible;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // 只对明确的 JSON 媒体类型走捷径；参数、+json 及其他类型交由 axum 判断。
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if request
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .is_some_and(|v| v == "application/json")
+        {
+            let result = bytes::Bytes::from_request(request, state)
+                .await
+                .map_err(JsonRejection::from)
+                .and_then(|bytes| match host_json::parse(&bytes) {
+                    Some(body) => Ok(body),
+                    None => Json::<T>::from_bytes(&bytes).map(|Json(body)| body),
+                });
+            return Ok(Self(result.map_err(json_rejection)));
+        }
         Ok(Self(
             Json::<T>::from_request(request, state)
                 .await
@@ -204,6 +222,42 @@ mod tests {
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert_eq!(error.code, Code::InvalidRequest);
         assert!(!error.message.contains("not a number"));
+    }
+
+    #[tokio::test]
+    async fn request_json_matches_axum_on_wire_boundaries() {
+        let text = "\"\\\n🎵世界".repeat(24_000);
+        let messages = json!({
+            "model": "example",
+            "messages": [{"role":"user", "content":[
+                {"type":"text", "text":text},
+                {"type":"image_url", "image_url":{"url":"data:image/png;base64,AAAA"}},
+                {"type":"tool_use", "name":"lookup", "input":{"city":"東京"}}
+            ]}]
+        });
+        let nested = |n| format!("{}null{}", "[".repeat(n), "]".repeat(n)).into_bytes();
+        for bytes in [
+            serde_json::to_vec(&messages).unwrap(),
+            br#"{"input":[{"type":"function_call","arguments":"{\"x\":1}"}],"model":"a","\u006dodel":"b"}"#.to_vec(),
+            br#"{"n":[-0,-0.0,0.12500,1e-3000,1E+3000,18446744073709551616,-9223372036854775809]}"#.to_vec(),
+            br#"{"n":[1.230000000000000000000000000007,18446744073709551615]}"#.to_vec(),
+            br#"{"input":"\ud83c\udfb5"}"#.to_vec(),
+            br#"{"input":"\ud800"}"#.to_vec(),
+            br#"{"a":1,}"#.to_vec(),
+            br#"{"a":01}"#.to_vec(),
+            br#"{"a":true} null"#.to_vec(),
+            b"\"\xff\"".to_vec(),
+            nested(127),
+            nested(128),
+        ] {
+            let expected = Json::<Value>::from_bytes(&bytes).map(|Json(v)| v).map_err(json_rejection);
+            let request = Request::post("/").header("content-type", "application/json")
+                .body(Body::from(bytes)).unwrap();
+            let ProtocolJson(actual) = ProtocolJson::<Value>::from_request(request, &()).await.unwrap();
+            let outcome = |result: Result<Value, ProtocolErrorEnvelope>| result
+                .map(|v| v.to_string()).map_err(|e| (e.status, e.code, e.message));
+            assert_eq!(outcome(actual), outcome(expected));
+        }
     }
 
     #[tokio::test]
