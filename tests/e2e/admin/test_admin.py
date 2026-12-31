@@ -55,7 +55,10 @@ def _model_probe_endpoint(*, forward: bool = False):
                     connection.close()
             else:
                 status = 503 if selected.path == "/failure" else 200
-                body = json.dumps({"data": [{"id": "probe-model", "modalities": {"input": ["text"], "output": ["text"]}}]}).encode()
+                body = json.dumps({"data": [{
+                    "id": "probe-model", "operations": ["infer"],
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                }]}).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -928,7 +931,11 @@ def test_provider_model_specification_preserves_saved_metadata(admin_env: dict[s
     )
     assert status == 201, f"create provider model failed: {status} {created}"
 
+    # Legacy manual input declares text output without an explicit operation list.
     expected_specification = {
+        "schema_version": 2,
+        "operations": ["infer", "web_search"],
+        "features": [],
         "limit": {
             "context": 1_050_000,
         },
@@ -950,10 +957,14 @@ def test_provider_model_specification_preserves_saved_metadata(admin_env: dict[s
     )
     assert summary["specification"] == expected_specification
     assert "capabilities" not in summary
-    unknown_summary = next(
+    # The matching canonical template supplies an explicit inference declaration.
+    canonical_summary = next(
         model for model in listed["data"]["items"] if model["id"] == "gpt-4o-mini"
     )
-    assert unknown_summary["specification"] == {
+    assert canonical_summary["specification"] == {
+        "schema_version": 2,
+        "operations": ["infer"],
+        "features": [],
         "limit": None,
         "modalities": {"input": ["text"], "output": ["text"]},
         "reasoning_efforts": None,

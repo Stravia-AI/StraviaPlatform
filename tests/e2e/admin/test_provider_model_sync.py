@@ -233,7 +233,7 @@ def test_model_sync_records_detailed_transitions_and_source_owned_specifications
     alpha = _model(env, path, "alpha")
     assert alpha["metadata"]["name"] == "Administrator Alpha"
     assert alpha["metadata"]["limit"]["context"] == 4096
-    assert alpha["metadata"]["modalities"]["input"] == ["text"]
+    assert alpha["metadata"]["modalities"] is None
     assert len(_history(env, provider)["items"]) == len(before_edit_history) + 1
     # Historical differences remain the actual old/new values, not today's edit.
     assert _api(env, f"/model-changes/{record['id']}")["changes"] == record["changes"]
@@ -395,7 +395,10 @@ def test_model_history_identity_and_preferences_survive_restart_rename_delete_re
 
 def test_existing_target_follows_synced_availability_without_losing_binding_or_overrides(sync_env):
     env = sync_env
-    alpha_metadata = {"id": "alpha", "modalities": {"input": ["text"], "output": ["text"]}}
+    alpha_metadata = {
+        "id": "alpha", "operations": ["infer"],
+        "modalities": {"input": ["text"], "output": ["text"]},
+    }
     env["upstream"]["body"] = {"data": [alpha_metadata, {"id": "beta"}]}
     provider, path = _provider(env)
     _api(env, f"{path}/models/sync", "POST", {})
