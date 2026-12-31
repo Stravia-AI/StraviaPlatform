@@ -8,7 +8,7 @@ use crate::{
 use FingerprintInconclusiveReason as Reason;
 use std::time::Duration;
 use stravia_runtime_contract::{
-    Deadline,
+    CancellationToken, Deadline,
     protocol::ir::{AiItem, AiRequest, AiStreamDelta, MessageContent, Role, StreamConfig},
     thinking::ThinkingLevel,
 };
@@ -46,7 +46,7 @@ impl OperationSink for HttpStatus {
     fn record_checkpoint(&self, _: Option<String>, _: Option<String>, _: DecisionCheckpoint) {}
     fn record_error_cause(&self, _: ErrorCause) {}
 }
-struct CancelSample<'a>(&'a stravia_runtime_contract::CancellationToken);
+struct CancelSample<'a>(&'a CancellationToken);
 impl Drop for CancelSample<'_> {
     fn drop(&mut self) {
         self.0.cancel();
@@ -207,8 +207,9 @@ impl Gateway {
         prompt: String,
         effort: FingerprintEffort,
         sample: &mut FingerprintSample,
+        batch: &CancellationToken,
     ) -> Result<String, Reason> {
-        let token = self.lifecycle.cancellation.child_token();
+        let token = batch.child_token();
         // 外部取消或 panic 也按逆声明顺序取消执行、释放租约，再清理临时主体。
         let mut conversation = None;
         let mut context = VendorCallContext::new(token.clone(), Deadline::fixed_after(TIMEOUT));
@@ -320,18 +321,59 @@ impl Gateway {
         let result = tokio::select! {biased;_=token.cancelled()=>Err(Reason::Cancelled),result=tokio::time::timeout(TIMEOUT,run)=>result.unwrap_or(Err(Reason::Timeout))};
         drop(cancel);
         drop(context);
-        let cleanup = match conversation {
-            Some(conversation) => conversation.close().await,
-            None => Ok(()),
-        };
         let response_status = status.take();
         sample.http_status = response_status.map(|s| match s {
             ResponseStatus::Http(n) | ResponseStatus::WebSocket(n) => n,
         });
-        let text = result?;
-        cleanup.map_err(|_| Reason::UpstreamError)?;
-        completed(response_status, sample.finish_reason.as_deref())?;
-        Ok(text)
+        let result = result.and_then(|text| {
+            completed(response_status, sample.finish_reason.as_deref())?;
+            Ok(text)
+        });
+        // 先停掉同批其余推理，清理本身不能被批次取消打断。
+        if result.is_err() {
+            batch.cancel();
+        }
+        if let Some(conversation) = conversation
+            && conversation.close().await.is_err()
+        {
+            batch.cancel();
+            return Err(result.err().unwrap_or(Reason::UpstreamError));
+        }
+        result
+    }
+    async fn sample_batch(
+        &self,
+        model: &ProviderModelRecord,
+        effort: FingerprintEffort,
+        challenges: Vec<detector::Answer>,
+        samples: &mut [FingerprintSample],
+    ) -> Result<Vec<detector::Answer>, Reason> {
+        let batch = self.lifecycle.cancellation.child_token();
+        let tasks = challenges
+            .into_iter()
+            .zip(samples)
+            .map(|((prompt, n), sample)| {
+                let batch = &batch;
+                async move {
+                    let result = self.sample(model, prompt, effort, sample, batch).await;
+                    sample.state = if result.is_ok() {
+                        FingerprintSampleState::Completed
+                    } else {
+                        FingerprintSampleState::Failed
+                    };
+                    result.map(|text| (text, n))
+                }
+            });
+        // 按题序等待全部清理；诊断也按题序匹配。关联取消不能盖过原始错误。
+        let results = futures::future::join_all(tasks).await;
+        for result in &results {
+            if let Err(reason) = result
+                && *reason != Reason::Cancelled
+            {
+                return Err(*reason);
+            }
+        }
+        results.into_iter().collect()
     }
     pub async fn start_model_fingerprint_probe(
         &self,
@@ -413,34 +455,29 @@ impl Gateway {
             if result.expected_target_id.is_none() {
                 result.inconclusive_reason = Some(Reason::TargetUnmatched)
             } else {
-                let mut answers = Vec::new();
-                for ((prompt, n), sample) in
-                    detector::challenges()?.into_iter().zip(&mut result.samples)
-                {
-                    match self.sample(&model, prompt, input.effort, sample).await {
-                        Ok(text) => {
-                            sample.state = FingerprintSampleState::Completed;
-                            answers.push((text, n))
+                let answers = self
+                    .sample_batch(
+                        &model,
+                        input.effort,
+                        detector::challenges()?,
+                        &mut result.samples,
+                    )
+                    .await;
+                match answers {
+                    Err(reason) => result.inconclusive_reason = Some(reason),
+                    Ok(answers) => {
+                        let mut scored = result.clone();
+                        let options = input.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            bank.detector
+                                .analyze(answers, &mut scored, &options, &bank.base)?;
+                            Ok::<_, anyhow::Error>(scored)
+                        })
+                        .await
+                        {
+                            Ok(Ok(v)) => result = v,
+                            _ => result.inconclusive_reason = Some(Reason::Unscorable),
                         }
-                        Err(reason) => {
-                            sample.state = FingerprintSampleState::Failed;
-                            result.inconclusive_reason = Some(reason);
-                            break;
-                        }
-                    }
-                }
-                if result.inconclusive_reason.is_none() {
-                    let mut scored = result.clone();
-                    let options = input.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        bank.detector
-                            .analyze(answers, &mut scored, &options, &bank.base)?;
-                        Ok::<_, anyhow::Error>(scored)
-                    })
-                    .await
-                    {
-                        Ok(Ok(v)) => result = v,
-                        _ => result.inconclusive_reason = Some(Reason::Unscorable),
                     }
                 }
             }
@@ -544,10 +581,6 @@ mod tests {
     }
     #[tokio::test]
     async fn isolated_sample_does_not_write_accounting_or_history() -> anyhow::Result<()> {
-        use crate::{
-            config::GatewayConfig, db::models::CreateProviderRecord, provider_models::*,
-            storage::SqliteStorage,
-        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let app=axum::Router::new().fallback(axum::routing::post(||async {
@@ -556,6 +589,44 @@ mod tests {
             ([("content-type","text/event-stream")],format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n"))
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (_dir, pool, gw, model) = custom_gateway(address).await?;
+        let counts = || {
+            sqlx::query_scalar::<_,i64>("SELECT (SELECT COUNT(*) FROM projects)+(SELECT COUNT(*) FROM api_keys)+(SELECT COUNT(*) FROM project_spend)+(SELECT COUNT(*) FROM api_key_spend)+(SELECT COUNT(*) FROM interaction_observations)+(SELECT COUNT(*) FROM turn_nodes)").fetch_one(&pool)
+        };
+        let before = counts().await?;
+        let mut sample = FingerprintSample {
+            state: FingerprintSampleState::Skipped,
+            finish_reason: None,
+            http_status: None,
+            valid: false,
+        };
+        let output = gw
+            .sample(
+                &model,
+                "test".into(),
+                FingerprintEffort::Low,
+                &mut sample,
+                &gw.lifecycle.cancellation.child_token(),
+            )
+            .await;
+        server.abort();
+        assert_eq!(output, Ok("1 2 3".into()), "{sample:?}");
+        assert_eq!(counts().await?, before);
+        gw.shutdown().await;
+        Ok(())
+    }
+    async fn custom_gateway(
+        address: std::net::SocketAddr,
+    ) -> anyhow::Result<(
+        tempfile::TempDir,
+        sqlx::SqlitePool,
+        Gateway,
+        ProviderModelRecord,
+    )> {
+        use crate::{
+            config::GatewayConfig, db::models::CreateProviderRecord, provider_models::*,
+            storage::SqliteStorage,
+        };
         let dir = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(dir.path()).await?;
         let gw = Gateway::from_storage(
@@ -609,22 +680,150 @@ mod tests {
         else {
             anyhow::bail!("model not created")
         };
-        let counts = || {
-            sqlx::query_scalar::<_,i64>("SELECT (SELECT COUNT(*) FROM projects)+(SELECT COUNT(*) FROM api_keys)+(SELECT COUNT(*) FROM project_spend)+(SELECT COUNT(*) FROM api_key_spend)+(SELECT COUNT(*) FROM interaction_observations)+(SELECT COUNT(*) FROM turn_nodes)").fetch_one(&pool)
+        Ok((dir, pool, gw, *model))
+    }
+
+    #[tokio::test]
+    async fn parallel_samples_preserve_order_and_release_conversations() -> anyhow::Result<()> {
+        use tokio::sync::{mpsc, oneshot};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let tx = tx.clone();
+                async move {
+                    let (reply, response) = oneshot::channel::<String>();
+                    let prompt = body["messages"][0]["content"].as_str().unwrap().to_owned();
+                    tx.send((prompt, reply)).unwrap();
+                    (
+                        [("content-type", "text/event-stream")],
+                        response.await.unwrap(),
+                    )
+                }
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (_dir, pool, gw, model) = custom_gateway(address).await?;
+        let active = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT principal) FROM vendor_atomic_leases",
+            )
+            .fetch_one(&pool)
         };
-        let before = counts().await?;
-        let mut sample = FingerprintSample {
-            state: FingerprintSampleState::Skipped,
-            finish_reason: None,
-            http_status: None,
-            valid: false,
+        let remaining = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT COUNT(*) FROM vendor_atomic_leases)
+            + (SELECT COUNT(*) FROM vendor_atomic_lineages)
+            + (SELECT COUNT(*) FROM vendor_atomic_cells WHERE principal <> '')
+            + (SELECT COUNT(*) FROM vendor_atomic_journal_pins)
+            + (SELECT COUNT(*) FROM vendor_atomic_journal_nodes)",
+            )
+            .fetch_one(&pool)
         };
-        let output = gw
-            .sample(&model, "test".into(), FingerprintEffort::Low, &mut sample)
-            .await;
+        fn response(i: i64, finish: &str) -> String {
+            let chunk = serde_json::json!({
+                "id":"chatcmpl-probe", "object":"chat.completion.chunk", "created":1, "model":"m",
+                "choices":[{"index":0, "delta":{"role":"assistant", "content":format!("answer-{i}")}, "finish_reason":finish}]
+            });
+            format!("data: {chunk}\n\ndata: [DONE]\n\n")
+        }
+        #[derive(Debug)]
+        enum Case {
+            Success,
+            Failure,
+            Drop,
+            Shutdown,
+        }
+        for case in [Case::Success, Case::Failure, Case::Drop, Case::Shutdown] {
+            let run = async {
+                let challenges = (0..3).map(|i| (i.to_string(), i)).collect();
+                let mut samples = vec![
+                    FingerprintSample {
+                        state: FingerprintSampleState::Skipped,
+                        finish_reason: None,
+                        http_status: None,
+                        valid: false
+                    };
+                    3
+                ];
+                let mut batch = Box::pin(gw.sample_batch(
+                    &model,
+                    FingerprintEffort::Low,
+                    challenges,
+                    &mut samples,
+                ));
+                // 三个请求全部抵达才允许响应，串行执行会超时。
+                let mut replies = HashMap::new();
+                for _ in 0..3 {
+                    tokio::select! {
+                        result = &mut batch => panic!("early completion: {result:?}"),
+                        request = rx.recv() => {
+                            let (prompt, reply) = request.unwrap();
+                            assert!(replies.insert(prompt, reply).is_none());
+                        }
+                    }
+                }
+                assert_eq!(active().await?, 3);
+                match case {
+                    Case::Success => {
+                        let respond = async {
+                            for i in (0..3).rev() {
+                                replies
+                                    .remove(&i.to_string())
+                                    .unwrap()
+                                    .send(response(i, "stop"))
+                                    .unwrap();
+                                // 上一题已清理独占租约，才放行下一题。
+                                while active().await? > i {
+                                    tokio::task::yield_now().await;
+                                }
+                            }
+                            anyhow::Ok(())
+                        };
+                        let (result, sent) = tokio::join!(batch, respond);
+                        sent?;
+                        assert_eq!(
+                            result,
+                            Ok((0..3).map(|i| (format!("answer-{i}"), i)).collect())
+                        );
+                        assert!(
+                            samples
+                                .iter()
+                                .all(|s| s.state == FingerprintSampleState::Completed)
+                        );
+                    }
+                    Case::Failure => {
+                        replies
+                            .remove("2")
+                            .unwrap()
+                            .send(response(2, "length"))
+                            .unwrap();
+                        assert_eq!(batch.await, Err(Reason::Truncated));
+                        assert_eq!(samples[2].state, FingerprintSampleState::Failed);
+                    }
+                    Case::Shutdown => {
+                        gw.lifecycle.cancellation.cancel();
+                        assert_eq!(batch.await, Err(Reason::Cancelled));
+                    }
+                    Case::Drop => {
+                        drop(batch);
+                        while remaining().await? != 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+                assert_eq!(remaining().await?, 0);
+                for reply in replies.values_mut() {
+                    reply.closed().await;
+                }
+                anyhow::Ok(())
+            };
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .unwrap_or_else(|_| panic!("{case:?} timed out"))?;
+        }
         server.abort();
-        assert_eq!(output, Ok("1 2 3".into()), "{sample:?}");
-        assert_eq!(counts().await?, before);
         gw.shutdown().await;
         Ok(())
     }
