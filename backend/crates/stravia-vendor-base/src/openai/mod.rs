@@ -1,7 +1,9 @@
+use crate::inference::{Body, Inference};
 use std::collections::{BTreeMap, BTreeSet};
 use stravia_vendor_common::common;
 use stravia_vendor_common::connection_check as common_check;
 use stravia_vendor_common::origin::{OPENAI, official_openai_origin, official_openai_transport};
+use stravia_vendor_sdk::codec::EncodePatch;
 
 use serde_json::Value;
 use stravia_protocol_contract::protocol::ids::{
@@ -173,12 +175,16 @@ pub(crate) fn execute(
         return Err(invalid("operation input does not match operation"));
     }
     match input {
-        OperationInput::Infer { provider, request } => {
-            infer(host, provider, request, Operation::Infer)
+        OperationInput::Infer { provider, request } => infer(
+            host,
+            provider,
+            Inference::Request(Box::new(request)),
+            Operation::Infer,
+        ),
+        OperationInput::InferHandle { provider, handle } => {
+            infer(host, provider, Inference::Handle(handle), Operation::Infer)
         }
-        OperationInput::Compact { provider, request } => {
-            infer(host, provider, request, Operation::Compact)
-        }
+        OperationInput::Compact { provider, request } => execute_compact(host, provider, request),
         OperationInput::Discover { provider, request } => discover(host, provider, request),
         OperationInput::ConfigValidation {
             provider: _,
@@ -202,16 +208,21 @@ pub(crate) fn execute_compact(
     provider: ProviderSnapshot,
     request: AiRequest,
 ) -> Result<OperationOutput, PluginError> {
-    infer(host, provider, request, Operation::Compact)
+    infer(
+        host,
+        provider,
+        Inference::Request(Box::new(request)),
+        Operation::Compact,
+    )
 }
 
 fn infer(
     host: &GuestHost,
     provider: ProviderSnapshot,
-    mut request: AiRequest,
+    request: Inference,
     operation: Operation,
 ) -> Result<OperationOutput, PluginError> {
-    request.model = required_model(&provider)?.to_owned();
+    let model = required_model(&provider)?;
     let protocol = common::endpoint(&provider.protocol)
         .map_err(|_| unsupported("OpenAI provider protocol is not registered"))?;
     if protocol != OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1 && protocol != OPEN_RESPONSES_2026_04_24 {
@@ -225,15 +236,6 @@ fn infer(
         ));
     }
     stravia_vendor_common::ensure_native_platform();
-    let preserve_upstream_errors = operation == Operation::Infer
-        && protocol == OPEN_RESPONSES_2026_04_24
-        && stravia_protocol_contract::protocol::ir::compaction::native_compaction_requested(
-            &request,
-        );
-    if operation == Operation::Compact {
-        stravia_vendor_sdk::codec::prepare_responses_compaction_request(&mut request)
-            .map_err(|err| err.into_request_plugin_error())?;
-    }
     let websocket = operation == Operation::Infer
         && provider.transport_preference() != TransportPreference::HttpOnly
         && protocol == OPEN_RESPONSES_2026_04_24
@@ -242,23 +244,49 @@ fn infer(
     let websocket_url = websocket
         .then(|| responses_websocket_url(&provider))
         .transpose()?;
-    if protocol != OPEN_RESPONSES_2026_04_24
-        || !native_agent_origin(&provider, websocket_url.as_deref())
-    {
-        for item in &mut request.items {
-            item.project_agent_message().map_err(unsupported)?;
-        }
-    }
-    let encoded = crate::parameters::encode_for_transport(
+    let project_agent_messages = protocol != OPEN_RESPONSES_2026_04_24
+        || !native_agent_origin(&provider, websocket_url.as_deref());
+    let patch = EncodePatch {
+        project_agent_messages,
+        unstored_prompt_cache_key: (protocol == OPEN_RESPONSES_2026_04_24)
+            .then(|| transport_affinity(&provider).map(str::to_owned))
+            .flatten(),
+        ..Default::default()
+    };
+    let (encoded, preserve_upstream_errors) = request.encode(
         &provider,
         &protocol.to_string(),
-        request,
+        model,
         websocket_url.as_deref(),
+        patch,
+        |mut request| {
+            let preserve = operation == Operation::Infer
+                && protocol == OPEN_RESPONSES_2026_04_24
+                && stravia_protocol_contract::protocol::ir::compaction::native_compaction_requested(
+                    &request,
+                );
+            if operation == Operation::Compact {
+                stravia_vendor_sdk::codec::prepare_responses_compaction_request(&mut request)
+                    .map_err(|err| err.into_request_plugin_error())?;
+            }
+            if project_agent_messages {
+                for item in &mut request.items {
+                    item.project_agent_message().map_err(unsupported)?;
+                }
+            }
+            let mut encoded = crate::parameters::encode_for_transport(
+                &provider,
+                &protocol.to_string(),
+                request,
+                websocket_url.as_deref(),
+            )?;
+            if protocol == OPEN_RESPONSES_2026_04_24 {
+                prepare_responses_body(&provider, &mut encoded.body)?;
+            }
+            Ok((encoded, preserve))
+        },
     )?;
-    let mut body = encoded.body;
-    if protocol == OPEN_RESPONSES_2026_04_24 {
-        prepare_responses_body(&provider, &mut body)?;
-    }
+    let body = encoded.body;
     if let Some(url) = websocket_url {
         return infer_responses_websocket(
             host,
@@ -280,17 +308,7 @@ fn infer(
     if let Some(api_key) = credential(&provider, "apiKey") {
         headers.append("authorization", format!("Bearer {api_key}"));
     }
-    host.emit_started()?;
-    let response = host.http_start(
-        stravia_vendor_sdk::net::Request {
-            method: "POST".into(),
-            url,
-            headers,
-            body: serde_json::to_vec(&body)
-                .map_err(|_| invalid("OpenAI request could not be encoded"))?,
-        },
-        &crate::net_options(),
-    )?;
+    let response = body.post(host, &url, headers)?;
     let official_openai = official_openai_origin(&provider.base_url);
     match operation {
         Operation::Infer => {
@@ -329,6 +347,15 @@ fn infer(
     }
 }
 
+fn transport_affinity(provider: &ProviderSnapshot) -> Option<&str> {
+    provider
+        .operation_metadata
+        .get("transport_affinity")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 fn prepare_responses_body(
     provider: &ProviderSnapshot,
     body: &mut Value,
@@ -339,12 +366,7 @@ fn prepare_responses_body(
 
     if object.get("store").and_then(Value::as_bool) == Some(false)
         && !object.contains_key("prompt_cache_key")
-        && let Some(affinity) = provider
-            .operation_metadata
-            .get("transport_affinity")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+        && let Some(affinity) = transport_affinity(provider)
     {
         object.insert(
             "prompt_cache_key".into(),
@@ -372,7 +394,7 @@ fn infer_responses_websocket(
     host: &GuestHost,
     provider: &ProviderSnapshot,
     url: String,
-    body: Value,
+    body: Body,
     codec_headers: &[(String, String)],
     preserve_upstream_errors: bool,
 ) -> Result<OperationOutput, PluginError> {
@@ -382,6 +404,24 @@ fn infer_responses_websocket(
     if let Some(api_key) = credential(provider, "apiKey") {
         headers.append("authorization", format!("Bearer {api_key}"));
     }
+    let connect = stravia_vendor_sdk::net::ConnectRequest { url, headers };
+    let body = match body {
+        Body::Handle(handle) => {
+            let hint = handle.response_continuation();
+            return send_responses_websocket(
+                host,
+                connect,
+                hint.as_ref()
+                    .filter(|hint| hint.store == Some(false))
+                    .map(|hint| hint.previous_response_id.as_str()),
+                hint.is_some(),
+                preserve_upstream_errors,
+                classify_responses_stream_error,
+                |socket| handle.ws_send(socket),
+            );
+        }
+        Body::Local(body) => body,
+    };
     let previous_response_id = body
         .get("previous_response_id")
         .and_then(Value::as_str)
@@ -391,7 +431,7 @@ fn infer_responses_websocket(
         .flatten();
     execute_responses_websocket(
         host,
-        stravia_vendor_sdk::net::ConnectRequest { url, headers },
+        connect,
         continuation_id,
         body,
         preserve_upstream_errors,

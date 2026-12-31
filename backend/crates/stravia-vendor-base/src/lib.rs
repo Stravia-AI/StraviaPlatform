@@ -8,6 +8,7 @@ mod connection_check;
 mod deepseek;
 mod generic;
 mod image_models;
+mod inference;
 mod metadata;
 mod minimax;
 mod parameters;
@@ -241,16 +242,6 @@ pub fn execute(
     }
     let provider_id = input.provider().provider_id.clone();
     validate_target(input.provider(), channel)?;
-    // Private adapters still own their history transformations.
-    let input = match input {
-        OperationInput::InferHandle { provider, handle } if provider_id != "custom" => {
-            OperationInput::Infer {
-                provider,
-                request: handle.read()?,
-            }
-        }
-        other => other,
-    };
     let minimax_discovery = operation == Operation::Discover && minimax::supports(&provider_id);
     let volcengine_discovery =
         operation == Operation::Discover && volcengine::supports(&provider_id);

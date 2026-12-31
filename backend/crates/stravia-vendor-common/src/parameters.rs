@@ -11,6 +11,43 @@ use stravia_vendor_sdk::{
     codec::{EncodedBody, EncodedRequest},
 };
 
+/// Only the confirmed Anthropic profile supplies a default. Catalog adapters
+/// sharing the API still honor an explicit summary selection.
+pub fn anthropic_display(
+    provider: &ProviderSnapshot,
+    request: &mut AiRequest,
+) -> Option<&'static str> {
+    use stravia_protocol_contract::{protocol::ir::ReasoningSummary, thinking::ThinkingLevel};
+    if provider.provider_id == "anthropic"
+        && request.reasoning.summary.is_none()
+        && request.reasoning.level != Some(ThinkingLevel::Off)
+        && request
+            .reasoning
+            .target_control
+            .as_ref()
+            .is_some_and(|control| !control.is_hidden() && !control.is_off())
+    {
+        request.reasoning.summary = Some(ReasoningSummary::Auto);
+    }
+    match request.reasoning.summary {
+        Some(ReasoningSummary::None) => Some("omitted"),
+        Some(_) => Some("summarized"),
+        None => None,
+    }
+}
+
+pub fn apply_anthropic_display(body: &mut Value, display: Option<&str>) {
+    if let Some(display) = display
+        && let Some(thinking) = body.get_mut("thinking").and_then(Value::as_object_mut)
+        && !matches!(
+            thinking.get("type").and_then(Value::as_str),
+            Some("disabled" | "between_tools")
+        )
+    {
+        thinking.insert("display".into(), Value::String(display.into()));
+    }
+}
+
 pub struct TargetControls {
     endpoint: Option<ProtocolEndpoint>,
     sampling: Map<String, Value>,
