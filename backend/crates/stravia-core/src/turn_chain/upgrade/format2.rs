@@ -47,7 +47,26 @@ struct Extraction {
 
 /// Legacy SHA256 identity. Migration verification only.
 pub(super) fn content_key(bytes: &[u8]) -> String {
-    stravia_runtime_contract::identifier::encode_digest(&Sha256::digest(bytes).into())
+    // 固定历史 55 位 base26，不能跟随运行时标识符切换编码。
+    let mut value: [u8; 32] = Sha256::digest(bytes).into();
+    let mut encoded = [b'a'; 55];
+    let mut first = 0;
+    for digit in encoded.iter_mut().rev() {
+        let mut remainder = 0_u16;
+        for byte in &mut value[first..] {
+            let dividend = (remainder << 8) | u16::from(*byte);
+            *byte = (dividend / 26) as u8;
+            remainder = dividend % 26;
+        }
+        *digit += remainder as u8;
+        while first < value.len() && value[first] == 0 {
+            first += 1;
+        }
+        if first == value.len() {
+            break;
+        }
+    }
+    String::from_utf8(encoded.to_vec()).expect("base26 alphabet is ASCII")
 }
 
 fn escape_token(token: &str) -> String {

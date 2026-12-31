@@ -2110,6 +2110,138 @@ async fn sqlite_child_prefixes_contract() {
 }
 
 #[tokio::test]
+async fn pg18_atomic_checkpoint_publication_is_insert_only_and_rolls_back() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(db.database_url())
+        .await?;
+    let store = SqlTurnChainStore::postgres(
+        pool.clone(),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("atomic-publish");
+    let key = owner.continuation_key();
+    sqlx::query("INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at) VALUES($1,'admission','lease',now()+interval '1 hour')").bind(&key).execute(&pool).await?;
+    let commit = || TurnCommit {
+        atomic_checkpoint_id: None,
+        id: TurnNodeId::response(),
+        kind: TurnNodeKind::Response,
+        parent_id: None,
+        principal: owner.clone(),
+        payload_version: 1,
+        payload: serde_json::json!({"items":["hello"]}),
+        marker_references: vec![],
+        redaction_references: vec![],
+        compaction_record_ids: vec![],
+        reusable_prefix: None,
+    };
+    let inline = |id: &str| {
+        Some(InlineAtomicCheckpoint {
+            admission_id: "admission".into(),
+            lease_id: "lease".into(),
+            checkpoint_id: id.into(),
+            pending_model_turns: vec![],
+        })
+    };
+    let first = store
+        .commit_with_atomic_checkpoint(commit(), inline("published"), None)
+        .await?;
+    let mut linked = commit();
+    linked.atomic_checkpoint_id = Some("published".into());
+    store.commit(linked).await?;
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&pool)
+        .await?;
+    let writes: (i64, i64) = sqlx::query_as(
+        "SELECT n_tup_ins,n_tup_upd FROM pg_stat_user_tables WHERE relid='turn_nodes'::regclass",
+    )
+    .fetch_one(&pool)
+    .await?;
+    eprintln!("turn_nodes (n_tup_ins,n_tup_upd) = {writes:?}");
+    assert_eq!(writes, (2, 0));
+    let mut duplicate = commit();
+    duplicate.id = first;
+    assert!(matches!(
+        store
+            .commit_with_atomic_checkpoint(duplicate, inline("rollback"), None)
+            .await,
+        Err(TurnCommitError::AlreadyExists)
+    ));
+    sqlx::query("UPDATE vendor_atomic_leases SET expires_at=now()-interval '1 hour'")
+        .execute(&pool)
+        .await?;
+    assert!(matches!(
+        store
+            .commit_with_atomic_checkpoint(commit(), inline("expired"), None)
+            .await,
+        Err(TurnCommitError::AtomicStateUnavailable)
+    ));
+    let mut expired = commit();
+    expired.atomic_checkpoint_id = Some("published".into());
+    assert!(matches!(
+        store.commit(expired).await,
+        Err(TurnCommitError::AtomicStateUnavailable)
+    ));
+    let counts:(i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM vendor_atomic_checkpoints),count(*),count(*) FILTER (WHERE atomic_checkpoint_principal=$1 AND atomic_checkpoint_id='published') FROM turn_nodes").bind(&key).fetch_one(&pool).await?;
+    assert_eq!(counts, (1, 2, 2));
+    pool.close().await;
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn pg18_legacy_full_checkpoint_is_a_segment_anchor() -> anyhow::Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let store = SqlTurnChainStore::postgres(
+        pool.clone(),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("legacy-agent");
+    let commit = |parent_id, definition: &str| TurnCommit {
+        atomic_checkpoint_id: None,
+        id: TurnNodeId::agent(),
+        kind: TurnNodeKind::Agent,
+        parent_id,
+        principal: owner.clone(),
+        payload_version: 1,
+        payload: serde_json::json!({"definition_id":definition,"items":[definition]}),
+        marker_references: vec![],
+        redaction_references: vec![],
+        compaction_record_ids: vec![],
+        reusable_prefix: None,
+    };
+    let root = store.commit(commit(None, "root")).await?;
+    let old = store.commit(commit(Some(root.clone()), "legacy")).await?;
+    let (pk,at,body,refs):(i64,i64,Vec<u8>,Vec<i64>) = sqlx::query_as("SELECT node_pk,(extract(epoch FROM created_at)*1000)::bigint,payload,content_ids FROM turn_nodes WHERE id=$1").bind(root.as_str()).fetch_one(&pool).await?;
+    let head: Vec<u8> = sqlx::query_scalar("SELECT payload FROM turn_nodes WHERE id=$1")
+        .bind(old.as_str())
+        .fetch_one(&pool)
+        .await?;
+    let frame = serde_json::json!({"ancestors":[{"node_pk":pk,"id":root.as_str(),"created_at":at,"payload_version":1,"descriptor":STANDARD.encode(body),"count":refs.len()}],"head":STANDARD.encode(head)});
+    sqlx::query("UPDATE turn_nodes SET is_checkpoint=true,payload=$1,content_ids=$2::bigint[] || content_ids WHERE id=$3")
+        .bind(crate::storage_codec::encode(serde_json::to_vec(&frame)?.into())?).bind(refs).bind(old.as_str()).execute(&pool).await?;
+    store.commit(commit(Some(old.clone()), "sibling")).await?;
+    let fork = store.commit(commit(Some(old.clone()), "fork")).await?;
+    let nodes = store
+        .materialize(&owner, TurnNodeKind::Agent, &fork)
+        .await?;
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|n| n.payload["items"][0].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["root", "legacy", "fork"]
+    );
+    assert_eq!(
+        store.agent_definitions(&owner, &[old, fork]).await?.len(),
+        2
+    );
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn pg18_agent_definitions_read_both_sides_of_a_fork() -> anyhow::Result<()> {
     use stravia_runtime_contract::agent::AgentDefinitionId;
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
@@ -2148,7 +2280,26 @@ async fn pg18_agent_definitions_read_both_sides_of_a_fork() -> anyhow::Result<()
         .await?;
     assert_eq!(defs.len(), 2);
     assert!(defs.contains(&(left, AgentDefinitionId::new("left"))));
-    assert!(defs.contains(&(right, AgentDefinitionId::new("right"))));
+    assert!(defs.contains(&(right.clone(), AgentDefinitionId::new("right"))));
+    let mut tail = right;
+    for i in 1..=64 {
+        tail = store
+            .commit(commit(Some(tail), &format!("step-{i}")))
+            .await?;
+    }
+    assert_eq!(
+        store
+            .agent_definitions(&owner, std::slice::from_ref(&tail))
+            .await?,
+        vec![(tail.clone(), AgentDefinitionId::new("step-64"))]
+    );
+    assert_eq!(
+        store
+            .materialize(&owner, TurnNodeKind::Agent, &tail)
+            .await?
+            .len(),
+        66
+    );
     db.cleanup().await
 }
 
@@ -2185,8 +2336,16 @@ async fn pg18_checkpoints_preserve_logical_nodes_and_independent_mutations() -> 
     eprintln!("root (contents,nodes,scopes): {baseline:?}");
     let mut parent = root.clone();
     let mut expected = vec![root_payload];
+    let append = |i: usize| {
+        serde_json::json!({
+            "effective_history_mutation":{"type":"append","items":[item(1000+i*2),item(1001+i*2)]},
+            "request_id":uuid::Uuid::new_v4().to_string(), "response_id":uuid::Uuid::new_v4().to_string(),
+            "run_id":uuid::Uuid::new_v4().to_string(), "trace_id":uuid::Uuid::new_v4().to_string(),
+            "span_id":uuid::Uuid::new_v4().to_string(),
+        })
+    };
     for i in 1..=1000 {
-        let payload = serde_json::json!({"effective_history_mutation":{"type":"append","items":[item(1000+i*2),item(1001+i*2)]}});
+        let payload = append(i);
         parent = store.commit(commit(Some(parent), payload.clone())).await?;
         if i == 1 {
             let after = counts().await?;
@@ -2200,13 +2359,27 @@ async fn pg18_checkpoints_preserve_logical_nodes_and_independent_mutations() -> 
             .fetch_all(&pool)
             .await?;
     assert_eq!(checkpoints.len(), 16);
-    let hops:i64 = sqlx::query_scalar("WITH RECURSIVE chain AS (SELECT parent_pk,is_checkpoint FROM turn_nodes WHERE id=$1 UNION ALL SELECT n.parent_pk,n.is_checkpoint FROM chain a JOIN turn_nodes n ON n.node_pk=a.parent_pk WHERE NOT a.is_checkpoint) SELECT count(*)-1 FROM chain").bind(parent.as_str()).fetch_one(&pool).await?;
-    assert_eq!(hops, 40);
+    let (tail, segments, deepest_bytes): (i64, i64, i32) = sqlx::query_as(
+        "WITH RECURSIVE chain AS (
+            SELECT node_pk, parent_pk, prev_checkpoint_pk FROM turn_nodes WHERE id=$1
+            UNION ALL SELECT n.node_pk,n.parent_pk,n.prev_checkpoint_pk FROM chain a
+            JOIN turn_nodes n ON n.node_pk=coalesce(a.prev_checkpoint_pk,a.parent_pk))
+         SELECT count(*) FILTER (WHERE c.prev_checkpoint_pk IS NULL),count(c.prev_checkpoint_pk),
+                max(octet_length(n.payload)) FILTER (WHERE c.prev_checkpoint_pk IS NOT NULL)
+         FROM chain c JOIN turn_nodes n USING(node_pk) WHERE c.parent_pk IS NOT NULL",
+    )
+    .bind(parent.as_str())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((tail, segments), (40, 15));
     let started = std::time::Instant::now();
     let chain = store
         .materialize(&owner, TurnNodeKind::Response, &parent)
         .await?;
-    eprintln!("1000 hops: {:?}, recursive hops: {hops}", started.elapsed());
+    eprintln!(
+        "1000 hops: {:?}, recursive edges: {tail} + {segments}, max segment {deepest_bytes}",
+        started.elapsed()
+    );
     assert_eq!(chain.len(), expected.len());
     for (node, payload) in chain.iter().zip(&expected) {
         assert_eq!(&node.payload, payload);
@@ -2216,6 +2389,62 @@ async fn pg18_checkpoints_preserve_logical_nodes_and_independent_mutations() -> 
         "checkpoint 64: payload {} -> {bytes}, ids {} -> {stored}",
         crate::storage_codec::decode(&payload)?.len(),
         ids * 8 + 24
+    );
+    // 每跳两条不同正文与一份共享信封，跨节点不能合并 ordinal。
+    let refs_per_turn = 3;
+    assert_eq!(ids, 64 * refs_per_turn);
+    let fork_parent = parent.clone();
+    for i in 1001..=1024 {
+        let payload = append(i);
+        parent = store.commit(commit(Some(parent), payload.clone())).await?;
+        expected.push(payload);
+    }
+    let started = std::time::Instant::now();
+    let (edges, min_bytes, max_bytes, total, refs):(i64,i32,i32,i64,i64) = sqlx::query_as(
+        "WITH RECURSIVE chain AS (SELECT node_pk,prev_checkpoint_pk FROM turn_nodes WHERE id=$1
+         UNION ALL SELECT n.node_pk,n.prev_checkpoint_pk FROM chain a JOIN turn_nodes n ON n.node_pk=a.prev_checkpoint_pk)
+         SELECT count(*),min(octet_length(payload)),max(octet_length(payload)),sum(octet_length(payload)),sum(cardinality(content_ids))
+         FROM chain JOIN turn_nodes USING(node_pk) WHERE parent_pk IS NOT NULL")
+        .bind(parent.as_str()).fetch_one(&pool).await?;
+    eprintln!(
+        "1024 hops: {edges} segment edges in {:?}, payload {min_bytes}..{max_bytes}, total {total}, references {refs}",
+        started.elapsed()
+    );
+    assert_eq!((edges, refs), (16, 1024 * refs_per_turn));
+    assert!(max_bytes < 16 * 1024);
+    let started = std::time::Instant::now();
+    let full = store
+        .materialize(&owner, TurnNodeKind::Response, &parent)
+        .await?;
+    eprintln!("1024 materialize: {:?}", started.elapsed());
+    assert!(full.iter().map(|n| &n.payload).eq(&expected));
+    let branches = futures::future::try_join_all(
+        (0..128).map(|i| store.commit(commit(Some(fork_parent.clone()), append(2000 + i)))),
+    )
+    .await?;
+    let ids = branches
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let (count, bytes, refs):(i64,i64,i64) = sqlx::query_as("SELECT count(*),sum(octet_length(payload)),sum(cardinality(content_ids)) FROM turn_nodes WHERE id=ANY($1) AND is_checkpoint")
+        .bind(&ids).fetch_one(&pool).await?;
+    eprintln!("1000 hops c128: {count} forks, {bytes} bytes, {refs} references");
+    assert_eq!((count, refs), (128, 128 * 41 * refs_per_turn));
+    assert!(bytes < 2 * 1024 * 1024);
+    // 同一 scope 混入无主正文，证明真实 GC 已执行，而非空跑。
+    sqlx::query("INSERT INTO contents(scope_id,digest,format,raw_len,body) SELECT id,sha256(''::bytea),0,0,'' FROM content_scopes").execute(&pool).await?;
+    sqlx::query("INSERT INTO content_gc_dirty_scopes(scope_id) SELECT id FROM content_scopes ON CONFLICT DO NOTHING").execute(&pool).await?;
+    crate::content_store::postgres::wait_for_fixture_watermark(&pool).await?;
+    assert_eq!(crate::content_store::sweep_postgres(&pool).await?, 1);
+    let restored = store
+        .materialize(&owner, TurnNodeKind::Response, &branches[0])
+        .await?;
+    assert_eq!(restored.len(), 1002);
+    assert!(
+        restored[..1001]
+            .iter()
+            .map(|n| &n.payload)
+            .eq(&expected[..1001])
     );
     items[499] = item(5000);
     let old: Vec<(i64, String)> =
@@ -2249,7 +2478,8 @@ async fn pg18_checkpoints_preserve_logical_nodes_and_independent_mutations() -> 
         assert_eq!(nodes.last().unwrap().payload, payload);
     }
     let unchanged: Vec<(i64, String)> =
-        sqlx::query_as("SELECT node_pk,xmin::text FROM turn_nodes ORDER BY node_pk LIMIT 1001")
+        sqlx::query_as("SELECT node_pk,xmin::text FROM turn_nodes ORDER BY node_pk LIMIT $1")
+            .bind(i64::try_from(old.len())?)
             .fetch_all(&pool)
             .await?;
     assert_eq!(old, unchanged);
@@ -4168,7 +4398,7 @@ impl SqlTurnChainStore {
                          LEFT JOIN turn_nodes parent ON parent.node_pk=n.parent_pk WHERE n.node_pk=$1"),
                     ).bind(node_pk).fetch_one($pool).await?;
                     let node = content::StoredNode { node_pk,scope_id:scope,references:references.0,id:TurnNodeId::new(id),kind,
-                        parent_id:parent.map(TurnNodeId::new),payload_version:u32::try_from(version)?,payload };
+                        parent_id:parent.map(TurnNodeId::new),payload_version:u32::try_from(version)?,payload:content::StoredPayload::Encoded(payload) };
                     let restored = {
                         let mut connection = $pool.acquire().await?;
                         content::$restore(&mut connection, vec![node]).await?

@@ -12,6 +12,14 @@ const LEGACY_NODE_INSERT: &str = "INSERT INTO turn_chain_nodes \
     (id, kind, parent_id, principal, payload_version, payload, created_at, expires_at, storage_format) \
     VALUES ($1, $2, $3, $4, 1, $5, 0, $6, 2)";
 
+#[test]
+fn format2_digest_is_frozen_to_legacy_base26() {
+    assert_eq!(
+        format2::content_key(b"abc"),
+        "dhpnofgauacekgtrfwmmdzkzglffaphrbhmhzqlhdilheullpmrfwyn"
+    );
+}
+
 async fn fixture() -> anyhow::Result<sqlx::SqliteConnection<'static>> {
     // 此处只准备旧 schema，不能使用含生产升级钩子的模板：规范化须在填充旧数据后执行。
     let mut connection = sqlx::SqliteConnection::connect("sqlite::memory:").await?;
