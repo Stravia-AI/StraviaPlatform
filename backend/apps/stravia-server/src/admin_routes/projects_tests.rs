@@ -629,6 +629,14 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     }))).await?;
     assert_eq!(status, StatusCode::OK);
     let readable = provider["data"]["id"].as_str().unwrap();
+    let validation_app = create_router(
+        gw.clone(),
+        AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Server),
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
     let policy = Arc::new(ProjectAccess(AtomicBool::new(true), readable.to_owned()));
     let mut state =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
@@ -732,7 +740,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
             StatusCode::FORBIDDEN
         );
     }
-    get("stats/overview", StatusCode::OK).await?;
+    get("stats/overview", StatusCode::FORBIDDEN).await?;
     for query in [
         "project_id=",
         "project_ids=",
@@ -742,10 +750,10 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         "start_at=1800000&end_at=900000",
     ] {
         let path = format!("/api/v1/stats/overview?{query}");
-        let (status, body) = send_json(&app, &native, Method::GET, &path, None).await?;
+        let (status, body) = send_json(&console, &native, Method::GET, &path, None).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
         assert_eq!(body["code"], "invalid_stats_query", "{query}");
-        let response = cookie_app
+        let response = validation_app
             .clone()
             .oneshot(
                 Request::builder()
@@ -770,7 +778,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     )
     .await?;
     assert!(
-        global["commands"]
+        !global["commands"]
             .as_array()
             .unwrap()
             .iter()
@@ -2508,6 +2516,142 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
 
     let _ = gw;
     upstream_handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_reads_filter_before_paging_and_delete_requires_global_permission()
+-> anyhow::Result<()> {
+    use stravia_admin::identity::{
+        AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+    };
+    struct Policy(Option<String>);
+    #[async_trait]
+    impl AdminAuthorizer for Policy {
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            _: AdminAction,
+            resource: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            if self.0.is_some()
+                && resource.project_id == self.0.as_deref()
+                && resource.kind != "http_route"
+            {
+                return Err(AuthorizationDenied::forbidden("denied", "Access denied"));
+            }
+            Ok(())
+        }
+    }
+    let (_dir, gw, console, token) = sqlite_app_fixture(None).await?;
+    let (_, created) = send_json(
+        &console,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"name":"Other"})),
+    )
+    .await?;
+    let other = created["data"]["id"].as_str().unwrap();
+    let mut keys = Vec::new();
+    for project in [DEFAULT_PROJECT_ID, other] {
+        let (status, key) = send_json(
+            &console,
+            &token,
+            Method::POST,
+            "/api/v1/api-keys",
+            Some(json!({"name":"Test", "project_id":project})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        keys.push(format!(
+            "/api/v1/api-keys/{}",
+            key["data"]["id"].as_str().unwrap()
+        ));
+    }
+    let projects = "/api/v1/projects";
+    let list = "/api/v1/api-keys?limit=1";
+    for path in [projects, list] {
+        let (_, page) = send_json(&console, &token, Method::GET, path, None).await?;
+        assert_eq!(page["data"]["total"], 2);
+    }
+    let mut auth =
+        AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
+    auth.authorizer = Arc::new(Policy(Some(other.into())));
+    let principal = auth.auth_provider.authenticate(&token).await?;
+    let restricted = create_router(
+        gw.clone(),
+        auth,
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
+    let scoped = |ids| {
+        create_router_inner(
+            gw.clone(),
+            None,
+            Arc::new(crate::CeCapabilityProvider),
+            None,
+            None,
+            None,
+        )
+        .layer(Extension(AdminPrincipal {
+            project_scopes: Some(ids),
+            ..principal.clone()
+        }))
+        .layer(Extension(Arc::new(Policy(None)) as Arc<dyn AdminAuthorizer>))
+    };
+    for app in [&restricted, &scoped(vec![DEFAULT_PROJECT_ID.into()])] {
+        for path in [projects, list] {
+            let (status, page) = send_json(app, &token, Method::GET, path, None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["data"]["total"], 1);
+            assert_eq!(
+                page["data"]["items"][0][if path == projects { "id" } else { "project_id" }],
+                DEFAULT_PROJECT_ID
+            );
+        }
+        assert_eq!(
+            send_json(app, &token, Method::GET, &keys[0], None).await?.0,
+            StatusCode::OK
+        );
+        for path in [&keys[1], &format!("/api/v1/api-keys?project_id={other}")] {
+            assert_eq!(
+                send_json(app, &token, Method::GET, path, None).await?.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    for path in [projects, list] {
+        let (_, page) = send_json(&scoped(vec![]), &token, Method::GET, path, None).await?;
+        assert_eq!(page["data"], json!({"items":[], "total":0}));
+    }
+    assert_eq!(
+        send_json(
+            &scoped(vec![other.into()]),
+            &token,
+            Method::DELETE,
+            &format!("{projects}/{other}"),
+            None
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for path in ["stats/overview", "observations/interactions"] {
+        for suffix in [String::new(), format!("?project_id={other}")] {
+            let (status, _) = send_json(
+                &restricted,
+                &token,
+                Method::GET,
+                &format!("/api/v1/{path}{suffix}"),
+                None,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+    }
     Ok(())
 }
 

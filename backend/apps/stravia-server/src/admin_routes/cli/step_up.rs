@@ -490,7 +490,9 @@ pub(in crate::admin_routes) async fn authorize(
             return failure(CliError::InvalidRequest);
         }
         if let Some(action) = operation.deferred_action() {
-            let route = AdminResourceRef::new("http_route", Some(request.uri().path()));
+            let project = operation.read_project(request.uri());
+            let mut route = AdminResourceRef::new("http_route", Some(request.uri().path()));
+            route.project_id = project.as_deref();
             if flow
                 .state
                 .authorizer

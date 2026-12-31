@@ -29,6 +29,19 @@ pub(super) async fn allows_resource(
     action: AdminAction,
     resource: &AdminResourceRef<'_>,
 ) -> bool {
+    if let Some(project) = resource.project_id {
+        if user
+            .project_scopes
+            .as_ref()
+            .is_some_and(|ids| !ids.iter().any(|id| id == project))
+        {
+            return false;
+        }
+    } else if matches!(resource.kind, "stats" | "observation")
+        && (user.project_scopes.is_some() || !authorizer.allows_unfiltered_reports(user))
+    {
+        return false;
+    }
     if authorizer
         .authorize(user, action.clone(), resource)
         .await

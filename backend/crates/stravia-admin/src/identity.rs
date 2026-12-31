@@ -133,6 +133,14 @@ pub struct AdminResourceRef<'a> {
 }
 
 impl<'a> AdminResourceRef<'a> {
+    pub fn project_scoped(kind: &'a str, id: Option<&'a str>, project_id: &'a str) -> Self {
+        Self {
+            kind,
+            id,
+            project_id: Some(project_id),
+        }
+    }
+
     pub fn new(kind: &'a str, id: Option<&'a str>) -> Self {
         Self {
             kind,
@@ -213,6 +221,11 @@ pub trait AdminAuthProvider: Send + Sync {
 /// Implementations MUST fail closed when an action or resource is not permitted.
 #[async_trait::async_trait]
 pub trait AdminAuthorizer: Send + Sync {
+    /// 仅在能保证所有项目（含历史和未来项目）都没有局部拒绝时允许无筛选统计与观测。
+    /// 仍需通过对应资源和路由授权；受限主体不能使用此能力。
+    fn allows_unfiltered_reports(&self, _principal: &AdminPrincipal) -> bool {
+        false
+    }
     async fn authorize(
         &self,
         principal: &AdminPrincipal,
@@ -316,6 +329,9 @@ pub struct SingleAdminAuthorizer;
 
 #[async_trait::async_trait]
 impl AdminAuthorizer for SingleAdminAuthorizer {
+    fn allows_unfiltered_reports(&self, principal: &AdminPrincipal) -> bool {
+        principal.is_instance_admin()
+    }
     async fn authorize(
         &self,
         principal: &AdminPrincipal,

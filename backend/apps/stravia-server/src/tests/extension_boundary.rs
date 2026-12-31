@@ -230,6 +230,55 @@ async fn session_cookie_and_unscoped_resource_use_configured_providers() {
 }
 
 #[tokio::test]
+async fn scoped_sessions_cannot_use_unfiltered_reports_even_with_global_opt_in() {
+    struct Allow;
+    #[async_trait::async_trait]
+    impl AdminAuthorizer for Allow {
+        fn allows_unfiltered_reports(&self, _: &AdminPrincipal) -> bool {
+            true
+        }
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            _: AdminAction,
+            _: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            Ok(())
+        }
+    }
+    let routes = MountedHttpRoutes::default()
+        .with_admin_auth_provider(Arc::new(ProjectAdmin))
+        .with_admin_authorizer(Arc::new(Allow));
+    let (app, token, _dir) = desktop_gateway_and_token(routes).await;
+    for path in [
+        "stats/overview",
+        "stats/projects",
+        "stats/overview?project_id=default",
+        "observations/interactions",
+        "observations/events",
+        "observations/interactions?project_id=default",
+        "projects/proj_a",
+    ] {
+        let method = if path.starts_with("projects/") {
+            Method::DELETE
+        } else {
+            Method::GET
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn admin_extensions_enforce_instance_project_and_resource_permissions() {
     let ok = post(|| async { StatusCode::OK });
     let routes = MountedHttpRoutes::default()

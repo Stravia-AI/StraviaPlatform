@@ -314,6 +314,9 @@ async fn observation_contents_enforce_owner_before_cache_validation() -> anyhow:
     struct Deny(String);
     #[async_trait::async_trait]
     impl AdminAuthorizer for Deny {
+        fn allows_unfiltered_reports(&self, _: &AdminPrincipal) -> bool {
+            true
+        }
         async fn authorize(
             &self,
             _: &AdminPrincipal,

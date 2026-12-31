@@ -1,6 +1,7 @@
 use super::*;
 use crate::operations::OperationRegistry;
 use stravia_admin::GatewayAdminExt;
+use stravia_admin::identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef};
 use stravia_api_contract::{
     Action, CandidateSource, ErrorEnvelope, Guard, Idempotency, OffsetPage, OperationMeta,
     Permission,
@@ -385,7 +386,11 @@ pub(super) fn operations() -> OperationRegistry {
 
 #[utoipa::path(get, path="/projects", operation_id="project_list", tag="project",
     responses((status=200, description="Project list and total count", body=ProjectsResult), (status="default", description="Request failed", body=ErrorEnvelope)))]
-pub(super) async fn list_projects_handler(State(gw): State<Gateway>) -> impl IntoResponse {
+pub(super) async fn list_projects_handler(
+    State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
+) -> impl IntoResponse {
     match gw.admin().list_projects().await {
         Ok(v) => {
             let admin = gw.admin();
@@ -395,6 +400,16 @@ pub(super) async fn list_projects_handler(State(gw): State<Gateway>) -> impl Int
             };
             let mut items = Vec::with_capacity(v.len());
             for project in &v {
+                if !cli::allows_resource(
+                    &principal,
+                    authorizer.as_ref(),
+                    AdminAction::Read,
+                    &AdminResourceRef::project_scoped("project", Some(&project.id), &project.id),
+                )
+                .await
+                {
+                    continue;
+                }
                 match admin.project_json_with_currency(project, custom.as_ref()) {
                     Ok(value) => items.push(value),
                     Err(e) => return err(e),
@@ -483,8 +498,20 @@ pub(super) async fn update_project_handler(
     responses((status=200, description="Project deleted", body=ProjectDeleted), (status="default", description="Request failed", body=ErrorEnvelope)))]
 pub(super) async fn delete_project_handler(
     State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if !cli::allows_resource(
+        &principal,
+        authorizer.as_ref(),
+        AdminAction::Delete,
+        &AdminResourceRef::project_scoped("project", Some(&id), &id),
+    )
+    .await
+    {
+        return cli::failure(stravia_admin::identity::cli::CliError::Forbidden);
+    }
     match gw.admin().delete_project(&id).await {
         Ok(()) => Json(ProjectDeleted { ok: true }).into_response(),
         Err(e) => err(e),
