@@ -1427,7 +1427,7 @@
   "model_editor_model_saved": "模型已保存。",
   "model_editor_latency_help": "Stravia 优先尝试已观测响应延迟最低的目标。",
   "model_editor_latency_preference": "低延迟优先",
-  "model_editor_latency_preference_help": "同优先级内优先选响应快、在途请求少的目标；流式看首字耗时，非流式看总耗时，近期样本不足时参考历史记录。",
+  "model_editor_latency_preference_help": "在同一优先级内，选择首字响应较快、同时处理的请求较少的目标。非流式请求比较完成耗时。近期数据不足时参考历史记录。",
   "model_editor_last_enabled_target_required": "请至少保留一个已启用的请求目标。",
   "model_editor_layer": "层",
   "model_editor_layer_value": "第 {index} 层",

@@ -1,5 +1,4 @@
 <script lang="ts">
-import { createRpmQuery, indexRpmLimits } from '#lib/rpm.js'
 import * as m from '#lib/paraglide/messages.js'
 import ArrowDownIcon from '@lucide/svelte/icons/arrow-down'
 import ArrowUpIcon from '@lucide/svelte/icons/arrow-up'
@@ -102,13 +101,6 @@ function targetIndex(target: RouteTargetForm): number {
   return targets.findIndex((candidate) => candidate.key === target.key)
 }
 
-// 路由页只观察已加载的设置，不为徽章单独请求全局配置。
-const rpm = createRpmQuery({ enabled: false })
-const limits = $derived.by(() => {
-  const groups = Map.groupBy(rpm.data?.destinations ?? [], (item) => item.provider_id)
-  return new Map(Array.from(groups, ([provider_id, items]) => [provider_id, indexRpmLimits(items, { provider_id })]))
-})
-
 function providerLabel(target: RouteTargetForm): string {
   return targetProviderLabel(target, providerById, workers)
 }
@@ -152,15 +144,6 @@ function typeLabel(providerType: string): string {
       </span>
     {/if}
   </div>
-{/snippet}
-
-{#snippet targetLimits(target: RouteTargetForm)}
-  {#if target.backendKind === 'provider'}
-    {@const total = providerById.get(target.providerId)?.rpm_limit}
-    {@const limit = limits.get(target.providerId)?.get(target.model)}
-    {#if limit != null}<Badge size="compact" variant="secondary">{m.rpm_value({ limit })}</Badge>{/if}
-    {#if total != null}<Badge size="compact" variant="outline">{m.rpm_provider_limit({ limit: total })}</Badge>{/if}
-  {/if}
 {/snippet}
 
 {#snippet targetControls(target: RouteTargetForm, mark: TargetMark | undefined)}
@@ -417,7 +400,6 @@ function typeLabel(providerType: string): string {
                           ]}>
                           {providerLabel(first)}
                         </span>
-                        {@render targetLimits(first)}
                       {/if}
                       {#if (isPooled || showDisambiguatingType) && groupTypeLabel}
                         <Badge
@@ -691,7 +673,6 @@ function typeLabel(providerType: string): string {
                                 ]}>
                                 {providerLabel(target)}
                               </span>
-                              {@render targetLimits(target)}
                               <span class="sr-only">{modelIdentity.label}</span>
                               {#if isCustom}
                                 <Badge size="compact" variant="warning">

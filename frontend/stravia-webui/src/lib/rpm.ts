@@ -33,9 +33,8 @@ export function setRpmLimit(items: RpmDestination[], target: Destination, limit:
 const rpmQueryKey = ['setting', 'rpm_admission']
 
 /** Observe one RPM snapshot per page, shared across all visible and compact rows. */
-export function createRpmQuery({ enabled = true } = {}) {
+export function createRpmQuery() {
   return createQuery(() => ({
-    enabled,
     queryKey: rpmQueryKey,
     queryFn: ({ signal }) => admin.settings.rpm(signal),
     retry: false,

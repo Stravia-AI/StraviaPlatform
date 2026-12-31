@@ -1427,7 +1427,7 @@
   "model_editor_model_saved": "Model saved.",
   "model_editor_latency_help": "Stravia tries the destination with the lowest observed response latency first.",
   "model_editor_latency_preference": "Latency preference",
-  "model_editor_latency_preference_help": "At the same priority, prefer faster destinations with fewer active requests. Compare time to first token for streams and total time otherwise. Use past results when recent data is limited.",
+  "model_editor_latency_preference_help": "Among destinations of equal priority, prefer those with faster first responses and fewer active requests. For non-streaming requests, compare total response times. Use past results when recent data is limited.",
   "model_editor_last_enabled_target_required": "Keep at least one destination enabled.",
   "model_editor_layer": "Layer",
   "model_editor_layer_value": "Layer {index}",
