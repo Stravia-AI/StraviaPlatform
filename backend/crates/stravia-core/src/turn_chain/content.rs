@@ -48,6 +48,12 @@ pub(crate) struct Encoded {
     pub(super) raw_bytes: usize,
 }
 
+// 段帧已整体解压。保留明文到恢复阶段，避免逐节点再压缩、解压。
+pub(super) enum StoredPayload {
+    Encoded(Vec<u8>),
+    Plain(Vec<u8>),
+}
+
 pub(super) struct StoredNode {
     pub node_pk: i64,
     pub scope_id: i64,
@@ -57,8 +63,7 @@ pub(super) struct StoredNode {
     pub kind: TurnNodeKind,
     pub parent_id: Option<TurnNodeId>,
     pub payload_version: u32,
-    /// Storage-codec encoded descriptor as selected from `turn_node_payloads`.
-    pub payload: Vec<u8>,
+    pub payload: StoredPayload,
 }
 
 // 投影要求节点别名为 n。顺序由恢复器核验，SQL 不为每个节点建立聚合排序表。
@@ -674,8 +679,11 @@ fn plan_restore_filtered(
 
     let mut descriptors = Vec::with_capacity(nodes.len());
     for node in nodes.iter_mut() {
-        let encoded = std::mem::take(&mut node.payload);
-        descriptors.push(content_store::decode_descriptor(&encoded)?);
+        let payload = std::mem::replace(&mut node.payload, StoredPayload::Encoded(Vec::new()));
+        descriptors.push(match payload {
+            StoredPayload::Encoded(bytes) => content_store::decode_descriptor(&bytes)?,
+            StoredPayload::Plain(bytes) => serde_json::from_slice(&bytes)?,
+        });
     }
 
     let chain_matcher = match filter {
@@ -1264,13 +1272,13 @@ mod upgrade_tests {
             kind: TurnNodeKind::Response,
             parent_id: None,
             payload_version: 1,
-            payload: content_store::encode_descriptor(
+            payload: StoredPayload::Encoded(content_store::encode_descriptor(
                 &serde_json::json!({"first": null, "second": null}),
                 &[
                     Slot::text("/first".to_owned(), 0),
                     Slot::text("/second".to_owned(), 0),
                 ],
-            )?,
+            )?),
         })
     }
 
