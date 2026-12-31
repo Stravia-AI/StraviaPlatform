@@ -1,40 +1,78 @@
-//! 大型不可变 JSON 值的序列化；避免几何扩容留下接近两倍的缓冲区容量。
+//! 大型 JSON 值的紧凑序列化。只需要长度时不分配正文，写正文时不再预扫描。
 
 use std::io::{self, Write};
 
 use serde::Serialize;
 
-#[derive(Default)]
-struct ByteCount(usize);
+struct JsonWriter<W> {
+    output: W,
+    len: usize,
+}
 
-impl Write for ByteCount {
+impl<W: Write> Write for JsonWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
+        let next = self
+            .len
             .checked_add(bytes.len())
             .ok_or_else(|| io::Error::other("JSON size exceeds address space"))?;
+        self.output.write_all(bytes)?;
+        self.len = next;
         Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.output.flush()
     }
 }
 
 /// 返回紧凑 JSON 的 UTF-8 字节数，不分配完整正文。
 pub fn serialized_len<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<usize> {
-    let mut count = ByteCount::default();
-    serde_json::to_writer(&mut count, value)?;
-    Ok(count.0)
+    let mut writer = JsonWriter {
+        output: io::sink(),
+        len: 0,
+    };
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.len)
 }
 
-/// 将不可变值编码为紧凑 JSON，按计数结果预分配正文。
-///
-/// 值会序列化两次：首次只计数，第二次写入。调用方必须提供两次序列化
-/// 一致的快照；不得传入依赖时钟、随机数或可变外部状态的序列化实现。
-/// 任一次序列化失败均返回原始错误。
+/// 单遍编码。容量仅是初始提示，协议限额仍由宿主按实际字节数判定。
 pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(serialized_len(value)?);
-    serde_json::to_writer(&mut bytes, value)?;
-    Ok(bytes)
+    let mut writer = JsonWriter {
+        output: Vec::with_capacity(1024),
+        len: 0,
+    };
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn writes_once_and_matches_compact_utf8() {
+        struct Once(Cell<bool>, String);
+        impl Serialize for Once {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                assert!(!self.0.replace(true));
+                serializer.serialize_str(&self.1)
+            }
+        }
+        let value = Once(Cell::new(false), "多语🙂\n\"\\\0".repeat(32_768));
+        let expected = serde_json::to_vec(&value.1).unwrap();
+        assert_eq!(serialized_len(&value.1).unwrap(), expected.len());
+        assert_eq!(to_vec(&value).unwrap(), expected);
+    }
+
+    #[test]
+    fn size_overflow_preserves_the_error_before_writing() {
+        let mut writer = JsonWriter {
+            output: Vec::new(),
+            len: usize::MAX,
+        };
+        let error = serde_json::to_writer(&mut writer, &true).unwrap_err();
+        assert_eq!(error.to_string(), "JSON size exceeds address space");
+        assert!(writer.output.is_empty());
+    }
 }

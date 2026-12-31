@@ -63,6 +63,7 @@ sqlx-pg = { package = "sqlx", version = "0.9.1", default-features = false, featu
 sqlx-core = { version = "=0.9.1", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 # 对齐 dev-dependencies（jsonschema）引入的 float_roundtrip，消除 build/test 外部依赖缓存撕裂。
+jiter = { version = "0.21.0", default-features = false }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 semver = { version = "1", features = ["serde"] }
 wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "component-model-async", "async", "parallel-compilation", "pooling-allocator"] }
