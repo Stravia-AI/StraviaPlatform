@@ -124,39 +124,51 @@ pub(crate) fn provider_set(catalog_profiles: Vec<ProviderDescriptor>) -> Vec<Pro
     // `generic::explicit_discovery` uses at runtime. This covers both the
     // `descriptor` manifest and the `sync-catalog` overlay set.
     for provider in &mut providers {
-        let consumes = !crate::metadata::ACCOUNT_DISCOVERY_PROVIDER_IDS
-            .contains(&provider.provider_id.as_str());
-        for channel in &mut provider.channels {
-            channel.consumes_catalog_models = consumes;
-        }
+        set_catalog_consumption(provider);
     }
     providers
 }
 
+fn set_catalog_consumption(provider: &mut ProviderDescriptor) {
+    let consumes =
+        !crate::metadata::ACCOUNT_DISCOVERY_PROVIDER_IDS.contains(&provider.provider_id.as_str());
+    for channel in &mut provider.channels {
+        channel.consumes_catalog_models = consumes;
+    }
+}
+
+/// Match the manifest's catalog-first order. Each operation gets a fresh
+/// component instance, so reuse the sorted static index, not a lazy manifest.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn static_profile(provider_id: &str) -> Option<ProviderDescriptor> {
+    let mut provider = if let Some(entry) = crate::metadata::bundled_catalog_profile(provider_id) {
+        bootstrap_profile(entry)
+    } else if crate::INTERNAL_PROVIDER_IDS.contains(&provider_id) {
+        crate::provider_descriptor(provider_id)?
+    } else {
+        return None;
+    };
+    set_catalog_consumption(&mut provider);
+    Some(provider)
+}
+
 /// Profiles derived from the embedded bootstrap catalog — identity-only
 /// fallbacks used before the first successful remote sync.
-fn bootstrap_profiles() -> Vec<ProviderDescriptor> {
-    metadata_entries()
+pub(crate) fn bootstrap_profiles() -> Vec<ProviderDescriptor> {
+    crate::metadata::bundled_catalog_profiles()
         .iter()
-        .map(|profile| {
-            crate::metadata::catalog_profile_descriptor(
-                profile.id,
-                profile.name,
-                profile.npm,
-                profile.api,
-            )
-            .unwrap_or_else(|| {
-                panic!(
-                    "bundled Catalog profile `{}` uses unsupported implementation `{}`",
-                    profile.id, profile.npm
-                )
-            })
-        })
+        .map(bootstrap_profile)
         .collect()
 }
 
-fn metadata_entries() -> &'static [crate::metadata::BundledCatalogProfile] {
-    crate::metadata::bundled_catalog_profiles()
+fn bootstrap_profile(profile: &crate::metadata::BundledCatalogProfile) -> ProviderDescriptor {
+    crate::metadata::catalog_profile_descriptor(profile.id, profile.name, profile.npm, profile.api)
+        .unwrap_or_else(|| {
+            panic!(
+                "bundled Catalog profile `{}` uses unsupported implementation `{}`",
+                profile.id, profile.npm
+            )
+        })
 }
 
 /// Parses `providers.json` and derives the implementable subset. Malformed
@@ -383,6 +395,20 @@ mod tests {
     fn derive_profiles_rejects_index_without_supported_providers() {
         let body = r#"{"x": {"id": "x", "name": "X", "npm": "@fake/sdk"}}"#;
         assert!(derive_profiles(body).is_err());
+    }
+
+    #[test]
+    fn static_lookup_matches_every_manifest_profile_byte_for_byte() {
+        for expected in crate::descriptor().providers {
+            let actual = static_profile(&expected.provider_id).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&expected).unwrap(),
+                "{}",
+                expected.provider_id
+            );
+        }
+        assert!(static_profile("openai-clone").is_none());
     }
 
     #[test]

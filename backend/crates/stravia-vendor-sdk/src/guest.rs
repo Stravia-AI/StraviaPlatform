@@ -1610,6 +1610,16 @@ impl OperationOutput {
 pub trait VendorGuest {
     fn descriptor() -> VendorDescriptor;
 
+    /// Equivalent to looking up `provider_id` in the static manifest. Guests
+    /// with large catalogs can materialize just the matching profile. Return
+    /// `None` for runtime registrations; the SDK checks those per snapshot.
+    fn provider_descriptor(provider_id: &str) -> Option<crate::descriptor::ProviderDescriptor> {
+        Self::descriptor()
+            .providers
+            .into_iter()
+            .find(|profile| profile.provider_id == provider_id)
+    }
+
     /// Required, non-generating upstream connection check for the selected
     /// provider profile and channel. Implementations without a safe read-only
     /// probe must explicitly return `Unsupported`, not generate content or
@@ -1722,33 +1732,23 @@ fn admit_provider<G: VendorGuest>(
     operation: Operation,
     provider: &ProviderSnapshot,
 ) -> Result<(), PluginError> {
-    let descriptor = G::descriptor();
-    let runtime_profile;
-    let profile = match descriptor.provider(&provider.provider_id) {
-        Some(profile) => profile,
-        None => {
+    let profile = G::provider_descriptor(&provider.provider_id)
+        .or_else(|| {
             // Profiles registered through `sync-catalog` are echoed back by
             // the host so the guest can admit them on the pure select-protocol
             // path where catalog state is unavailable.
-            runtime_profile = provider
+            provider
                 .operation_metadata
                 .get("vendor_profile")
-                .and_then(|value| {
-                    serde_json::from_value::<crate::descriptor::ProviderDescriptor>(value.clone())
-                        .ok()
-                })
-                .filter(|profile| profile.provider_id == provider.provider_id);
-            match runtime_profile.as_ref() {
-                Some(profile) => profile,
-                None => {
-                    return Err(error(
-                        ErrorKind::Unsupported,
-                        "vendor does not own the provider profile",
-                    ));
-                }
-            }
-        }
-    };
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+        })
+        .filter(|profile| profile.provider_id == provider.provider_id)
+        .ok_or_else(|| {
+            error(
+                ErrorKind::Unsupported,
+                "vendor does not own the provider profile",
+            )
+        })?;
     let Some(channel) = profile
         .channels
         .iter()
@@ -2011,6 +2011,41 @@ mod profile_admission_tests {
         let error = admit_provider::<MultiProfileGuest>(Operation::Search, &snapshot("alpha"))
             .expect_err("alpha must not inherit beta search support");
         assert!(matches!(error.kind, ErrorKind::Unsupported));
+    }
+
+    #[test]
+    fn runtime_profiles_are_scoped_to_the_snapshot_and_never_override_static_profiles() {
+        let mut provider = snapshot("clone");
+        for (model, channel, capability) in [
+            ("first", "default", Capability::Infer),
+            ("second", "alternate", Capability::Search),
+        ] {
+            provider.model = Some(model.into());
+            provider.channel = channel.into();
+            let mut runtime = profile("clone", capability);
+            runtime.channels[0].id = channel.into();
+            provider.operation_metadata.insert(
+                "vendor_profile".into(),
+                serde_json::to_value(runtime).unwrap(),
+            );
+            assert_eq!(
+                admit_provider::<MultiProfileGuest>(Operation::Infer, &provider).is_ok(),
+                capability == Capability::Infer
+            );
+            assert_eq!(
+                admit_provider::<MultiProfileGuest>(Operation::Search, &provider).is_ok(),
+                capability == Capability::Search
+            );
+        }
+        provider.provider_id = "other".into();
+        assert!(admit_provider::<MultiProfileGuest>(Operation::Search, &provider).is_err());
+
+        let mut alpha = snapshot("alpha");
+        alpha.operation_metadata.insert(
+            "vendor_profile".into(),
+            serde_json::to_value(profile("alpha", Capability::Search)).unwrap(),
+        );
+        assert!(admit_provider::<MultiProfileGuest>(Operation::Search, &alpha).is_err());
     }
 
     fn dispatch_connection_check(
