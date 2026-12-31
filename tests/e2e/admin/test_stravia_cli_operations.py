@@ -96,7 +96,11 @@ def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, a
     assert _data(cli, *detail)["interaction"]["id"] == row["id"]
     assert _data(cli, "logs", "events", row["id"])["runs"]
     content_id = str(row["input"]["refs"][0]["content_id"])
-    contents = ("logs", "contents", content_id)
+    missing_scope = cli("logs", "contents", content_id, "--json")
+    assert missing_scope.returncode == 2 and not missing_scope.stdout
+    error = json.loads(missing_scope.stderr)
+    assert error["code"] == "usage_error" and error["field"].split()[0] == "--interaction-ids"
+    contents = ("logs", "contents", content_id, "--interaction-ids", row["id"])
     assert _data(cli, *contents)["contents"][0]["body"] == "known"
     assert not _data(cli, *contents, "--project", "default")["contents"]
     assert cli(*detail, "--project", "default").returncode == 1

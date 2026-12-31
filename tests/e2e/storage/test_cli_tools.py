@@ -103,11 +103,20 @@ def test_cli_directory_requires_current_grant_project_and_fetch_permission(usage
     assert call(tools(env, "default"), cli, path="http://127.0.0.1/")[0] == 401
 
 
+def assert_tool_error(result, status, code):
+    actual, error = result
+    assert actual == status and error["error"] == error["code"] == code
+    assert set(error) == {"error", "code", "message", "hint", "params", "retryable"}
+    assert isinstance(error["message"], str) and error["message"]
+    assert isinstance(error["hint"], str) and error["hint"] and error["params"] == {}
+    assert error["retryable"] is (status == 503 or code.endswith("_rpm_limit"))
+    if status == 503:
+        assert error["message"] == "Tool execution unavailable."
+        assert error["hint"] == "Check the tool status before retrying."
+
+
 def assert_limit(result, code):
-    status, error = result
-    assert status == 429 and error["error"] == error["code"] == code
-    assert error["message"] and error["hint"] and error["params"] == {}
-    assert error["retryable"] is code.endswith("_rpm_limit")
+    assert_tool_error(result, 429, code)
 
 
 def test_cli_and_personal_key_share_root_admission_across_projects(usage_env):
