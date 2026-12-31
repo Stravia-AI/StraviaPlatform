@@ -349,6 +349,7 @@ async fn model_sync_recovers_missing_model_when_route_keeps_stale_overridden_eff
                     {
                         "id": "gpt-6.2-sol",
                         "status": "active",
+                        "operations": ["infer"],
                         "modalities": { "input": ["text"], "output": ["text"] },
                         "reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
                     },
@@ -365,6 +366,7 @@ async fn model_sync_recovers_missing_model_when_route_keeps_stale_overridden_eff
                     {
                         "id": "gpt-6.2-sol",
                         "status": "BETA",
+                        "operations": ["infer"],
                         "modalities": { "input": ["text"], "output": ["text"] },
                         "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"]
                     },

@@ -119,7 +119,8 @@ impl GenerationRouteFixture {
                         metadata: json!({
                             "id": CODEX_MODEL,
                             "name": "Local test model",
-                            "capabilities": ["infer", "media_image"],
+                            "schema_version": 2,
+                            "operations": ["infer", "image_generation"],
                             "modalities": {"input": ["text", "image"], "output": ["text", "image"]}
                         }),
                         template_id: None,
@@ -355,7 +356,7 @@ async fn generation_enablement_does_not_block_route_purpose_changes_or_deletion(
 }
 
 #[tokio::test]
-async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation()
+async fn operation_filter_excludes_only_mismatches_before_real_adapter_validation()
 -> anyhow::Result<()> {
     let fixture = GenerationRouteFixture::new().await?;
     let admin = fixture.gateway.admin();
@@ -368,8 +369,8 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
             CODEX_MODEL,
             stravia_core::provider_models::UpdateProviderModel {
                 changes: std::collections::BTreeMap::from([(
-                    "modalities.output".to_string(),
-                    json!(["text"]),
+                    "operations".to_string(),
+                    json!(["infer"]),
                 )]),
                 revision: model.revision,
             },
@@ -402,8 +403,8 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
             CODEX_MODEL,
             stravia_core::provider_models::UpdateProviderModel {
                 changes: std::collections::BTreeMap::from([(
-                    "modalities.output".to_string(),
-                    json!(["text", "image"]),
+                    "operations".to_string(),
+                    json!(["infer", "image_generation"]),
                 )]),
                 revision: model.revision,
             },
@@ -425,8 +426,8 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
                 CODEX_MODEL,
                 stravia_core::provider_models::UpdateProviderModel {
                     changes: std::collections::BTreeMap::from([(
-                        "modalities.output".to_string(),
-                        json!(["text"]),
+                        "operations".to_string(),
+                        json!(["infer"]),
                     )]),
                     revision: model.revision,
                 },

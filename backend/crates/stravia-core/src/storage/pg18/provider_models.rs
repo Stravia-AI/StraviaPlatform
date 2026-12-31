@@ -126,6 +126,7 @@ impl ProviderModelStore for Pg18DomainStore {
                 String,
                 Option<String>,
                 Option<String>,
+                Option<String>,
                 i64,
             ),
         >(
@@ -148,9 +149,10 @@ impl ProviderModelStore for Pg18DomainStore {
                                 AND jsonb_typeof(metadata_json->'capabilities') = 'array'
                            THEN (metadata_json->'capabilities')::text
                       END AS capabilities,
+                      (metadata_json->'operations')::text AS operations,
                       COUNT(*)
                FROM provider_models
-               GROUP BY provider_id, source_kind, presence, lifecycle_status, selection_policy, output_modalities, capabilities"#,
+               GROUP BY provider_id, source_kind, presence, lifecycle_status, selection_policy, output_modalities, capabilities, operations"#,
         )
         .fetch_all(&mut *conn)
         .await.map_err(map_sqlx_error)?;
@@ -163,6 +165,7 @@ impl ProviderModelStore for Pg18DomainStore {
                 selection_policy,
                 output_modalities,
                 capabilities,
+                operations,
                 count,
             )| {
                 ProviderModelStateGroup {
@@ -173,6 +176,7 @@ impl ProviderModelStore for Pg18DomainStore {
                     selection_policy,
                     output_modalities,
                     capabilities,
+                    operations,
                     count,
                 }
             },

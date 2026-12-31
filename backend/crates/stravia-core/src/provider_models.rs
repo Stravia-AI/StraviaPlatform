@@ -62,6 +62,8 @@ pub enum ProviderModelField {
     ModalitiesInput,
     #[serde(rename = "modalities.output")]
     ModalitiesOutput,
+    #[serde(rename = "operations")]
+    Operations,
     #[serde(rename = "reasoning_efforts")]
     ReasoningEfforts,
     #[serde(rename = "cost.input")]
@@ -77,13 +79,14 @@ pub enum ProviderModelField {
 }
 
 impl ProviderModelField {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Name,
         Self::Description,
         Self::LimitContext,
         Self::LimitOutput,
         Self::ModalitiesInput,
         Self::ModalitiesOutput,
+        Self::Operations,
         Self::ReasoningEfforts,
         Self::CostInput,
         Self::CostOutput,
@@ -100,6 +103,7 @@ impl ProviderModelField {
             Self::LimitOutput => "limit.output",
             Self::ModalitiesInput => "modalities.input",
             Self::ModalitiesOutput => "modalities.output",
+            Self::Operations => "operations",
             Self::ReasoningEfforts => "reasoning_efforts",
             Self::CostInput => "cost.input",
             Self::CostOutput => "cost.output",
@@ -275,9 +279,16 @@ impl FromStr for ProviderModelSelectionPolicy {
     }
 }
 
+mod declaration;
+pub use declaration::{DeclarationSource, ModelOperation, eligible_route_purposes};
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct ProviderModelMetadata {
+    pub schema_version: u32,
+    pub operations: Vec<ModelOperation>,
+    pub features: Vec<String>,
+    pub provenance: BTreeMap<String, DeclarationSource>,
     pub id: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
@@ -357,8 +368,53 @@ impl ProviderModelMetadata {
         metadata.validate()?;
         Ok(metadata)
     }
+    /// 手动登记保留本地价格等管理字段；仅声明部分使用目录和预设缺省值。
+    pub fn from_manual_value(
+        model_id: &str,
+        template: Option<Value>,
+        mut value: Value,
+    ) -> anyhow::Result<Self> {
+        let object = value
+            .as_object_mut()
+            .context("Provider Model metadata must be an object")?;
+        object.remove("provenance");
+        // 旧客户端用显式输出模态表达用途；空白表单不属于 v1 快照。
+        let legacy = !object.contains_key("schema_version")
+            && !object.contains_key("operations")
+            && object
+                .get("modalities")
+                .and_then(|m| m.get("output"))
+                .is_some()
+            && template
+                .as_ref()
+                .is_none_or(|t| t.get("operations").is_none());
+        if legacy {
+            return Self::from_value(model_id, value);
+        }
+        let mut declarations = Map::new();
+        for key in ["operations", "features", "modalities", "capabilities"] {
+            if let Some(field) = object.get(key) {
+                declarations.insert(key.into(), field.clone());
+            }
+        }
+        declarations.insert("schema_version".into(), Value::from(2));
+        let mut resolved = Self::from_discovery(model_id, template, Value::Object(declarations))?;
+        for source in resolved.provenance.values_mut() {
+            if *source == DeclarationSource::Upstream {
+                *source = DeclarationSource::User;
+            }
+        }
+        object.entry("schema_version").or_insert(Value::from(2));
+        let mut metadata = Self::from_value(model_id, value)?;
+        metadata.operations = resolved.operations;
+        metadata.features = resolved.features;
+        metadata.modalities = resolved.modalities;
+        metadata.provenance = resolved.provenance;
+        Ok(metadata)
+    }
+
     pub fn from_source_value(model_id: &str, value: Value) -> anyhow::Result<Self> {
-        Self::from_scoped_source_value(None, model_id, value)
+        Self::from_discovery(model_id, None, value)
     }
 
     pub(crate) fn from_scoped_source_value(
@@ -425,16 +481,9 @@ impl ProviderModelMetadata {
     /// Use the persisted model declaration, never display defaults. Search also
     /// requires support on the selected Vendor channel.
     pub fn supports_route_purpose(&self, purpose: RoutePurpose) -> bool {
-        supports_route_purpose_fields(
-            self.modalities
-                .as_ref()
-                .map(|modalities| modalities.output.as_slice()),
-            self.extensions
-                .get("capabilities")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice),
-            purpose,
-        )
+        self.effective_operations()
+            .iter()
+            .any(|op| op.purpose() == purpose)
     }
 
     pub fn registered_context(&self) -> Option<u64> {
@@ -474,6 +523,12 @@ impl ProviderModelMetadata {
         let declared_modalities = self.modalities.is_some();
         declared_limit
             || declared_modalities
+            || self.provenance.values().any(|source| {
+                matches!(
+                    source,
+                    DeclarationSource::Upstream | DeclarationSource::Catalog
+                )
+            })
             || self.open_weights.is_some()
             || self.reasoning_efforts.is_some()
             || self.cost.is_some()
@@ -836,66 +891,6 @@ pub struct ProviderModelRecord {
     pub cost_rules: Vec<ProviderModelCostRule>,
 }
 
-/// 仅操作类能力（而非 `image_input` / `reasoning` / `structured_output` 等特性标签）
-/// 才限定模型的路由用途范围；否则旧快照或上游透传的特性标签会误杀推理与搜索用途。
-pub(crate) fn has_explicit_operation_capabilities(values: &[Value]) -> bool {
-    values.iter().any(|value| {
-        matches!(
-            value.as_str(),
-            Some(
-                "infer"
-                    | "search"
-                    | "media_image"
-                    | "image_output"
-                    | "audio_speech"
-                    | "audio_transcription"
-            )
-        )
-    })
-}
-
-fn supports_route_purpose_fields(
-    output_modalities: Option<&[String]>,
-    capabilities: Option<&[Value]>,
-    purpose: RoutePurpose,
-) -> bool {
-    let declares = |capability| {
-        capabilities.is_none_or(|values| {
-            !has_explicit_operation_capabilities(values)
-                || values
-                    .iter()
-                    .any(|value| value.as_str() == Some(capability))
-        })
-    };
-    let declares_explicit = |capability| {
-        capabilities.is_some_and(|values| {
-            values
-                .iter()
-                .any(|value| value.as_str() == Some(capability))
-        })
-    };
-    let output = match purpose {
-        RoutePurpose::Inference if declares("infer") => "text",
-        RoutePurpose::Inference => return false,
-        RoutePurpose::ImageGeneration => "image",
-        RoutePurpose::WebSearch => return declares("search"),
-        RoutePurpose::AudioSpeech => return declares_explicit("audio_speech"),
-        RoutePurpose::AudioTranscription => return declares_explicit("audio_transcription"),
-        RoutePurpose::Embedding | RoutePurpose::Rerank => return false,
-    };
-    output_modalities.is_some_and(|modalities| modalities.iter().any(|value| value == output))
-}
-
-pub fn eligible_route_purposes(
-    metadata: &ProviderModelMetadata,
-    search_channel: bool,
-) -> impl Iterator<Item = RoutePurpose> + '_ {
-    RoutePurpose::ALL.into_iter().filter(move |purpose| {
-        (*purpose != RoutePurpose::WebSearch || search_channel)
-            && metadata.supports_route_purpose(*purpose)
-    })
-}
-
 impl ProviderModelRecord {
     /// 仅在解码发现记录时补齐旧规格，只有可信的 Anthropic 来源可使用 max_tokens。
     pub(crate) fn with_legacy_discovered_output(mut self, vendor: Option<&str>) -> Self {
@@ -1014,6 +1009,7 @@ pub struct ProviderModelStateGroup {
     pub output_modalities: Option<String>,
     /// `metadata_json.capabilities` 的 JSON 数组文本；缺失或非数组时为 `None`。
     pub capabilities: Option<String>,
+    pub operations: Option<String>,
     pub count: i64,
 }
 
@@ -1047,31 +1043,20 @@ pub fn count_provider_models(
                 .map(serde_json::from_str)
                 .transpose()
                 .context("decode Provider Model capabilities")?;
-            entry.supports_inference |= supports_route_purpose_fields(
-                output_modalities.as_deref(),
-                capabilities.as_deref(),
-                RoutePurpose::Inference,
-            );
-            entry.supports_image_generation |= supports_route_purpose_fields(
-                output_modalities.as_deref(),
-                capabilities.as_deref(),
-                RoutePurpose::ImageGeneration,
-            );
-            entry.supports_web_search_model |= supports_route_purpose_fields(
-                output_modalities.as_deref(),
-                capabilities.as_deref(),
-                RoutePurpose::WebSearch,
-            );
-            entry.supports_audio_speech |= supports_route_purpose_fields(
-                output_modalities.as_deref(),
-                capabilities.as_deref(),
-                RoutePurpose::AudioSpeech,
-            );
-            entry.supports_audio_transcription |= supports_route_purpose_fields(
-                output_modalities.as_deref(),
-                capabilities.as_deref(),
-                RoutePurpose::AudioTranscription,
-            );
+            let operations = match group.operations {
+                Some(json) => {
+                    serde_json::from_str(&json).context("decode Provider Model operations")?
+                }
+                None => declaration::legacy_operations(
+                    output_modalities.as_deref().unwrap_or_default(),
+                    capabilities.as_deref().unwrap_or_default(),
+                ),
+            };
+            entry.record_available_purposes(&ProviderModelMetadata {
+                schema_version: 2,
+                operations,
+                ..Default::default()
+            });
         }
     }
     Ok(counts)
@@ -1208,6 +1193,7 @@ fn copy_pinned_field(
     field: ProviderModelField,
 ) {
     match field {
+        ProviderModelField::Operations => copy_json_key(effective, current, "operations"),
         ProviderModelField::Name => copy_json_key(effective, current, "name"),
         ProviderModelField::Description => copy_json_key(effective, current, "description"),
         ProviderModelField::LimitOutput => copy_nested_key(effective, current, "limit", "output"),
@@ -1280,6 +1266,7 @@ pub fn merge_source_specification(
     }
     for field in pinned {
         copy_pinned_field(&mut effective, current_object, *field);
+        declaration::mark_user(&mut effective, field.as_str());
         if matches!(
             field,
             ProviderModelField::CostInput
@@ -1328,6 +1315,7 @@ pub fn merge_source_specification(
         .or(current.id.as_deref())
         .ok_or_else(|| anyhow::anyhow!("Provider Model metadata is missing id"))?;
     ProviderModelMetadata::from_value(model_id, Value::Object(effective))
+        .map(ProviderModelMetadata::resolve_edit)
 }
 
 /// 恢复同步：把来源值写回指定字段并取消固定；来源缺少该字段时恢复为未登记。
@@ -1347,6 +1335,13 @@ pub fn restore_source_fields(
         .ok_or_else(|| anyhow::anyhow!("Provider Model metadata must be an object"))?;
     for field in fields {
         copy_pinned_field(&mut effective, source_object, *field);
+        if let Some(provenance) = source_object.get("provenance").and_then(Value::as_object) {
+            copy_json_key(
+                ensure_json_object(&mut effective, "provenance"),
+                provenance,
+                field.as_str(),
+            );
+        }
         let marker = match field {
             ProviderModelField::CostInput
             | ProviderModelField::CostOutput
@@ -1369,6 +1364,7 @@ pub fn restore_source_fields(
         .or(source.id.as_deref())
         .ok_or_else(|| anyhow::anyhow!("Provider Model metadata is missing id"))?;
     ProviderModelMetadata::from_value(model_id, Value::Object(effective))
+        .map(ProviderModelMetadata::resolve_edit)
 }
 
 /// 解析变更集键为可固定字段；`cost.peak` 是纯本地字段，不参与固定。
@@ -1527,7 +1523,13 @@ pub fn apply_provider_model_changes(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Provider Model metadata must be an object"))?;
     for (key, value) in changes {
+        declaration::mark_user(&mut effective, key);
         match key.as_str() {
+            "operations" => {
+                serde_json::from_value::<Vec<ModelOperation>>(value.clone())
+                    .context("invalid Provider Model operations")?;
+                effective.insert(key.clone(), value.clone());
+            }
             "name" | "description" => {
                 if value.is_null() {
                     effective.remove(key);
@@ -1648,7 +1650,8 @@ pub fn apply_provider_model_changes(
         .id
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("Provider Model metadata is missing id"))?;
-    let updated = ProviderModelMetadata::from_value(model_id, Value::Object(effective))?;
+    let updated =
+        ProviderModelMetadata::from_value(model_id, Value::Object(effective))?.resolve_edit();
     if changes.contains_key("limit.output") || changes.contains_key("limit.context") {
         updated.validate_manual_limits()?;
     }
@@ -1960,9 +1963,20 @@ pub struct ProviderModelSummary {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelSpecification {
+    pub schema_version: u32,
+    pub operations: Vec<ModelOperation>,
+    pub features: Vec<String>,
     pub reasoning_efforts: Option<Vec<String>>,
     pub limit: Option<ModelLimit>,
-    pub modalities: Option<ModelModalities>,
+    pub modalities: Option<DeclaredModalities>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeclaredModalities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<String>>,
 }
 
 impl ProviderModelSummary {
@@ -1980,9 +1994,23 @@ impl ProviderModelSummary {
             snapshot_state: record.snapshot_state.clone(),
             selection_policy: record.selection_policy,
             specification: ModelSpecification {
+                schema_version: 2,
+                operations: record.metadata.effective_operations().into_owned(),
+                features: record.metadata.features.clone(),
                 reasoning_efforts: record.metadata.reasoning_efforts.clone(),
                 limit: record.metadata.registered_limit(),
-                modalities: Some(record.metadata.effective_modalities().clone()),
+                modalities: record.metadata.modalities.as_ref().map(|m| {
+                    let direction = |key: &str, values: &[String]| {
+                        (record.metadata.schema_version < 2
+                            || record.metadata.provenance.contains_key(key)
+                            || !values.is_empty())
+                        .then(|| values.to_vec())
+                    };
+                    DeclaredModalities {
+                        input: direction("modalities.input", &m.input),
+                        output: direction("modalities.output", &m.output),
+                    }
+                }),
             },
             revision: record.revision,
         }
@@ -2021,10 +2049,6 @@ impl ProviderModelDetail {
                 Vec::new()
             };
         record.metadata.limit = record.metadata.registered_limit();
-        record
-            .metadata
-            .modalities
-            .get_or_insert_with(ModelModalities::text_only);
         Self {
             id: record.model_id,
             available,
@@ -2141,6 +2165,48 @@ mod tests {
         assert_eq!(model_id_match_key("Zhipu/GLM-4.6"), "glm-4.6");
         assert_eq!(model_id_match_key("  glm-4.6  "), "glm-4.6");
         assert_eq!(model_id_match_key(""), "");
+    }
+
+    #[test]
+    fn manual_declarations_use_template_unless_replaced() -> anyhow::Result<()> {
+        use super::{DeclarationSource, ModelOperation};
+        let template = json!({"id":"lab/model", "operations":["infer"], "features":["tool-use"], "modalities":{"output":["text"]}});
+        let inherited = ProviderModelMetadata::from_manual_value(
+            "model",
+            Some(template.clone()),
+            json!({"name":"custom"}),
+        )?;
+        assert_eq!(inherited.operations, [ModelOperation::Infer]);
+        assert_eq!(
+            inherited.provenance["operations"],
+            DeclarationSource::Catalog
+        );
+        let cleared = ProviderModelMetadata::from_manual_value(
+            "model",
+            Some(template),
+            json!({
+                "operations":[],"modalities":{"input":[]},"provenance":{"operations":"legacy"}
+            }),
+        )?;
+        assert!(cleared.operations.is_empty());
+        assert_eq!(cleared.provenance["operations"], DeclarationSource::User);
+        assert_eq!(cleared.features, ["tool-use"]);
+        assert_eq!(
+            cleared.to_value()?["modalities"],
+            json!({"input":[],"output":["text"]})
+        );
+        let bare = ProviderModelMetadata::from_manual_value("whisper-1-zy", None, json!({}))?;
+        assert!(bare.operations.is_empty());
+        assert!(bare.modalities.is_none());
+        let legacy = ProviderModelMetadata::from_manual_value(
+            "model",
+            None,
+            json!({"capabilities":["media_image", "future-tag"]}),
+        )?;
+        assert_eq!(legacy.operations, [ModelOperation::ImageGeneration]);
+        assert_eq!(legacy.features, ["future-tag"]);
+        assert!(legacy.to_value()?.get("capabilities").is_none());
+        Ok(())
     }
 
     #[test]

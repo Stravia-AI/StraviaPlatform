@@ -40,7 +40,8 @@ const PROJECTION:&str="WITH t AS (SELECT clock_timestamp() AS ts)
            coalesce(h.held,false) AS held,CASE WHEN h.held THEN h.reason END AS reason,l.backoff_until,
            coalesce((SELECT jsonb_agg(jsonb_build_array(model_id,source_kind,presence,selection_policy,lifecycle_status,
                          jsonb_build_object('modalities',metadata_json->'modalities','cost',metadata_json->'cost',
-                                            'selector',metadata_json->'selector','capabilities',metadata_json->'capabilities')))
+                                            'selector',metadata_json->'selector','capabilities',metadata_json->'capabilities')
+                         || CASE WHEN metadata_json ? 'operations' THEN jsonb_build_object('operations',metadata_json->'operations') ELSE '{}'::jsonb END))
                      FROM provider_models WHERE provider_id=p.id),'[]') AS models,
            coalesce((SELECT jsonb_agg(jsonb_build_array(model_id,lower(effective_range),upper(effective_range),
                                                         triggered_keys,earliest_reset_at))

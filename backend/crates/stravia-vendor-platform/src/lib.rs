@@ -4,6 +4,7 @@
 pub mod account;
 pub mod anthropic_thinking;
 pub mod codec;
+mod declarations;
 pub mod errors;
 pub mod plan;
 pub mod thinking;
