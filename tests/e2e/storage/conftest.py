@@ -9,13 +9,16 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
 from urllib.parse import urlsplit
 
+import psycopg
 import pytest
+from psycopg import sql
 
 from tests.common.postgres import isolated_postgres, load_pg_url
 
@@ -300,6 +303,42 @@ def run_schema_action(action: str, *, pg_url: str, schema: str) -> str:
             f"schema action={action} failed\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         )
     return proc.stdout
+
+
+def age_observations(env, days: int, interaction_ids: list[str], rejection_ids: list[str] | None = None) -> None:
+    """按真实外键顺序把指定观测树迁到历史日分区，不移动独立的统计和计费事实。"""
+    old = datetime.now(UTC) - timedelta(days=days)
+    day = old.date()
+    tables = json.loads(run_schema_action(
+        f"prepare-observation-day:{day}", pg_url=env["dsn"], schema=env.get("schema", "public"),
+    ))
+    with psycopg.connect(env["dsn"]) as db:
+        # 保留原始 ID 与事件序号。整树复制完成后再级联删除原分区的行，避免父行跨分区
+        # UPDATE 触发 ON DELETE CASCADE，提前删掉本应由被测清扫路径回收的事件。
+        for table in tables:
+            where = "interaction_id = ANY(%(ids)s)"
+            changes = "'partition_day', %(day)s::date"
+            if table == "interaction_observations":
+                where = "id = ANY(%(ids)s)"
+            if table in ("interaction_observations", "inference_run_observations"):
+                changes += ", 'last_active_at', %(old)s::timestamptz"
+            if table == "rejected_request_observations":
+                where = "id = ANY(%(rejections)s)"
+                changes += ", 'occurred_at', %(old)s::timestamptz"
+            if table == "observation_events":
+                where += " OR rejection_id = ANY(%(rejections)s)"
+            db.execute(sql.SQL(
+                "INSERT INTO {table} OVERRIDING SYSTEM VALUE "
+                "SELECT (jsonb_populate_record(src, jsonb_build_object({changes}))).* "
+                "FROM {table} src WHERE {where}"
+            ).format(table=sql.Identifier(table), changes=sql.SQL(changes), where=sql.SQL(where)),
+                {"ids": interaction_ids, "rejections": rejection_ids or [], "day": day, "old": old})
+        db.execute("UPDATE observation_tail_source_index SET partition_day=%s WHERE run_id IN "
+                   "(SELECT id FROM inference_run_observations WHERE interaction_id=ANY(%s))", (day, interaction_ids))
+        for table, ids in (("interaction_observations", interaction_ids), ("rejected_request_observations", rejection_ids or [])):
+            deleted = db.execute(sql.SQL("DELETE FROM {} WHERE id=ANY(%s) AND partition_day<>%s").format(
+                sql.Identifier(table)), (ids, day))
+            assert deleted.rowcount == len(ids)
 
 
 @pytest.fixture

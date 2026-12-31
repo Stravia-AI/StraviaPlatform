@@ -523,7 +523,7 @@ fn prepare_finish_merges(
 }
 
 macro_rules! normalize_backend {
-    ($module:ident, $db:ty, $conn:ty, $intern:ident) => {
+    ($module:ident, $db:ty, $conn:ty) => {
         mod $module {
             use super::*;
 
@@ -811,7 +811,10 @@ macro_rules! normalize_backend {
                         }
                         let digests: Vec<ContentDigest> =
                             items.iter().map(Content::digest).collect();
-                        let ids = super::super::content_refs::$intern(&mut tx, &principal, &mut items).await?;
+                        // 此时仍在 v1 源库，回收队列独立于 contents，不能走 PG18 在线登记。
+                        let scope_key = super::super::content_refs::scope_key(&principal);
+                        let scope = crate::content_store::$module::resolve_scope(&mut tx, &scope_key).await?;
+                        let ids = crate::content_store::$module::intern_upgrade_v1(&mut tx, scope, &mut items).await?;
                         for (digest, id) in digests.into_iter().zip(ids) {
                             interned.insert((principal.clone(), digest), id);
                         }
@@ -1075,18 +1078,8 @@ macro_rules! normalize_backend {
     };
 }
 
-normalize_backend!(
-    sqlite,
-    sqlx::Sqlite,
-    sqlx::SqliteConnection<'_>,
-    intern_sqlite
-);
-normalize_backend!(
-    postgres,
-    sqlx::Postgres,
-    sqlx::PgConnection<'_>,
-    intern_postgres
-);
+normalize_backend!(sqlite, sqlx::Sqlite, sqlx::SqliteConnection<'_>);
+normalize_backend!(postgres, sqlx::Postgres, sqlx::PgConnection<'_>);
 
 #[cfg(test)]
 mod tests {
