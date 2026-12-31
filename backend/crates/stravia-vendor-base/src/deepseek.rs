@@ -28,6 +28,30 @@ pub(crate) fn configure_descriptor(descriptor: &mut ProviderDescriptor) {
     }
 }
 
+pub(crate) fn decorate_discovery(
+    mut response: stravia_vendor_sdk::DiscoverResponse,
+) -> stravia_vendor_sdk::DiscoverResponse {
+    for model in &mut response.models {
+        // 仅 DeepSeek 专用通道的 Flash 系列支持完整搜索，不能推广到同名聚合站模型。
+        model
+            .metadata
+            .entry("operations".into())
+            .or_insert_with(|| {
+                if model.id.to_ascii_lowercase().contains("flash")
+                    || model
+                        .family
+                        .as_deref()
+                        .is_some_and(|family| family.to_ascii_lowercase().contains("flash"))
+                {
+                    json!(["infer", "web_search"])
+                } else {
+                    json!(["infer"])
+                }
+            });
+    }
+    response
+}
+
 pub(crate) fn search(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -749,6 +773,41 @@ mod tests {
                 .unwrap()
                 .contains("example.com")
         );
+    }
+
+    #[test]
+    fn dedicated_discovery_preserves_flash_search_and_explicit_restrictions() {
+        let mut provider = provider_snapshot(None);
+        provider.operation_metadata.insert(
+            "models_source".into(),
+            json!(stravia_vendor_sdk::MODELS_SOURCE_CATALOG),
+        );
+        provider.operation_metadata.insert("catalog_models".into(), json!([
+            {"id":"deepseek-v4-flash"}, {"id":"alias", "family":"Flash"}, {"id":"deepseek-chat"},
+            {"id":"restricted-flash", "operations":["infer"]}, {"id":"disabled-flash", "operations":[]}
+        ]));
+        let stravia_vendor_sdk::OperationOutput::Discover(page) = crate::execute(
+            &GuestHost::new(),
+            stravia_vendor_sdk::Operation::Discover,
+            "default",
+            stravia_vendor_sdk::OperationInput::Discover {
+                provider,
+                request: stravia_vendor_sdk::DiscoverRequest { cursor: None },
+            },
+        )
+        .unwrap() else {
+            panic!("expected discovery")
+        };
+        assert_eq!(page.models.len(), 5);
+        for model in page.models {
+            let expected = match model.id.as_str() {
+                "alias" | "deepseek-v4-flash" => json!(["infer", "web_search"]),
+                "deepseek-chat" | "restricted-flash" => json!(["infer"]),
+                "disabled-flash" => json!([]),
+                id => panic!("unexpected model {id}"),
+            };
+            assert_eq!(model.metadata["operations"], expected, "{}", model.id);
+        }
     }
 
     #[test]

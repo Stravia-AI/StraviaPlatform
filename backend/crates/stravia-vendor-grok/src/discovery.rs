@@ -425,6 +425,7 @@ pub(crate) fn parse_available_models(payload: &[u8]) -> Result<DiscoverResponse,
         }
 
         let mut metadata = BTreeMap::new();
+        metadata.insert("operations".into(), json!(["infer"]));
         metadata.insert("id".into(), Value::String(id.clone()));
         metadata.insert("name".into(), Value::String(display_name.clone()));
         if let Some(description) = sanitize_description(model.tagline.as_deref()) {

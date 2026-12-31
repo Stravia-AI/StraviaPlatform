@@ -695,7 +695,7 @@ fn discover_vertex(
                     family: None,
                     selector: None,
                     capabilities: Vec::new(),
-                    metadata: BTreeMap::new(),
+                    metadata: BTreeMap::from([("operations".into(), serde_json::json!(["infer"]))]),
                 })
                 .collect(),
             next_cursor: None,
@@ -732,6 +732,12 @@ fn discover_vertex(
             ErrorKind::Invalid,
             "Vertex model discovery response contained no models",
         ));
+    }
+    for model in &mut models {
+        model
+            .metadata
+            .entry("operations".into())
+            .or_insert_with(|| serde_json::json!(["infer"]));
     }
     Ok(OperationOutput::Discover(DiscoverResponse {
         models,
@@ -2304,6 +2310,22 @@ mod tests {
         assert!(!azure_account_origin(
             "https://tenant-a.openai.azure.com.evil.test/openai/v1"
         ));
+    }
+
+    #[test]
+    fn curated_vertex_models_declare_inference() {
+        let vertex = provider("https://aiplatform.googleapis.com", "default");
+        for openai_names in [false, true] {
+            let OperationOutput::Discover(page) =
+                discover_vertex(&GuestHost::new(), &vertex, false, openai_names, None).unwrap()
+            else {
+                panic!("expected discovery")
+            };
+            assert!(!page.models.is_empty());
+            for model in page.models {
+                assert_eq!(model.metadata["operations"], serde_json::json!(["infer"]));
+            }
+        }
     }
 
     #[test]

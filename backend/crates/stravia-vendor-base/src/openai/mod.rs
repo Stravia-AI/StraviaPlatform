@@ -520,7 +520,6 @@ fn discover(
                 .unwrap_or_default();
             let capabilities = entry
                 .get("capabilities")
-                .or_else(|| entry.get("supported_endpoints"))
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()

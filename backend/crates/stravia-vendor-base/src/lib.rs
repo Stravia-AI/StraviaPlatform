@@ -110,7 +110,7 @@ fn is_static_profile(provider_id: &str) -> bool {
         || metadata::CATALOG_VENDOR_IDS.contains(&provider_id)
 }
 
-/// 生图适配器只声明生图，不额外推断聊天能力。
+/// 仅用于专用适配器给既有清单追加生图。独立生图清单的新成员由 image_models 创建。
 pub(crate) fn add_media_image_capability(model: &mut stravia_vendor_sdk::DiscoveredModel) {
     if model
         .metadata
@@ -120,11 +120,40 @@ pub(crate) fn add_media_image_capability(model: &mut stravia_vendor_sdk::Discove
         return;
     }
     model.metadata.insert("schema_version".into(), 2.into());
-    let operations = model
+    if !model.metadata.contains_key("operations") {
+        // 复用发现归一层翻译旧操作标签，避免新写入的整字段覆盖已有能力。
+        let mut operations = if model.capabilities.is_empty() {
+            Vec::new()
+        } else {
+            let row = serde_json::Map::from_iter([(
+                "capabilities".into(),
+                serde_json::json!(model.capabilities),
+            )]);
+            stravia_vendor_common::thinking::source_metadata(&row)
+                .get("operations")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        // 既有对话清单未声明操作时，保持旧适配器的叠加语义；纯生图输出不补推理。
+        if operations.is_empty()
+            && model
+                .metadata
+                .get("modalities")
+                .and_then(|m| m.get("output"))
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|output| output.iter().any(|v| v == "text"))
+        {
+            operations.push("infer".into());
+        }
+        model
+            .metadata
+            .insert("operations".into(), operations.into());
+    }
+    if let Some(values) = model
         .metadata
-        .entry("operations".into())
-        .or_insert_with(|| serde_json::json!([]));
-    if let Some(values) = operations.as_array_mut()
+        .get_mut("operations")
+        .and_then(serde_json::Value::as_array_mut)
         && !values.iter().any(|v| v == "image_generation")
     {
         values.push("image_generation".into());
@@ -291,6 +320,8 @@ pub fn execute(
                 volcengine::discover(host, ctx, response, restrict_models)?
             } else if let Some(ctx) = alibaba_context.as_ref() {
                 alibaba::discover(host, ctx, response, restrict_models)?
+            } else if deepseek::supports(&provider_id) {
+                deepseek::decorate_discovery(response)
             } else {
                 response
             };
@@ -410,6 +441,9 @@ pub fn execute(
             restrict_models,
         )
         .map(OperationOutput::Discover),
+        OperationOutput::Discover(response) if deepseek::supports(&provider_id) => Ok(
+            OperationOutput::Discover(deepseek::decorate_discovery(response)),
+        ),
         output => Ok(output),
     }
 }

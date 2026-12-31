@@ -31,6 +31,14 @@ fn operation(label: &str) -> Option<&'static str> {
     })
 }
 
+fn valid_labels(value: &Value) -> bool {
+    value.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .all(|item| item.as_str().is_some_and(|label| !label.trim().is_empty()))
+    })
+}
+
 pub(super) fn normalize(row: &Map<String, Value>, metadata: &mut BTreeMap<String, Value>) {
     metadata.insert("schema_version".into(), json!(2));
     let nested = row.get("modalities").and_then(Value::as_object);
@@ -45,7 +53,7 @@ pub(super) fn normalize(row: &Map<String, Value>, metadata: &mut BTreeMap<String
             .or_else(|| row.get(key))
             .or_else(|| nested.and_then(|m| m.get(key)))
             .or_else(|| architecture.and_then(|m| m.get(key)))
-            .filter(|v| v.is_array())
+            .filter(|v| valid_labels(v))
         {
             modalities.insert(direction.into(), values.clone());
         }
@@ -54,6 +62,7 @@ pub(super) fn normalize(row: &Map<String, Value>, metadata: &mut BTreeMap<String
         metadata.insert("modalities".into(), Value::Object(modalities));
     }
 
+    let explicit_operations = row.get("operations").is_some_and(valid_labels);
     let mut features = BTreeSet::new();
     let mut operations = BTreeSet::new();
     let mut declared = false;
@@ -72,8 +81,10 @@ pub(super) fn normalize(row: &Map<String, Value>, metadata: &mut BTreeMap<String
     ] {
         let Some(value) = row.get(key) else { continue };
         let labels: Vec<&str> = match value {
-            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-            Value::String(label) => vec![label],
+            Value::Array(items) if valid_labels(value) => {
+                items.iter().filter_map(Value::as_str).collect()
+            }
+            Value::String(label) if !matches!(key, "operations" | "features") => vec![label],
             Value::Object(flags) if matches!(key, "capabilities" | "api_supported") => flags
                 .iter()
                 .filter_map(|(name, flag)| {
@@ -91,14 +102,12 @@ pub(super) fn normalize(row: &Map<String, Value>, metadata: &mut BTreeMap<String
             "operations" | "supported_endpoints" | "endpoints" | "supportedGenerationMethods"
         ) || (key == "capabilities" && value.as_array().is_some_and(Vec::is_empty));
         for label in labels.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
-            if key != "features"
-                && let Some(op) = operation(label)
-            {
-                if key == "operations" || !row.contains_key("operations") {
+            if let Some(op) = operation(label) {
+                if key == "operations" || (key != "features" && !explicit_operations) {
                     declared = true;
                     operations.insert(op);
                 }
-            } else if !matches!(key, "task" | "type" | "task_type" | "domain") {
+            } else if matches!(key, "features" | "capabilities") {
                 features.insert(label);
             }
         }
@@ -106,7 +115,12 @@ pub(super) fn normalize(row: &Map<String, Value>, metadata: &mut BTreeMap<String
     if declared {
         metadata.insert("operations".into(), json!(operations));
     }
-    if !features.is_empty() || row.contains_key("features") {
+    if !features.is_empty()
+        || row
+            .get("features")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+    {
         metadata.insert("features".into(), json!(features));
     }
 }
@@ -115,6 +129,44 @@ pub(super) fn normalize(row: &Map<String, Value>, metadata: &mut BTreeMap<String
 mod tests {
     use super::*;
     use crate::thinking::source_metadata;
+
+    #[test]
+    fn discards_invalid_declarations_without_clearing_catalog_values() {
+        for invalid in [
+            json!(null),
+            json!(42),
+            json!("infer"),
+            json!([null]),
+            json!({}),
+        ] {
+            let row = json!({"operations":invalid, "features":invalid, "modalities":invalid,
+                "input_modalities":[false], "output_modalities":"text"});
+            let metadata = source_metadata(row.as_object().unwrap());
+            for key in [
+                "operations",
+                "features",
+                "modalities",
+                "input_modalities",
+                "output_modalities",
+            ] {
+                assert!(!metadata.contains_key(key), "{key}: {invalid}");
+            }
+        }
+        let row = json!({"operations":["/v1/embeddings"], "features":[], "modalities":{"input":[null], "output":[]}});
+        let metadata = source_metadata(row.as_object().unwrap());
+        assert_eq!(metadata["operations"], json!([]));
+        assert_eq!(metadata["features"], json!([]));
+        assert_eq!(metadata["modalities"], json!({"output":[]}));
+        for modalities in [json!(["text"]), json!("text->text")] {
+            let row = json!({"modalities":modalities, "operations":null, "features":null,
+                "supported_endpoints":["/v1/embeddings", "/v1/messages"], "endpoints":["custom"],
+                "supportedGenerationMethods":["countTokens"]});
+            let metadata = source_metadata(row.as_object().unwrap());
+            assert_eq!(metadata["operations"], json!(["infer"]));
+            assert!(!metadata.contains_key("features"));
+            assert!(!metadata.contains_key("modalities"));
+        }
+    }
 
     #[test]
     fn translates_explicit_labels_only() {
@@ -138,10 +190,7 @@ mod tests {
                 "web_search"
             ])
         );
-        assert_eq!(
-            metadata["features"],
-            json!(["/custom", "infer", "new.Feature"])
-        );
+        assert_eq!(metadata["features"], json!(["new.Feature"]));
         assert!(!metadata.contains_key("capabilities"));
     }
 
