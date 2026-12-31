@@ -828,6 +828,7 @@ async fn count_by_provider_aggregates_availability_and_route_purposes() {
                   output: Option<Vec<&str>>,
                   capabilities: Option<Vec<&str>>| {
         let mut metadata = ProviderModelMetadata::bare(model_id);
+        metadata.schema_version = 1; // 本用例验证旧 capabilities 与输出模态的映射。
         metadata.modalities = output.map(|values| ModelModalities {
             input: vec!["text".into()],
             output: values.into_iter().map(str::to_owned).collect(),

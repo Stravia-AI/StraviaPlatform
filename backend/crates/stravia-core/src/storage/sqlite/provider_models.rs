@@ -143,7 +143,16 @@ impl ProviderModelStore for SqliteStorage {
                                 AND json_type(metadata_json, '$.capabilities') = 'array'
                            THEN json_extract(metadata_json, '$.capabilities')
                       END AS capabilities,
-                      json_extract(metadata_json, '$.operations') AS operations,
+                      CASE WHEN (selection_policy = 'force_enabled'
+                                 OR (selection_policy = 'auto'
+                                     AND (source_kind = 'manual' OR presence = 'present')
+                                     AND (lifecycle_status IS NULL OR lifecycle_status != 'deprecated')))
+                           THEN CASE WHEN json_type(metadata_json, '$.operations') = 'array'
+                                     THEN json_extract(metadata_json, '$.operations')
+                                     WHEN json_type(metadata_json, '$.schema_version') = 'integer'
+                                          AND json_extract(metadata_json, '$.schema_version') >= 2
+                                     THEN '[]' END
+                      END AS operations,
                       COUNT(*)
                FROM provider_models
                GROUP BY provider_id, source_kind, presence, lifecycle_status, selection_policy, output_modalities, capabilities, operations"#,
@@ -1380,6 +1389,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn count_by_provider_handles_legacy_non_array_operations() -> anyhow::Result<()> {
+        use crate::db::models::RoutePurpose;
+        let data_dir = tempfile::tempdir()?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path()).await?;
+        let mut writer = pool.begin_write().await?;
+        for (id, raw) in [
+            ("old-null", r#"{"operations":null}"#),
+            ("old-string", r#"{"operations":"infer"}"#),
+            ("new", r#"{"schema_version":2}"#),
+        ] {
+            sqlx::query("INSERT INTO providers (id,name,protocol,base_url,api_key) VALUES (?,?, 'openai','https://example.com','key')").bind(id).bind(id).execute(&mut *writer).await?;
+            sqlx::query("INSERT INTO provider_models(provider_id,model_id,source_kind,presence,metadata_json) VALUES (?,'m','manual','present',?)").bind(id).bind(raw).execute(&mut *writer).await?;
+        }
+        writer.commit().await?;
+        let counts = SqliteStorage::from_pool(pool).count_by_provider().await?;
+        for id in ["old-null", "old-string"] {
+            assert_eq!(counts[id].route_purposes(true), [RoutePurpose::WebSearch]);
+        }
+        assert!(counts["new"].route_purposes(true).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn count_by_provider_aggregates_route_purposes_from_available_models_only() {
         use crate::db::models::RoutePurpose;
         use crate::provider_models::ModelModalities;
@@ -1415,6 +1447,7 @@ mod tests {
                       output: Option<Vec<&str>>,
                       capabilities: Option<Vec<&str>>| {
             let mut metadata = ProviderModelMetadata::bare(model_id);
+            metadata.schema_version = 1; // 本用例验证旧 capabilities 与输出模态的映射。
             metadata.modalities = output.map(|values| ModelModalities {
                 input: vec!["text".into()],
                 output: values.into_iter().map(str::to_owned).collect(),

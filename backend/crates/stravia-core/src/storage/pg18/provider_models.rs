@@ -149,7 +149,16 @@ impl ProviderModelStore for Pg18DomainStore {
                                 AND jsonb_typeof(metadata_json->'capabilities') = 'array'
                            THEN (metadata_json->'capabilities')::text
                       END AS capabilities,
-                      (metadata_json->'operations')::text AS operations,
+                      CASE WHEN (selection_policy = 'force_enabled'
+                                 OR (selection_policy = 'auto'
+                                     AND (source_kind = 'manual' OR presence = 'present')
+                                     AND (lifecycle_status IS NULL OR lifecycle_status != 'deprecated')))
+                           THEN CASE WHEN jsonb_typeof(metadata_json->'operations') = 'array'
+                                     THEN (metadata_json->'operations')::text
+                                     WHEN jsonb_typeof(metadata_json->'schema_version') = 'number'
+                                          AND metadata_json->'schema_version' >= '2'::jsonb
+                                     THEN '[]' END
+                      END AS operations,
                       COUNT(*)
                FROM provider_models
                GROUP BY provider_id, source_kind, presence, lifecycle_status, selection_policy, output_modalities, capabilities, operations"#,

@@ -1624,12 +1624,13 @@ fn specification_diff(
     after: &ProviderModelMetadata,
 ) -> anyhow::Result<Vec<ModelSpecificationDiff>> {
     fn facts(metadata: &ProviderModelMetadata) -> anyhow::Result<[Value; 9]> {
+        let modalities = metadata.declared_modalities();
         Ok([
             serde_json::to_value(&metadata.name)?,
             serde_json::to_value(metadata.registered_context())?,
             serde_json::to_value(metadata.registered_output())?,
-            serde_json::to_value(metadata.modalities.as_ref().map(|m| &m.input))?,
-            serde_json::to_value(metadata.modalities.as_ref().map(|m| &m.output))?,
+            serde_json::to_value(modalities.as_ref().and_then(|m| m.input.as_ref()))?,
+            serde_json::to_value(modalities.as_ref().and_then(|m| m.output.as_ref()))?,
             serde_json::to_value(&metadata.reasoning_efforts)?,
             serde_json::to_value(&metadata.cost)?,
             serde_json::to_value(&metadata.operations)?,
@@ -1750,19 +1751,38 @@ fn metadata_from_discovered_model(
         );
     }
     if capabilities.contains("image_input") {
-        ensure_discovered_modality(&mut object, "input", "image")?;
+        ensure_discovered_modality(&mut object, canonical.as_ref(), "input", "image")?;
     }
     if capabilities.contains("image_output") {
-        ensure_discovered_modality(&mut object, "output", "image")?;
+        ensure_discovered_modality(&mut object, canonical.as_ref(), "output", "image")?;
     }
     ProviderModelMetadata::from_discovery(model_id, canonical, Value::Object(object))
 }
 
 fn ensure_discovered_modality(
     metadata: &mut serde_json::Map<String, Value>,
+    canonical: Option<&Value>,
     direction: &str,
     modality: &str,
 ) -> anyhow::Result<()> {
+    // 能力标签只补充模态，不替代完整声明（包括显式空数组）。
+    if metadata
+        .get("modalities")
+        .and_then(|m| m.get(direction))
+        .is_some_and(|v| !v.is_null())
+    {
+        return Ok(());
+    }
+    let mut values = canonical
+        .and_then(|c| c.get("modalities"))
+        .and_then(|m| m.get(direction))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if values.iter().any(|value| value == modality) {
+        return Ok(());
+    }
+    values.push(Value::String(modality.into()));
     let modalities = metadata
         .entry("modalities")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
@@ -1772,9 +1792,7 @@ fn ensure_discovered_modality(
     let modalities = modalities
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("Discovered Model modalities metadata must be an object"))?;
-    modalities
-        .entry(direction)
-        .or_insert_with(|| serde_json::json!([modality]));
+    modalities.insert(direction.into(), Value::Array(values));
     Ok(())
 }
 
@@ -1938,6 +1956,29 @@ mod tests {
     }
 
     #[test]
+    fn specification_diff_distinguishes_omitted_and_empty_directions() -> anyhow::Result<()> {
+        let before = ProviderModelMetadata::from_discovery(
+            "x",
+            None,
+            serde_json::json!({"modalities":{"input":[]}}),
+        )?;
+        let after = ProviderModelMetadata::from_discovery(
+            "x",
+            None,
+            serde_json::json!({"modalities":{"output":[]}}),
+        )?;
+        let diff = specification_diff(&before, &after)?;
+        assert_eq!(diff.len(), 2);
+        assert_eq!(diff[0].field, "input_modalities");
+        assert_eq!(diff[0].before, serde_json::json!([]));
+        assert!(diff[0].after.is_null());
+        assert_eq!(diff[1].field, "output_modalities");
+        assert!(diff[1].before.is_null());
+        assert_eq!(diff[1].after, serde_json::json!([]));
+        Ok(())
+    }
+
+    #[test]
     fn discovered_operations_and_modalities_override_catalog_independently() -> anyhow::Result<()> {
         use stravia_core::provider_models::{DeclarationSource, ModelOperation};
         let catalog = serde_json::json!({
@@ -1968,6 +2009,20 @@ mod tests {
         assert_eq!(merged.registered_context(), Some(8192));
         assert_eq!(merged.registered_output(), Some(1024));
         row.metadata.clear();
+        row.capabilities.push("image_output".into());
+        let augmented = metadata_from_discovered_model(
+            &row.id,
+            row.clone(),
+            Some(serde_json::json!({"modalities":{"input":["text","image"],"output":["text"]}})),
+        )?;
+        assert_eq!(
+            augmented.to_value()?["modalities"],
+            serde_json::json!({"input":["text","image"],"output":["text","image"]})
+        );
+        assert_eq!(
+            augmented.provenance["modalities.input"],
+            DeclarationSource::Catalog
+        );
         row.capabilities.clear();
         let inherited = metadata_from_discovered_model(&row.id, row.clone(), Some(catalog))?;
         assert_eq!(inherited.operations, [ModelOperation::Infer]);
