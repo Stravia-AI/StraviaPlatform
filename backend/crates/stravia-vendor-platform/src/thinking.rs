@@ -12,6 +12,15 @@ pub fn source_metadata(
             !matches!(
                 key.as_str(),
                 "attachment"
+                    | "operations"
+                    | "modalities"
+                    | "input_modalities"
+                    | "output_modalities"
+                    | "features"
+                    | "supported_endpoints"
+                    | "endpoints"
+                    | "supportedGenerationMethods"
+                    | "api_supported"
                     | "capabilities"
                     | "reasoning"
                     | "tool_call"

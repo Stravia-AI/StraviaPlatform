@@ -835,6 +835,10 @@ mod tests {
         assert_eq!(unlabeled.models[0].capabilities, vec!["media_image"]);
         assert_eq!(
             unlabeled.models[0].metadata["operations"],
+            json!(["infer", "image_generation"])
+        );
+        assert_eq!(
+            unlabeled.models[1].metadata["operations"],
             json!(["image_generation"])
         );
         assert_eq!(unlabeled.models[1].capabilities, vec!["media_image"]);

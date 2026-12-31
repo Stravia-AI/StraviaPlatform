@@ -640,7 +640,6 @@ fn discovered_model(entry: &Value) -> Option<DiscoveredModel> {
             .map(str::to_owned),
         capabilities: entry
             .get("capabilities")
-            .or_else(|| entry.get("supported_endpoints"))
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -708,6 +707,20 @@ fn decorate_discovered_model(model: &mut DiscoveredModel) {
             model.metadata.entry(key).or_insert(value);
         }
         model.capabilities.extend(builtin.capabilities);
+    } else if !model.metadata.contains_key("operations")
+        && model.capabilities.iter().all(|tag| tag.trim().is_empty())
+        && model
+            .metadata
+            .get("modalities")
+            .and_then(|m| m.get("output"))
+            .and_then(Value::as_array)
+            .is_none_or(|output| output.iter().any(|item| item == "text"))
+    {
+        // Codex 主通道的对话清单支持完整搜索；不覆盖供应商声明或非文本清单。
+        model.metadata.insert(
+            "operations".into(),
+            serde_json::json!(["infer", "web_search"]),
+        );
     }
     thinking::decorate_discovered_model(CATALOG_ID, model);
 }
@@ -1250,6 +1263,23 @@ mod tests {
     }
 
     #[test]
+    fn codex_dialogue_inventory_supports_search_unless_explicitly_restricted() {
+        for (entry, expected) in [
+            (json!({"slug":"future"}), json!(["infer", "web_search"])),
+            (
+                json!({"slug":"restricted", "operations":["infer"]}),
+                json!(["infer"]),
+            ),
+            (json!({"slug":"disabled", "operations":[]}), json!([])),
+        ] {
+            assert_eq!(
+                discovered_model(&entry).unwrap().metadata["operations"],
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn discovered_model_translates_declared_specifications() {
         let entry = json!({
             "slug": "gpt-6-luna",
@@ -1361,7 +1391,7 @@ mod tests {
                         .contains(&json!("image_generation"))
                 );
             } else {
-                assert!(!model.metadata.contains_key("operations"));
+                assert_eq!(model.metadata["operations"], json!(["infer", "web_search"]));
             }
             let output = entry
                 .get("output_modalities")
@@ -1413,7 +1443,7 @@ mod tests {
                 "{id}"
             );
             assert!(model.metadata["modalities"].get("output").is_none());
-            assert!(!model.metadata.contains_key("operations"));
+            assert_eq!(model.metadata["operations"], json!(["infer", "web_search"]));
         }
     }
 
@@ -1455,6 +1485,7 @@ mod tests {
         }))
         .expect("listed model");
         assert_eq!(model.metadata["modalities"]["output"], json!([]));
+        assert!(!model.metadata.contains_key("operations"));
         assert!(model.capabilities.is_empty());
     }
 

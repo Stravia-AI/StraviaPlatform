@@ -63,6 +63,7 @@ fn decode(bytes: &[u8]) -> Result<DiscoverResponse, PluginError> {
                 return Err(invalid_response("Kiro model is missing its ID"));
             }
             let mut metadata = BTreeMap::new();
+            metadata.insert("operations".into(), serde_json::json!(["infer"]));
             if let Some(input) = m.supported_input_types {
                 let input: Vec<_> = input
                     .into_iter()
@@ -294,6 +295,10 @@ mod tests {
             {"modelId":"zero-limit-model","tokenLimits":{"maxInputTokens":0,"maxOutputTokens":64000}}
         ],"nextToken":"next/page"}"#).unwrap();
         assert_eq!(page.next_cursor.as_deref(), Some("next/page"));
+        assert_eq!(
+            page.models[0].metadata["operations"],
+            serde_json::json!(["infer"])
+        );
         assert_eq!(page.models[0].id, "plan-model");
         assert_eq!(page.models[0].display_name, "plan-model");
         assert_eq!(
