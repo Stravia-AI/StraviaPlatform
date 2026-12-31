@@ -295,11 +295,23 @@ async fn load_or_build_sqlite_template(
     migrations: &dyn Migrations,
     max_version: Option<i64>,
 ) -> anyhow::Result<Arc<[u8]>> {
+    cached_sqlite_template(
+        migrations.sqlite_template_cache_key(max_version),
+        build_sqlite_template_bytes(migrations, max_version),
+    )
+    .await
+}
+
+/// 同一迁移指纹仅构建一次；调用方负责区分迁移后处理逻辑。
+pub async fn cached_sqlite_template(
+    key: String,
+    build: impl Future<Output = anyhow::Result<Arc<[u8]>>>,
+) -> anyhow::Result<Arc<[u8]>> {
+    anyhow::ensure!(key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     let Some(root) = shared_test_cache_root() else {
-        return build_sqlite_template_bytes(migrations, max_version).await;
+        return build.await;
     };
     let cache_dir = root.join("sqlite-templates");
-    let key = migrations.sqlite_template_cache_key(max_version);
     let sqlite_path = cache_dir.join(format!("v1-{key}.sqlite"));
     let sha_path = cache_dir.join(format!("v1-{key}.sha256"));
     let lock_path = cache_dir.join(format!("v1-{key}.lock"));
@@ -353,7 +365,7 @@ async fn load_or_build_sqlite_template(
         }
     };
 
-    let bytes = build_sqlite_template_bytes(migrations, max_version).await?;
+    let bytes = build.await?;
     if let Some(lock_file) = lock_file {
         let published = Arc::clone(&bytes);
         match tokio::task::spawn_blocking(move || {
