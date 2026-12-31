@@ -26,7 +26,7 @@ use stravia_vendor_common::{
 };
 use stravia_vendor_sdk::{
     AiRequest, Operation, ProviderSnapshot,
-    codec::{EncodePatch, ReasoningField},
+    codec::{EncodePatch, ReasoningField, RequestAdjustment},
     wit::types,
 };
 use wasmtime::component::Resource;
@@ -58,7 +58,7 @@ impl ExecutionInput {
         self,
         handles: bool,
     ) -> Result<(wit_types::OperationInput, Option<Handles>), RuntimeError> {
-        let (provider, request) = match self {
+        let (mut provider, request) = match self {
             Self::Encoded(input) => return Ok((convert_input(input), None)),
             Self::Inference { provider, request } => (provider, request),
         };
@@ -83,6 +83,31 @@ impl ExecutionInput {
                 client_headers: Vec::new(),
                 operation_metadata: Default::default(),
             };
+            // 这两个路由在编码前必须决定是否探测工具能力、选择哪个 Vertex 动作。
+            // 只投影布尔事实，不让 guest 为此读取整份历史，也不信任预填值。
+            let hint = match provider.provider_id.as_str() {
+                "ollama" => Some((
+                    "inference_has_tools",
+                    request
+                        .tools
+                        .as_ref()
+                        .is_some_and(|tools| !tools.is_empty())
+                        || request.tool_choice.is_some(),
+                )),
+                "google-vertex-anthropic" => Some(("inference_stream", request.stream.enabled)),
+                _ => None,
+            };
+            if let Some((key, value)) = hint {
+                let mut metadata = if provider.operation_metadata.is_empty() {
+                    serde_json::Map::new()
+                } else {
+                    serde_json::from_slice(&provider.operation_metadata)
+                        .map_err(|_| RuntimeError::InvalidOutput)?
+                };
+                metadata.insert(key.into(), value.into());
+                provider.operation_metadata =
+                    serde_json::to_vec(&metadata).map_err(|_| RuntimeError::InvalidOutput)?;
+            }
             let slot =
                 Handles::new(request, protocol, target).ok_or(RuntimeError::InvalidOutput)?;
             (stravia_vendor_sdk::encode_payload(&slot.id), Some(slot))
@@ -201,6 +226,20 @@ impl StoreState {
             request.parameters.session = session;
         }
         request.meta.vendor.egress.extend(patch.egress);
+        let display = match patch.adjustment {
+            Some(RequestAdjustment::AnthropicDisplay)
+                if endpoint == ANTHROPIC_MESSAGES_2023_06_01 =>
+            {
+                parameters::anthropic_display(target, &mut request)
+            }
+            Some(RequestAdjustment::OmitTools) => {
+                request.tools = None;
+                request.tool_choice = None;
+                None
+            }
+            Some(_) => return Err(codec_err("invalid", "invalid adjustment for protocol")),
+            None => None,
+        };
         if patch.compatible_thinking {
             thinking::apply(&target.provider_id, target, &protocol, &mut request)
                 .map_err(invalid)?;
@@ -243,6 +282,7 @@ impl StoreState {
                 {
                     controls.apply(body);
                 }
+                parameters::apply_anthropic_display(value, display);
                 if endpoint == OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1
                     && (patch.ensure_reasoning_field
                         || matches!(patch.reasoning_field, Some(ReasoningField::Reasoning)))

@@ -93,6 +93,55 @@ async fn read_uses_selected_protocol_and_override_size_is_bounded() {
     }
 }
 
+#[test]
+fn route_hints_override_stale_metadata_without_exposing_tools() {
+    for (id, endpoint, key) in [
+        (
+            "ollama",
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            "inference_has_tools",
+        ),
+        (
+            "google-vertex-anthropic",
+            ANTHROPIC_MESSAGES_2023_06_01,
+            "inference_stream",
+        ),
+    ] {
+        for enabled in [true, false] {
+            let mut provider = snapshot(id);
+            provider.protocol = endpoint.to_string();
+            provider
+                .operation_metadata
+                .insert(key.into(), (!enabled).into());
+            provider
+                .operation_metadata
+                .insert("keep".into(), "value".into());
+            let mut request = AiRequest::new("source", vec![]);
+            request.stream.enabled = enabled;
+            request.tool_choice =
+                enabled.then_some(stravia_protocol_contract::protocol::ir::ToolChoice::Required);
+            let mut provider = provider.encode_for_host().unwrap();
+            if enabled {
+                provider.operation_metadata.clear();
+            }
+            let (input, slot) = ExecutionInput::Inference {
+                provider,
+                request: Arc::new(request),
+            }
+            .prepare(true)
+            .unwrap();
+            let hints: Value = serde_json::from_slice(&input.provider.operation_metadata).unwrap();
+            let expected = if enabled {
+                serde_json::json!({(key):true})
+            } else {
+                serde_json::json!({(key):false, "keep":"value"})
+            };
+            assert_eq!(hints, expected);
+            assert!(slot.unwrap().target.operation_metadata.is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 async fn handle_patch_applies_before_framing_and_rejects_reuse() {
     let mut s = state(Deadline::from_now(Duration::from_secs(10)));
@@ -266,7 +315,26 @@ fn handle_encoding_preserves_format_one_controls_and_wire_bytes() {
 }
 
 #[derive(Default)]
-struct Capture(Arc<Mutex<Option<Request>>>, Arc<AtomicU64>);
+struct Capture(
+    Arc<Mutex<Option<Request>>>,
+    Arc<AtomicU64>,
+    &'static str,
+    Mutex<Vec<Request>>,
+);
+
+struct ProbeResponse(Mutex<Option<Vec<u8>>>);
+#[async_trait]
+impl HostHttpResponse for ProbeResponse {
+    async fn status(&self) -> Result<u16, HostFailure> {
+        Ok(200)
+    }
+    async fn headers(&self) -> Result<Vec<Field>, HostFailure> {
+        Ok(vec![])
+    }
+    async fn read_body(&self) -> Result<Option<Vec<u8>>, HostFailure> {
+        Ok(self.0.lock().unwrap().take())
+    }
+}
 struct Socket(ConnectRequest, Arc<Mutex<Option<Request>>>, Arc<AtomicU64>);
 #[async_trait]
 impl HostWebSocket for Socket {
@@ -313,6 +381,24 @@ impl HostServices for Capture {
         request: Request,
         _: Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
+        if self.1.load(Relaxed) == 0 {
+            let payload = match self.2 {
+                "ollama" if request.url.ends_with("/api/show") => {
+                    serde_json::json!({"capabilities":["completion"]})
+                }
+                "gitlab" if request.url.ends_with("/direct_access") => {
+                    serde_json::json!({"token":"fixture", "headers":{"x-test":"ok"}})
+                }
+                "sap-ai-core" if request.url.ends_with("/oauth") => {
+                    serde_json::json!({"access_token":"fixture"})
+                }
+                _ => panic!("unexpected request before emit_started"),
+            };
+            self.3.lock().unwrap().push(request);
+            return Ok(Arc::new(ProbeResponse(Mutex::new(Some(
+                payload.to_string().into_bytes(),
+            )))));
+        }
         assert_eq!(self.1.load(Relaxed), 1);
         assert!(self.0.lock().unwrap().replace(request).is_none());
         Err(HostFailure::new(ErrorKind::Trapped, "captured"))
@@ -328,17 +414,21 @@ impl HostServices for Capture {
         request: ConnectRequest,
         opts: Options,
     ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
-        assert!(
-            opts.iter()
-                .any(|(k, v)| k == stravia_vendor_sdk::net::keys::CONTINUATION && v == "resp_tip")
-        );
+        assert_eq!(self.1.load(Relaxed), 0);
+        let continuation = opts
+            .iter()
+            .find(|(k, _)| *k == stravia_vendor_sdk::net::keys::CONTINUATION)
+            .map(|(_, v)| v);
+        assert_eq!(continuation, (self.2 != "stored_ws").then_some("resp_tip"));
         Ok(Arc::new(Socket(request, self.0.clone(), self.1.clone())))
     }
     async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        panic!("unexpected state read")
+        assert!(matches!(self.2, "gitlab" | "sap-ai-core"));
+        Ok(None)
     }
     async fn write_private_state(&self, _: Vec<u8>) -> Result<(), HostFailure> {
-        panic!("unexpected state write")
+        assert!(matches!(self.2, "gitlab" | "sap-ai-core"));
+        Ok(())
     }
     fn log(&self, _: LogLevel, _: &str) {}
     fn generation_is_current(&self, _: u64) -> bool {
@@ -346,16 +436,7 @@ impl HostServices for Capture {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires built base component and STRAVIA_WASM_PHASE_STATS=1; run in isolation"]
-async fn compare_custom_wire_and_phases() {
-    let runtime = VendorRuntime::new().unwrap();
-    let current = runtime.load(&base_component()).await.unwrap();
-    let baseline = match std::env::var_os("R9_HANDLE_BEFORE_WASM") {
-        Some(path) => Some(runtime.load(&std::fs::read(path).unwrap()).await.unwrap()),
-        None => None,
-    };
-    let stats = STATS.as_ref().unwrap();
+fn long_request() -> AiRequest {
     // 1000 轮 Responses，包含长历史和成对的调用、工具结果。
     let mut items = vec![
         AiItem {
@@ -413,6 +494,282 @@ async fn compare_custom_wire_and_phases() {
     request.generation.presence_penalty = Some(0.2);
     request.generation.stop = Some(vec!["stop".into()]);
     request.parameters.top_k = Some(4);
+    request
+}
+
+fn assert_same_wire(expected: &Request, actual: &Request) {
+    assert_eq!(expected.method, actual.method);
+    assert_eq!(expected.url, actual.url);
+    assert_eq!(expected.headers, actual.headers);
+    assert!(
+        expected.body == actual.body,
+        "wire body differs at {:?} (lengths {} vs {})",
+        expected
+            .body
+            .iter()
+            .zip(&actual.body)
+            .position(|(a, b)| a != b),
+        expected.body.len(),
+        actual.body.len()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires built base component and STRAVIA_WASM_PHASE_STATS=1; run in isolation"]
+async fn compare_base_wire_and_phases() {
+    use stravia_protocol_contract::protocol::ir::{
+        AgentMessageBlock, AgentMessagePart, ToolChoice,
+    };
+    use stravia_protocol_contract::thinking::TargetThinkingControl;
+    let runtime = VendorRuntime::new().unwrap();
+    let current = runtime.load(&base_component()).await.unwrap();
+    let baseline = match std::env::var_os("R9_HANDLE_BEFORE_WASM") {
+        Some(path) => Some(runtime.load(&std::fs::read(path).unwrap()).await.unwrap()),
+        None => None,
+    };
+    let stats = STATS.as_ref().unwrap();
+    let source = long_request();
+    let chat = OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
+    let responses = OPEN_RESPONSES_2026_04_24;
+    let messages = ANTHROPIC_MESSAGES_2023_06_01;
+    let gemini = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    for (name, id, endpoint, model) in [
+        ("http", "openai", responses, "gpt-5"),
+        ("ws", "openai", responses, "gpt-5"),
+        ("stored_ws", "openai", responses, "gpt-5"),
+        ("chat", "openai", chat, "gpt-5"),
+        ("messages", "anthropic", messages, "claude-sonnet-4-5"),
+        ("deepseek", "deepseek", chat, "deepseek-chat"),
+        ("volcengine", "volcengine", chat, "doubao"),
+        ("gemini", "google", gemini, "gemini-3-pro"),
+        ("azure", "azure", chat, "gpt-5"),
+        ("cognitive", "azure-cognitive-services", chat, "gpt-5"),
+        ("native", "google-vertex", gemini, "gemini-3-pro"),
+        ("openai", "google-vertex", chat, "target"),
+        (
+            "stream",
+            "google-vertex-anthropic",
+            messages,
+            "claude-sonnet-4-5",
+        ),
+        (
+            "nonstream",
+            "google-vertex-anthropic",
+            messages,
+            "claude-sonnet-4-5",
+        ),
+        ("cloudflare", "cloudflare-ai-gateway", chat, "target"),
+        ("ollama", "ollama", chat, "target"),
+        ("no_tools", "ollama", chat, "target"),
+        ("gitlab", "gitlab", chat, "target"),
+        ("sap-ai-core", "sap-ai-core", chat, "target"),
+    ] {
+        let mut provider = snapshot(id);
+        provider.protocol = endpoint.to_string();
+        provider.model = Some(model.into());
+        provider
+            .credentials
+            .insert("apiKey".into(), "fixture".into());
+        provider.model_metadata = Some(ModelMetadata {
+            extensions: BTreeMap::from([(
+                "limit".into(),
+                serde_json::json!({"output":4096,"context":8192}),
+            )]),
+            ..Default::default()
+        });
+        // 内置目录没有 volcengine。模拟 Core 注册动态 profile 并注入同一份快照。
+        let dynamic = (id == "volcengine").then(|| {
+            let mut profile = current
+                .descriptor()
+                .provider("openai-compatible")
+                .unwrap()
+                .clone();
+            profile.provider_id = id.into();
+            profile.implementation = Some("@ai-sdk/openai-compatible".into());
+            provider.operation_metadata.insert(
+                "vendor_profile".into(),
+                serde_json::to_value(&profile).unwrap(),
+            );
+            profile
+        });
+        let mut request = source.clone();
+        request.generation.max_tokens = Some(8192);
+        match id {
+            "openai" => {
+                provider.base_url = "https://api.openai.com/v1".into();
+                provider
+                    .operation_metadata
+                    .insert("transport_affinity".into(), "  affinity  ".into());
+                if matches!(name, "http" | "chat") {
+                    request.items.push(AiItem {
+                        content: MessageContent::Blocks(vec![ContentBlock::AgentMessage(
+                            Box::new(AgentMessageBlock {
+                                id: None,
+                                author: Some("worker".into()),
+                                recipient: Some("main".into()),
+                                content: vec![AgentMessagePart::Text("agent result".into())],
+                            }),
+                        )]),
+                        ..AiItem::output_text("")
+                    });
+                }
+                if endpoint == responses {
+                    request.parameters.store = Some(name == "stored_ws");
+                    if name == "http" {
+                        provider
+                            .operation_metadata
+                            .insert("transport_preference".into(), "http-only".into());
+                    } else {
+                        request.parameters.continuation =
+                            Some(Continuation::PreviousResponse("resp_tip".into()));
+                    }
+                }
+            }
+            "anthropic" => {
+                provider.base_url = "https://api.anthropic.com".into();
+                request.reasoning.target_control = Some(TargetThinkingControl::Effort {
+                    value: "high".into(),
+                });
+            }
+            "google" => provider.base_url = "https://generativelanguage.googleapis.com".into(),
+            "deepseek" => request.tool_choice = Some(ToolChoice::Required),
+            "google-vertex" => provider.channel = name.into(),
+            "google-vertex-anthropic" => request.stream.enabled = name == "stream",
+            "ollama" if name == "no_tools" => request.tools = None,
+            "cloudflare-ai-gateway" => {
+                provider
+                    .credentials
+                    .insert("apiToken".into(), "fixture".into());
+            }
+            "sap-ai-core" => {
+                for (key, value) in [
+                    ("tokenUrl", "https://example.invalid/oauth"),
+                    ("clientId", "fixture"),
+                    ("clientSecret", "fixture"),
+                    ("resourceGroup", "test"),
+                ] {
+                    provider.options.insert(key.into(), value.into());
+                }
+            }
+            _ => (),
+        }
+        let request = Arc::new(request);
+        let mut expected: Option<(Request, Vec<Request>)> = None;
+        for before in [true, false] {
+            let capture = Arc::new(Capture(
+                Default::default(),
+                Default::default(),
+                name,
+                Default::default(),
+            ));
+            let scope = OperationScope::new(
+                capture.clone(),
+                CancellationToken::new(),
+                Deadline::from_now(Duration::from_secs(60)),
+                0,
+            );
+            let input = if before {
+                let (provider, input) =
+                    crate::encode_protocol_selection(&provider, &request).unwrap();
+                ExecutionInput::Encoded(types::OperationInput { provider, input })
+            } else {
+                ExecutionInput::Inference {
+                    provider: provider.encode_for_host().unwrap(),
+                    request: request.clone(),
+                }
+            };
+            let plugin = if before {
+                baseline.as_ref().unwrap_or(&current)
+            } else {
+                &current
+            };
+            let registered = dynamic.as_ref().map(|profile| {
+                let mut descriptor = plugin.descriptor().clone();
+                descriptor.providers.push(profile.clone());
+                plugin.with_descriptor(descriptor)
+            });
+            let plugin = registered.as_ref().unwrap_or(plugin);
+            let input0 = stats.execute_input_bytes.load(Relaxed);
+            let encode0 = stats.hostcall_encode_input_bytes.load(Relaxed);
+            let err = runtime
+                .execute(
+                    plugin,
+                    &provider.channel,
+                    Operation::Infer.into(),
+                    input,
+                    scope,
+                )
+                .await
+                .unwrap_err();
+            let sent = capture
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| panic!("{id}/{name} no request: {err:?}"));
+            let probes = std::mem::take(&mut *capture.3.lock().unwrap());
+            let input = stats.execute_input_bytes.load(Relaxed) - input0;
+            let encode = stats.hostcall_encode_input_bytes.load(Relaxed) - encode0;
+            eprintln!(
+                "before={before} case={id}/{name} execute_input_bytes={input} hostcall_encode_input_bytes={encode} body_bytes={}",
+                sent.body.len()
+            );
+            assert_eq!(capture.1.load(Relaxed), 1);
+            assert_eq!(
+                sent.method,
+                if matches!(name, "ws" | "stored_ws") {
+                    "WS"
+                } else {
+                    "POST"
+                }
+            );
+            assert_eq!(
+                probes.len(),
+                usize::from(matches!(name, "ollama" | "gitlab" | "sap-ai-core"))
+            );
+            assert_eq!(input <= 20, !before);
+            assert_eq!((1..2048).contains(&encode), !before);
+            if let Some((old, preflight)) = &expected {
+                assert_same_wire(old, &sent);
+                for (a, b) in preflight.iter().zip(&probes) {
+                    assert_same_wire(a, b);
+                }
+                let body: Value = serde_json::from_slice(&sent.body).unwrap();
+                match name {
+                    "http" | "ws" => assert_eq!(body["prompt_cache_key"], "affinity"),
+                    "stored_ws" => assert!(body.get("prompt_cache_key").is_none()),
+                    "messages" => {
+                        assert_eq!(body["max_tokens"], 4096);
+                        assert_eq!(body["thinking"]["display"], "summarized");
+                    }
+                    "deepseek" => assert_eq!(body["thinking"]["type"], "disabled"),
+                    "cognitive" | "azure" | "chat" => {
+                        assert_eq!(body["max_completion_tokens"], 4096);
+                        assert!(body.get("temperature").is_none());
+                    }
+                    "ollama" => assert!(body.get("tools").is_none()),
+                    "stream" => assert!(sent.url.ends_with(":streamRawPredict")),
+                    "nonstream" => assert!(sent.url.ends_with(":rawPredict")),
+                    _ => (),
+                }
+            } else {
+                expected = Some((sent, probes));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires built base component and STRAVIA_WASM_PHASE_STATS=1; run in isolation"]
+async fn compare_custom_wire_and_phases() {
+    let runtime = VendorRuntime::new().unwrap();
+    let current = runtime.load(&base_component()).await.unwrap();
+    let baseline = match std::env::var_os("R9_HANDLE_BEFORE_WASM") {
+        Some(path) => Some(runtime.load(&std::fs::read(path).unwrap()).await.unwrap()),
+        None => None,
+    };
+    let stats = STATS.as_ref().unwrap();
+    let request = long_request();
     for (name, endpoint, model) in [
         ("responses", OPEN_RESPONSES_2026_04_24, "target"),
         ("ws", OPEN_RESPONSES_2026_04_24, "target"),
@@ -582,10 +939,7 @@ async fn compare_custom_wire_and_phases() {
                     }
                 }
                 if let Some(original) = &expected {
-                    assert_eq!(original.method, sent.method);
-                    assert_eq!(original.url, sent.url);
-                    assert_eq!(original.headers, sent.headers);
-                    assert!(original.body == sent.body, "wire body differs");
+                    assert_same_wire(original, &sent);
                 } else {
                     expected = Some(sent);
                 }

@@ -379,6 +379,9 @@ pub struct EncodePatch {
     pub unstored_prompt_cache_key: Option<String>,
     pub compatible_thinking: bool,
     pub anthropic_metadata: bool,
+    /// Pre-codec adjustment selected by the guest adapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adjustment: Option<RequestAdjustment>,
     pub remove_sampling_params: bool,
     pub remove_penalty_and_stop_params: bool,
     pub reasoning_field: Option<ReasoningField>,
@@ -391,6 +394,13 @@ pub struct EncodePatch {
     /// Small top-level wire edits, applied before framing.
     pub remove: Vec<String>,
     pub set: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestAdjustment {
+    AnthropicDisplay,
+    OmitTools,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

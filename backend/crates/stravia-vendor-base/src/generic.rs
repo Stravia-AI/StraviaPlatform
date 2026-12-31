@@ -1,3 +1,4 @@
+use crate::inference::{Body as Outbound, Inference};
 use std::collections::BTreeMap;
 use stravia_vendor_common::common;
 use stravia_vendor_common::connection_check as common_check;
@@ -5,9 +6,7 @@ use stravia_vendor_common::parameters::{
     prepare_custom_reasoning_history, prepare_gemini_imported_tool_history,
 };
 use stravia_vendor_common::thinking;
-use stravia_vendor_sdk::codec::{
-    BodyHandle, EncodePatch, EncodedBody, ReasoningField, RequestHandle,
-};
+use stravia_vendor_sdk::codec::{EncodePatch, EncodedBody, ReasoningField, RequestAdjustment};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,7 +15,6 @@ use stravia_protocol_contract::protocol::ids::{
     GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, OPEN_RESPONSES_2026_04_24,
     OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, Protocol,
 };
-use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_sdk::net::{ConnectRequest, Fields, Request};
 use stravia_vendor_sdk::{
     ConfigValidationResponse, ConnectionCheckResponse, ConnectionCheckVerification,
@@ -47,24 +45,17 @@ pub(crate) fn execute(
         OperationInput::InferHandle { provider, handle } if operation == Operation::Infer => {
             check_channel(vendor_id, channel, &provider)?;
             let protocol = protocol_for(vendor_id, &provider)?;
-            execute_inference(
-                vendor_id,
-                host,
-                &provider,
-                Inference::Handle(handle),
-                &protocol,
-                operation,
-            )
+            let request = if matches!(protocol.as_str(), COHERE_PROTOCOL | GATEWAY_PROTOCOL) {
+                // 两个私有 codec 仍需在 guest 读取并转换历史。
+                Inference::Request(Box::new(handle.read()?))
+            } else {
+                Inference::Handle(handle)
+            };
+            execute_inference(vendor_id, host, &provider, request, &protocol, operation)
         }
-        OperationInput::Infer {
-            provider,
-            mut request,
-        } if operation == Operation::Infer => {
+        OperationInput::Infer { provider, request } if operation == Operation::Infer => {
             check_channel(vendor_id, channel, &provider)?;
             let protocol = protocol_for(vendor_id, &provider)?;
-            if vendor_id == "ollama" {
-                prepare_ollama_request(host, &provider, &mut request)?;
-            }
             execute_inference(
                 vendor_id,
                 host,
@@ -124,16 +115,6 @@ pub(crate) fn execute(
     }
 }
 
-enum Inference {
-    Request(Box<AiRequest>),
-    Handle(RequestHandle),
-}
-
-enum Outbound {
-    Local(EncodedBody),
-    Handle(BodyHandle),
-}
-
 fn execute_inference(
     vendor_id: &str,
     host: &GuestHost,
@@ -160,33 +141,39 @@ fn execute_inference(
     let reasoning_field = reasoning_source.unwrap_or("reasoning_content");
     let rewrite_reasoning = ensure_reasoning || reasoning_field != "reasoning_content";
     let keep_wire = !websocket && !rewrite_reasoning && protocol != GEMINI_PROTOCOL;
-    let (path, codec_headers, body, preserve_upstream_errors) = match request {
-        Inference::Handle(handle) => {
-            let endpoint = common::endpoint(protocol)?;
-            let patch = EncodePatch {
-                mid_conversation_system: crate::parameters::instruction_capability(
-                    provider, endpoint, None,
-                ),
-                target_controls: true,
-                compatible_thinking: true,
-                anthropic_metadata: true,
-                reasoning_field: (reasoning_field == "reasoning")
-                    .then_some(ReasoningField::Reasoning),
-                ensure_reasoning_field: ensure_reasoning,
-                imported_tool_history: protocol == GEMINI_PROTOCOL,
-                responses_websocket: websocket,
-                ..Default::default()
-            };
-            let encoded = handle.encode_from_handle(model, provider.hard_output_limit(), &patch)?;
-            (
-                encoded.path,
-                encoded.headers,
-                Outbound::Handle(encoded.body),
-                encoded.native_compaction,
-            )
+    let omit_tools = vendor_id == "ollama"
+        && match &request {
+            Inference::Request(request) => {
+                request
+                    .tools
+                    .as_ref()
+                    .is_some_and(|tools| !tools.is_empty())
+                    || request.tool_choice.is_some()
+            }
+            Inference::Handle(_) => provider
+                .operation_metadata
+                .get("inference_has_tools")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    common::plugin_error(ErrorKind::Invalid, "missing inference tools hint")
+                })?,
         }
-        Inference::Request(mut request) => {
-            request.model = model.to_owned();
+        && !ollama_supports_tools(host, provider)?;
+    let patch = EncodePatch {
+        adjustment: omit_tools.then_some(RequestAdjustment::OmitTools),
+        compatible_thinking: true,
+        reasoning_field: (reasoning_field == "reasoning").then_some(ReasoningField::Reasoning),
+        ensure_reasoning_field: ensure_reasoning,
+        imported_tool_history: protocol == GEMINI_PROTOCOL,
+        responses_websocket: websocket,
+        ..Default::default()
+    };
+    let (encoded, preserve_upstream_errors) =
+        request.encode(provider, protocol, model, None, patch, |mut request| {
+            if omit_tools {
+                request.tools = None;
+                request.tool_choice = None;
+            }
             if !matches!(protocol, COHERE_PROTOCOL | GATEWAY_PROTOCOL) {
                 thinking::apply(vendor_id, provider, protocol, &mut request)?;
             }
@@ -195,16 +182,17 @@ fn execute_inference(
                     &request,
                 );
             let encoded =
-                crate::parameters::encode_deferred(provider, protocol, *request, None, keep_wire)?;
-            (
-                encoded.path,
-                encoded.headers,
-                Outbound::Local(encoded.body),
-                preserve,
-            )
-        }
-    };
-    let (url, headers) = inference_target(vendor_id, provider, protocol, &path, &codec_headers)?;
+                crate::parameters::encode_deferred(provider, protocol, request, None, keep_wire)?;
+            Ok((encoded, preserve))
+        })?;
+    let (url, headers) = inference_target(
+        vendor_id,
+        provider,
+        protocol,
+        &encoded.path,
+        &encoded.headers,
+    )?;
+    let body = encoded.body;
     if websocket {
         let mut url = url::Url::parse(&url)
             .map_err(|_| common::plugin_error(ErrorKind::Invalid, "invalid Responses URL"))?;
@@ -1014,14 +1002,10 @@ fn discovered_model(value: &Value) -> Result<DiscoveredModel, PluginError> {
     })
 }
 
-fn prepare_ollama_request(
+fn ollama_supports_tools(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    request: &mut AiRequest,
-) -> Result<(), PluginError> {
-    if request.tools.as_ref().is_none_or(Vec::is_empty) && request.tool_choice.is_none() {
-        return Ok(());
-    }
+) -> Result<bool, PluginError> {
     let model = provider
         .model
         .as_deref()
@@ -1082,11 +1066,7 @@ fn prepare_ollama_request(
         .iter()
         .filter_map(Value::as_str)
         .any(|capability| capability == "tools");
-    if !supports_tools {
-        request.tools = None;
-        request.tool_choice = None;
-    }
-    Ok(())
+    Ok(supports_tools)
 }
 
 fn credential<'a>(provider: &'a ProviderSnapshot, key: &str) -> Result<&'a str, PluginError> {
