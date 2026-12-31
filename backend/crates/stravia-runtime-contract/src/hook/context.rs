@@ -739,6 +739,7 @@ impl ContextSnapshot {
                 occurrences.entry(key).or_default().previous.push(item.id());
             }
         }
+        let common_prefix = &old[..common];
         let needs_occurrences = previous.is_some() && common < self.items.len();
         self.checkpoints.clear();
         self.checkpoints.reserve(self.items.len());
@@ -770,8 +771,8 @@ impl ContextSnapshot {
                     needs_occurrences.then(|| ContextItemId::original_digest(&canonical, 0)),
                 )
             };
-            if index < common {
-                *item.id_mut() = old[index].id().clone();
+            if let Some(previous_item) = common_prefix.get(index) {
+                *item.id_mut() = previous_item.id().clone();
             }
             if let Some(first) = first {
                 let group = occurrences.entry(first).or_default();
