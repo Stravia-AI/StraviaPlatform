@@ -146,7 +146,7 @@ pub fn item_equal(left: &AiItem, right: &AiItem) -> bool {
 pub fn item_hashes(items: &[AiItem]) -> Vec<[u8; 32]> {
     items
         .iter()
-        .flat_map(history_units)
+        .flat_map(borrowed_history_units)
         .map(|value| history_unit_hash(&value))
         .collect()
 }
@@ -158,7 +158,7 @@ pub(super) fn item_hashes_and_unit_offsets(items: &[AiItem]) -> (Vec<[u8; 32]>, 
     let mut offsets = Vec::with_capacity(items.len() + 1);
     offsets.push(0);
     for item in items {
-        for unit in history_units(item) {
+        for unit in borrowed_history_units(item) {
             hashes.push(history_unit_hash(&unit));
         }
         offsets.push(hashes.len());
@@ -467,6 +467,17 @@ impl serde::Serialize for HistoryUnit<'_> {
         }
         map.end()
     }
+}
+
+// 与比较路径共用单元边界。纯文本（含带调用 ID 的工具输出）无需分配单元素 Vec。
+fn borrowed_history_units(item: &AiItem) -> impl Iterator<Item = HistoryUnit<'_>> {
+    let (single, many) = match &item.content {
+        MessageContent::Text(text) if item.tool_calls.is_none() && item.meta.is_none() => {
+            (Some(HistoryUnit::Text { item, text }), Vec::new())
+        }
+        _ => (None, history_units(item)),
+    };
+    single.into_iter().chain(many)
 }
 
 fn history_units(item: &AiItem) -> Vec<HistoryUnit<'_>> {
@@ -880,19 +891,9 @@ pub fn history_item_refs_equal<'a>(
     left: impl IntoIterator<Item = &'a AiItem>,
     right: impl IntoIterator<Item = &'a AiItem>,
 ) -> bool {
-    fn comparison_units(item: &AiItem) -> impl Iterator<Item = HistoryUnit<'_>> {
-        // 不跨条目假设单元边界一致；纯文本无需为唯一的借用单元分配 Vec。
-        let (single, many) = match &item.content {
-            MessageContent::Text(text) if item.tool_calls.is_none() && item.meta.is_none() => {
-                (Some(HistoryUnit::Text { item, text }), Vec::new())
-            }
-            _ => (None, history_units(item)),
-        };
-        single.into_iter().chain(many)
-    }
     left.into_iter()
-        .flat_map(comparison_units)
-        .eq(right.into_iter().flat_map(comparison_units))
+        .flat_map(borrowed_history_units)
+        .eq(right.into_iter().flat_map(borrowed_history_units))
 }
 
 pub fn append_history_context_hash(previous: &[u8; 32], item: &AiItem) -> [u8; 32] {
@@ -904,9 +905,9 @@ pub fn append_history_context_hash_with_count(
     previous: &[u8; 32],
     item: &AiItem,
 ) -> ([u8; 32], usize) {
-    let units = history_units(item);
-    let count = units.len();
-    let hash = units.into_iter().fold(*previous, |previous, value| {
+    let mut count = 0;
+    let hash = borrowed_history_units(item).fold(*previous, |previous, value| {
+        count += 1;
         append_history_unit_hash(previous, &value)
     });
     (hash, count)
@@ -995,10 +996,7 @@ impl<'a> Blake3Writer<'a> {
         self.hasher.update(&self.buffer[..self.used]);
         self.used = 0;
     }
-}
-
-impl std::io::Write for Blake3Writer<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn update(&mut self, bytes: &[u8]) {
         if bytes.len() > self.buffer.len() - self.used {
             self.drain();
         }
@@ -1008,6 +1006,12 @@ impl std::io::Write for Blake3Writer<'_> {
             self.buffer[self.used..self.used + bytes.len()].copy_from_slice(bytes);
             self.used += bytes.len();
         }
+    }
+}
+
+impl std::io::Write for Blake3Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
