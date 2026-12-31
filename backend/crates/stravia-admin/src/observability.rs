@@ -353,7 +353,23 @@ impl AdminService {
                 self.gw.observation.writer_queue_depth(),
             );
         }
-        stravia_core::performance::metrics_snapshot()
+        use std::fmt::Write as _;
+        let mut metrics = stravia_core::performance::metrics_snapshot()?;
+        // 调度计数独立于录制窗口，按实例累计。名称和标签仅来自固定的内部计数器。
+        let snapshot = self.gw.rpm_admission.metrics_snapshot();
+        if let Some(groups) = snapshot.as_object() {
+            for (name, value) in groups {
+                let _ = writeln!(metrics, "# TYPE stravia_{name} counter");
+                if let Some(events) = value.as_object() {
+                    for (event, count) in events {
+                        let _ = writeln!(metrics, "stravia_{name}{{event=\"{event}\"}} {count}");
+                    }
+                } else {
+                    let _ = writeln!(metrics, "stravia_{name} {value}");
+                }
+            }
+        }
+        Some(metrics)
     }
 
     pub fn performance_timeline(&self) -> serde_json::Value {

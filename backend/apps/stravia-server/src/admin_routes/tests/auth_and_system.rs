@@ -774,6 +774,20 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
     assert_eq!(metrics.status(), StatusCode::OK);
     let metrics = String::from_utf8(to_bytes(metrics.into_body(), usize::MAX).await?.to_vec())?;
     assert!(metrics.contains("operation=\"test.admin_export\""));
+    for sample in [
+        "stravia_rpm_reject_total{event=\"provider\"}",
+        "stravia_rpm_queue_outcome_total{event=\"full\"}",
+        "stravia_fresh_soft_waterline_spill_total",
+        "stravia_affiliated_routing_total{event=\"hit\"}",
+        "stravia_peak_ewma_switch_total",
+        "stravia_peak_ewma_probe_total",
+    ] {
+        assert!(metrics.contains(&format!("{sample} 0\n")), "{sample}");
+        assert!(
+            archived_metrics.contains(&format!("{sample} 0\n")),
+            "{sample}"
+        );
+    }
     gateway.shutdown().await;
     Ok(())
 }
