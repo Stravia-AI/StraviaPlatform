@@ -27,7 +27,9 @@ pub fn native_compaction_item(item: &crate::protocol::ir::AiItem) -> Option<serd
     Some(serde_json::Value::Object(wire))
 }
 
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 use super::{
     AiItem, AiRequest, ContentBlock, DocumentSource, MediaSource, MessageContent, ToolSpec,
@@ -169,8 +171,26 @@ pub fn history_unit_count(items: &[AiItem]) -> usize {
 }
 
 enum HistoryUnit<'a> {
-    Text { item: &'a AiItem, text: &'a str },
+    Text {
+        item: &'a AiItem,
+        text: &'a str,
+    },
+    ToolCall {
+        id: &'a str,
+        name: &'a str,
+        arguments: Cow<'a, Value>,
+    },
+    ToolOutput {
+        id: &'a str,
+        output: &'a Value,
+        is_error: Option<bool>,
+    },
     Owned(serde_json::Value),
+}
+
+// serde_json 的特性可能由其他依赖统一开启；沿用 Value 的实际字段顺序。
+pub(crate) fn json_insertion_order() -> bool {
+    HistoryObject::Text.keys()[0] == "type"
 }
 
 // A real JSON Map preserves the established order with or without
@@ -273,12 +293,58 @@ impl PartialEq for HistoryUnit<'_> {
                         }
                     }
             }
+            (
+                Self::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                },
+                Self::ToolCall {
+                    id: b,
+                    name: n,
+                    arguments: args,
+                },
+            ) => id == b && name == n && arguments == args,
+            (
+                Self::ToolOutput {
+                    id,
+                    output,
+                    is_error,
+                },
+                Self::ToolOutput {
+                    id: b,
+                    output: data,
+                    is_error: err,
+                },
+            ) => id == b && output == data && is_error == err,
+            (
+                Self::ToolOutput {
+                    id,
+                    output,
+                    is_error,
+                },
+                Self::Text { item, text },
+            )
+            | (
+                Self::Text { item, text },
+                Self::ToolOutput {
+                    id,
+                    output,
+                    is_error,
+                },
+            ) => {
+                text_unit_kind(item) == 1
+                    && item.tool_call_id.as_deref() == Some(*id)
+                    && is_error.is_none()
+                    && output.as_str() == Some(*text)
+            }
             // Mixed schemas still compare exact semantic values, not digests.
             (Self::Owned(value), borrowed) | (borrowed, Self::Owned(value)) => {
                 *value
                     == serde_json::to_value(borrowed)
                         .expect("canonical history unit must serialize")
             }
+            _ => false,
         }
     }
 }
@@ -303,11 +369,66 @@ impl serde::Serialize for HistoryText<'_> {
 impl serde::Serialize for HistoryUnit<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let Self::Text { item, text } = self else {
-            let Self::Owned(value) = self else {
-                unreachable!()
-            };
-            return serde::Serialize::serialize(value, serializer);
+        let (item, text) = match self {
+            Self::Text { item, text } => (item, text),
+            Self::Owned(value) => return serde::Serialize::serialize(value, serializer),
+            Self::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                #[derive(serde::Serialize)]
+                struct Call<'a> {
+                    arguments: &'a Value,
+                    id: &'a str,
+                    name: &'a str,
+                }
+                #[derive(serde::Serialize)]
+                struct OrderedCall<'a> {
+                    id: &'a str,
+                    name: &'a str,
+                    arguments: &'a Value,
+                }
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("role", "assistant")?;
+                if json_insertion_order() {
+                    map.serialize_entry(
+                        "tool_call",
+                        &OrderedCall {
+                            id,
+                            name,
+                            arguments,
+                        },
+                    )?;
+                } else {
+                    map.serialize_entry(
+                        "tool_call",
+                        &Call {
+                            id,
+                            name,
+                            arguments,
+                        },
+                    )?;
+                }
+                return map.end();
+            }
+            Self::ToolOutput {
+                id,
+                output,
+                is_error,
+            } => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                for key in HistoryObject::Tool.keys() {
+                    match key.as_str() {
+                        "role" => map.serialize_entry(key, "tool")?,
+                        "tool_call_id" => map.serialize_entry(key, id)?,
+                        "output" => map.serialize_entry(key, output)?,
+                        "is_error" => map.serialize_entry(key, is_error)?,
+                        _ => unreachable!(),
+                    }
+                }
+                return map.end();
+            }
         };
         let assistant = item.role == super::Role::Assistant;
         let tool = item.role == super::Role::Tool && item.tool_call_id.is_some();
@@ -349,22 +470,52 @@ impl serde::Serialize for HistoryUnit<'_> {
 }
 
 fn history_units(item: &AiItem) -> Vec<HistoryUnit<'_>> {
-    // Complex content and native wrappers retain the canonical projection.
-    if let MessageContent::Text(text) = &item.content
-        && history_native_item_fields(item).is_none()
-    {
-        let mut units = Vec::new();
-        if item.role == super::Role::Assistant {
-            let mut tail = Vec::new();
-            assistant_history_tail(item, &mut tail, &[]);
-            if !text.is_empty() || tail.is_empty() {
+    if history_native_item_fields(item).is_none() {
+        if let MessageContent::Text(text) = &item.content {
+            let mut units = Vec::with_capacity(1 + item.tool_calls.as_ref().map_or(0, Vec::len));
+            if !text.is_empty() || item.role != super::Role::Assistant {
                 units.push(HistoryUnit::Text { item, text });
             }
-            units.extend(tail.into_iter().map(HistoryUnit::Owned));
-        } else {
-            units.push(HistoryUnit::Text { item, text });
+            if item.role == super::Role::Assistant {
+                assistant_history_tail(item, &mut units, &[]);
+                if units.is_empty() {
+                    units.push(HistoryUnit::Text { item, text });
+                }
+            }
+            return units;
         }
-        return units;
+        if item.role == super::Role::Assistant
+            && !item.is_compaction_trigger()
+            && !item.is_compaction()
+        {
+            return assistant_history_units(item);
+        }
+        if let MessageContent::Blocks(blocks) = &item.content
+            && !blocks.is_empty()
+            && blocks
+                .iter()
+                .all(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        {
+            return blocks
+                .iter()
+                .map(|block| {
+                    let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        ..
+                    } = block
+                    else {
+                        unreachable!()
+                    };
+                    HistoryUnit::ToolOutput {
+                        id: tool_use_id,
+                        output: content,
+                        is_error: *is_error,
+                    }
+                })
+                .collect();
+        }
     }
     history_item_values(item)
         .into_iter()
@@ -415,7 +566,15 @@ pub fn history_item_values(item: &AiItem) -> Vec<serde_json::Value> {
             ("native_compaction".into(), native),
         ]))]
     } else if item.role == super::Role::Assistant {
-        assistant_history_values(item)
+        assistant_history_units(item)
+            .into_iter()
+            .map(|unit| match unit {
+                HistoryUnit::Owned(value) => value,
+                other => {
+                    serde_json::to_value(other).expect("canonical assistant unit must serialize")
+                }
+            })
+            .collect()
     } else if let Some(values) = tool_output_history_values(item) {
         values
     } else {
@@ -495,21 +654,21 @@ fn history_item_value(item: &AiItem) -> serde_json::Value {
     ]))
 }
 
-fn assistant_history_values(item: &AiItem) -> Vec<serde_json::Value> {
-    let mut values = Vec::new();
+fn assistant_history_units(item: &AiItem) -> Vec<HistoryUnit<'_>> {
+    let mut values = Vec::with_capacity(1 + item.tool_calls.as_ref().map_or(0, Vec::len));
     let mut text = String::new();
     let mut represented_tool_calls = Vec::new();
 
-    let flush_text = |values: &mut Vec<serde_json::Value>, text: &mut String| {
+    let flush_text = |values: &mut Vec<HistoryUnit<'_>>, text: &mut String| {
         if !text.is_empty() {
-            values.push(assistant_content_value(serde_json::Value::Object(
-                serde_json::Map::from_iter([
+            values.push(HistoryUnit::Owned(assistant_content_value(
+                serde_json::Value::Object(serde_json::Map::from_iter([
                     ("type".into(), serde_json::json!("text")),
                     (
                         "text".into(),
                         serde_json::Value::String(std::mem::take(text)),
                     ),
-                ]),
+                ])),
             )));
         }
     };
@@ -525,7 +684,10 @@ fn assistant_history_values(item: &AiItem) -> Vec<serde_json::Value> {
                         signature,
                     } => {
                         flush_text(&mut values, &mut text);
-                        values.push(reasoning_value(thinking.clone(), signature.as_deref()));
+                        values.push(HistoryUnit::Owned(reasoning_value(
+                            thinking.clone(),
+                            signature.as_deref(),
+                        )));
                     }
                     ContentBlock::Reasoning {
                         summary,
@@ -533,23 +695,31 @@ fn assistant_history_values(item: &AiItem) -> Vec<serde_json::Value> {
                         encrypted_content,
                     } => {
                         flush_text(&mut values, &mut text);
-                        values.push(assistant_content_value(serde_json::json!({
-                            "type": "reasoning",
-                            "summary": summary,
-                            "content": content,
-                            "encrypted_content": encrypted_content,
-                        })));
+                        values.push(HistoryUnit::Owned(assistant_content_value(
+                            serde_json::json!({
+                                "type": "reasoning",
+                                "summary": summary,
+                                "content": content,
+                                "encrypted_content": encrypted_content,
+                            }),
+                        )));
                     }
                     ContentBlock::ToolUse {
                         id, name, input, ..
                     } => {
                         flush_text(&mut values, &mut text);
                         represented_tool_calls.push(id.as_str());
-                        values.push(tool_call_value(id, name, input.clone()));
+                        values.push(HistoryUnit::ToolCall {
+                            id,
+                            name,
+                            arguments: Cow::Borrowed(input),
+                        });
                     }
                     other => {
                         flush_text(&mut values, &mut text);
-                        values.push(assistant_content_value(history_content_block_value(other)));
+                        values.push(HistoryUnit::Owned(assistant_content_value(
+                            history_content_block_value(other),
+                        )));
                     }
                 }
             }
@@ -560,17 +730,14 @@ fn assistant_history_values(item: &AiItem) -> Vec<serde_json::Value> {
     assistant_history_tail(item, &mut values, &represented_tool_calls);
 
     if values.is_empty() {
-        values.push(assistant_content_value(serde_json::json!({
-            "type": "text",
-            "text": "",
-        })));
+        values.push(HistoryUnit::Text { item, text: "" });
     }
     values
 }
 
-fn assistant_history_tail(
-    item: &AiItem,
-    values: &mut Vec<serde_json::Value>,
+fn assistant_history_tail<'a>(
+    item: &'a AiItem,
+    values: &mut Vec<HistoryUnit<'a>>,
     represented_tool_calls: &[&str],
 ) {
     for call in item.tool_calls.iter().flatten() {
@@ -583,7 +750,11 @@ fn assistant_history_tail(
             serde_json::from_str(&call.arguments)
                 .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()))
         };
-        values.push(tool_call_value(&call.id, &call.name, arguments));
+        values.push(HistoryUnit::ToolCall {
+            id: &call.id,
+            name: &call.name,
+            arguments: Cow::Owned(arguments),
+        });
     }
 
     if let Some(artifact_references) = item
@@ -591,10 +762,10 @@ fn assistant_history_tail(
         .as_ref()
         .and_then(|meta| meta.get("__stravia_artifact_references"))
     {
-        values.push(serde_json::json!({
+        values.push(HistoryUnit::Owned(serde_json::json!({
             "role": "assistant",
             "artifact_references": artifact_references,
-        }));
+        })));
     }
 }
 
@@ -679,6 +850,7 @@ fn reasoning_value(text: String, encrypted_content: Option<&str>) -> serde_json:
     ])))
 }
 
+#[cfg(test)]
 fn tool_call_value(id: &str, name: &str, arguments: serde_json::Value) -> serde_json::Value {
     serde_json::Value::Object(serde_json::Map::from_iter([
         ("role".into(), serde_json::json!("assistant")),
@@ -708,9 +880,19 @@ pub fn history_item_refs_equal<'a>(
     left: impl IntoIterator<Item = &'a AiItem>,
     right: impl IntoIterator<Item = &'a AiItem>,
 ) -> bool {
+    fn comparison_units(item: &AiItem) -> impl Iterator<Item = HistoryUnit<'_>> {
+        // 不跨条目假设单元边界一致；纯文本无需为唯一的借用单元分配 Vec。
+        let (single, many) = match &item.content {
+            MessageContent::Text(text) if item.tool_calls.is_none() && item.meta.is_none() => {
+                (Some(HistoryUnit::Text { item, text }), Vec::new())
+            }
+            _ => (None, history_units(item)),
+        };
+        single.into_iter().chain(many)
+    }
     left.into_iter()
-        .flat_map(history_units)
-        .eq(right.into_iter().flat_map(history_units))
+        .flat_map(comparison_units)
+        .eq(right.into_iter().flat_map(comparison_units))
 }
 
 pub fn append_history_context_hash(previous: &[u8; 32], item: &AiItem) -> [u8; 32] {
@@ -794,6 +976,52 @@ fn needs_json_escape(bytes: &[u8]) -> bool {
         .any(|&b| b < 0x20 || b == b'"' || b == b'\\')
 }
 
+// 将 JSON 标点等碎片合并成连续块，长字符串直接交给 BLAKE3。
+pub(crate) struct Blake3Writer<'a> {
+    hasher: &'a mut blake3::Hasher,
+    buffer: [u8; 512],
+    used: usize,
+}
+
+impl<'a> Blake3Writer<'a> {
+    pub(crate) fn new(hasher: &'a mut blake3::Hasher) -> Self {
+        Self {
+            hasher,
+            buffer: [0; 512],
+            used: 0,
+        }
+    }
+    fn drain(&mut self) {
+        self.hasher.update(&self.buffer[..self.used]);
+        self.used = 0;
+    }
+}
+
+impl std::io::Write for Blake3Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.buffer.len() - self.used {
+            self.drain();
+        }
+        if bytes.len() >= self.buffer.len() {
+            self.hasher.update(bytes);
+        } else {
+            self.buffer[self.used..self.used + bytes.len()].copy_from_slice(bytes);
+            self.used += bytes.len();
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.drain();
+        Ok(())
+    }
+}
+
+impl Drop for Blake3Writer<'_> {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
 fn history_unit_hash(unit: &HistoryUnit<'_>) -> [u8; 32] {
     if let HistoryUnit::Text { item, text } = unit
         && item.role == super::Role::Assistant
@@ -802,7 +1030,10 @@ fn history_unit_hash(unit: &HistoryUnit<'_>) -> [u8; 32] {
         let (prefix, suffix) = assistant_text_json_envelope();
         return blake3_slices(&[prefix.as_bytes(), text.as_bytes(), suffix.as_bytes()]);
     }
-    json_hash(unit)
+    let mut hasher = blake3::Hasher::new();
+    serde_json::to_writer(Blake3Writer::new(&mut hasher), unit)
+        .expect("canonical history unit must serialize");
+    hasher.finalize().into()
 }
 
 fn append_history_unit_hash(previous: [u8; 32], unit: &HistoryUnit<'_>) -> [u8; 32] {
@@ -1323,6 +1554,71 @@ mod tests {
         assert_eq!((incremental, incremental_count), (expected, count));
         assert_eq!(history_unit_count(items), count);
         assert_eq!(item_hashes(items), hashes);
+    }
+
+    #[test]
+    fn borrowed_units_match_legacy_value_bytes() {
+        use crate::protocol::ir::{AiItemMetadata, Role, ToolCall};
+        use serde_json::json;
+        let mut item = AiItem::output_text("");
+        item.content = MessageContent::Blocks(vec![
+            ContentBlock::ToolUse {
+                id: "a".into(),
+                name: "use".into(),
+                input: json!({"z":1,"a":["中\n"]}),
+                cache_control: None,
+            },
+            ContentBlock::Reasoning {
+                summary: vec!["summary".into()],
+                content: vec![],
+                encrypted_content: Some("cipher".into()),
+            },
+        ]);
+        item.tool_calls = Some(vec![
+            ToolCall::json("a", "use", "{}"),
+            ToolCall::json("b", "json", r#"{"y":2,"x":1}"#),
+            ToolCall::plain_text("c", "text", "[1]"),
+            ToolCall::json("d", "bad", "{"),
+        ]);
+        item.meta = Some(AiItemMetadata::boxed(
+            json!({"__stravia_artifact_references":["file"]}),
+        ));
+        let expected = [
+            tool_call_value("a", "use", json!({"z":1,"a":["中\n"]})),
+            assistant_content_value(
+                json!({"type":"reasoning","summary":["summary"],"content":[],"encrypted_content":"cipher"}),
+            ),
+            tool_call_value("b", "json", json!({"x":1,"y":2})),
+            tool_call_value("c", "text", json!("[1]")),
+            tool_call_value("d", "bad", json!("{")),
+            json!({"role":"assistant","artifact_references":["file"]}),
+        ];
+        let units = history_units(&item);
+        assert_eq!(units.len(), expected.len());
+        for (unit, value) in units.iter().zip(expected) {
+            assert_eq!(
+                serde_json::to_vec(unit).unwrap(),
+                serde_json::to_vec(&value).unwrap()
+            );
+        }
+        let result = AiItem {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "a".into(),
+                content: json!(["x", false]),
+                content_kind: None,
+                is_error: Some(false),
+                cache_control: None,
+            }]),
+            tool_call_id: None,
+            tool_calls: None,
+            meta: None,
+        };
+        assert_eq!(
+            serde_json::to_vec(&history_units(&result)[0]).unwrap(),
+            serde_json::to_vec(&tool_output_value("a", json!(["x", false]), Some(false))).unwrap()
+        );
+        assert_borrowed_history_matches_owned(&[item, result]);
     }
 
     #[test]

@@ -5,7 +5,34 @@ use std::io::{self, Write};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stravia_runtime_contract::Principal;
-use stravia_runtime_contract::protocol::ir::canonical;
+use stravia_runtime_contract::protocol::ir::{AiRequest, CanonicalPrefixView, canonical};
+
+pub(super) fn matching_prefix<'a>(
+    request: &AiRequest,
+    prefix: Option<&'a CanonicalPrefixView>,
+) -> Option<&'a CanonicalPrefixView> {
+    prefix.filter(|view| {
+        view.matches(request) && view.leading_control_items() == 0 && !view.has_compaction_trigger()
+    })
+}
+
+fn gap_proof(
+    request: &AiRequest,
+    gap: usize,
+    controls: &AiRequest,
+    prefix: Option<&CanonicalPrefixView>,
+) -> Option<([u8; 32], usize, [u8; 32])> {
+    let items = request.items.get(..gap)?;
+    let (hash, units) = match matching_prefix(request, prefix) {
+        Some(view) => *view.history_prefixes().get(gap)?,
+        None => canonical::history_context_hash_with_count(items),
+    };
+    let controls = matching_prefix(controls, prefix).map_or_else(
+        || canonical::history_request_controls_hash(controls),
+        CanonicalPrefixView::history_controls_hash,
+    );
+    Some((hash, units, controls))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SourceHistoryProof {
@@ -19,7 +46,22 @@ pub(crate) struct SourceHistoryProof {
 pub(crate) fn source_history_proof(
     request: &stravia_runtime_contract::protocol::ir::AiRequest,
 ) -> SourceHistoryProof {
+    source_history_proof_with_prefix(request, None)
+}
+
+pub(crate) fn source_history_proof_with_prefix(
+    request: &AiRequest,
+    prefix: Option<&CanonicalPrefixView>,
+) -> SourceHistoryProof {
     let request = super::canonical_client_history_request(request);
+    if let Some(view) = matching_prefix(&request, prefix) {
+        let (hash, units) = view.history_prefixes()[request.items.len()];
+        return SourceHistoryProof {
+            hash,
+            units: units as u64,
+            items: request.items.len() as u64,
+        };
+    }
     let mut hash = canonical::history_context_hash(&[]);
     let mut units = 0u64;
     let mut items = 0u64;
@@ -75,8 +117,18 @@ pub(crate) fn history_boundary_candidate(
     request: &stravia_runtime_contract::protocol::ir::AiRequest,
     item_gap: usize,
 ) -> Option<super::HistoryBoundaryCandidate> {
-    let prefix = request.items.get(..item_gap)?;
-    let (source_prefix_hash, units) = canonical::history_context_hash_with_count(prefix);
+    history_boundary_candidate_with_prefix(admission_id, window, request, item_gap, None)
+}
+
+pub(crate) fn history_boundary_candidate_with_prefix(
+    admission_id: impl Into<String>,
+    window: VirtualWindow,
+    request: &AiRequest,
+    item_gap: usize,
+    prefix: Option<&CanonicalPrefixView>,
+) -> Option<super::HistoryBoundaryCandidate> {
+    let (source_prefix_hash, units, source_controls_hash) =
+        gap_proof(request, item_gap, request, prefix)?;
     Some(super::HistoryBoundaryCandidate {
         id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
         window_id: window.id,
@@ -84,7 +136,7 @@ pub(crate) fn history_boundary_candidate(
         source_item_gap: u64::try_from(item_gap).ok()?,
         source_unit_gap: u64::try_from(units).ok()?,
         source_prefix_hash,
-        source_controls_hash: canonical::history_request_controls_hash(request),
+        source_controls_hash,
     })
 }
 
@@ -105,13 +157,23 @@ impl super::HistoryBoundaryCandidate {
         item_gap: usize,
         controls: &stravia_runtime_contract::protocol::ir::AiRequest,
     ) -> Option<Self> {
-        let prefix = request.items.get(..item_gap)?;
-        let (source_prefix_hash, units) = canonical::history_context_hash_with_count(prefix);
+        self.at_projected_gap_with_controls_with_prefix(request, item_gap, controls, None)
+    }
+
+    pub(crate) fn at_projected_gap_with_controls_with_prefix(
+        &self,
+        request: &AiRequest,
+        item_gap: usize,
+        controls: &AiRequest,
+        prefix: Option<&CanonicalPrefixView>,
+    ) -> Option<Self> {
+        let (source_prefix_hash, units, source_controls_hash) =
+            gap_proof(request, item_gap, controls, prefix)?;
         Some(Self {
             source_item_gap: u64::try_from(item_gap).ok()?,
             source_unit_gap: u64::try_from(units).ok()?,
             source_prefix_hash,
-            source_controls_hash: canonical::history_request_controls_hash(controls),
+            source_controls_hash,
             ..self.clone()
         })
     }
@@ -126,19 +188,41 @@ pub(crate) fn project_history_boundaries(
     current: &super::HistoryBoundaryCandidate,
     retained: &[super::HistoryBoundaryCandidate],
 ) -> Option<super::turn_lineage::HistoryBoundaryMap> {
+    project_history_boundaries_with_prefix(request, current, retained, None)
+}
+
+pub(crate) fn project_history_boundaries_with_prefix(
+    request: &AiRequest,
+    current: &super::HistoryBoundaryCandidate,
+    retained: &[super::HistoryBoundaryCandidate],
+    prefix: Option<&CanonicalPrefixView>,
+) -> Option<super::turn_lineage::HistoryBoundaryMap> {
     let current_gap = usize::try_from(current.source_item_gap).ok()?;
-    let mut prefixes = Vec::with_capacity(request.items.len() + 1);
-    let mut digest = canonical::history_context_hash(&[]);
-    let mut unit_count = 0u64;
-    prefixes.push((unit_count, digest));
-    for item in &request.items {
-        let (next, units) = canonical::append_history_context_hash_with_count(&digest, item);
-        digest = next;
-        unit_count = unit_count.checked_add(u64::try_from(units).ok()?)?;
-        prefixes.push((unit_count, digest));
-    }
-    if *prefixes.get(current_gap)? != (current.source_unit_gap, current.source_prefix_hash)
-        || canonical::history_request_controls_hash(request) != current.source_controls_hash
+    let owned;
+    let (prefixes, controls) = if let Some(view) = matching_prefix(request, prefix) {
+        (view.history_prefixes(), view.history_controls_hash())
+    } else {
+        let mut values = Vec::with_capacity(request.items.len() + 1);
+        let (mut digest, mut units) = canonical::history_context_hash_with_count(&[]);
+        values.push((digest, units));
+        for item in &request.items {
+            let (next, count) = canonical::append_history_context_hash_with_count(&digest, item);
+            digest = next;
+            units = units.checked_add(count)?;
+            values.push((digest, units));
+        }
+        owned = values;
+        (
+            owned.as_slice(),
+            canonical::history_request_controls_hash(request),
+        )
+    };
+    if *prefixes.get(current_gap)?
+        != (
+            current.source_prefix_hash,
+            usize::try_from(current.source_unit_gap).ok()?,
+        )
+        || controls != current.source_controls_hash
     {
         return None;
     }
@@ -150,9 +234,10 @@ pub(crate) fn project_history_boundaries(
         if fact.id == current.id {
             continue;
         }
-        let start = prefixes.partition_point(|(units, _)| *units < fact.source_unit_gap);
-        let end = prefixes.partition_point(|(units, _)| *units <= fact.source_unit_gap);
-        if end != start + 1 || prefixes.get(start)?.1 != fact.source_prefix_hash {
+        let gap = usize::try_from(fact.source_unit_gap).ok()?;
+        let start = prefixes.partition_point(|(_, units)| *units < gap);
+        let end = prefixes.partition_point(|(_, units)| *units <= gap);
+        if end != start + 1 || prefixes.get(start)?.0 != fact.source_prefix_hash {
             return None;
         }
         boundaries.push(super::turn_lineage::HistoryBoundary {
@@ -172,6 +257,80 @@ pub(crate) fn project_history_boundaries(
         boundaries,
         current_boundary_id: current.id.to_string(),
     })
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+    use crate::generation_chain::GenerationChainState;
+    use std::sync::Arc;
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, ContentBlock, MessageContent, Role, ToolCall,
+    };
+
+    #[test]
+    fn prefix_proofs_match_full_projection_and_reject_stale_snapshots() {
+        let mut call = AiItem::output_text("calling");
+        call.tool_calls = Some(vec![ToolCall::json("a", "lookup", "{}")]);
+        let mut request = Arc::new(AiRequest::new(
+            "model",
+            vec![call, AiItem::output_text("answer")],
+        ));
+        let view = CanonicalPrefixView::new(request.clone());
+        let prefix = Some(&view);
+        assert_eq!(
+            source_history_proof_with_prefix(&request, prefix),
+            source_history_proof(&request)
+        );
+        let state = |request: &AiRequest| {
+            GenerationChainState::from_request_with_prefix(request, "target", None, prefix)
+        };
+        assert_eq!(
+            state(&request),
+            GenerationChainState::from_request(&request, "target", None)
+        );
+        let win = VirtualWindow::root();
+        let retained =
+            history_boundary_candidate_with_prefix("a", win, &request, 1, prefix).unwrap();
+        let current =
+            history_boundary_candidate_with_prefix("a", win, &request, 2, prefix).unwrap();
+        assert_eq!(current.at_projected_gap(&request, 2), Some(current.clone()));
+        let retained = &[retained];
+        let expected = project_history_boundaries(&request, &current, retained).unwrap();
+        assert_eq!(
+            project_history_boundaries_with_prefix(&request, &current, retained, prefix),
+            Some(expected)
+        );
+        let mut controls = (*request).clone();
+        controls.generation.temperature = Some(0.5);
+        assert_eq!(
+            current.at_projected_gap_with_controls_with_prefix(&request, 1, &controls, prefix),
+            current.at_projected_gap_with_controls(&request, 1, &controls)
+        );
+        Arc::make_mut(&mut request).items.swap(0, 1);
+        assert!(
+            project_history_boundaries_with_prefix(&request, &current, retained, prefix).is_none()
+        );
+        assert_eq!(
+            state(&request),
+            GenerationChainState::from_request(&request, "target", None)
+        );
+        assert_eq!(
+            source_history_proof_with_prefix(&request, prefix),
+            source_history_proof(&request)
+        );
+        Arc::make_mut(&mut request).items[0].role = Role::System;
+        let controls = CanonicalPrefixView::new(request.clone());
+        assert!(matching_prefix(&request, Some(&controls)).is_none());
+        Arc::make_mut(&mut request).items[0].role = Role::User;
+        Arc::make_mut(&mut request).items[0].content =
+            MessageContent::Blocks(vec![ContentBlock::CompactionTrigger {}]);
+        let trigger = CanonicalPrefixView::new(request.clone());
+        assert_eq!(
+            source_history_proof_with_prefix(&request, Some(&trigger)).items,
+            1
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
