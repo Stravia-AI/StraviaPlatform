@@ -86,7 +86,7 @@ docker run --rm \
 
 ### 首次启动（四步上手）
 
-1. **初始化实例** —— 打开 <http://127.0.0.1:23471/setup>，粘贴控制台输出的一次性设置令牌，连接外部 PostgreSQL 18 数据库并创建管理员。Redis 为可选项。
+1. **初始化实例** —— 打开 <http://127.0.0.1:23471/setup>，粘贴控制台输出的一次性设置令牌，连接外部 PostgreSQL 18 数据库并创建管理员。运行时仅使用进程内缓存。升级前请移除 `server.toml` 中 `[cache]` 下的旧连接设置，该节只接受 `capacity_mb`。
 2. **添加供应商连接（Provider）** —— 配置 API Key 或 OAuth 通道（Codex、Claude Code、Grok、Devin 等），Stravia 会自动同步可用模型清单。
 3. **创建模型路由（Route）** —— 选择路由用途（对话推理、图片生成或联网搜索）并绑定匹配的上游目标；**Model ID** 即客户端调用名称。
 4. **创建 API Key 并接入客户端** —— 打开**接入客户端**，为 Claude Code、Codex CLI、Gemini CLI 或 OpenCode 生成配置补丁（桌面端支持直接写入）。
@@ -111,7 +111,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 > **升级已有实例前必读：** 请先停机，并**配套备份**完整数据目录（含已安装的 Wasm 插件与本地文件）以及外部数据库 —— 仅备份远程 PostgreSQL 并不完整。
 > - **入站 MCP 已停用。** 升级前请用原 API Key 取回所需的私有结果，它们仍归原 Key，不会迁入 CLI。原 `/mcp` 配置已失效，请手动更新客户端，Stravia 不会自动改写第三方配置。
 > - **上传指引可能自动开启。** 若 API Key 已开启透明注入且配置了可用上传地址，即使先前关闭了上传指引，升级后也可能开始提供指引并签发临时上传授权。
-> - **从 v0.8.x 升级** 时，请先升级到 **v0.9.0**，再安装后续版本。这是最后一个支持将 SQLite 自动迁移到 PostgreSQL 18 的版本。服务端若未内置 PostgreSQL，请先配置外部 PostgreSQL 18 目标库。旧 PostgreSQL 库请用 `stravia-tools migrate-v2` 离线迁移，再用 `stravia-tools verify-v2` 校验。Redis 为可选项。
+> - **从 v0.8.x 升级** 时，请先升级到 **v0.9.0**，再安装后续版本。这是最后一个支持将 SQLite 自动迁移到 PostgreSQL 18 的版本。服务端若未内置 PostgreSQL，请先配置外部 PostgreSQL 18 目标库。旧 PostgreSQL 库请用 `stravia-tools migrate-v2` 离线迁移，再用 `stravia-tools verify-v2` 校验。
 > - **路由用途迁移** 会保留原有对话路由，并将图片生成与外部联网搜索路由独立区分（[详见此处](docs/design/media-generation.md#route-与-provider-接入)）。
 > - **历史存储升级** 会在启动时一次性改写已有对话与请求历史；历史越大耗时越长、所需临时空间越多，且旧版本无法读取升级后的数据库。回退必须恢复备份。
 
@@ -251,8 +251,10 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 | `task dev:desktop` | 以开发模式启动 Tauri 桌面应用 |
 | `task check` | 运行 WebUI 类型检查、ESLint、`rustfmt` 与 Cargo 检查 |
 | `task test` | 运行 WebUI 与 Rust 单元测试 |
-| `task test:all` | 运行完整本地测试矩阵（隔离 Docker PG/Redis + E2E） |
-| `DB_URL=… STRAVIA_TEST_REDIS_URL=… task test:e2e` | 运行 Proxy、Admin、PostgreSQL 18 存储与 v1 升级 E2E 测试 |
+| `task test:all` | 运行完整本地测试矩阵，自动启动隔离的 `postgres:18` 容器并设置测试连接地址 |
+| `DB_URL=… task test:e2e` | 使用隔离的测试服务运行 Proxy、Admin、PostgreSQL 18 存储与 v1 升级 E2E 测试 |
+
+单独运行 PostgreSQL 存储 E2E 时，须将 `DB_URL` 指向隔离的测试数据库。
 
 ---
 

@@ -18,6 +18,7 @@ use stravia_vendor_sdk::platform::{
 use stravia_vendor_sdk::{ErrorKind, ModelErrorKind, PluginError, ProviderSnapshot};
 use wasmtime::component::Resource;
 
+use super::phase_stats::{STATS, Stats};
 use crate::bindings::stravia::codec::{
     open_responses as wit_open_responses, transform as wit_codec,
 };
@@ -27,6 +28,7 @@ use crate::bindings::stravia::platform::{
 use crate::host::{ResponseAccumulatorResource, StreamDecoderResource};
 use crate::request_compat::{serialize_delta_for_guest, serialize_response_for_guest};
 use crate::runtime::StoreState;
+use std::sync::atomic::Ordering::Relaxed;
 
 const MAX_CODEC_RESOURCES: usize = 16;
 // 请求侧对齐 HTTP 入口（140 MiB）并留出 AiRequest 包装余量，避免 Bedrock 等
@@ -308,6 +310,13 @@ impl wit_codec::HostResponseAccumulator for StoreState {
     }
 }
 
+// AiRequest 含任意精度的嵌套 Value；不可经过 f64 中转。
+fn decode_request(bytes: &[u8]) -> Result<AiRequest, wit_codec::CodecError> {
+    check_codec_request_size(bytes, "request JSON")?;
+    serde_json::from_slice(bytes)
+        .map_err(|err| codec_err("invalid", format!("invalid AiRequest JSON: {err}")))
+}
+
 impl wit_codec::Host for StoreState {
     async fn resolve_protocol(
         &mut self,
@@ -341,17 +350,15 @@ impl wit_codec::Host for StoreState {
         request_json: Vec<u8>,
         options_json: Option<Vec<u8>>,
     ) -> wasmtime::Result<Result<wit_codec::EncodedRequest, wit_codec::CodecError>> {
-        if let Err(err) = check_codec_request_size(&request_json, "request JSON") {
-            return Ok(Err(err));
-        }
-        let request: AiRequest = match serde_json::from_slice(&request_json) {
+        let timer = STATS.as_ref().map(|stats| {
+            stats
+                .hostcall_encode_input_bytes
+                .fetch_add(request_json.len() as u64, Relaxed);
+            Stats::time(&stats.hostcall_encode_de_us)
+        });
+        let request = match decode_request(&request_json) {
             Ok(req) => req,
-            Err(err) => {
-                return Ok(Err(codec_err(
-                    "invalid",
-                    format!("invalid AiRequest JSON: {err}"),
-                )));
-            }
+            Err(err) => return Ok(Err(err)),
         };
         let options: Option<Value> = match options_json {
             Some(bytes) => {
@@ -370,12 +377,22 @@ impl wit_codec::Host for StoreState {
             }
             None => None,
         };
+        drop(timer);
+        let _codec = STATS
+            .as_ref()
+            .map(|stats| Stats::time(&stats.hostcall_encode_codec_us));
         match codec::encode_request_with_diagnostics(&egress_protocol, request, options.as_ref()) {
             Ok((encoded, diagnostics)) => {
                 if let Some(count) = diagnostics.mid_conv_system_downgraded_count {
                     self.services.record_mid_conv_system_downgraded(count);
                 }
-                Ok(to_wit_encoded_request(encoded, request_json))
+                let result = to_wit_encoded_request(encoded, request_json);
+                if let (Some(stats), Ok(wire)) = (STATS.as_ref(), &result) {
+                    stats
+                        .hostcall_encode_body_bytes
+                        .fetch_add(wire.body.len() as u64, Relaxed);
+                }
+                Ok(result)
             }
             Err(err) => Ok(Err(to_wit_codec_error(err))),
         }
@@ -619,6 +636,12 @@ impl wit_open_responses::Host for StoreState {
     }
 
     async fn compaction_requested(&mut self, request_json: Vec<u8>) -> wasmtime::Result<bool> {
+        let _timer = STATS.as_ref().map(|stats| {
+            stats
+                .hostcall_native_compaction_bytes
+                .fetch_add(request_json.len() as u64, Relaxed);
+            Stats::time(&stats.hostcall_native_compaction_us)
+        });
         if request_json.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
             return Ok(false);
         }
@@ -858,6 +881,51 @@ impl wit_anthropic_thinking::Host for StoreState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_preserves_numbers_and_rejects_hidden_excess_depth() {
+        let mut request = AiRequest::new("model", vec![]);
+        request
+            .meta
+            .vendor
+            .ingress
+            .insert("__field".into(), Value::Null);
+        let template = serde_json::to_string(&request).unwrap();
+        let fixture =
+            |value: &str| template.replace("\"__field\":null", &format!("\"__field\":{value}"));
+        for literal in ["0.7000", "-0", "1E-19", "1e309", "18446744073709551617"] {
+            let actual = decode_request(fixture(literal).as_bytes()).unwrap();
+            assert_eq!(
+                actual.meta.vendor.ingress["__field"].to_string(),
+                serde_json::from_str::<Value>(literal).unwrap().to_string()
+            );
+        }
+        let duplicate = fixture(r#"{"a":1,"a":2}"#);
+        let actual = decode_request(duplicate.as_bytes()).unwrap();
+        assert_eq!(actual.meta.vendor.ingress["__field"]["a"], 2);
+        let nested = |n| format!("{}0{}", "[".repeat(n), "]".repeat(n));
+        let max = fixture(&nested(123)); // request → meta → vendor → ingress
+        assert!(decode_request(max.as_bytes()).is_ok());
+        let too_deep = fixture(&format!("{},\"__field\":0", nested(124)));
+        for invalid in [too_deep, format!("{duplicate} true"), fixture("01")] {
+            assert!(decode_request(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn flat_history_round_trips_byte_for_byte() {
+        use stravia_protocol_contract::protocol::ir::AiItem;
+        let mut request = AiRequest::new(
+            "model",
+            (0..1000)
+                .map(|i| AiItem::output_text(format!("{i} {}", "conversation [] {} ".repeat(17))))
+                .collect(),
+        );
+        request.generation.temperature = Some(0.7);
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let actual = decode_request(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&actual).unwrap(), bytes);
+    }
 
     #[test]
     fn rewritten_request_has_no_stale_tail_and_preserves_escaped_text_on_growth() {

@@ -25,15 +25,6 @@ const reasons = {
     "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test database",
     "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL",
   ],
-  redis: [
-    "requires STRAVIA_TEST_REDIS_URL pointing to an isolated Redis 6.2+ instance",
-    "requires STRAVIA_TEST_REDIS_URL pointing to an isolated Redis instance",
-  ],
-  "postgres+redis": [
-    "requires isolated DB_URL and STRAVIA_TEST_REDIS_URL",
-    "requires isolated PostgreSQL DB_URL and STRAVIA_TEST_REDIS_URL",
-    "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL",
-  ],
   "vendor-wasm": [
     "requires task build:vendors:all",
     "requires `task build:vendors:all`",
@@ -78,8 +69,6 @@ for (const key of Object.keys(reasons) as Capability[]) {
 export const localCapabilities: readonly Capability[] = [
   "pg18",
   "postgres",
-  "redis",
-  "postgres+redis",
   "vendor-wasm",
 ];
 

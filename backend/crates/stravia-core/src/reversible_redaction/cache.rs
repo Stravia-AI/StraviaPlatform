@@ -132,7 +132,7 @@ impl CachedMappingStore {
                 REFRESH_AFTER.saturating_sub(started.elapsed()),
             )
             .await;
-        // Redis 写入可与失效并发；值内的代次让迟到写入只能导致 miss，不能复活旧快照。
+        // 缓存写入可与失效并发；值内的代次让迟到写入只能导致 miss，不能复活旧快照。
     }
 }
 

@@ -1344,9 +1344,28 @@ pub(super) fn substitute_with_lookup<F>(
 where
     F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
 {
-    if raw.len() < CONTENT_REF_MIN_BYTES {
+    if raw.len() < CONTENT_REF_MIN_BYTES
+        || (lookup.digests.is_empty()
+            && lookup.artifacts.is_empty()
+            && raw.len() < EMBEDDED_BASE64_MIN_BYTES)
+    {
         return Ok(None);
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(root) = arena::parse(raw) {
+        return arena::substitute(&root, lookup, store_raw_cas);
+    }
+    substitute_serde(raw, lookup, store_raw_cas)
+}
+
+fn substitute_serde<F>(
+    raw: &[u8],
+    lookup: ContentLookup<'_>,
+    store_raw_cas: &mut F,
+) -> io::Result<Option<JsonSubstitutionResult>>
+where
+    F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
+{
     let Ok(mut value) = serde_json::from_slice::<Value>(raw) else {
         return Ok(None);
     };
@@ -1378,6 +1397,182 @@ where
         embedded_cas_chunks,
         changed: true,
     }))
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod arena {
+    use super::*;
+    use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value as Node};
+
+    // 在去重和任何 CAS 副作用前检查所有分支（包括被重复键遮蔽的值）。
+    // serde_json 的保留字段有特殊反序列化语义，交回原路径处理。
+    pub(super) struct Document {
+        root: Node,
+        large_text: bool,
+    }
+
+    fn compatible(node: &Node, depth: usize, large_text: &mut bool) -> bool {
+        if let Some(map) = node.as_object() {
+            depth < 127
+                && map.iter().all(|(key, child)| {
+                    !key.starts_with("$serde_json::private::")
+                        && compatible(child, depth + 1, large_text)
+                })
+        } else if let Some(items) = node.as_array() {
+            depth < 127
+                && items
+                    .iter()
+                    .all(|child| compatible(child, depth + 1, large_text))
+        } else {
+            *large_text |= depth <= 48
+                && node
+                    .as_str()
+                    .is_some_and(|s| s.len() >= CONTENT_REF_MIN_BYTES);
+            true
+        }
+    }
+
+    pub(super) fn parse(raw: &[u8]) -> Option<Document> {
+        let mut de =
+            sonic_rs::Deserializer::from_str(std::str::from_utf8(raw).ok()?).use_rawnumber();
+        let root = de.deserialize().ok()?;
+        de.end().ok()?;
+        let mut large_text = false;
+        compatible(&root, 0, &mut large_text).then_some(Document { root, large_text })
+    }
+
+    // 稳定排序后保留同键最后一项；探测、摘要、骨架三处共享同一顺序。
+    fn fields(map: &sonic_rs::Object) -> Vec<(&str, &Node)> {
+        let mut pairs: Vec<_> = map.iter().collect();
+        pairs.reverse();
+        pairs.sort_by_key(|&(key, _)| key);
+        pairs.dedup_by_key(|pair| pair.0);
+        pairs
+    }
+
+    // Arena 在整个遍历期间只读，地址只作身份键，不解引用。
+    type Replacements = HashMap<*const Node, Replacement>;
+    struct View<'a>(&'a Node, &'a Replacements);
+    impl Serialize for View<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if let Some(value) = self.1.get(&std::ptr::from_ref(self.0)) {
+                return value.serialize(serializer);
+            }
+            match self.0.get_type() {
+                JsonType::Object => serializer.collect_map(
+                    fields(self.0.as_object().unwrap())
+                        .into_iter()
+                        .map(|(key, child)| (key, View(child, self.1))),
+                ),
+                JsonType::Array => serializer.collect_seq(
+                    self.0
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|child| View(child, self.1)),
+                ),
+                JsonType::Number => {
+                    let raw = self
+                        .0
+                        .as_raw_number()
+                        .ok_or_else(|| serde::ser::Error::custom("expected raw number"))?;
+                    // 沿用 arbitrary_precision 对 -0、指数和超长整数的词法归一。
+                    serde_json::from_str::<serde_json::Number>(raw.as_str())
+                        .map_err(serde::ser::Error::custom)?
+                        .serialize(serializer)
+                }
+                JsonType::String => serializer.serialize_str(self.0.as_str().unwrap()),
+                JsonType::Boolean => serializer.serialize_bool(self.0.as_bool().unwrap()),
+                JsonType::Null => serializer.serialize_unit(),
+            }
+        }
+    }
+
+    struct Probe<'a> {
+        lookup: ContentLookup<'a>,
+        candidate: JsonCandidate,
+        replacements: Replacements,
+        refs: Vec<ContentRefMeta>,
+        chunks: Vec<CasChunkRef>,
+    }
+    impl Probe<'_> {
+        fn visit<F>(&mut self, node: &Node, store: &mut F, depth: usize) -> io::Result<()>
+        where
+            F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
+        {
+            if depth > 48 {
+                return Ok(());
+            }
+            let replacement = if let Some(text) = node.as_str() {
+                text_replacement(text, self.lookup, &mut self.refs, &mut self.chunks, store)?
+            } else if self.candidate.limit >= CONTENT_REF_MIN_BYTES
+                && !self.lookup.digests.is_empty()
+                && (node.is_array()
+                    || node.as_object().is_some_and(|map| {
+                        ![CONTENT_REF_KEY, CAS_REF_KEY, ARTIFACT_REF_KEY]
+                            .iter()
+                            .any(|key| map.contains_key(key))
+                    }))
+            {
+                self.candidate.replacement(
+                    &View(node, &self.replacements),
+                    self.lookup,
+                    &mut self.refs,
+                )
+            } else {
+                None
+            };
+            if let Some(value) = replacement {
+                self.replacements.insert(std::ptr::from_ref(node), value);
+            } else if let Some(map) = node.as_object() {
+                for (_, child) in fields(map) {
+                    self.visit(child, store, depth + 1)?;
+                }
+            } else if let Some(items) = node.as_array() {
+                for child in items.iter() {
+                    self.visit(child, store, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn substitute<F>(
+        doc: &Document,
+        lookup: ContentLookup<'_>,
+        store: &mut F,
+    ) -> io::Result<Option<JsonSubstitutionResult>>
+    where
+        F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
+    {
+        // 只查文本与媒体时无需为短字符串所在的对象排序。
+        if (lookup.digests.is_empty() || lookup.max_json_bytes < CONTENT_REF_MIN_BYTES)
+            && !doc.large_text
+        {
+            return Ok(None);
+        }
+        let root = &doc.root;
+        let mut probe = Probe {
+            lookup,
+            candidate: JsonCandidate {
+                bytes: Vec::new(),
+                limit: lookup.max_json_bytes,
+            },
+            replacements: HashMap::new(),
+            refs: Vec::new(),
+            chunks: Vec::new(),
+        };
+        probe.visit(root, store, 0)?;
+        if probe.replacements.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(JsonSubstitutionResult {
+            skeleton_bytes: serde_json::to_vec(&View(root, &probe.replacements))?,
+            content_refs: probe.refs,
+            embedded_cas_chunks: probe.chunks,
+            changed: true,
+        }))
+    }
 }
 
 /// 仅测试用的 Content Store 摘要回指简化入口。
@@ -1413,6 +1608,111 @@ fn is_embedded_base64_media_string(text: &str) -> bool {
     is_high_entropy_base64(text.as_bytes())
 }
 
+// 字段按 serde_json::Map 的键序排列，宿主直接序列化命中项，不构造中间对象树。
+#[derive(Serialize)]
+enum Replacement {
+    #[serde(rename = "$stravia_content_ref")]
+    Content {
+        digest: String,
+        format: &'static str,
+        preview: String,
+        raw_len: usize,
+    },
+    #[serde(rename = "$stravia_artifact_ref")]
+    Artifact { raw_len: usize, reference: String },
+    #[serde(rename = "$stravia_cas_ref")]
+    Cas {
+        codec: u8,
+        digest: String,
+        raw_len: usize,
+    },
+}
+
+fn content_ref(
+    compact: &[u8],
+    digest: &ContentDigest,
+    format: &'static str,
+    refs: &mut Vec<ContentRefMeta>,
+) -> Replacement {
+    let digest_hex = crate::interaction_observation::hex(digest);
+    let preview: String = String::from_utf8_lossy(compact)
+        .chars()
+        .take(CONTENT_REF_PREVIEW_CHARS)
+        .collect();
+    let raw_len = compact.len();
+    refs.push(ContentRefMeta {
+        digest_hex: digest_hex.clone(),
+        format: format.to_owned(),
+        raw_len,
+    });
+    Replacement::Content {
+        digest: digest_hex,
+        format,
+        preview,
+        raw_len,
+    }
+}
+
+impl JsonCandidate {
+    fn replacement(
+        &mut self,
+        value: &impl Serialize,
+        lookup: ContentLookup<'_>,
+        refs: &mut Vec<ContentRefMeta>,
+    ) -> Option<Replacement> {
+        self.bytes.clear();
+        serde_json::to_writer(&mut *self, value).ok()?;
+        if self.bytes.len() < CONTENT_REF_MIN_BYTES {
+            return None;
+        }
+        let digest = content_digest(ContentFormat::Json, &self.bytes);
+        lookup
+            .digests
+            .contains(&digest)
+            .then(|| content_ref(&self.bytes, &digest, "json", refs))
+    }
+}
+
+fn text_replacement<F>(
+    text: &str,
+    lookup: ContentLookup<'_>,
+    refs: &mut Vec<ContentRefMeta>,
+    embedded_cas: &mut Vec<CasChunkRef>,
+    store_raw_cas: &mut F,
+) -> io::Result<Option<Replacement>>
+where
+    F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
+{
+    let raw_len = text.len();
+    if raw_len < CONTENT_REF_MIN_BYTES {
+        return Ok(None);
+    }
+    // 正文优先于同摘要的 Artifact，最后才直存媒体。
+    if !lookup.digests.is_empty() || !lookup.artifacts.is_empty() {
+        let digest = content_digest(ContentFormat::Text, text.as_bytes());
+        if lookup.digests.contains(&digest) {
+            return Ok(Some(content_ref(text.as_bytes(), &digest, "text", refs)));
+        }
+        if let Some(reference) = lookup.artifacts.get(&digest) {
+            return Ok(Some(Replacement::Artifact {
+                reference: reference.clone(),
+                raw_len,
+            }));
+        }
+    }
+    if is_embedded_base64_media_string(text) {
+        let chunk = store_raw_cas(text.as_bytes())?;
+        let value = Replacement::Cas {
+            digest: chunk.digest_hex.clone(),
+            raw_len,
+            codec: chunk.codec,
+        };
+        embedded_cas.push(chunk);
+        return Ok(Some(value));
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn substitute_value_inner<F>(
     value: &mut Value,
@@ -1442,91 +1742,18 @@ where
             Value::Array(_) => true,
             _ => false,
         }
+        && let Some(replacement) = candidate.replacement(value, lookup, refs)
     {
-        candidate.bytes.clear();
-        if serde_json::to_writer(&mut *candidate, &*value).is_ok()
-            && candidate.bytes.len() >= CONTENT_REF_MIN_BYTES
-        {
-            let compact = &candidate.bytes;
-            let digest = content_digest(ContentFormat::Json, compact);
-            if lookup.digests.contains(&digest) {
-                let digest_hex = crate::interaction_observation::hex(&digest);
-                let preview: String = String::from_utf8_lossy(compact)
-                    .chars()
-                    .take(CONTENT_REF_PREVIEW_CHARS)
-                    .collect();
-                let raw_len = compact.len();
-                refs.push(ContentRefMeta {
-                    digest_hex: digest_hex.clone(),
-                    format: "json".to_owned(),
-                    raw_len,
-                });
-                *value = serde_json::json!({
-                    CONTENT_REF_KEY: {
-                        "digest": digest_hex,
-                        "format": "json",
-                        "raw_len": raw_len,
-                        "preview": preview,
-                    }
-                });
-                return Ok(());
-            }
-        }
+        *value = serde_json::to_value(replacement)?;
+        return Ok(());
     }
     match value {
         Value::String(text) => {
-            if text.len() >= CONTENT_REF_MIN_BYTES {
-                // 1. 优先命中数据库 Content Store 摘要回指
-                if !lookup.digests.is_empty() || !lookup.artifacts.is_empty() {
-                    let digest = content_digest(ContentFormat::Text, text.as_bytes());
-                    if lookup.digests.contains(&digest) {
-                        let digest_hex = crate::interaction_observation::hex(&digest);
-                        let preview: String =
-                            text.chars().take(CONTENT_REF_PREVIEW_CHARS).collect();
-                        let raw_len = text.len();
-                        refs.push(ContentRefMeta {
-                            digest_hex: digest_hex.clone(),
-                            format: "text".to_owned(),
-                            raw_len,
-                        });
-                        *value = serde_json::json!({
-                            CONTENT_REF_KEY: {
-                                "digest": digest_hex,
-                                "format": "text",
-                                "raw_len": raw_len,
-                                "preview": preview,
-                            }
-                        });
-                        return Ok(());
-                    }
-                    // 2. Artifact 与正文使用同一文本摘要。
-                    if let Some(artifact_ref) = lookup.artifacts.get(&digest) {
-                        *artifact_hits += 1;
-                        let raw_len = text.len();
-                        *value = serde_json::json!({
-                            ARTIFACT_REF_KEY: {
-                                "reference": artifact_ref,
-                                "raw_len": raw_len,
-                            }
-                        });
-                        return Ok(());
-                    }
-                }
-                // 3. 内嵌高熵 Base64 媒体字段：跳过 Zstd 直存本地 CAS
-                if is_embedded_base64_media_string(text) {
-                    let chunk = store_raw_cas(text.as_bytes())?;
-                    let raw_len = text.len();
-                    let digest_hex = chunk.digest_hex.clone();
-                    let codec = chunk.codec;
-                    embedded_cas.push(chunk);
-                    *value = serde_json::json!({
-                        CAS_REF_KEY: {
-                            "digest": digest_hex,
-                            "raw_len": raw_len,
-                            "codec": codec,
-                        }
-                    });
-                }
+            if let Some(replacement) =
+                text_replacement(text, lookup, refs, embedded_cas, store_raw_cas)?
+            {
+                *artifact_hits += usize::from(matches!(replacement, Replacement::Artifact { .. }));
+                *value = serde_json::to_value(replacement)?;
             }
         }
         Value::Object(map) => {
@@ -1789,6 +2016,116 @@ impl StreamCoalescer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn arena_matches_serde_candidate_and_skeleton_bytes() {
+        let text = "中文\n\t\"".repeat(100);
+        let artifact = "file".repeat(150);
+        let media = format!("data:image/png;base64,{}", "a".repeat(4096));
+        let numbers = "[0,-0,0.70,1.00E-5,1e309,123456789012345678901234567890]";
+        let quoted = serde_json::to_string(&text).unwrap();
+        let nested = format!(r#"{{"z":{numbers},"a":false,"a":{quoted}}}"#);
+        let canonical =
+            serde_json::to_vec(&serde_json::from_str::<Value>(&nested).unwrap()).unwrap();
+        let raw = format!(
+            r#"{{"z":{numbers},"q":{nested},"s":{quoted},"d":"{media}","b":"{artifact}","d":null,"a":"{media}"}}"#
+        );
+        let digests = HashSet::from([
+            content_digest(ContentFormat::Json, &canonical),
+            content_digest(ContentFormat::Text, text.as_bytes()),
+        ]);
+        let artifacts = HashMap::from([(
+            content_digest(ContentFormat::Text, artifact.as_bytes()),
+            "stravia-artifact://golden".to_owned(),
+        )]);
+        let root = arena::parse(raw.as_bytes()).unwrap();
+        for limit in [0, canonical.len() - 1, canonical.len(), usize::MAX] {
+            let lookup = ContentLookup {
+                digests: &digests,
+                artifacts: &artifacts,
+                max_json_bytes: limit,
+            };
+            let mut store = |bytes: &[u8]| {
+                assert_eq!(bytes, media.as_bytes());
+                Ok(CasChunkRef {
+                    digest_hex: "media".into(),
+                    raw_len: bytes.len() as u32,
+                    codec: 0,
+                })
+            };
+            let expected = substitute_serde(raw.as_bytes(), lookup, &mut store)
+                .unwrap()
+                .unwrap();
+            let got = arena::substitute(&root, lookup, &mut store)
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.skeleton_bytes, expected.skeleton_bytes);
+            assert_eq!(got.content_refs, expected.content_refs);
+            assert_eq!(got.embedded_cas_chunks, expected.embedded_cas_chunks);
+            assert_eq!(got.embedded_cas_chunks.len(), 1);
+            assert_eq!(
+                got.content_refs[0].format,
+                if limit >= canonical.len() {
+                    "json"
+                } else {
+                    "text"
+                }
+            );
+        }
+        for depth in [48, 49, 127, 128] {
+            let raw = format!("{}{quoted}{}", "[".repeat(depth), "]".repeat(depth));
+            assert_eq!(arena::parse(raw.as_bytes()).is_some(), depth < 128);
+            assert_eq!(
+                substitute_known_content_refs(raw.as_bytes(), &digests).is_some(),
+                depth <= 48
+            );
+        }
+        let hidden = format!(
+            r#"{{"a":{}0{},"a":{quoted}}}"#,
+            "[".repeat(127),
+            "]".repeat(127)
+        );
+        for invalid in [hidden, format!("{quoted} trailing")] {
+            assert!(substitute_known_content_refs(invalid.as_bytes(), &digests).is_none());
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "dev microbenchmark"]
+    fn arena_dev_benchmark() {
+        let text = "x".repeat(200);
+        let raw = serde_json::to_vec(&vec![
+            serde_json::json!({"role":"user","content":text});
+            1000
+        ])
+        .unwrap();
+        let digests = HashSet::from([[1; 32]]);
+        let lookup = ContentLookup {
+            digests: &digests,
+            artifacts: &HashMap::new(),
+            max_json_bytes: 0,
+        };
+        for fast in [false, true] {
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                let bytes = std::hint::black_box(raw.as_slice());
+                let mut store = |_: &[u8]| panic!("unexpected CAS");
+                let result = if fast {
+                    substitute_with_lookup(bytes, lookup, &mut store)
+                } else {
+                    substitute_serde(bytes, lookup, &mut store)
+                };
+                assert!(result.unwrap().is_none());
+            }
+            eprintln!(
+                "{} bytes × 100 fast={fast}: {:?}",
+                raw.len(),
+                start.elapsed()
+            );
+        }
+    }
 
     #[test]
     fn content_ref_substitution_replaces_known_large_slots_and_restores_losslessly() {

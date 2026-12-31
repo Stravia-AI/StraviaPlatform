@@ -159,9 +159,13 @@ impl ContinuationLookup for GenerationChainContinuationLookup {
             }
             GenerationParentTarget::Resolved(_) => None,
         };
-        let candidate_state =
-            GenerationChainState::from_request(request, target.namespace, target.protocol)
-                .with_provider_model(target.actual_model);
+        let candidate_state = GenerationChainState::from_request_with_prefix(
+            request,
+            target.namespace,
+            target.protocol,
+            target.prefix,
+        )
+        .with_provider_model(target.actual_model);
         if continuation.is_some_and(|(upstream_id, state, expires_at)| {
             prepare_upstream(
                 upstream_id,
@@ -269,6 +273,7 @@ mod tests {
             protocol: Some(OPEN_RESPONSES_2026_04_24),
             actual_model: "model",
             allow_ephemeral_response: true,
+            prefix: None,
         }
     }
 

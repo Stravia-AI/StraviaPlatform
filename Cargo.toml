@@ -138,7 +138,6 @@ arc-swap = "1.9"
 memchr = "2"
 # 避免碎片化主机上的透明大页缺页触发同步内存整理，不改系统 THP 配置。
 mimalloc = { version = "0.1.52", features = ["no_thp"] }
-redis = { version = "=1.8.4", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "script"] }
 tempfile = "3"
 lmfpd = "0.4.0"
 regex = "1.13.2"

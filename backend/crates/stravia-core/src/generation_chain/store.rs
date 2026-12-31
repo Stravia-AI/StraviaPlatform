@@ -660,8 +660,8 @@ struct CachedCatalog {
     expires_at: std::time::Instant,
 }
 
-// Cache namespaces are process-local. Preserve the exact monotonic deadline
-// through Redis instead of reconstructing it from a remaining TTL at read time.
+// Preserve the exact process-local monotonic deadline across serialization
+// instead of reconstructing it from a remaining TTL at read time.
 mod cache_deadline {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::sync::OnceLock;
@@ -1277,9 +1277,30 @@ impl GenerationChainStore {
                 )
             }
             .map_err(TurnUnavailable::Decode)?;
+            // 只有同一份原始输入与同一份已授权物化窗口才可携带证明。
+            // Gemini 重排、控制项剥离、重新物化等情况继续走完整比对。
+            let verified = workspace
+                .clone_hash_cache_for(request)
+                .filter(|view| {
+                    view.matches(context.client_request)
+                        && context.leading_control_items == 0
+                        && Arc::ptr_eq(&active.parent_client_items, &materialized.client_items)
+                        && Arc::ptr_eq(
+                            &active.parent_effective_items,
+                            &materialized.effective_items,
+                        )
+                })
+                .map(|admission| VerifiedParentPrefix {
+                    admission,
+                    matched_items,
+                    client_parent: Arc::clone(&active.parent_client_items),
+                    effective_parent: Arc::clone(&active.parent_effective_items),
+                    effective: None,
+                });
             *request = Arc::new(delta);
             return Ok(Some(DiscoveredGenerationPrefix {
                 active,
+                verified,
                 matched_items: matched_request_items,
             }));
         }
@@ -1696,7 +1717,13 @@ impl GenerationChainStore {
         }
         // Execution needs the public owned IR; this is the only deep copy of
         // the effective window on adoption. Parent state keeps shared handles.
-        request.items = owned_items(&materialized.effective_items);
+        request.items = Vec::with_capacity(materialized.effective_items.len() + new_messages.len());
+        request.items.extend(
+            materialized
+                .effective_items
+                .iter()
+                .map(|item| item.as_ref().clone()),
+        );
         request.items.extend(new_messages);
         let instructions_present = request
             .parameters
@@ -2110,11 +2137,23 @@ impl GenerationChainStore {
     /// Persist a staged generation with the client projection captured at
     /// stage time, so the parent window, delta items and projected output are
     /// not cloned or re-projected a second time.
+    #[cfg(test)]
     pub(super) async fn save_projected(
         &self,
         commit: GenerationChainCommit<'_>,
         projected_client: ProjectedClientCommit,
         inline_atomic_checkpoint: Option<crate::turn_chain::InlineAtomicCheckpoint>,
+    ) -> Result<(), TurnCommitError> {
+        self.save_projected_with_prefix(commit, projected_client, inline_atomic_checkpoint, None)
+            .await
+    }
+
+    pub(super) async fn save_projected_with_prefix(
+        &self,
+        commit: GenerationChainCommit<'_>,
+        projected_client: ProjectedClientCommit,
+        inline_atomic_checkpoint: Option<crate::turn_chain::InlineAtomicCheckpoint>,
+        verified: Option<&VerifiedParentPrefix>,
     ) -> Result<(), TurnCommitError> {
         let GenerationChainCommit {
             principal,
@@ -2193,7 +2232,15 @@ impl GenerationChainStore {
         } else if effective_request
             .items
             .get(..parent.parent_effective_items.len())
-            .is_some_and(|prefix| items_equal(prefix, &parent.parent_effective_items))
+            .is_some_and(|prefix| {
+                verified.is_some_and(|proof| {
+                    Arc::ptr_eq(&proof.effective_parent, &parent.parent_effective_items)
+                        && proof
+                            .effective
+                            .as_ref()
+                            .is_some_and(|view| view.matches(&effective_request))
+                }) || items_equal(prefix, &parent.parent_effective_items)
+            })
         {
             EffectiveHistoryMutation::Append {
                 items: HistoryItems::borrowed(
@@ -2268,10 +2315,7 @@ impl GenerationChainStore {
         let cached = parent_id
             .as_ref()
             .and_then(|id| self.peek_generation(&principal_key, id));
-        let warm = if self.sql_turn_chain.is_some()
-            && self.runtime_cache.is_local()
-            && (parent_id.is_none() || cached.is_some())
-        {
+        let warm = if self.sql_turn_chain.is_some() && (parent_id.is_none() || cached.is_some()) {
             let days = self.retention.days();
             let deadline =
                 std::time::Instant::now() + std::time::Duration::from_secs(u64::from(days) * 86400);

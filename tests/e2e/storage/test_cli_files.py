@@ -141,8 +141,7 @@ def test_cli_file_ownership_survives_restart(usage_env, stravia_binary):
     status, personal = upload_artifact(env["proxy"], auth, text, "text/plain")
     assert status == 201 and personal["path"] != source
     stop_stravia_server(env["process"], [])
-    args = ["--data-dir", str(env["data_dir"]), "--host", "127.0.0.1", "--port", env["admin"].rsplit(":", 1)[1],
-            *env["storage_runtime"]["server_args"](env["backend"])]
+    args = ["--data-dir", str(env["data_dir"]), "--host", "127.0.0.1", "--port", env["admin"].rsplit(":", 1)[1]]
     process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
     try:
         wait_until_ready(env["admin"] + "/readyz")

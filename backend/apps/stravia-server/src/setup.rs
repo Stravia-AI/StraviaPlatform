@@ -60,8 +60,6 @@ struct ServerFileConfig {
 struct ServerCacheConfig {
     #[serde(default = "default_cache_capacity_mb")]
     capacity_mb: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    redis_url: Option<String>,
 }
 
 impl ServerCacheConfig {
@@ -70,10 +68,7 @@ impl ServerCacheConfig {
             .ok()
             .and_then(|capacity| capacity.checked_mul(1024 * 1024))
             .context("cache.capacity_mb exceeds this platform's supported capacity")?;
-        Ok(GatewayCacheConfig {
-            capacity_bytes,
-            redis_url: self.redis_url.clone(),
-        })
+        Ok(GatewayCacheConfig { capacity_bytes })
     }
 }
 
@@ -102,7 +97,7 @@ impl PreparedServerApp {
         }
     }
 
-    /// 宿主先排空 HTTP 请求，再等待业务任务、观测写入和缓存命名空间清理。
+    /// 宿主先排空 HTTP 请求，再等待业务任务和观测写入完成。
     pub async fn shutdown(self) {
         if let Some(gateway) = self.shutdown.lock().await.take() {
             gateway.shutdown().await;
@@ -444,6 +439,15 @@ fn read_server_config(path: &Path) -> anyhow::Result<Option<ServerFileConfig>> {
         Err(error) => return Err(error).context("read server configuration"),
     };
     let config: ServerFileConfig = toml::from_str(&source).map_err(|_| {
+        // TOML 解析错误可能包含连接串。只按键名选择固定提示，不回显输入。
+        if let Ok(table) = toml::from_str::<toml::Table>(&source)
+            && let Some(cache) = table.get("cache").and_then(toml::Value::as_table)
+            && cache.keys().any(|key| key != "capacity_mb")
+        {
+            return anyhow::anyhow!(
+                "server configuration is invalid: [cache] only accepts capacity_mb; remove obsolete external cache settings before restarting"
+            );
+        }
         anyhow::anyhow!(
             "server configuration is invalid; legacy SQLite path configurations require stravia-tools migrate-data"
         )
@@ -672,9 +676,6 @@ async fn test_database(
         Ok(config) => config,
         Err(_) => return auth_error(StatusCode::BAD_REQUEST, "invalid_database_config"),
     };
-    if Gateway::check_runtime_cache(&config).await.is_err() {
-        return auth_error(StatusCode::BAD_REQUEST, "cache_unavailable");
-    }
     match Gateway::check_postgres_storage(&config.storage.postgres).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
@@ -723,11 +724,6 @@ async fn complete_setup(
         Ok(config) => config,
         Err(_) => return auth_error(StatusCode::BAD_REQUEST, "invalid_database_config"),
     };
-    // 缓存连接失败不能发生在创建管理员、撤销 setup 授权之后。
-    if let Err(error) = Gateway::check_runtime_cache(&gateway_config).await {
-        tracing::warn!(error = %error, "runtime cache preflight failed");
-        return auth_error(StatusCode::BAD_REQUEST, "cache_unavailable");
-    }
     if let Err(error) = Gateway::check_postgres_storage(&gateway_config.storage.postgres).await {
         tracing::warn!(error = %redacted_database_error(&error), "database preflight failed");
         return auth_error(StatusCode::BAD_REQUEST, "database_unavailable");
@@ -878,7 +874,7 @@ fn stage_database_config(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).context("create configuration directory")?;
-    // 初始配置可以只有 cache；选择数据库时不能丢掉 Redis 地址和共享预算。
+    // 初始配置可以只有 cache；选择数据库时保留共享预算。
     let mut config = read_server_config(path)?.unwrap_or_default();
     if path.try_exists()? {
         // rename 在 Unix 上可能覆盖只读文件；不能把目录可写当成目标文件可写。
@@ -999,7 +995,7 @@ fn default_min_connections() -> u32 {
 }
 
 fn default_cache_capacity_mb() -> u32 {
-    16
+    GatewayCacheConfig::DEFAULT_CAPACITY_MB
 }
 
 async fn setup_not_found() -> StatusCode {
@@ -1646,21 +1642,12 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let startup = startup(directory.path());
         let config_path = startup.config_path.clone();
-        let redis_url = "redis://cache-user:cache-secret@cache.invalid:6379/5";
-        std::fs::write(
-            &config_path,
-            format!("[cache]\ncapacity_mb = 7\nredis_url = \"{redis_url}\"\n"),
-        )?;
+        std::fs::write(&config_path, "[cache]\ncapacity_mb = 7\n")?;
         assert!(read_database_config(&config_path)?.is_none());
-        // 先检查保留外部缓存地址的暂存结果；真实完成流程不连接虚构的缓存服务。
         let target = serde_json::from_value(pg_target(&db))?;
         let staged = stage_database_config(&config_path, &target)?;
         let staged_config: toml::Value = toml::from_str(&std::fs::read_to_string(staged.path())?)?;
-        assert_eq!(
-            staged_config["cache"]["redis_url"].as_str(),
-            Some(redis_url)
-        );
-        std::fs::write(&config_path, "[cache]\ncapacity_mb = 7\n")?;
+        assert_eq!(staged_config["cache"]["capacity_mb"].as_integer(), Some(7));
 
         let prepared = prepare_server_app(startup).await?;
         assert_eq!(
@@ -1706,21 +1693,48 @@ mod tests {
         db.cleanup().await
     }
 
-    #[tokio::test]
-    async fn postgres_without_redis_reaches_database_preflight() -> anyhow::Result<()> {
-        check_postgres_preflight("[cache]\ncapacity_mb = 9\n", "database_unavailable").await
+    #[test]
+    fn cache_rejects_unknown_fields_without_exposing_values() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("server.toml");
+        let user = "cache-user";
+        let password = "cache-secret";
+        let host = "cache.invalid";
+        std::fs::write(
+            &path,
+            format!("[cache]\nredis_url = \"redis://{user}:{password}@{host}:6379/0\"\n"),
+        )?;
+        let Err(error) = read_server_config(&path) else {
+            anyhow::bail!("unknown cache field accepted");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("[cache]"));
+        assert!(message.contains("capacity_mb"));
+        for value in [user, password, host] {
+            assert!(!message.contains(value));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_cache_section_uses_gateway_default_budget() -> anyhow::Result<()> {
+        let file: ServerFileConfig = toml::from_str("[cache]\n")?;
+        let cache = file
+            .cache
+            .context("missing cache section")?
+            .gateway_cache()?;
+        assert_eq!(
+            cache.capacity_bytes,
+            GatewayCacheConfig::default().capacity_bytes
+        );
+        assert_eq!(cache.capacity_bytes, 64 * 1024 * 1024);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn postgres_with_invalid_redis_rejects_preflight() -> anyhow::Result<()> {
-        check_postgres_preflight(
-            "[cache]\ncapacity_mb = 9\nredis_url = 'invalid-scheme://localhost'\n",
-            "cache_unavailable",
-        )
-        .await
-    }
-
-    async fn check_postgres_preflight(cache_only: &str, expected: &str) -> anyhow::Result<()> {
+    async fn postgres_with_cache_budget_reaches_database_preflight() -> anyhow::Result<()> {
+        let cache_only = "[cache]\ncapacity_mb = 9\n";
+        let expected = "database_unavailable";
         let directory = tempfile::tempdir()?;
         let startup = startup(directory.path());
         let config_path = startup.config_path.clone();
@@ -1767,11 +1781,6 @@ mod tests {
             );
         }
 
-        if expected == "cache_unavailable" {
-            // 无效缓存配置必须由操作者更正，不能切回 SQLite 绕开检查。
-            prepared.shutdown().await;
-            return Ok(());
-        }
         let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let response = prepared
             .app

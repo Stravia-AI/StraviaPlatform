@@ -323,8 +323,94 @@ struct ExecutionSlot {
     _epoch_lease: EpochLease,
 }
 
+pub(crate) mod phase_stats {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    #[derive(Default)]
+    pub(crate) struct Stats {
+        executions: AtomicU64,
+        pub execute_host_ser_us: AtomicU64,
+        pub execute_input_bytes: AtomicU64,
+        pub(super) guest_ns: AtomicU64,
+        pub hostcall_native_compaction_us: AtomicU64,
+        pub hostcall_native_compaction_bytes: AtomicU64,
+        pub hostcall_encode_de_us: AtomicU64,
+        pub hostcall_encode_codec_us: AtomicU64,
+        pub hostcall_encode_input_bytes: AtomicU64,
+        pub hostcall_encode_body_bytes: AtomicU64,
+        pub http_start_body_bytes: AtomicU64,
+    }
+
+    pub(crate) static STATS: LazyLock<Option<Stats>> = LazyLock::new(|| {
+        (cfg!(test) || std::env::var_os("STRAVIA_WASM_PHASE_STATS").is_some_and(|v| v == "1"))
+            .then(Stats::default)
+    });
+
+    pub(crate) struct Timer(Instant, &'static AtomicU64);
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            self.1
+                .fetch_add(self.0.elapsed().as_micros() as u64, Relaxed);
+        }
+    }
+
+    impl Stats {
+        pub fn time(counter: &'static AtomicU64) -> Timer {
+            Timer(Instant::now(), counter)
+        }
+
+        // 只累计 VM 内的区间。按 Store 隔离起点，不能用并发请求共享的 hostcall 总耗时做差。
+        pub(super) fn instrument(
+            &'static self,
+            store: &mut wasmtime::Store<super::StoreState>,
+            bytes: usize,
+        ) {
+            self.execute_input_bytes.fetch_add(bytes as u64, Relaxed);
+            let mut entered = None;
+            store.call_hook(move |_, transition| {
+                if transition.exiting_host() {
+                    entered = Some(Instant::now());
+                } else if let Some(start) = entered.take() {
+                    self.guest_ns
+                        .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+                }
+                Ok(())
+            });
+        }
+
+        pub(super) fn report(&self) {
+            let executions = self.executions.fetch_add(1, Relaxed) + 1;
+            if executions == 1 || executions.is_multiple_of(64) {
+                tracing::info!(
+                    executions,
+                    execute_host_ser_us = self.execute_host_ser_us.load(Relaxed),
+                    execute_input_bytes = self.execute_input_bytes.load(Relaxed),
+                    execute_guest_excl_hostcall_us = self.guest_ns.load(Relaxed) / 1000,
+                    hostcall_native_compaction_us =
+                        self.hostcall_native_compaction_us.load(Relaxed),
+                    hostcall_native_compaction_bytes =
+                        self.hostcall_native_compaction_bytes.load(Relaxed),
+                    hostcall_encode_de_us = self.hostcall_encode_de_us.load(Relaxed),
+                    hostcall_encode_codec_us = self.hostcall_encode_codec_us.load(Relaxed),
+                    hostcall_encode_input_bytes = self.hostcall_encode_input_bytes.load(Relaxed),
+                    hostcall_encode_body_bytes = self.hostcall_encode_body_bytes.load(Relaxed),
+                    http_start_body_bytes = self.http_start_body_bytes.load(Relaxed),
+                    "Wasm cumulative phase stats"
+                );
+            }
+        }
+    }
+}
+
 fn base_engine_config() -> Config {
     let mut engine_config = Config::new();
+    #[cfg(unix)]
+    if std::env::var_os("STRAVIA_WASM_PERFMAP").is_some_and(|v| v == "1") {
+        engine_config.profiler(wasmtime::ProfilingStrategy::PerfMap);
+    }
     engine_config.wasm_component_model(true);
     // Owned host calls release lowered payloads before awaiting the guest.
     // This scheduler does not expand the guest's component feature surface.
@@ -796,6 +882,9 @@ impl VendorRuntime {
             result = instantiate => result.map_err(|error| classify_trap(&error))?,
         };
 
+        if let Some(stats) = phase_stats::STATS.as_ref() {
+            stats.instrument(&mut store, wit_input.input.body.len());
+        }
         let call = store.run_concurrent(async |accessor| {
             instance
                 .call_execute(accessor, wit_operation, channel.to_owned(), wit_input)
@@ -809,6 +898,9 @@ impl VendorRuntime {
             }
             result = call => result.and_then(|result| result),
         };
+        if let Some(stats) = phase_stats::STATS.as_ref() {
+            stats.report();
+        }
         let raw = match raw {
             Ok(value) => value,
             Err(error) => {
@@ -1327,6 +1419,12 @@ impl net_http::Host for StoreState {
         request: net_http::Request,
         options: Resource<NetOptionsResource>,
     ) -> Result<Result<Resource<HttpResponseResource>, net_types::NetError>, wasmtime::Error> {
+        if let Some(stats) = phase_stats::STATS.as_ref() {
+            stats.http_start_body_bytes.fetch_add(
+                request.body.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         self.start_http(request, options)
     }
 }
@@ -2586,6 +2684,104 @@ mod profile_admission_tests {
             model_metadata: None,
             client_headers: Vec::new(),
             operation_metadata: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires built base component"]
+    async fn base_responses_encodes_without_compaction_round_trip() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use stravia_protocol_contract::protocol::ir::AiItem;
+        let runtime = VendorRuntime::new().unwrap();
+        let stats = phase_stats::STATS.as_ref().unwrap();
+        let before_path = std::env::var_os("R9_BEFORE_WASM");
+        let runs: Vec<_> = before_path
+            .iter()
+            .map(|p| (true, std::fs::read(p).unwrap()))
+            .chain([(false, compilation_cache_tests::base_component())])
+            .collect();
+        let iterations = if before_path.is_some() { 25 } else { 1 };
+        let request = AiRequest::new(
+            "model",
+            (0..1000)
+                .map(|i| AiItem::output_text(format!("{i} {}", "conversation [] {} ".repeat(17))))
+                .collect(),
+        );
+        let providers: Vec<_> = ["custom", "openai"]
+            .into_iter()
+            .map(|id| {
+                let mut s = snapshot(id);
+                s.protocol = "open-responses/responses/2026-04-24".into();
+                s.model = Some("model".into());
+                (id, crate::encode_protocol_selection(&s, &request).unwrap())
+            })
+            .collect();
+        for (before, component) in runs {
+            let plugin = runtime.load(&component).await.unwrap();
+            for (id, (provider, input)) in &providers {
+                let mut total_us = vec![];
+                let mut guest_us = vec![];
+                let mut compaction_us = vec![];
+                let mut de_us = vec![];
+                let mut codec_us = vec![];
+                for _ in 0..iterations {
+                    let c0 = stats.hostcall_native_compaction_bytes.load(Relaxed);
+                    let ct0 = stats.hostcall_native_compaction_us.load(Relaxed);
+                    let g0 = stats.guest_ns.load(Relaxed);
+                    let d0 = stats.hostcall_encode_de_us.load(Relaxed);
+                    let k0 = stats.hostcall_encode_codec_us.load(Relaxed);
+                    let e0 = stats.hostcall_encode_body_bytes.load(Relaxed);
+                    let scope = OperationScope::new(
+                        Arc::new(DenyServices),
+                        CancellationToken::new(),
+                        Deadline::from_now(Duration::from_secs(60)),
+                        0,
+                    );
+                    let start = std::time::Instant::now();
+                    let result = runtime
+                        .execute(
+                            &plugin,
+                            "default",
+                            Operation::Infer.into(),
+                            stravia_vendor_sdk::wit::types::OperationInput {
+                                provider: provider.clone(),
+                                input: input.clone(),
+                            },
+                            scope,
+                        )
+                        .await;
+                    total_us.push(start.elapsed().as_micros() as u64);
+                    guest_us.push((stats.guest_ns.load(Relaxed) - g0) / 1000);
+                    compaction_us.push(stats.hostcall_native_compaction_us.load(Relaxed) - ct0);
+                    de_us.push(stats.hostcall_encode_de_us.load(Relaxed) - d0);
+                    codec_us.push(stats.hostcall_encode_codec_us.load(Relaxed) - k0);
+                    // DenyServices 拒绝编码后的 emit_started，不访问真实上游。
+                    let error = result.unwrap_err();
+                    assert!(
+                        stats.hostcall_encode_body_bytes.load(Relaxed) > e0,
+                        "{id}: {:?}",
+                        error.diagnostic_message()
+                    );
+                    assert_eq!(
+                        stats.hostcall_native_compaction_bytes.load(Relaxed) > c0,
+                        before
+                    );
+                }
+                if before_path.is_some() {
+                    let mid = |v: &mut Vec<u64>| {
+                        v.sort_unstable();
+                        v[v.len() / 2]
+                    };
+                    eprintln!(
+                        "before={before} {id} total={}us guest_excl={}us compaction={}us de={}us codec={}us",
+                        mid(&mut total_us),
+                        mid(&mut guest_us),
+                        mid(&mut compaction_us),
+                        mid(&mut de_us),
+                        mid(&mut codec_us),
+                    );
+                }
+            }
         }
     }
 

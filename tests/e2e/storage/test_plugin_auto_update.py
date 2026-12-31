@@ -117,8 +117,6 @@ class _Node:
 class _Environment:
     binary: Path
     root: Path
-    runtime: dict[str, Any]
-    backend: str
     database: dict[str, Any]
     upstream: MarketplaceFixture
     fixtures: Path
@@ -134,7 +132,7 @@ class _Environment:
         if initialized:
             args += ["--config", str(self.nodes[0].data_dir / "server.toml")]
         process, logs = start_stravia_server(
-            stravia_binary=self.binary, args=args + self.runtime["server_args"](self.backend),
+            stravia_binary=self.binary, args=args,
         )
         origin = f"http://127.0.0.1:{port}"
         session = WebSession(origin)
@@ -164,8 +162,8 @@ def auto_update_env(
     upstream = MarketplaceFixture(fixtures / "marketplace")
     upstream.start()
     schema = storage_runtime["make_isolated_schema"]("stravia_auto_update")
-    database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](storage_runtime["pg_url"], schema)}
-    env = _Environment(stravia_binary, tmp_path, storage_runtime, backend, database, upstream, fixtures)
+    database = {"backend": backend, "url": storage_runtime["postgres_dsn_for_schema"](storage_runtime["pg_url"], schema)}
+    env = _Environment(stravia_binary, tmp_path, database, upstream, fixtures)
     try:
         storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
         env.start()

@@ -12,6 +12,7 @@
 //!    rejecting the request.
 
 pub mod cache;
+pub mod compaction;
 pub mod content;
 pub mod envelope;
 pub mod error;

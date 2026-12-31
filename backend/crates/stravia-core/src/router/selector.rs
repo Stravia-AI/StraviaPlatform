@@ -625,7 +625,7 @@ impl RoutePolicyState {
         }
     }
 
-    /// 异步读取托管在共享 `RuntimeCache` 中的会话亲和目标（兼容本地 LocalCache 与远端 Redis，fail-open）。
+    /// 异步读取托管在共享 `RuntimeCache` 中的会话亲和目标。
     pub(super) async fn conversation_target(
         &self,
         principal: &str,
@@ -637,7 +637,7 @@ impl RoutePolicyState {
             .await
     }
 
-    /// 同步读取本地内存层已有会话亲和目标，不阻塞 Tokio 线程也不发起远端 Redis 往返。
+    /// 同步读取本地内存层已有会话亲和目标，不阻塞 Tokio 线程。
     fn conversation_target_local(
         &self,
         principal: &str,

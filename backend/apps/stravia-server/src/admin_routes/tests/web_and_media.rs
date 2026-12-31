@@ -558,7 +558,7 @@ async fn media_sqlite_concurrent_revision() -> anyhow::Result<()> {
     media_concurrent_revision(None).await
 }
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn media_postgres_concurrent_revision() -> anyhow::Result<()> {
     use futures::FutureExt;
     let schema = stravia_core::test_support::IsolatedPostgresSchema::connect_latest(
@@ -585,7 +585,6 @@ async fn media_concurrent_revision(postgres: Option<String>) -> anyhow::Result<(
     if let Some(url) = postgres {
         config.storage.backend = stravia_core::config::StorageBackendKind::Postgres;
         config.storage.postgres.url = Some(url);
-        config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
     }
     let first = Gateway::new(config.clone()).await?;
     let second = Gateway::new(config).await?;
@@ -701,7 +700,7 @@ async fn web_search_sqlite_concurrent_revision() -> anyhow::Result<()> {
     web_search_concurrent_revision(None).await
 }
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn web_search_postgres_concurrent_revision() -> anyhow::Result<()> {
     use futures::FutureExt;
     let schema = stravia_core::test_support::IsolatedPostgresSchema::connect_latest(
@@ -728,7 +727,6 @@ async fn web_search_concurrent_revision(postgres: Option<String>) -> anyhow::Res
     if let Some(url) = postgres {
         config.storage.backend = stravia_core::config::StorageBackendKind::Postgres;
         config.storage.postgres.url = Some(url);
-        config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
     }
     // 两个 Gateway 共享数据库，但连接池和 route_media_mutation 彼此独立。
     let first = Gateway::new(config.clone()).await?;

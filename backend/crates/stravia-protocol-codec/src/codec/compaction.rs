@@ -7,6 +7,9 @@ use stravia_runtime_contract::protocol::ir::{
 
 mod responses;
 pub use responses::parse_responses_compaction_stream;
+pub use stravia_runtime_contract::protocol::ir::compaction::{
+    native_compaction_requested, standalone_compaction_requested,
+};
 
 /// Default instructions for a standalone compaction task.
 pub const DEFAULT_COMPACTION_INSTRUCTIONS: &str = concat!(
@@ -76,13 +79,4 @@ pub fn prepare_responses_compaction_request(request: &mut AiRequest) {
     prepare_compaction_request(request);
     request.stream.enabled = true;
     request.parameters.store = Some(false);
-}
-
-pub fn standalone_compaction_requested(request: &AiRequest) -> bool {
-    request.items.iter().any(AiItem::is_compaction_trigger)
-}
-
-/// Whether a decoded request asks for native compaction.
-pub fn native_compaction_requested(request: &AiRequest) -> bool {
-    standalone_compaction_requested(request) || request.parameters.compaction.is_some()
 }

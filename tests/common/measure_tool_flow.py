@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from contextlib import contextmanager
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from tests.common.analyze_observation_writes import analyze_case
 from tests.common.helpers import (
@@ -523,7 +523,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--backend", choices=("sqlite", "postgres"), default="sqlite")
     parser.add_argument("--database-url")
     parser.add_argument("--confirm-isolated-database", action="store_true")
-    parser.add_argument("--redis-url")
     parser.add_argument("--data-dir", type=Path,
                         help="保留 SQLite/服务数据目录于此（必须尚不存在），否则用临时目录")
     parser.add_argument("--snapshots-dir", type=Path,
@@ -540,10 +539,8 @@ def parse_args() -> argparse.Namespace:
     for name in ("poll_interval", "settle_timeout", "audit_timeout", "startup_timeout"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive and finite")
-    if args.backend == "sqlite" and (args.database_url or args.redis_url):
-        parser.error("--database-url/--redis-url require --backend postgres")
-    if args.redis_url and urlsplit(args.redis_url).hostname not in ("127.0.0.1", "localhost", "::1"):
-        parser.error("Redis must be a dedicated loopback instance")
+    if args.backend == "sqlite" and args.database_url:
+        parser.error("--database-url requires --backend postgres")
     if args.snapshots_dir is None:
         args.snapshots_dir = args.output.with_name(args.output.name + ".snapshots")
     return args
@@ -551,9 +548,8 @@ def parse_args() -> argparse.Namespace:
 
 def redact_urls(text: str, args: argparse.Namespace) -> str:
     text = re.sub(r"(Stravia setup token:)\s*\S+", r"\1 [redacted]", text)
-    for url in (args.database_url, args.redis_url):
-        if url:
-            text = text.replace(url, "[connection URL omitted]")
+    if args.database_url:
+        text = text.replace(args.database_url, "[connection URL omitted]")
     return text
 
 
@@ -588,10 +584,6 @@ def main() -> int:
             cleanup.callback(lambda: stop_stravia_server(process, logs, print_tail=0) if process else None)
             command = ["--host", "127.0.0.1", "--port", "0", "--data-dir", directory,
                        "--test-catalog-base-url", f"http://127.0.0.1:{catalog.server_port}"]
-            if args.redis_url:
-                config_path = Path(directory) / "toolflow.toml"
-                config_path.write_text("[cache]\nredis_url = " + json.dumps(args.redis_url) + "\n", encoding="utf-8")
-                command.extend(["--config", str(config_path)])
             process, logs = start_stravia_server(
                 stravia_binary=args.binary.resolve(), args=command,
                 env={"RUST_LOG": "warn,stravia_server=info"})

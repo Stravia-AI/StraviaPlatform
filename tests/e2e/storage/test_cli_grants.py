@@ -72,7 +72,7 @@ def exercise_rotation_and_revoke(base, browser, devices):
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 @pytest.mark.parametrize("fixture", ["legacy-credential-mappings", "cli-before-rotation"])
-def test_cli_login_is_per_device_and_revocation_survives_restart(stravia_binary, storage_runtime, tmp_path, backend, fixture):
+def test_cli_login_is_per_device_and_revocation_survives_restart(stravia_binary, tmp_path, backend, fixture):
     database = {"backend": backend}
     env = {**os.environ, "STRAVIA_STORAGE_USAGE_UPGRADE_FIXTURE": fixture,
            "STRAVIA_STORAGE_BACKEND": backend}
@@ -88,8 +88,7 @@ def test_cli_login_is_per_device_and_revocation_survives_restart(stravia_binary,
         if upgrade:
             database = migrate()
         base = f"http://127.0.0.1:{find_free_port()}"
-        args = ["--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1], "--data-dir", str(tmp_path),
-                *storage_runtime["server_args"](backend)]
+        args = ["--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1], "--data-dir", str(tmp_path)]
         devices = []
         invalid = []
         for boot in range(3):

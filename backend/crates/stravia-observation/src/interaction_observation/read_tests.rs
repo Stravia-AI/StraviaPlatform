@@ -1007,7 +1007,7 @@ async fn run_read_contract(observation: &InteractionObservation) -> anyhow::Resu
     client_tool_results_are_batched(observation).await
 }
 
-/// 一个后端上的 Observation 夹具；`close` 回收连接与（PostgreSQL 的）隔离 schema。
+/// 一个后端上的 Observation 夹具；`close` 回收连接与 PostgreSQL 隔离库。
 struct Fixture {
     observation: InteractionObservation,
     cleanup: Cleanup,
@@ -1016,7 +1016,7 @@ struct Fixture {
 
 enum Cleanup {
     Sqlite(sqlx::SqlitePool),
-    Postgres(crate::test_db::IsolatedPostgresSchema),
+    Postgres(stravia_db::test_harness::IsolatedTestDb, sqlx::PgPool),
 }
 
 impl Fixture {
@@ -1043,12 +1043,10 @@ impl Fixture {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL read contracts");
         let directory = tempfile::tempdir()?;
-        let isolated =
-            crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "stravia_read_test", 4)
-                .await?;
+        let (isolated, pool) = crate::test_db::pg18_fixture(&url, writer::now(), 4).await?;
         let observation = InteractionObservation::new(
             None,
-            Some(isolated.pool.clone()),
+            Some(pool.clone()),
             directory.path().to_path_buf(),
             crate::history_retention::HistoryRetention::new(1),
             true,
@@ -1057,7 +1055,7 @@ impl Fixture {
         .await;
         Ok(Self {
             observation,
-            cleanup: Cleanup::Postgres(isolated),
+            cleanup: Cleanup::Postgres(isolated, pool),
             _directory: directory,
         })
     }
@@ -1066,7 +1064,10 @@ impl Fixture {
         self.observation.shutdown().await;
         match self.cleanup {
             Cleanup::Sqlite(pool) => pool.close().await,
-            Cleanup::Postgres(isolated) => isolated.close().await?,
+            Cleanup::Postgres(isolated, pool) => {
+                pool.close().await;
+                isolated.cleanup().await?;
+            }
         }
         Ok(())
     }

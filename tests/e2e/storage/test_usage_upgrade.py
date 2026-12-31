@@ -140,7 +140,7 @@ def assert_retained_contract(env, actual):
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
 @pytest.mark.parametrize("fixture", ["empty", "retained"], ids=["empty0017", "retained0017"])
 def test_supported0017_real_server_upgrade_retains_usage_without_duplicate_backfill(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path,
+    stravia_binary: Path, tmp_path: Path,
     backend: str, fixture: str, pg_upgrade,
 ):
     """Prepare genuine old migrations and exercise the offline cutover before HTTP setup."""
@@ -169,7 +169,7 @@ def test_supported0017_real_server_upgrade_retains_usage_without_duplicate_backf
 
         base = f"http://127.0.0.1:{find_free_port()}"
         args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1",
-                "--port", base.rsplit(":", 1)[1], *storage_runtime["server_args"](backend)]
+                "--port", base.rsplit(":", 1)[1]]
         process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
         wait_until_ready(f"{base}/api/v1/auth/state")
         session = initialize_server(base, wait_for_setup_token(logs, process), database)
@@ -393,7 +393,7 @@ def assert_classification_contract(env, actual):
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
 def test_supported0025_upgrade_backfills_request_classification_counters(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str, pg_upgrade,
+    stravia_binary: Path, tmp_path: Path, backend: str, pg_upgrade,
 ):
     """0017 明细升级后：保留期内回填分类与上游计数，过期桶保持零且旧贡献不变。"""
     process = None
@@ -427,7 +427,7 @@ def test_supported0025_upgrade_backfills_request_classification_counters(
 
         base = f"http://127.0.0.1:{find_free_port()}"
         args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1",
-                "--port", base.rsplit(":", 1)[1], *storage_runtime["server_args"](backend)]
+                "--port", base.rsplit(":", 1)[1]]
         process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
         wait_until_ready(f"{base}/api/v1/auth/state")
         session = initialize_server(base, wait_for_setup_token(logs, process), database)

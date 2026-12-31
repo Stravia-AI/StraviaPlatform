@@ -622,19 +622,19 @@ async fn competing_reservations(config: GatewayConfig, reduce: bool) -> anyhow::
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_competing_reservations_enable_limit() -> anyhow::Result<()> {
     on_postgres(|config| competing_reservations(config, false)).await
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_competing_reservations_lower_limit_with_send() -> anyhow::Result<()> {
     on_postgres(|config| competing_reservations(config, true)).await
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_limit_reduced_while_commit_is_pending() -> anyhow::Result<()> {
     on_postgres(|config| async move {
         let app = Platform::start_with(config, Default::default()).await?;
@@ -1067,7 +1067,7 @@ async fn sqlite_queue_full_after_admission_retains_count_and_releases_slot() -> 
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_queue_full_after_admission_retains_count_and_releases_slot() -> anyhow::Result<()>
 {
     on_postgres(queue_full_after_admission).await
@@ -1166,13 +1166,13 @@ async fn sqlite_text_instance_window() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_enable_target_rpm_during_admission() -> anyhow::Result<()> {
     on_postgres(|config| last_target_rpm(config, true)).await
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_text_instance_window() -> anyhow::Result<()> {
     on_postgres(exercise).await
 }
@@ -1190,7 +1190,6 @@ where
     let mut config = GatewayConfig::default();
     config.storage.backend = stravia_core::config::StorageBackendKind::Postgres;
     config.storage.postgres.url = Some(db.isolated_url()?);
-    config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
     let result = tokio::spawn(run(config)).await;
     db.close().await?;
     result?

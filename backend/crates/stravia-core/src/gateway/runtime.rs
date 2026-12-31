@@ -83,29 +83,6 @@ async fn load_client_installation_id(
 
 const BACKGROUND_MARKETPLACE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-fn external_cache_url(config: &GatewayConfig) -> Option<&str> {
-    config
-        .cache
-        .redis_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-}
-
-async fn open_runtime_cache(
-    config: &GatewayConfig,
-    storage_kind: RuntimeStorageKind,
-) -> anyhow::Result<crate::runtime_cache::RuntimeCache> {
-    if storage_kind == RuntimeStorageKind::Postgres
-        && let Some(url) = external_cache_url(config)
-    {
-        return crate::runtime_cache::RuntimeCache::redis(url, config.cache.capacity_bytes).await;
-    }
-    Ok(crate::runtime_cache::RuntimeCache::local(
-        config.cache.capacity_bytes,
-    ))
-}
-
 async fn open_storage_runtime(
     config: &GatewayConfig,
     host: Option<&dyn migrations::HostMigrations>,
@@ -286,19 +263,6 @@ impl Gateway {
         Ok(())
     }
 
-    /// 检查配置所需的运行时缓存，不执行 SQL 迁移或启动后台任务。
-    /// SQLite 和未指定外部缓存的 PostgreSQL 使用进程内缓存；指定的 Valkey / Redis-compatible
-    /// 地址或连接无效时返回脱敏错误，不静默降级。
-    pub async fn check_runtime_cache(config: &GatewayConfig) -> anyhow::Result<()> {
-        if config.storage.backend == StorageBackendKind::Postgres {
-            open_runtime_cache(config, RuntimeStorageKind::Postgres)
-                .await?
-                .shutdown()
-                .await;
-        }
-        Ok(())
-    }
-
     /// 准备配置指定的存储，执行迁移并检查连接，不启动 Gateway 后台任务。
     /// SQLite 会按需创建数据目录和数据库；连接、迁移或健康检查失败时返回错误。
     /// 返回值保留配置与连接池，可通过 `PreparedGateway::start` 继续启动。
@@ -362,7 +326,6 @@ impl Gateway {
                 tracing::warn!(?error, "gateway replica lease release failed");
             }
         }
-        self.runtime_cache.shutdown().await;
     }
 
     pub async fn new(config: GatewayConfig) -> anyhow::Result<Self> {
@@ -419,7 +382,7 @@ impl Gateway {
         let storage_kind = persistence.kind;
         crate::startup_progress::report("gateway_initialize", "Initializing gateway", 0, None);
         config.data_dir = crate::data_paths::resolve_data_dir(&config.data_dir)?;
-        let runtime_cache = open_runtime_cache(&config, storage_kind).await?;
+        let runtime_cache = crate::runtime_cache::RuntimeCache::local(config.cache.capacity_bytes);
         let paths = crate::data_paths::DataPaths::new(&config.data_dir);
         paths.prepare()?;
         crate::startup_progress::report(
@@ -475,7 +438,6 @@ impl Gateway {
         );
         // 先读取代际再装载路由；启动末尾接通 LISTEN 后立即对账，覆盖装载窗口内的提交。
         let local_pg_epoch = if storage_kind == RuntimeStorageKind::Postgres
-            && (persistence.pg18_availability || external_cache_url(&config).is_none())
             && !config.config_poll_interval.is_zero()
         {
             Some(
@@ -1747,21 +1709,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn postgres_external_cache_is_optional() -> anyhow::Result<()> {
-        let mut config = GatewayConfig::default();
-        config.storage.backend = StorageBackendKind::Postgres;
-        Gateway::check_runtime_cache(&config).await?;
-        config.cache.redis_url = Some("  ".into());
-        Gateway::check_runtime_cache(&config).await?;
-        config.cache.redis_url = Some("invalid-scheme://localhost".into());
-        Gateway::check_runtime_cache(&config)
-            .await
-            .expect_err("configured cache must be validated");
-        config.storage.backend = StorageBackendKind::Sqlite;
-        Gateway::check_runtime_cache(&config).await
-    }
-
-    #[tokio::test]
     async fn pg18_key_delete_hook_runs_under_lock_and_rolls_back() -> anyhow::Result<()> {
         use stravia_runtime_contract::{db::DbValue, usage::HookError};
 
@@ -1843,7 +1790,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
-    async fn pg18_gateway_starts_without_redis() -> anyhow::Result<()> {
+    async fn pg18_gateway_starts_with_local_cache() -> anyhow::Result<()> {
         let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let dir = tempfile::tempdir()?;
         let mut config = GatewayConfig {

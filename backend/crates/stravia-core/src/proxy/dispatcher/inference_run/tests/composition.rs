@@ -611,7 +611,7 @@ async fn composition_http_serial_revocation() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn composition_http_postgres_receipt_and_replay() {
     let db = crate::test_support::IsolatedPostgresSchema::connect_latest(
         &std::env::var("STRAVIA_TEST_POSTGRES_URL").unwrap(),
@@ -623,7 +623,6 @@ async fn composition_http_postgres_receipt_and_replay() {
     let mut config = crate::config::GatewayConfig::default();
     config.storage.backend = crate::config::StorageBackendKind::Postgres;
     config.storage.postgres.url = Some(db.isolated_url().unwrap());
-    config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL").unwrap());
     let fx = Fixture::configured(1, parent(), config).await;
     let (path, mut body) = initial(0, false);
     let first = fx.ok(path, &body).await;

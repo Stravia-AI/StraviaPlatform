@@ -64,29 +64,20 @@ impl Default for GatewayStorageConfig {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct GatewayCacheConfig {
     /// 全部可丢弃派生值共享的逻辑字节预算，不是进程 RSS 上限。
     pub capacity_bytes: usize,
-    /// PostgreSQL 可选外部 Valkey / Redis-compatible 缓存；未配置或使用 SQLite 时采用进程内缓存。
-    pub redis_url: Option<String>,
 }
 
-impl std::fmt::Debug for GatewayCacheConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("GatewayCacheConfig")
-            .field("capacity_bytes", &self.capacity_bytes)
-            .field("redis_configured", &self.redis_url.is_some())
-            .finish()
-    }
+impl GatewayCacheConfig {
+    pub const DEFAULT_CAPACITY_MB: u32 = 64;
 }
 
 impl Default for GatewayCacheConfig {
     fn default() -> Self {
         Self {
-            capacity_bytes: 64 * 1024 * 1024,
-            redis_url: None,
+            capacity_bytes: Self::DEFAULT_CAPACITY_MB as usize * 1024 * 1024,
         }
     }
 }

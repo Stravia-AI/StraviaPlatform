@@ -219,7 +219,6 @@ async fn peek_local_does_not_promote_a_borrowed_window() {
     }
 }
 
-// 两路后端可用预算均为 32 KiB；Redis 另扣固定开销，本地权重向上取整至 KiB。
 async fn pressure_policy(cache: &RuntimeCache) {
     // 类别可借用其他类别的空闲份额，不受自身保护目标限制。
     cache
@@ -520,8 +519,8 @@ async fn concurrent_pressure(cache: &RuntimeCache) {
             retained += 1;
         }
     }
-    // 保护值之外，本地按 KiB 取整保留六项，Redis 按字节记账可保留七项。
-    assert!((6..=7).contains(&retained));
+    // 保护值之外，按 KiB 取整保留六项。
+    assert_eq!(retained, 6);
 }
 
 async fn bulk_pressure(cache: &RuntimeCache) {
@@ -593,15 +592,10 @@ async fn local_zero_and_sub_kib_budgets_never_cache_entries() {
 }
 
 #[tokio::test]
-#[ignore = "requires STRAVIA_TEST_REDIS_URL pointing to an isolated Redis 6.2+ instance"]
-async fn redis_public_policy_and_namespace() {
-    let url = std::env::var("STRAVIA_TEST_REDIS_URL").expect("isolated Redis URL required");
-    let capacity = 32 * KIB + REDIS_BASE_OVERHEAD;
-    let cache = RuntimeCache::redis(&url, capacity).await.unwrap();
-    let independent = RuntimeCache::redis(&url, capacity).await.unwrap();
+async fn local_instances_have_independent_budgets_and_lifetimes() {
+    let cache = RuntimeCache::local(32 * KIB);
+    let independent = RuntimeCache::local(32 * KIB);
     pressure_policy(&cache).await;
-    cache.shutdown().await;
-    replacement_and_expiry(&cache).await;
     independent
         .put("credential_mappings", "isolated", Arc::new(42u64), 8, TTL)
         .await;
@@ -611,7 +605,26 @@ async fn redis_public_policy_and_namespace() {
             .await
             .is_none()
     );
-    cache.shutdown().await;
+    let clone = cache.clone();
+    clone
+        .put("credential_mappings", "isolated", Arc::new(7u64), 8, TTL)
+        .await;
+    assert_eq!(
+        cache
+            .get::<u64>("credential_mappings", "isolated")
+            .await
+            .as_deref(),
+        Some(&7)
+    );
+    clone.remove("credential_mappings", "isolated").await;
+    assert!(
+        cache
+            .get::<u64>("credential_mappings", "isolated")
+            .await
+            .is_none()
+    );
+    drop(clone);
+    drop(cache);
     assert_eq!(
         independent
             .get::<u64>("credential_mappings", "isolated")
@@ -619,13 +632,11 @@ async fn redis_public_policy_and_namespace() {
             .as_deref(),
         Some(&42)
     );
-    independent.shutdown().await;
-    cache.shutdown().await;
-    concurrent_pressure(&cache).await;
-    cache.shutdown().await;
-    bulk_pressure(&cache).await;
-    cache.shutdown().await;
-    let reclaim = RuntimeCache::redis(&url, 32 * KIB).await.unwrap();
+}
+
+#[tokio::test]
+async fn local_policy_reclaims_borrowed_budget_after_replacements() {
+    let reclaim = RuntimeCache::local(30 * KIB);
     for _ in 0..8 {
         reclaim
             .put(
@@ -668,10 +679,7 @@ async fn redis_public_policy_and_namespace() {
             .await
             .is_none()
     );
-    reclaim.shutdown().await;
-    let zero = RuntimeCache::redis(&url, REDIS_BASE_OVERHEAD)
-        .await
-        .unwrap();
+    let zero = RuntimeCache::local(0);
     zero.put("credential_mappings", "key", Arc::new(1u64), 8, TTL)
         .await;
     assert!(
@@ -679,5 +687,4 @@ async fn redis_public_policy_and_namespace() {
             .await
             .is_none()
     );
-    zero.shutdown().await;
 }

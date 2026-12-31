@@ -123,7 +123,7 @@ async fn sqlite_text_upgrade_legacy_audio_http() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_text_upgrade_legacy_audio_http() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = IsolatedPostgresSchema::connect_through(
@@ -147,7 +147,6 @@ async fn postgres_text_upgrade_legacy_audio_http() -> anyhow::Result<()> {
         };
         config.storage.backend = stravia_core::config::StorageBackendKind::Postgres;
         config.storage.postgres.url = Some(db.isolated_url()?);
-        config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
         tokio::spawn(through_http(config, credential)).await?
     }
     .await;

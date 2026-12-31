@@ -231,7 +231,27 @@ impl GenerationChainWrite {
         });
     }
 
+    /// 发现父代后执行窗口与客户端窗口通常已分离，不能用准入视图代替执行视图。
+    pub(crate) fn effective_prefix_view(&self) -> Option<&DiscoveryHashCache> {
+        self.verified_prefix
+            .as_ref()
+            .and_then(|proof| proof.effective.as_ref())
+            .or(self.prefix_view.as_ref())
+            .filter(|view| view.matches_request(&self.request))
+    }
+
     fn cached_request_items_hash(&self, items: &[AiItem]) -> Option<[u8; 32]> {
+        self.cached_request_items_hash_with_prefix(items, self.effective_prefix_view())
+    }
+
+    fn cached_request_items_hash_with_prefix(
+        &self,
+        items: &[AiItem],
+        prefix: Option<&DiscoveryHashCache>,
+    ) -> Option<[u8; 32]> {
+        if let Some(hash) = prefix.and_then(|view| view.cached_history_hash(items)) {
+            return Some(hash);
+        }
         let cached = self.admission_hash_cache?;
         if items.len() != self.admission_input.items.len() {
             return None;
@@ -349,13 +369,14 @@ impl GenerationChainWrite {
         response: &AiResponse,
         gemini_output: Option<Vec<AiItem>>,
     ) -> Result<ProjectedClientCommit, TurnCommitError> {
-        project_client_commit_cached(
+        project_client_commit_cached_with_prefix(
             &self.parent,
             &self.request_delta,
             response,
             self.admission_hash_cache
                 .map(|cache| (self.admission_input.as_ref(), cache)),
             gemini_output,
+            self.verified_prefix.as_ref(),
         )
     }
 
@@ -552,7 +573,7 @@ impl GenerationChainWrite {
             guard.mark_fork_tainted();
         }
         // 投影重放与 SQL 事务持有较大的异步状态，不将其内嵌到每层交付 Future。
-        let result = Box::pin(self.chain.store.save_projected(
+        let result = Box::pin(self.chain.store.save_projected_with_prefix(
             GenerationChainCommit {
                 principal: self.principal.clone(),
                 id: self.id.clone(),
@@ -567,6 +588,7 @@ impl GenerationChainWrite {
             },
             projected,
             inline_checkpoint,
+            self.verified_prefix.as_ref(),
         ))
         .await;
         if let Err(error) = &result
@@ -597,6 +619,83 @@ impl GenerationChainWrite {
 #[cfg(test)]
 mod snapshot_ownership_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovered_proof_is_bound_to_owner_and_immutable_snapshots() {
+        use stravia_runtime_contract::protocol::ir::canonical;
+        let chain = test_chain().await;
+        let owner = Principal::new("owner");
+        let mut question = AiItem::output_text("question");
+        question.role = Role::User;
+        let mut root = chain
+            .begin(
+                owner.clone(),
+                AiRequest::new("model", vec![question.clone()]),
+            )
+            .await
+            .unwrap();
+        let mut response = AiResponse::new("response", "model");
+        response.items = vec![AiItem::output_text("answer")];
+        assert!(root.stage(&mut response, &GenerationSource::Warmup, None));
+        root.persist().await.unwrap();
+        let mut next = question.clone();
+        next.content = MessageContent::Text(Arc::new("next".into()));
+        let request = AiRequest::new("model", vec![question, AiItem::output_text("answer"), next]);
+        let other = chain
+            .begin(Principal::new("other"), request.clone())
+            .await
+            .unwrap();
+        assert!(other.verified_prefix.is_none());
+        let mut reordered = request.clone();
+        reordered.items.swap(0, 1);
+        assert!(
+            chain
+                .begin(owner.clone(), reordered)
+                .await
+                .unwrap()
+                .verified_prefix
+                .is_none()
+        );
+        let mut write = chain.begin(owner, request).await.unwrap();
+        let proof = write
+            .verified_prefix
+            .as_ref()
+            .expect("verified full client prefix");
+        let view = &proof.admission;
+        let (hash, units) = view.history_prefixes()[view.item_count()];
+        write.admission_hash_cache = Some(AdmissionHashCache {
+            hash,
+            units,
+            controls_hash: view.history_controls_hash(),
+        });
+        let check_projection = |write: &GenerationChainWrite| {
+            let projected = write.project_delivery(&response, None).unwrap();
+            let uncached =
+                project_client_commit(&write.parent, &write.request_delta, &response).unwrap();
+            assert_eq!(
+                projected.client_history.context_fingerprint,
+                uncached.client_history.context_fingerprint
+            );
+            assert_eq!(projected.client_item_units, uncached.client_item_units);
+        };
+        check_projection(&write);
+        Arc::make_mut(&mut write.request_delta).items[0] = AiItem::output_text("changed delta");
+        check_projection(&write);
+        let snapshot = write.effective_prefix_view().unwrap().clone();
+        let original = snapshot.history_prefixes().last().unwrap().0;
+        assert_eq!(
+            write.cached_request_items_hash(&write.request.items),
+            Some(original)
+        );
+        write.request_mut().items[0] = AiItem::output_text("changed prefix");
+        assert!(write.effective_prefix_view().is_none());
+        assert_eq!(snapshot.cached_history_hash(&write.request.items), None);
+        assert_eq!(write.cached_request_items_hash(&write.request.items), None);
+        assert_ne!(
+            canonical::history_context_hash(&write.request.items),
+            original
+        );
+    }
 
     #[tokio::test]
     async fn cloned_writes_isolate_effective_edits_from_client_delta_and_other_legs() {

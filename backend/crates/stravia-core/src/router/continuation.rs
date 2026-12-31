@@ -12,6 +12,7 @@ pub struct ContinuationTarget<'a> {
     pub protocol: Option<ProtocolId>,
     pub actual_model: &'a str,
     pub allow_ephemeral_response: bool,
+    pub prefix: Option<&'a stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
 }
 
 #[async_trait]

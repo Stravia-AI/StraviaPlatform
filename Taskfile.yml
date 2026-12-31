@@ -295,7 +295,7 @@ tasks:
     desc: Exercise the same CLI on PostgreSQL 18 Server and native Linux Desktop with Chromium and the real omp client.
     platforms: [linux]
     requires:
-      vars: [DB_URL, STRAVIA_TEST_REDIS_URL, OMP_BINARY]
+      vars: [DB_URL, OMP_BINARY]
     deps: [build:test:services, build:test:desktop-native, build:vendor-fixtures]
     env:
       STRAVIA_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia-server'
@@ -381,7 +381,7 @@ tasks:
     desc: Run PostgreSQL 18 storage tests and v1 upgrade regressions.
     # SQLite 仍标识升级源、Core 对照夹具和部分已改用 PG 18 的历史用例。
     requires:
-      vars: [DB_URL, STRAVIA_TEST_REDIS_URL]
+      vars: [DB_URL]
     deps: [build:test:services, build:vendor-fixtures]
     env:
       STRAVIA_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia-server{{if eq OS "windows"}}.exe{{end}}'
@@ -403,7 +403,7 @@ tasks:
   test:e2e:
     desc: Run proxy, Admin service, PostgreSQL 18 storage and v1 upgrade E2E tests.
     requires:
-      vars: [DB_URL, STRAVIA_TEST_REDIS_URL]
+      vars: [DB_URL]
     cmds:
       - task: test:e2e:proxy
       - task: test:e2e:admin

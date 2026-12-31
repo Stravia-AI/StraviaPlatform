@@ -36,29 +36,25 @@ async fn fingerprint_storage_revision_latest_and_cascade() -> anyhow::Result<()>
     let (_directory, _pool, sqlite) = source().await?;
     let memory: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
     for storage in [memory, sqlite] {
-        fingerprint_storage_contract(storage, None).await?;
+        fingerprint_storage_contract(storage).await?;
     }
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn fingerprint_postgres_storage() -> anyhow::Result<()> {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-    let redis = std::env::var("STRAVIA_TEST_REDIS_URL")?;
     let db = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(&url, &[]).await?;
     let pg = Arc::new(crate::storage::pg18::Pg18DomainStore::new(
         db.pool().clone(),
     ));
-    let result = fingerprint_storage_contract(pg, Some(redis)).await;
+    let result = fingerprint_storage_contract(pg).await;
     db.cleanup().await?;
     result
 }
 
-async fn fingerprint_storage_contract(
-    storage: DynStorage,
-    redis_url: Option<String>,
-) -> anyhow::Result<()> {
+async fn fingerprint_storage_contract(storage: DynStorage) -> anyhow::Result<()> {
     use crate::{
         Gateway,
         config::GatewayConfig,
@@ -71,10 +67,6 @@ async fn fingerprint_storage_contract(
     let dir = tempfile::tempdir()?;
     let gateway = Gateway::from_storage(
         GatewayConfig {
-            cache: crate::config::GatewayCacheConfig {
-                redis_url,
-                ..Default::default()
-            },
             data_dir: dir.path().to_owned(),
             ..Default::default()
         },

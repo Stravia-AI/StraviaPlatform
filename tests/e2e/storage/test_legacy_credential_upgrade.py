@@ -30,7 +30,7 @@ CURRENT_VALUE = "X9!ValidCleanupValue"
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 def test_upgrade_removes_referenced_legacy_mappings_without_breaking_current_restore(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str, pg_upgrade,
+    stravia_binary: Path, tmp_path: Path, backend: str, pg_upgrade,
 ) -> None:
     dsn = None
     process = None
@@ -94,8 +94,7 @@ def test_upgrade_removes_referenced_legacy_mappings_without_breaking_current_res
                 assert source.execute("SELECT success FROM _sqlx_migrations WHERE version=55").fetchone()[0]
             dsn = database["url"]
         base = f"http://127.0.0.1:{find_free_port()}"
-        args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1],
-                *storage_runtime["server_args"](backend)]
+        args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1]]
         process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
         wait_until_ready(f"{base}/api/v1/auth/state")
         session = initialize_server(base, wait_for_setup_token(logs, process), database)

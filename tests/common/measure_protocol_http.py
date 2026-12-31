@@ -660,7 +660,6 @@ def main() -> int:
     parser.add_argument("--backend", choices=("postgres",), default="postgres")
     parser.add_argument("--database-url")
     parser.add_argument("--confirm-isolated-database", action="store_true")
-    parser.add_argument("--redis-url")
     parser.add_argument("--resource-container", action="append", default=[],
                         help="Dedicated local Docker container to sample separately (repeatable)")
     parser.add_argument("--source-commit", default="unspecified")
@@ -690,8 +689,6 @@ def main() -> int:
         parser.error("input token range cannot reserve the requested continuation budget")
     if args.image_size < 2:
         parser.error("--image-size must be at least 2")
-    if args.redis_url and urlsplit(args.redis_url).hostname not in ("127.0.0.1", "localhost", "::1"):
-        parser.error("Redis must be a dedicated loopback benchmark instance")
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in args.resource_container):
         parser.error("resource-container must be an explicit Docker container name")
     if args.config:
@@ -705,8 +702,7 @@ def main() -> int:
     run_id = uuid.uuid4().hex
     args.output.parent.mkdir(parents=True, exist_ok=True)
     metadata = vars(args).copy()
-    for key in ("database_url", "redis_url"):
-        metadata[key] = "provided (credentials omitted)" if metadata[key] else None
+    metadata["database_url"] = "provided (credentials omitted)" if args.database_url else None
     metadata = {key: str(value) if isinstance(value, Path) else value for key, value in metadata.items()}
     args.workload_generator = Workload(credential_probes=True, **{key: value for key, value in vars(args).items()
                                          if key == "seed" or key == "image_size" or key.startswith(("min_input_", "max_input_", "min_images", "max_images", "min_first_", "max_first_", "min_tokens_", "max_tokens_", "min_duration", "max_duration"))})
@@ -750,10 +746,8 @@ def main() -> int:
             cleanup.callback(lambda: stop_stravia_server(process, logs, print_tail=0) if process else None)
             command = ["--host", "127.0.0.1", "--port", "0", "--data-dir", directory,
                        "--test-catalog-base-url", f"http://127.0.0.1:{catalog.server_port}"]
-            if args.config or args.redis_url:
-                config_text = args.config.read_text(encoding="utf-8") if args.config else ""
-                if args.redis_url:
-                    config_text += "\n[cache]\nredis_url = " + json.dumps(args.redis_url) + "\n"
+            if args.config:
+                config_text = args.config.read_text(encoding="utf-8")
                 config_path = Path(directory) / "benchmark.toml"
                 config_path.write_text(config_text, encoding="utf-8")
                 command.extend(["--config", str(config_path)])
@@ -926,9 +920,8 @@ def main() -> int:
             result["valid"] = False
         def redact(line: str) -> str:
             line = re.sub(r"(Stravia setup token:)\s*\S+", r"\1 [redacted]", line)
-            for secret in (args.database_url, args.redis_url):
-                if secret:
-                    line = line.replace(secret, "[connection URL omitted]")
+            if args.database_url:
+                line = line.replace(args.database_url, "[connection URL omitted]")
             return line
         synthetic_secrets = {secret for upstream in upstreams.values()
                              for secret in upstream.synthetic_secrets}

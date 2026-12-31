@@ -56,7 +56,7 @@ async fn upload_delivery_after_upgrade_uses_current_key_and_address() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_upload_delivery_after_upgrade_uses_current_key_and_address() {
     let db = crate::test_support::IsolatedPostgresSchema::connect_latest(
         &std::env::var("STRAVIA_TEST_POSTGRES_URL").unwrap(),
@@ -68,7 +68,6 @@ async fn postgres_upload_delivery_after_upgrade_uses_current_key_and_address() {
     let mut config = crate::config::GatewayConfig::default();
     config.storage.backend = crate::config::StorageBackendKind::Postgres;
     config.storage.postgres.url = Some(db.isolated_url().unwrap());
-    config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL").unwrap());
     upload_after_upgrade(config).await;
     db.close().await.unwrap();
 }

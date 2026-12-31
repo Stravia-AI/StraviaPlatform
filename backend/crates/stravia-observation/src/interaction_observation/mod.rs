@@ -6752,6 +6752,19 @@ mod snapshot_tests {
         Ok(())
     }
 
+    // PG18 的 run 和事件随交互归属日分区；测试保留固定的事件序号以验证游标与定位。
+    const PG_CREDENTIAL_INTERACTION:&str = "INSERT INTO interaction_observations
+        (partition_day,id,principal,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at,observation_gap)
+        VALUES ((to_timestamp($8::bigint/1000.0) AT TIME ZONE 'UTC')::date,$1,$2,$3,$4,$5,$6,$7,to_timestamp($8::bigint/1000.0),to_timestamp($9::bigint/1000.0),$10)";
+    const PG_CREDENTIAL_RUN:&str = "INSERT INTO inference_run_observations
+        (partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
+        VALUES ((SELECT partition_day FROM interaction_observations WHERE id=$2),$1,$2,$3,$4,$5,$6,to_timestamp($7::bigint/1000.0),to_timestamp($8::bigint/1000.0))";
+    const PG_CREDENTIAL_EVENT:&str = "INSERT INTO observation_events
+        (partition_day,sequence,occurred_at,interaction_id,run_id,kind,attrs,tool_id) OVERRIDING SYSTEM VALUE
+        VALUES (CASE WHEN $3::text IS NULL THEN (to_timestamp($2::bigint/1000.0) AT TIME ZONE 'UTC')::date
+                     ELSE (SELECT partition_day FROM interaction_observations WHERE id=$3) END,
+                $1,to_timestamp($2::bigint/1000.0),$3,$4,$5,$6,$7)";
+
     async fn seed_credential_discoveries(
         store: &store::ObservationStore,
         now: i64,
@@ -7028,21 +7041,44 @@ mod snapshot_tests {
             }
             store::ObservationStore::Postgres(pool, _) => {
                 for id in interactions {
-                    sqlx::query("INSERT INTO interaction_observations(id,principal,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at,observation_gap) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
-                        .bind(id).bind("api-key:test").bind("测试 API Key").bind(id).bind(id)
-                        .bind("test-route").bind("completed").bind(now - 100).bind(now - 50)
-                        .bind(false).execute(pool).await?;
+                    sqlx::query(PG_CREDENTIAL_INTERACTION)
+                        .bind(id)
+                        .bind("api-key:test")
+                        .bind("测试 API Key")
+                        .bind(id)
+                        .bind(id)
+                        .bind("test-route")
+                        .bind("completed")
+                        .bind(now - 100)
+                        .bind(now - 50)
+                        .bind(false)
+                        .execute(pool)
+                        .await?;
                 }
                 for run in ["run-1", "run-2"] {
-                    sqlx::query("INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-                        .bind(run).bind("first").bind("test").bind("test-route")
-                        .bind("completed").bind(false).bind(now - 100).bind(now - 50)
-                        .execute(pool).await?;
+                    sqlx::query(PG_CREDENTIAL_RUN)
+                        .bind(run)
+                        .bind("first")
+                        .bind("test")
+                        .bind("test-route")
+                        .bind("completed")
+                        .bind(false)
+                        .bind(now - 100)
+                        .bind(now - 50)
+                        .execute(pool)
+                        .await?;
                 }
                 for (sequence, interaction, run_id, kind, occurred_at, payload) in events {
-                    sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind,attrs) VALUES ($1,$2,$3,$4,$5,$6)")
-                        .bind(sequence).bind(occurred_at).bind(interaction).bind(run_id)
-                        .bind(kind).bind(payload).execute(pool).await?;
+                    sqlx::query(PG_CREDENTIAL_EVENT)
+                        .bind(sequence)
+                        .bind(occurred_at)
+                        .bind(interaction)
+                        .bind(run_id)
+                        .bind(kind)
+                        .bind(payload)
+                        .bind(None::<&str>)
+                        .execute(pool)
+                        .await?;
                 }
             }
         }
@@ -7108,19 +7144,12 @@ mod snapshot_tests {
                     let mut contents = [content_refs::text_content(seed.text)];
                     let ids =
                         content_refs::intern_postgres(&mut tx, &principal, &mut contents).await?;
-                    sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind,tool_id) VALUES ($1,$2,$3,$4,$5,$6)")
+                    sqlx::query("INSERT INTO observation_events(partition_day,sequence,occurred_at,interaction_id,run_id,kind,tool_id,content_ids,tool_ids,tool_is_errors)
+                        OVERRIDING SYSTEM VALUE VALUES ((SELECT partition_day FROM interaction_observations WHERE id=$3),$1,to_timestamp($2::bigint/1000.0),$3,$4,$5,$6,$7,
+                            CASE WHEN $6::text IS NOT NULL THEN ARRAY[$6] END, CASE WHEN $6 IS NOT NULL THEN ARRAY[false] END)")
                         .bind(seed.sequence).bind(seed.occurred_at).bind(seed.interaction)
-                        .bind(seed.run_id).bind(seed.kind).bind(seed.tool_id)
+                        .bind(seed.run_id).bind(seed.kind).bind(seed.tool_id).bind(ids)
                         .execute(&mut *tx).await?;
-                    if let Some(tool_id) = seed.tool_id {
-                        sqlx::query("INSERT INTO observation_event_contents(sequence,ordinal,tool_id,is_error,content_id) VALUES ($1,0,$2,FALSE,$3)")
-                            .bind(seed.sequence).bind(tool_id).bind(ids[0])
-                            .execute(&mut *tx).await?;
-                    } else {
-                        sqlx::query("INSERT INTO observation_event_contents(sequence,ordinal,content_id) VALUES ($1,0,$2)")
-                            .bind(seed.sequence).bind(ids[0])
-                            .execute(&mut *tx).await?;
-                    }
                     tx.commit().await?;
                 }
             }
@@ -7418,9 +7447,16 @@ mod snapshot_tests {
             }
             store::ObservationStore::Postgres(pool, _) => {
                 for (sequence, interaction, run_id, kind, occurred_at, payload) in events {
-                    sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind,attrs,tool_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-                        .bind(sequence).bind(occurred_at).bind(interaction).bind(run_id)
-                        .bind(kind).bind(payload).bind(handoff_tool(sequence)).execute(pool).await?;
+                    sqlx::query(PG_CREDENTIAL_EVENT)
+                        .bind(sequence)
+                        .bind(occurred_at)
+                        .bind(interaction)
+                        .bind(run_id)
+                        .bind(kind)
+                        .bind(payload)
+                        .bind(handoff_tool(sequence))
+                        .execute(pool)
+                        .await?;
                 }
             }
         }
@@ -7856,7 +7892,7 @@ mod snapshot_tests {
         });
         let events = [
             (
-                40,
+                40_i64,
                 "credential_mappings_created",
                 credential_payload(
                     "credential_mappings_created",
@@ -7893,9 +7929,16 @@ mod snapshot_tests {
             }
             store::ObservationStore::Postgres(pool, _) => {
                 for (sequence, kind, payload) in events {
-                    sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,kind,attrs) VALUES ($1,$2,$3,$4,$5)")
-                        .bind(sequence).bind(now).bind("first").bind(kind).bind(payload)
-                        .execute(pool).await?;
+                    sqlx::query(PG_CREDENTIAL_EVENT)
+                        .bind(sequence)
+                        .bind(now)
+                        .bind("first")
+                        .bind(None::<&str>)
+                        .bind(kind)
+                        .bind(payload)
+                        .bind(None::<&str>)
+                        .execute(pool)
+                        .await?;
                 }
             }
         }
@@ -8001,16 +8044,32 @@ mod snapshot_tests {
             }
             store::ObservationStore::Postgres(pool, _) => {
                 for (id, principal, key, active_at) in interactions {
-                    sqlx::query("INSERT INTO interaction_observations(id,principal,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at,observation_gap) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
-                        .bind(id).bind(principal).bind(key).bind(id).bind(id)
-                        .bind("test-route").bind("completed").bind(now - 100).bind(active_at)
-                        .bind(false).execute(pool).await?;
+                    sqlx::query(PG_CREDENTIAL_INTERACTION)
+                        .bind(id)
+                        .bind(principal)
+                        .bind(key)
+                        .bind(id)
+                        .bind(id)
+                        .bind("test-route")
+                        .bind("completed")
+                        .bind(now - 100)
+                        .bind(active_at)
+                        .bind(false)
+                        .execute(pool)
+                        .await?;
                 }
                 for (id, interaction, active_at) in runs {
-                    sqlx::query("INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-                        .bind(id).bind(interaction).bind("test").bind("test-route")
-                        .bind("completed").bind(false).bind(now - 100).bind(active_at)
-                        .execute(pool).await?;
+                    sqlx::query(PG_CREDENTIAL_RUN)
+                        .bind(id)
+                        .bind(interaction)
+                        .bind("test")
+                        .bind("test-route")
+                        .bind("completed")
+                        .bind(false)
+                        .bind(now - 100)
+                        .bind(active_at)
+                        .execute(pool)
+                        .await?;
                 }
             }
         }
@@ -8439,10 +8498,19 @@ mod snapshot_tests {
                 connection.commit().await?;
             }
             store::ObservationStore::Postgres(pool, _) => {
-                sqlx::query("INSERT INTO interaction_observations(id,principal,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at,observation_gap) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
-                    .bind(id).bind(principal).bind("Page Key").bind(id).bind(id)
-                    .bind("test-route").bind("completed").bind(now - 100).bind(now - 50)
-                    .bind(false).execute(pool).await?;
+                sqlx::query(PG_CREDENTIAL_INTERACTION)
+                    .bind(id)
+                    .bind(principal)
+                    .bind("Page Key")
+                    .bind(id)
+                    .bind(id)
+                    .bind("test-route")
+                    .bind("completed")
+                    .bind(now - 100)
+                    .bind(now - 50)
+                    .bind(false)
+                    .execute(pool)
+                    .await?;
             }
         }
         Ok(())
@@ -8826,19 +8894,10 @@ mod snapshot_tests {
     {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL reuse contracts");
-        let directory = tempfile::tempdir()?;
-        let isolated =
-            crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "stravia_reuse_test", 2)
-                .await
-                .expect("isolated PostgreSQL schema");
-        let options: sqlx::postgres::PgConnectOptions =
-            url.parse().expect("PostgreSQL connection options");
-
-        let _diagnostics = directory.path().to_path_buf();
-        let scenario_pool = isolated.pool.clone();
-        let scenario_schema = isolated.schema().to_owned();
+        let now = chrono::Utc::now().timestamp_millis();
+        let (isolated, scenario_pool) = crate::test_db::pg18_fixture(&url, now, 2).await?;
+        let scenario_url = isolated.database_url().to_owned();
         let scenario = tokio::spawn(async move {
-            let now = chrono::Utc::now().timestamp_millis();
             let store = store::ObservationStore::Postgres(
                 scenario_pool.clone(),
                 crate::flight_recorder::FlightRecorderEngine::degraded(),
@@ -8851,7 +8910,7 @@ mod snapshot_tests {
             // 重连后仍读到已提交的登记行，证明没有依赖写入进程的内存状态。
             let pool = sqlx::postgres::PgPoolOptions::new()
                 .max_connections(2)
-                .connect_with(options.options([("search_path", scenario_schema.as_str())]))
+                .connect(&scenario_url)
                 .await
                 .expect("reconnect isolated PostgreSQL pool");
             let store = store::ObservationStore::Postgres(
@@ -8868,11 +8927,8 @@ mod snapshot_tests {
         })
         .await;
 
-        // Keep cleanup outside the task so contract panics still drop the schema.
-        isolated
-            .close()
-            .await
-            .expect("drop isolated PostgreSQL schema");
+        // 在任务外回收隔离库，断言 panic 也不遗留数据库。
+        isolated.cleanup().await?;
         if let Err(error) = scenario {
             if error.is_panic() {
                 std::panic::resume_unwind(error.into_panic());
@@ -8927,22 +8983,10 @@ mod snapshot_tests {
     async fn postgres_credential_discoveries_match_persisted_contract() -> anyhow::Result<()> {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL discovery contracts");
-        let directory = tempfile::tempdir()?;
-        let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "stravia_discovery_test",
-            2,
-        )
-        .await
-        .expect("isolated PostgreSQL schema");
-        let options: sqlx::postgres::PgConnectOptions =
-            url.parse().expect("PostgreSQL connection options");
-
-        let _diagnostics = directory.path().to_path_buf();
-        let scenario_pool = isolated.pool.clone();
-        let scenario_schema = isolated.schema().to_owned();
+        let now = chrono::Utc::now().timestamp_millis();
+        let (isolated, scenario_pool) = crate::test_db::pg18_fixture(&url, now, 2).await?;
+        let scenario_url = isolated.database_url().to_owned();
         let scenario = tokio::spawn(async move {
-            let now = chrono::Utc::now().timestamp_millis();
             let seed_store = store::ObservationStore::Postgres(
                 scenario_pool.clone(),
                 crate::flight_recorder::FlightRecorderEngine::degraded(),
@@ -8952,11 +8996,10 @@ mod snapshot_tests {
                 .expect("seed credential discoveries");
             drop(seed_store);
             scenario_pool.close().await;
-            // Reconnect to the same isolated schema to prove the page is built
-            // from committed storage rather than writer state.
+            // 重连同一隔离库，验证读取的不是写入进程的内存状态。
             let pool = sqlx::postgres::PgPoolOptions::new()
                 .max_connections(2)
-                .connect_with(options.options([("search_path", scenario_schema.as_str())]))
+                .connect(&scenario_url)
                 .await
                 .expect("reconnect isolated PostgreSQL pool");
             let store = store::ObservationStore::Postgres(
@@ -8970,11 +9013,8 @@ mod snapshot_tests {
         })
         .await;
 
-        // Keep cleanup outside the task so contract panics still drop the schema.
-        isolated
-            .close()
-            .await
-            .expect("drop isolated PostgreSQL schema");
+        // 在任务外回收隔离库，断言 panic 也不遗留数据库。
+        isolated.cleanup().await?;
         if let Err(error) = scenario {
             if error.is_panic() {
                 std::panic::resume_unwind(error.into_panic());

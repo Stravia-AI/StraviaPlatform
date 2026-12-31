@@ -373,7 +373,7 @@ let
   # 将补丁后的三方 crate 固化为只读 store 路径（永久保持 canonical mtime = @1）。
   # 否则 patch-crate 在 cargoArtifacts 中以当前墙钟时间写出 target/patch/rustls-*，
   # rustls 无 rerun-if-changed 的 build.rs 记录墙钟时间戳，经 tar --mtime=@1 归档后
-  # 在下游必然失效，级联重编 rustls/sqlx/reqwest/redis/rmcp 等 13 个重型 crate。
+  # 在下游必然失效，级联重编 rustls/sqlx/reqwest/rmcp 等重型 crate。
   patchedCrates = stdenv.mkDerivation {
     pname = "stravia-patched-crates";
     version = dummyVersion;

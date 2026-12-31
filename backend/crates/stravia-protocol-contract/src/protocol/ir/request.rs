@@ -761,12 +761,18 @@ impl<'de> Deserialize<'de> for MessageContent {
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
-                sequence: A,
+                mut sequence: A,
             ) -> Result<Self::Value, A::Error> {
-                Vec::<ContentBlock>::deserialize(serde::de::value::SeqAccessDeserializer::new(
-                    sequence,
-                ))
-                .map(MessageContent::Blocks)
+                // JSON 流通常没有 size_hint；常见的单块消息只分配一个槽位。
+                let Some(first) = sequence.next_element()? else {
+                    return Ok(MessageContent::Blocks(Vec::new()));
+                };
+                let mut blocks = Vec::with_capacity(1 + sequence.size_hint().unwrap_or(0).min(256));
+                blocks.push(first);
+                while let Some(block) = sequence.next_element()? {
+                    blocks.push(block);
+                }
+                Ok(MessageContent::Blocks(blocks))
             }
         }
 
@@ -915,6 +921,9 @@ impl From<Value> for AiItemMetadata {
                 ..Self::default()
             };
         };
+        if fields.is_empty() {
+            return Self::default();
+        }
         let id = if fields
             .get("id")
             .and_then(Value::as_str)
@@ -1227,7 +1236,11 @@ impl AiItemMetadata {
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
-        if self.opaque.is_some() {
+        if self.opaque.is_some()
+            || (self.extensions.is_empty()
+                && self.protocol_native.is_none()
+                && self.internal.is_empty())
+        {
             return None;
         }
         if let Some(value) = self.internal.get_value(key) {
@@ -1389,7 +1402,10 @@ struct AiItemWire {
 fn deserialize_raw_meta<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Value>, D::Error> {
-    Ok(Some(Value::deserialize(deserializer)?))
+    match Value::deserialize(deserializer)? {
+        Value::Object(fields) if fields.is_empty() => Ok(None),
+        value => Ok(Some(value)),
+    }
 }
 
 impl<'de> Deserialize<'de> for AiItem {
@@ -3351,6 +3367,18 @@ mod tests {
             request.reasoning.level,
             Some(crate::thinking::ThinkingLevel::Off)
         );
+    }
+
+    #[test]
+    fn empty_item_meta_is_absent_but_null_is_opaque() {
+        let item = |meta| {
+            serde_json::from_value::<AiItem>(json!({"role":"user","content":[],"meta":meta}))
+                .unwrap()
+        };
+        assert!(item(json!({})).meta.is_none());
+        assert_eq!(AiItemMetadata::from(json!({})), AiItemMetadata::default());
+        assert!(item(json!(null)).meta.is_some());
+        assert_eq!(item(json!({"x":1})).meta.unwrap().get("x"), Some(&json!(1)));
     }
 
     #[test]

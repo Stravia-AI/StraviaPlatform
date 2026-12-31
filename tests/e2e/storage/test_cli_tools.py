@@ -177,7 +177,7 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
             base = f"http://127.0.0.1:{find_free_port()}"
             process, logs = start_stravia_server(stravia_binary=stravia_binary, args=[
                 "--data-dir", str(env["data_dir"]), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1],
-                *env["storage_runtime"]["server_args"](env["backend"]), "--test-cli-accounting", route["id"],
+                "--test-cli-accounting", route["id"],
             ])
             cleanup.callback(stop_stravia_server, process, logs)
             wait_until_ready(base + "/readyz")

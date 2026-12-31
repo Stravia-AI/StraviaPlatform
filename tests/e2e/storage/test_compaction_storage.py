@@ -27,14 +27,13 @@ def compaction_database():
 @pytest.mark.storage
 @pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_native_client_and_effective_windows_survive_restart_and_observation_clear(
-    stravia_binary: Path, storage_runtime, tmp_path: Path, backend, compaction_provider, compaction_database,
+    stravia_binary: Path, tmp_path: Path, backend, compaction_provider, compaction_database,
 ):
     process = None
     logs = []
     port = find_free_port()
     base = f"http://127.0.0.1:{port}"
     args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1", "--port", str(port)]
-    args += storage_runtime["server_args"](backend)
     try:
         process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
         wait_until_ready(f"{base}/api/v1/auth/state")
