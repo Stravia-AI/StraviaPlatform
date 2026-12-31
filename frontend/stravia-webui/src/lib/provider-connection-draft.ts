@@ -1,3 +1,4 @@
+import { parseRpmLimit } from '#lib/rpm-limit.js'
 import { writeOutcome } from '#lib/resource-writes.js'
 import type {
   OAuthCandidateConfiguration,
@@ -19,11 +20,12 @@ export interface ProviderConnectionDraftFields {
   baseUrl: string
   protocol: string
   proxyMode: string
+  rpmLimit: string | null
   values: Record<string, unknown>
 }
 
 export function emptyProviderConnectionDraft(): ProviderConnectionDraftFields {
-  return { name: '', baseUrl: '', protocol: '', proxyMode: 'system', values: {} }
+  return { name: '', baseUrl: '', protocol: '', proxyMode: 'system', rpmLimit: '', values: {} }
 }
 
 /** 条件读取当前协议而不写入 vendor_options；隐藏父字段同时隐藏其依赖字段。 */
@@ -65,6 +67,7 @@ export interface ProviderConnectionSubmission {
   baseUrl: string
   protocol?: string
   proxyMode: string
+  rpmLimit?: number | null
   options: Record<string, unknown>
   credentials: Record<string, unknown>
   /** 当前 OAuth session（如有）；create 路径据此选择 createOAuth。 */
@@ -248,6 +251,7 @@ export class ProviderConnectionDraftController {
     return (
       !!target &&
       (target.kind === 'edit' || !target.channel.auth || oauthReady) &&
+      parseRpmLimit(fields.rpmLimit) !== undefined &&
       fields.name.trim().length > 0 &&
       this.unknownOptionKeys(target).length === 0
     )
@@ -362,6 +366,7 @@ export class ProviderConnectionDraftController {
     this.#fields.baseUrl = provider.base_url
     this.#fields.protocol = provider.protocol
     this.#fields.proxyMode = provider.proxy_mode
+    this.#fields.rpmLimit = String(provider.rpm_limit ?? '')
     // 写入期间描述符也可能刷新；不能用旧的密性声明回填当前表单。
     this.#fields.values = savedProviderOptions(provider, this.#deps.target()?.descriptor.config_fields ?? [])
   }
@@ -460,8 +465,11 @@ export class ProviderConnectionDraftController {
   }
 
   #submission(target: ProviderConnectionDraftTarget, baseUrl: string): ProviderConnectionSubmission {
+    const rpmLimit = parseRpmLimit(this.#fields.rpmLimit)
+    const previous = target.kind === 'edit' ? (target.provider.rpm_limit ?? null) : null
     return {
       target,
+      ...(rpmLimit !== previous ? { rpmLimit } : {}),
       name: this.#fields.name.trim(),
       baseUrl,
       protocol: this.#fields.protocol || target.channel.protocol || undefined,

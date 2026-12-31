@@ -33,6 +33,7 @@ import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import ProviderConfigFields from '#lib/components/provider-config-fields.svelte'
 import ProviderOAuthAuthorization from '#lib/components/provider-oauth-authorization.svelte'
 import ProxySelect from '#lib/components/proxy-select.svelte'
+import RpmLimitField from '#lib/components/rpm-limit-field.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
@@ -106,6 +107,7 @@ async function writeProvider(submission: ProviderConnectionSubmission): Promise<
     credential,
     vendor_options: submission.options,
     proxy_mode: submission.proxyMode,
+    ...(submission.rpmLimit !== undefined ? { rpm_limit: submission.rpmLimit } : {}),
   }
   if (copyDraft) {
     const requestId = createUuid()
@@ -261,6 +263,7 @@ function chooseOption(option: ProviderOption): void {
     baseUrl: option.channel.default_base_url ?? '',
     protocol: option.channel.protocol ?? option.channel.protocols?.[0]?.value ?? '',
     proxyMode: 'system',
+    rpmLimit: '',
     ...copyDraft?.fields,
     values: Object.assign(values, copyDraft?.fields.values),
   }
@@ -585,6 +588,11 @@ function saveProvider(): void {
                 }} />
             {/snippet}
           </SettingRow>
+          <RpmLimitField
+            value={draft.fields.rpmLimit}
+            disabled={draft.submitting || draft.locked}
+            help={copyDraft ? m.providers_copy_rpm_help() : m.provider_editor_rpm_limit_help()}
+            onChange={(value: string | null) => (draft.fields.rpmLimit = value)} />
 
           {#if previewIssueError}
             <p class="mt-6 text-sm text-destructive">{previewIssueError}</p>

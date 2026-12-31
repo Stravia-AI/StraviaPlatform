@@ -146,6 +146,7 @@ let manualTemplateId = $state('')
 const changesSheet = getModelChanges()
 const inventory = createInventory(initialProviderId, () => syncing)
 const { modelsQuery, syncStateQuery, rpmQuery } = inventory
+const emptyLimit = $derived(provider.rpm_limit != null ? m.rpm_no_model_limit() : m.api_key_editor_unlimited())
 let editor = $state<{ submit: () => void }>()
 let rpmForm = $state<{ save: () => Promise<void> }>()
 let rpmSaving = $state(false)
@@ -737,6 +738,7 @@ function clearManualTemplate(): void {
 
 {#snippet providerModelRpmCell(context: DataTableCellContext<ProviderModelSummary>)}
   <RpmLimit
+    {emptyLimit}
     {providerId}
     modelId={context.row.original.id}
     modelName={context.row.original.name}
@@ -927,6 +929,7 @@ function clearManualTemplate(): void {
           {#key rpmSession}
             <RpmForm
               bind:this={rpmForm}
+              {emptyLimit}
               {providerId}
               query={rpmQuery}
               modelId={modelEditing.detail!.id}
@@ -957,6 +960,9 @@ function clearManualTemplate(): void {
     <!-- 工具栏固定两行：第一行是操作与偏好（自动同步、变更记录、手动添加、同步），第二行是上次检查结果与进行中／暂停状态。 -->
     <div class="mb-3 flex flex-col gap-2" data-testid="model-inventory-toolbar">
       <div class="flex flex-wrap items-center gap-x-4 gap-y-2" data-toolbar-row="actions">
+        {#if provider.rpm_limit != null}
+          <p class="text-sm text-muted-foreground">{m.rpm_provider_limit({ limit: provider.rpm_limit })}</p>
+        {/if}
         {#if syncStateQuery.data}
           <div class="flex items-center gap-3 text-sm">
             <Switch
@@ -1151,6 +1157,7 @@ function clearManualTemplate(): void {
                 <dt class="shrink-0 text-xs text-muted-foreground">{m.rpm_column()}</dt>
                 <dd class="min-w-0 flex-1">
                   <RpmLimit
+                    {emptyLimit}
                     {providerId}
                     modelId={model.id}
                     modelName={model.name}

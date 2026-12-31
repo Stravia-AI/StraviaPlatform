@@ -1,4 +1,5 @@
 import { parseAbsolute } from '@internationalized/date'
+import { validRpmLimit } from './rpm-limit.js'
 import { adminSdk } from './admin-sdk.js'
 import {
   settingsGet,
@@ -21,6 +22,7 @@ function ensure(condition: unknown): asserts condition {
   if (!condition) throw new SyntaxError('Invalid settings snapshot')
 }
 const text = (value: unknown) => typeof value === 'string'
+const identifier = (value: unknown) => text(value) && value.length > 0 && value.trim() === value
 const nullable = (value: unknown) => value === null || text(value)
 const uint = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0
 const bool = (value: unknown) => typeof value === 'boolean'
@@ -97,7 +99,12 @@ function checked(snapshot: SettingSnapshot, key: string) {
           value.total_wait_ms >= value.preferred_wait_ms &&
           Array.isArray(value.destinations) &&
           value.destinations.every(
-            (d) => text(d.provider_id) && text(d.model) && (d.rpm_limit === null || uint(d.rpm_limit)),
+            (d) =>
+              identifier(d.model) &&
+              (d.rpm_limit === null || validRpmLimit(d.rpm_limit)) &&
+              (d.worker_id == null && d.worker_engine_id == null
+                ? identifier(d.provider_id)
+                : d.provider_id === '' && identifier(d.worker_id) && identifier(d.worker_engine_id)),
           ),
       )
       break

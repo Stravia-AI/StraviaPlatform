@@ -3,13 +3,12 @@ import { verifyingWrites } from '#lib/snapshot-policy.js'
 import { toast } from 'svelte-sonner'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useIsMutating, useQueryClient } from '@tanstack/svelte-query'
-import { SvelteMap } from 'svelte/reactivity'
 import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import type { ProviderModelSyncState } from '#lib/types/provider.js'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { resumeModelAllowances } from '#lib/model-allowance-suspension.js'
-import { createRpmQuery } from '#lib/rpm.js'
+import { createRpmQuery, indexRpmLimits } from '#lib/rpm.js'
 
 /** Create once inside the provider-keyed workspace. All layouts observe the same inventory and limits. */
 export function createInventory(providerId: string, syncing: () => boolean) {
@@ -39,13 +38,7 @@ export function createInventory(providerId: string, syncing: () => boolean) {
         : 60_000,
   }))
   const rpmQuery = createRpmQuery()
-  const limits = $derived.by(() => {
-    const index = new SvelteMap<string, number>()
-    for (const item of rpmQuery.data?.destinations ?? []) {
-      if (item.provider_id === providerId && item.rpm_limit) index.set(item.model, item.rpm_limit)
-    }
-    return index
-  })
+  const limits = $derived(indexRpmLimits(rpmQuery.data?.destinations ?? [], { provider_id: providerId }))
 
   // Expire the local pause at the first deadline, even between polling reads.
   $effect(() => {

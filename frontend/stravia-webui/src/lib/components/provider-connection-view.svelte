@@ -33,6 +33,7 @@ import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
+import RpmLimitField from '#lib/components/rpm-limit-field.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 
 interface Props {
@@ -77,6 +78,7 @@ async function updateProvider(submission: ProviderConnectionSubmission) {
     name: submission.name,
     base_url: submission.baseUrl,
     proxy_mode: submission.proxyMode,
+    ...(submission.rpmLimit !== undefined ? { rpm_limit: submission.rpmLimit } : {}),
     vendor_options: submission.options,
     ...(Object.keys(submission.credentials).length > 0 ? { adapter_credentials: submission.credentials } : {}),
   }
@@ -92,6 +94,7 @@ const draft = new ProviderConnectionDraft({
     baseUrl: initialProvider.base_url,
     protocol: initialProvider.protocol,
     proxyMode: initialProvider.proxy_mode,
+    rpmLimit: String(initialProvider.rpm_limit ?? ''),
     values: {},
   },
 
@@ -243,6 +246,7 @@ function revert(): void {
     baseUrl: provider.base_url,
     protocol: provider.protocol,
     proxyMode: provider.proxy_mode,
+    rpmLimit: String(provider.rpm_limit ?? ''),
     values: { ...savedOptions },
   })
   baseline.reset()
@@ -419,6 +423,11 @@ async function testConnection(): Promise<void> {
               onchange={proxyModeChanged} />
           {/snippet}
         </SettingRow>
+        <RpmLimitField
+          value={draft.fields.rpmLimit}
+          disabled={readOnly}
+          help={m.provider_editor_rpm_limit_help()}
+          onChange={(value: string | null) => (draft.fields.rpmLimit = value)} />
       </FormSection>
 
       {#if formError || connectionNotice}

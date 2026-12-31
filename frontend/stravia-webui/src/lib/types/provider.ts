@@ -14,6 +14,7 @@ export interface Provider {
   protocol: string
   base_url: string
   proxy_mode: string
+  rpm_limit?: number | null
   oauth_status?: ProviderOAuthStatus
   oauth_expires_at?: string | null
   oauth_last_error?: string | null
@@ -318,6 +319,7 @@ export interface CreateProvider {
     | { type: 'none' }
   vendor_options?: Record<string, unknown>
   proxy_mode?: string
+  rpm_limit?: number | null
 }
 
 export type VendorCapability =
@@ -474,6 +476,7 @@ export interface UpdateProvider {
   name?: string
   base_url?: string
   proxy_mode?: string
+  rpm_limit?: number | null
   /** Submitted secret keys replace those values; omitted keys keep their saved values. */
   adapter_credentials?: Record<string, unknown>
   /** Replaces all non-secret Vendor configuration values when present. */
