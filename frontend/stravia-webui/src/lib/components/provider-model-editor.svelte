@@ -358,7 +358,7 @@ export function submit(): void {
             {disabled}
             value={metadata.operations ?? []}
             onChange={(operations: ProviderModelOperation[]) => {
-              metadata = withDeclaredOperations(metadata, operations)
+              metadata.operations = operations
               touch('operations')
             }}>
             {#snippet pinned()}{@render pinnedControl('operations', m.provider_declaration_purposes())}{/snippet}

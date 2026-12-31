@@ -73,7 +73,7 @@ const isMultiPurpose = $derived(purposes.length > 1)
 
 const initialSelection = $derived.by(() => {
   if (!open || !model) return null
-  const activeModel = { id: model.id, route_purposes: purposes }
+  const activeModel = { id: model.id, route_purposes: eligible }
   const activeProviderId = providerId
   const activePreferredPurpose = preferredPurpose
   return untrack(() =>
@@ -121,6 +121,28 @@ const canSubmit = $derived.by(() => {
   if (effectiveMode === 'existing') return existingRouteId.trim().length > 0
   return trimmedNewRouteId.length > 0 && !duplicateNewRouteId
 })
+
+function changeOperations(next: ProviderModelOperation[]): void {
+  if (submitting || !model) return
+  const current = purposes.includes(selectedPurpose)
+    ? { purpose: selectedPurpose, mode, existingRouteId, newRouteId }
+    : undefined
+  operations = next
+  const selection = initialBindSelection(
+    { id: model.id, route_purposes: purposes },
+    routes,
+    providerId,
+    resolveModel,
+    preferredPurpose,
+    current,
+  )
+  if (!selection || selection === current) return
+  selectedPurpose = selection.purpose
+  mode = selection.mode
+  existingRouteId = selection.existingRouteId
+  newRouteId = selection.newRouteId
+  validationError = ''
+}
 
 function selectPurpose(purpose: RoutePurpose): void {
   if (submitting || !model) return
@@ -221,7 +243,7 @@ const displayError = $derived(validationError || submitError)
             value={operations}
             disabled={submitting}
             presets
-            onChange={(next: ProviderModelOperation[]) => (operations = next)} />
+            onChange={changeOperations} />
         {/if}
         {#if purposes.length > 0}
           {#if !declaring || isMultiPurpose}

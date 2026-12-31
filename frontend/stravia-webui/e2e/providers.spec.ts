@@ -5393,13 +5393,13 @@ test('missing purposes require a declaration, skip batch binding and retry only 
     if (!new URL(route.request().url()).pathname.endsWith('/model')) return route.fallback()
     if (route.request().method() === 'PATCH') {
       writes.push(route.request().postDataJSON())
-      model.route_purposes = ['inference']
+      if (writes.length > 1) model.route_purposes = ['inference']
     }
     await route.fulfill({ json: { data: { ...model, metadata: { modalities, features: ['vision'] } } } })
   })
   await page.route('**/api/v1/models/actions/bind', async (route) => {
     writes.push(route.request().postDataJSON())
-    if (writes.length === 2) return route.fulfill({ status: 409, json: { error: 'Conflict' } })
+    if (writes.length === 3) return route.fulfill({ status: 409, json: { error: 'Conflict' } })
     await route.fulfill({ json: { data: { model_id: model.id } } })
   })
   await page.setViewportSize({ width: 1600, height: 900 })
@@ -5424,13 +5424,33 @@ test('missing purposes require a declaration, skip batch binding and retry only 
   await expect(dialog.getByRole('button', { name: 'Save and bind' })).toBeDisabled()
   await expect(dialog.getByRole('checkbox', { name: 'Web search' })).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Chat only' }).click()
+  const routeId = dialog.getByRole('textbox', { name: 'New model ID' })
+  await routeId.fill('custom-route')
+  const image = dialog.getByRole('checkbox', { name: 'Image Generation' })
+  await image.check()
+  await expect(routeId).toHaveValue('custom-route')
   expect(writes).toEqual([])
+  await dialog.getByRole('button', { name: 'Save and bind' }).click()
+  await expect(dialog).toContainText('Purposes saved, but this channel cannot bind the selected purpose.')
+  await image.uncheck()
+  await expect(routeId).toHaveValue('custom-route')
   await dialog.getByRole('button', { name: 'Save and bind' }).click()
   await expect(dialog).toContainText('Purposes saved, but binding failed.')
   await dialog.getByRole('button', { name: 'Retry' }).click()
   await expect(dialog).toBeHidden()
-  const bind = { backend_kind: 'provider', provider_id: provider.id, model: model.id, purpose: 'inference' }
+  const bind = {
+    backend_kind: 'provider',
+    provider_id: provider.id,
+    model: model.id,
+    purpose: 'inference',
+    route_id: 'custom-route',
+  }
   expect(writes).toEqual([
+    {
+      model_id: model.id,
+      revision: 1,
+      changes: { operations: ['infer', 'image_generation'], 'modalities.output': ['audio', 'text', 'image'] },
+    },
     { model_id: model.id, revision: 1, changes: { operations: ['infer'], 'modalities.output': ['audio', 'text'] } },
     bind,
     bind,

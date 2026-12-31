@@ -18,6 +18,7 @@ import { inputValue } from '#lib/utils.js'
 import type {
   ProviderModelChanges,
   ProviderModelDetail,
+  ProviderModelModalities,
   ProviderModelOperation,
   ProviderModelSelectionPolicy,
   ProviderModelSummary,
@@ -33,7 +34,7 @@ import * as Popover from '#lib/components/ui/popover/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 
 import OperationSelect from './operation-select.svelte'
-import { declarationChanges } from './operations.js'
+import { modalityCellChanges } from './operations.js'
 
 interface Props {
   channelCapabilities?: readonly VendorCapability[]
@@ -56,8 +57,7 @@ let detail = $state.raw<ProviderModelDetail>()
 let error = $state('')
 let limit = $state('')
 let operations = $state<ProviderModelOperation[]>()
-let input = $state<string[]>([])
-let output = $state<string[]>([])
+let modalities = $state<ProviderModelModalities>({})
 let efforts = $state<string[]>([])
 let policy = $state<ProviderModelSelectionPolicy>('auto')
 let generation = 0
@@ -117,8 +117,7 @@ async function load(id = providerId, modelId = model.id, currentField = field): 
       limit = String(result.metadata.limit?.[currentField] ?? '')
     }
     operations = undefined
-    input = [...(result.metadata.modalities?.input ?? [])]
-    output = [...(result.metadata.modalities?.output ?? [])]
+    modalities = { ...result.metadata.modalities }
     efforts = normalizeProviderModelEfforts(result.metadata.reasoning_efforts ?? [])
     policy = result.selection_policy
   } catch (cause) {
@@ -158,13 +157,7 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
         }
         if (next !== (snapshot.metadata.limit?.[currentField] ?? null)) changes[`limit.${currentField}`] = next
       } else if (currentField === 'modalities') {
-        if (JSON.stringify(input) !== JSON.stringify(snapshot.metadata.modalities?.input ?? [])) {
-          changes['modalities.input'] = [...input]
-        }
-        if (JSON.stringify(output) !== JSON.stringify(snapshot.metadata.modalities?.output ?? [])) {
-          changes['modalities.output'] = [...output]
-        }
-        if (operations) Object.assign(changes, declarationChanges(operations, { input, output }))
+        Object.assign(changes, modalityCellChanges(snapshot.metadata.modalities, modalities, operations))
       } else {
         const next = normalizeProviderModelEfforts(efforts)
         if (
@@ -276,12 +269,7 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
               {channelCapabilities}
               disabled={saving || locked}
               value={operations ?? detail.metadata.operations ?? []}
-              onChange={(next: ProviderModelOperation[]) => {
-                operations = next
-                const changes = declarationChanges(next, { input, output })
-                input = changes['modalities.input'] ?? input
-                output = changes['modalities.output'] ?? output
-              }} />
+              onChange={(next: ProviderModelOperation[]) => (operations = next)} />
             {#each targets as target (target)}
               <Field.Field>
                 <Field.Label for={`${uid}-${target}`}>
@@ -289,21 +277,12 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
                     ? m.provider_model_editor_accepted_input_types()
                     : m.provider_model_editor_generated_output_types()}
                 </Field.Label>
-                {#if target === 'input'}
-                  <ModalitySelect
-                    id={`${uid}-${target}`}
-                    {target}
-                    registered={registeredModalities}
-                    disabled={saving || locked}
-                    bind:value={input} />
-                {:else}
-                  <ModalitySelect
-                    id={`${uid}-${target}`}
-                    {target}
-                    registered={registeredModalities}
-                    disabled={saving || locked}
-                    bind:value={output} />
-                {/if}
+                <ModalitySelect
+                  id={`${uid}-${target}`}
+                  {target}
+                  registered={registeredModalities}
+                  disabled={saving || locked}
+                  bind:value={() => modalities[target] ?? [], (values: string[]) => (modalities[target] = values)} />
               </Field.Field>
             {/each}
           {:else if field === 'efforts'}

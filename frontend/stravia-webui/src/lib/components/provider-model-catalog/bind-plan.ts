@@ -26,15 +26,16 @@ export async function confirmProviderBind<T>(params: {
   saved?: RoutePurpose[]
   load: () => Promise<Pick<ProviderModelDetail, 'metadata' | 'revision'>>
   update: (changes: ProviderModelChanges, revision: number) => Promise<Pick<ProviderModelDetail, 'route_purposes'>>
-  onSaved: (purposes: RoutePurpose[]) => void
+  onSaved: (purposes: RoutePurpose[] | undefined) => void
   bind: () => Promise<T>
 }): Promise<T | undefined> {
   let purposes = params.saved
-  if (!purposes && params.operations) {
+  if (!purposes?.length && params.operations) {
     const { metadata, revision } = await params.load()
     const result = await params.update(declarationChanges(params.operations, metadata.modalities), revision)
     purposes = supportedRoutePurposes(result)
-    params.onSaved(purposes)
+    // 空结果仍须刷新模型，但不能锁定声明或跳过下一次保存。
+    params.onSaved(purposes.length ? purposes : undefined)
   }
   if (purposes && !purposes.includes(params.purpose)) return undefined
   return params.bind()
@@ -243,9 +244,11 @@ export function initialBindSelection(
   providerId: string,
   resolve: ResolveModel,
   preferredPurpose?: RoutePurpose,
+  current?: BindSelection,
 ): BindSelection | null {
   const purposes = supportedRoutePurposes(model)
   if (purposes.length === 0) return null
+  if (current && purposes.includes(current.purpose)) return current
 
   let purpose: RoutePurpose
   if (preferredPurpose && purposes.includes(preferredPurpose)) {

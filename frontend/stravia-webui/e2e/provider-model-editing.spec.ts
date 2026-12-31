@@ -350,6 +350,27 @@ test('max output can be set from the inventory, cleared and restored independent
 })
 
 for (const surface of ['detail', 'cell'] as const) {
+  test(`${surface} submits only final operation requirements and explicitly cleared directions`, async ({ page }) => {
+    const fixture = await setup(page)
+    fixture.details['model-a'].metadata.modalities = {}
+    if (surface === 'detail') await openModel(page, 'Alpha Model')
+    else await page.getByRole('button', { name: 'Modalities model-a', exact: true }).click()
+
+    const inference = page.getByRole('checkbox', { name: 'Inference', exact: true })
+    await inference.check()
+    await inference.uncheck()
+    await page.getByRole('checkbox', { name: 'Image Generation', exact: true }).check()
+    await page.locator('[data-modality-select="input"]').click()
+    const audio = page.getByRole('option', { name: 'Audio', exact: true })
+    await audio.click()
+    await audio.click()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: surface === 'detail' ? 'Save model' : 'Save', exact: true }).click()
+    await expect
+      .poll(() => fixture.writes.map((write) => write.changes))
+      .toEqual([{ operations: ['image_generation'], 'modalities.input': [], 'modalities.output': ['image'] }])
+  })
+
   test(`${surface} modality editing keeps custom choices available and saves independent directions`, async ({
     page,
   }) => {
