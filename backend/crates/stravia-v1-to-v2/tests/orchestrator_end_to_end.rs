@@ -38,7 +38,7 @@ async fn postgres_required_stop_and_fingerprint_upgrade() -> Result<()> {
         if version == 111 {
             sqlx::raw_sql("INSERT INTO content_scopes(id, principal) VALUES(1,'turn-owner');
                 INSERT INTO contents(id, scope_id, digest, format, raw_len, body)
-                    SELECT 9007199254741004-i, 1, sha256(int4send(i)), 0, 4, int4send(i) FROM generate_series(0,11) i;
+                    SELECT 9007199254741004-i, 1, sha256('stravia.content.v1'::bytea || decode('0000','hex') || int4send(i)), 0, 4, int4send(i) || decode('0000000000040000000000000001','hex') FROM generate_series(0,11) i;
                 INSERT INTO turn_nodes(node_pk,id,scope_id,kind,parent_pk,payload_version,created_at)
                     SELECT n,'node-'||n,1,'response',nullif(n-1,0),4,1700000000000 FROM generate_series(1,66) n;
                 INSERT INTO turn_node_payloads(node_pk,payload) SELECT node_pk,int8send(node_pk) FROM turn_nodes;
@@ -110,7 +110,9 @@ async fn sqlite_turn_arrays_preserve_tool_links_and_verify_order() -> Result<()>
     .await?;
     sqlx::raw_sql("INSERT INTO content_scopes(id,principal) VALUES(1,'tools'),(2,'other');
         INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES
-            (4,1,zeroblob(32),0,2,x'00ff'),(7,1,CAST(x'01'||zeroblob(31) AS BLOB),1,2,x'7b7d'),(8,2,zeroblob(32),0,1,x'00');
+            (4,1,x'4891f7ef07d4eebbf571a6ac0a12f07be2e983317254cb14355e0388ab278ee1',0,2,x'00ff0000000000020000000000000001'),
+            (7,1,x'85163585e9518bc87d6e75d04ec5ddfe4219b78c5a93a426e9d0467ce33de4a4',1,2,x'7b7d0000000000020000000000000001'),
+            (8,2,x'bce93f2b35cf52ab5f17a4c6981f0e203005c340af9429f1e03237e038030b88',0,1,x'000000000000010000000000000001');
         INSERT INTO turn_nodes(node_pk,id,scope_id,kind,payload_version,created_at) VALUES(1,'root',1,'response',4,1700000000000);
         INSERT INTO turn_node_payloads(node_pk,payload) VALUES(1,x'00ff01');
         INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) VALUES(1,1,1,4),(1,1,0,7);
@@ -146,11 +148,12 @@ async fn sqlite_turn_arrays_preserve_tool_links_and_verify_order() -> Result<()>
     let valid: bool = sqlx::query_scalar(
         "SELECT to_regclass('turn_node_contents') IS NULL
         AND array_send(n.content_ids)=array_send(ARRAY[7,4]::bigint[])
-        AND n.payload=decode('00ff01','hex') AND n.is_checkpoint AND c.body=decode('00ff','hex')
+        AND n.payload=decode('00ff01','hex') AND n.is_checkpoint AND c.body=decode('00ff0000000000020000000000000001','hex') AND c.digest=$1 AND c.legacy_digest=decode('4891f7ef07d4eebbf571a6ac0a12f07be2e983317254cb14355e0388ab278ee1','hex')
         AND r.content_ids=ARRAY[4::bigint] AND r.tool_ids=ARRAY['tool-1'] AND r.tool_is_errors=ARRAY[false]
         FROM turn_nodes n JOIN observation_events r ON r.content_ids[1]=n.content_ids[2]
         JOIN contents c ON c.id=r.content_ids[1] WHERE n.node_pk=1 AND r.sequence=1",
     )
+    .bind(stravia_db::baseline::content_digest(0, &[0, 255]).as_slice())
     .fetch_one(&pg)
     .await?;
     assert!(valid);

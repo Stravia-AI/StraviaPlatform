@@ -2,7 +2,7 @@
 //! 同一张按 Principal 隔离、内容寻址的正文表。
 //!
 //! 内容只按引用判活，本模块不理解任何一方的语义，也不保存到期时间。内容身份是
-//! `SHA-256(域前缀 || format || raw_bytes)`：文本单元保存原始 UTF-8，JSON 单元保存
+//! `BLAKE3(域前缀 || format || raw_bytes)`：文本单元保存原始 UTF-8，JSON 单元保存
 //! 紧凑 serde JSON；`format` 计入摘要，字节相同的文本与 JSON 不会合并。`body` 经
 //! `storage_codec` 编码，压缩只发生在这一层。
 //!
@@ -46,9 +46,6 @@ pub async fn sweep_postgres(pool: &PgPool) -> anyhow::Result<u64> {
     sql::postgres::sweep(pool).await
 }
 
-/// 内容身份域前缀；与旧 `turn-content.v1` 不共享身份。
-const CONTENT_DIGEST_DOMAIN: &[u8] = b"stravia.content.v1\0";
-
 pub type ContentDigest = [u8; 32];
 
 /// 使用 `aws-lc-rs` 硬件加速实现计算多切片 SHA-256（无 SHA-NI 的 x86_64 CPU 上仍走 AVX2 汇编）。
@@ -69,11 +66,9 @@ pub fn install_native_sha256() {
     stravia_runtime_contract::protocol::ir::canonical::register_native_sha256(sha256_slices);
 }
 
-/// 内容身份：`SHA-256(域前缀 || format_byte || raw_bytes)`。
-/// 使用 `aws-lc-rs` 硬件加速实现（无 SHA-NI 的 x86_64 CPU 上仍走 AVX2 汇编）。
+/// 与 CE 0019 和 v1 导入共用 BLAKE3 内容身份。
 pub fn content_digest(format: ContentFormat, raw: &[u8]) -> ContentDigest {
-    let format_byte = [format_code(format)];
-    sha256_slices(&[CONTENT_DIGEST_DOMAIN, &format_byte, raw])
+    stravia_db::baseline::content_digest(format_code(format), raw)
 }
 
 /// 正文格式的持久化编码：同时是摘要前缀字节与 `contents.format` 列的取值，

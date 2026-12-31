@@ -153,7 +153,31 @@ async fn pg18_gc_covers_all_reuse_windows() -> anyhow::Result<()> {
         "SELECT count(*) FROM contents WHERE gc_candidate_at IS NOT NULL OR gc_mark_xid IS NOT NULL",
     ).fetch_one(pool).await?;
     assert_eq!(marked, 0);
+    assert_gc_hot(db.pool(), 6).await?;
     db.cleanup().await?;
+    Ok(())
+}
+
+// 在只写少量小正文且整页有空位的夹具上验证 HOT；满页不能保证相同比例。
+async fn assert_gc_hot(db: &stravia_db::DbPool, expected: i64) -> anyhow::Result<()> {
+    let pool = &sqlx::PgPool::from_native(db.primary().clone());
+    // 归还连接是异步的；拿满连接池才能保证没漏掉正在归还的写会话。
+    let mut sessions = Vec::new();
+    for _ in 0..db.config().max_connections {
+        let mut conn = pool.acquire().await?;
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(&mut *conn)
+            .await?;
+        sessions.push(conn);
+    }
+    drop(sessions);
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT n_tup_upd,n_tup_hot_upd FROM pg_stat_user_tables WHERE relid='contents'::regclass",
+    )
+    .fetch_one(pool)
+    .await?;
+    eprintln!("contents updates/HOT: {counts:?}");
+    assert_eq!(counts, (expected, expected));
     Ok(())
 }
 
@@ -178,6 +202,9 @@ async fn pg18_gc_revisits_young_rows_and_recovers_interrupted_marks() -> anyhow:
     let s = gc::snapshot(pool, scope).await?.unwrap();
     assert_eq!(s.suspects[0].0, ids[0]);
     assert_eq!(gc::mark(pool, &ids).await?.ids, ids);
+    // 另一轮不能立即抢走刚提交的标记。模拟停机超过恢复宽限期。
+    assert_eq!(sweep_postgres(pool).await?, 0);
+    assert_eq!(sqlx::query("UPDATE contents SET gc_candidate_at=now()-interval '61 seconds' WHERE gc_mark_xid IS NOT NULL").execute(pool).await?.rows_affected(),1);
     // 模拟标记提交后进程退出。下一轮必须重新判活；不能因 scope 被锁而泄漏空行。
     let mut holder = pool.begin_write().await?;
     assert_eq!(postgres::resolve_scope(&mut holder, "owner").await?, scope);
@@ -186,6 +213,7 @@ async fn pg18_gc_revisits_young_rows_and_recovers_interrupted_marks() -> anyhow:
     assert_eq!(sweep_postgres(pool).await?, 0);
     let rows:i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM content_scopes)+(SELECT count(*) FROM content_gc_dirty_scopes)").fetch_one(pool).await?;
     assert_eq!(rows, 0);
+    assert_gc_hot(db.pool(), 4).await?;
     db.cleanup().await?;
     Ok(())
 }

@@ -85,7 +85,7 @@ async fn pg18_billing_detach_guards() {
             .to_string()
             .contains("pending rollup outbox")
     );
-    sqlx::query("UPDATE stats_rollup_outbox SET payload=jsonb_build_object('_dead',true) WHERE source_id='attempt'")
+    sqlx::query("UPDATE stats_rollup_outbox SET dead=true WHERE source_id='attempt'")
         .execute(pool)
         .await
         .unwrap();

@@ -670,10 +670,10 @@ impl ObservationStore {
         }
         let mut out = HashMap::new();
         for chunk in digests.chunks(200) {
-            let rows: Vec<(Vec<u8>, i64, i64, Vec<u8>)> = match self {
+            let rows: Vec<(Vec<u8>, Vec<u8>, i64, i64, Vec<u8>)> = match self {
                 Self::Sqlite(pool, _) => {
                     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT digest, CAST(format AS BIGINT), raw_len, body FROM contents WHERE digest IN (",
+                        "SELECT digest, digest, CAST(format AS BIGINT), raw_len, body FROM contents WHERE digest IN (",
                     );
                     let mut sep = qb.separated(",");
                     for d in chunk {
@@ -683,19 +683,15 @@ impl ObservationStore {
                     qb.build_query_as().fetch_all(pool).await?
                 }
                 Self::Postgres(pool, _) => {
-                    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT digest, CAST(format AS BIGINT), raw_len, body FROM contents WHERE digest IN (",
-                    );
-                    let mut sep = qb.separated(",");
-                    for d in chunk {
-                        sep.push_bind(d.as_slice());
-                    }
-                    sep.push_unseparated(")");
-                    qb.build_query_as().fetch_all(pool).await?
+                    // 旧帧保存 SHA-256 键；仅用其定位，正文仍按迁移后的 BLAKE3 校验。
+                    sqlx::query_as("SELECT digest, digest, format::bigint, raw_len, body FROM contents WHERE digest=ANY($1::bytea[])
+                        UNION ALL SELECT legacy_digest, digest, format::bigint, raw_len, body FROM contents WHERE legacy_digest=ANY($1::bytea[])")
+                        .bind(chunk.iter().map(|d| d.as_slice()).collect::<Vec<_>>())
+                        .fetch_all(pool).await?
                 }
             };
-            for (digest_bytes, format_code, raw_len, body) in rows {
-                let hex_key = super::hex(&digest_bytes);
+            for (key, digest_bytes, format_code, raw_len, body) in rows {
+                let hex_key = super::hex(&key);
                 if let Ok(decoded) =
                     crate::content_store::decode_body((0, digest_bytes, format_code, raw_len, body))
                 {

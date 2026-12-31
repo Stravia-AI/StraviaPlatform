@@ -394,7 +394,7 @@ async fn sqlite_fixture(db: &Path) -> Result<SqlitePool> {
     .await?;
     stravia_core::migrations::migrate_sqlite(&pool, None).await?;
     sqlx::raw_sql(FIXTURE).execute(&pool).await?;
-    sqlx::raw_sql("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES (101,17,zeroblob(32),0,2,X'00FF'); INSERT INTO content_gc VALUES (101); INSERT INTO turn_node_payloads VALUES (31,X'00FF'); INSERT INTO history_search_segments VALUES (1,'i','p','i',77,0,1,1706745600010,0,7); INSERT INTO history_search_segments_fts(rowid,tokens) VALUES (1,'abc def')").execute(&pool).await?;
+    sqlx::raw_sql("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES (101,17,X'4891f7ef07d4eebbf571a6ac0a12f07be2e983317254cb14355e0388ab278ee1',0,2,X'00ff0000000000020000000000000001'); INSERT INTO content_gc VALUES (101); INSERT INTO turn_node_payloads VALUES (31,X'00FF'); INSERT INTO history_search_segments VALUES (1,'i','p','i',77,0,1,1706745600010,0,7); INSERT INTO history_search_segments_fts(rowid,tokens) VALUES (1,'abc def')").execute(&pool).await?;
     Ok(pool)
 }
 const DIRECT_ROWS: &str = r#"INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,branched) VALUES ('p','a',-1,1);
@@ -536,7 +536,7 @@ async fn pg16_to_pg18() -> Result<()> {
     assert_eq!(v, 16);
     stravia_core::migrations::migrate_postgres(&pool, None).await?;
     sqlx::raw_sql(FIXTURE).execute(&pool).await?;
-    sqlx::raw_sql("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES (101,17,decode(repeat('00',32),'hex'),0,2,decode('00ff','hex')); INSERT INTO content_gc VALUES (101); INSERT INTO turn_node_payloads VALUES (31,decode('00ff','hex')); INSERT INTO history_search_segments VALUES (1,'i','p','i',77,0,1,1706745600010,0,7,'abc:1 def:2'); ALTER DATABASE postgres SET default_transaction_read_only=on").execute(&pool).await?;
+    sqlx::raw_sql("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES (101,17,decode('4891f7ef07d4eebbf571a6ac0a12f07be2e983317254cb14355e0388ab278ee1','hex'),0,2,decode('00ff0000000000020000000000000001','hex')); INSERT INTO content_gc VALUES (101); INSERT INTO turn_node_payloads VALUES (31,decode('00ff','hex')); INSERT INTO history_search_segments VALUES (1,'i','p','i',77,0,1,1706745600010,0,7,'abc:1 def:2'); ALTER DATABASE postgres SET default_transaction_read_only=on").execute(&pool).await?;
     roundtrip(true, &url).await?;
     sqlx::raw_sql("ALTER TABLE target_attempt_observations DROP CONSTRAINT target_attempt_observations_image_count_check;
  INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) VALUES ('r','i','openai','x','completed',false,1706745599999,1706745600000);

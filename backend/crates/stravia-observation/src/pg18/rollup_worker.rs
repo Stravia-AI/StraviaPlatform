@@ -4,9 +4,9 @@ use std::time::Duration;
 use stravia_db::DbPool;
 use tokio::sync::watch;
 
-const CLAIM:&str="SELECT id FROM stats_rollup_outbox
-    WHERE NOT (payload ? '_dead') AND coalesce((payload->>'_retry_at')::timestamptz,'-infinity')<=now()
-    ORDER BY id LIMIT 256 FOR UPDATE SKIP LOCKED";
+const CLAIM: &str = "SELECT id FROM stats_rollup_outbox
+    WHERE NOT dead AND (retry_at IS NULL OR retry_at<=now())
+    ORDER BY id LIMIT 1024 FOR UPDATE SKIP LOCKED";
 
 // attempt 只贡献上游请求，逻辑请求由 run/turn 计数。与历史桶使用相同的裸 ID 和空串哨兵。
 // 两类桶都按主键排序加锁；只有个人 Key 边际桶记录不可换绑的归属快照。
@@ -219,8 +219,8 @@ async fn record_error(
     code: &str,
 ) -> Result<(), sqlx::Error> {
     let tries:i32=sqlx::query_scalar("WITH retry AS (SELECT coalesce((payload->>'_tries')::integer,0)+1 AS n FROM stats_rollup_outbox WHERE id=$1)
-        UPDATE stats_rollup_outbox SET payload=payload || jsonb_build_object('_tries',n,'_sqlstate',$2::text,
-            '_retry_at',now()+make_interval(secs=>power(2,n))) || CASE WHEN n>=5 THEN '{\"_dead\":true}'::jsonb ELSE '{}'::jsonb END
+        UPDATE stats_rollup_outbox SET payload=payload || jsonb_build_object('_tries',n,'_sqlstate',$2::text),
+            retry_at=now()+make_interval(secs=>power(2,n)), dead=(n>=5)
         FROM retry WHERE id=$1 RETURNING n").bind(id).bind(code).fetch_one(&mut **tx).await?;
     tracing::warn!(
         id,

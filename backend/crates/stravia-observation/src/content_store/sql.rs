@@ -795,6 +795,7 @@ pub(crate) mod postgres_gc {
             let ids: Vec<i64> = sqlx::query_scalar(
                 "WITH locked AS (
                 SELECT id FROM contents WHERE scope_id=$1 AND id>$3 AND gc_candidate_at<=now()
+                AND (gc_mark_xid IS NULL OR gc_candidate_at<=now()-interval '60 seconds')
                 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
                 UPDATE contents c SET gc_candidate_at=NULL,gc_mark_xid=NULL FROM locked l
                 WHERE c.id=l.id RETURNING c.id",
@@ -996,7 +997,8 @@ pub(crate) mod postgres_gc {
         let scopes: Vec<(i64, bool)> = sqlx::query_as(
             "SELECT scope_id,bool_or(recovery) FROM (
             SELECT scope_id,false AS recovery FROM content_gc_dirty_scopes
-            UNION ALL SELECT scope_id,true FROM contents WHERE gc_candidate_at<=now()) q
+            UNION ALL SELECT scope_id,true FROM contents WHERE gc_candidate_at<=now()
+                AND (gc_mark_xid IS NULL OR gc_candidate_at<=now()-interval '60 seconds')) q
             GROUP BY scope_id ORDER BY scope_id",
         )
         .fetch_all(pool)
@@ -1040,7 +1042,11 @@ pub(crate) mod postgres_gc {
                     marks.push(m);
                 }
             }
+            let blocked_before = stats.blocked;
             verify(pool, &s, marks, &mut stats).await?;
+            if stats.blocked > blocked_before {
+                s.complete = false;
+            }
             if s.complete && remaining.is_empty() {
                 let mut tx = pool.begin_write().await?;
                 // 若只剩空 scope 而有写者持锁，保留队列；否则写者回滚后将无人再清理它。
