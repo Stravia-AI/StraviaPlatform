@@ -9,9 +9,45 @@ impl HookRuntime {
     pub fn with_tools(hooks: Vec<Arc<dyn Hook>>, tools: PlatformToolRegistry) -> Self {
         Self {
             hooks: hooks.into(),
+            forwarded_request_headers: Vec::new(),
             tools,
             dynamic_tool_loaders: Arc::from([]),
         }
+    }
+
+    pub(crate) fn set_forwarded_request_headers(
+        &mut self,
+        names: Vec<String>,
+    ) -> anyhow::Result<()> {
+        for name in names {
+            let name = http::HeaderName::try_from(name)?;
+            if name != "x-stravia-csrf"
+                && !crate::plugin::network::is_sensitive_header_name(name.as_str())
+                && !self.forwarded_request_headers.contains(&name)
+            {
+                self.forwarded_request_headers.push(name);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn custom_headers(
+        &self,
+        headers: &http::HeaderMap,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut selected = std::collections::BTreeMap::new();
+        for name in &self.forwarded_request_headers {
+            // 不接受重复或二进制值，避免中间件与 Hook 看到不同的归因。
+            let mut values = headers.get_all(name).iter();
+            if let Some(value) = values.next()
+                && values.next().is_none()
+                && !value.is_sensitive()
+                && let Ok(text) = value.to_str()
+            {
+                selected.insert(name.to_string(), text.to_owned());
+            }
+        }
+        selected
     }
 
     pub(crate) fn with_dynamic_tool_loaders(

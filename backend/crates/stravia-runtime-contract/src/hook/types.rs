@@ -104,6 +104,8 @@ impl HookDescriptor {
 
 #[derive(Debug, Clone)]
 pub struct SessionContext {
+    /// 仅包含宿主显式选取的非敏感请求头。名称为小写，值仍是不可信输入。
+    pub custom_headers: std::collections::BTreeMap<String, String>,
     /// Agent execution supplies an immutable tool allowlist; automatic exposure is disabled.
     pub tools_fixed: bool,
     pub request_id: String,

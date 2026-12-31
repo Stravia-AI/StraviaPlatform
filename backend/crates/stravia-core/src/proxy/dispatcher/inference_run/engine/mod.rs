@@ -1198,6 +1198,7 @@ fn prepare_orchestration<'a>(
         // 同一次准入取得 Key 偏好和项目，避免请求中途改绑时混用两份配置。
         let transparent_injections = Some(allowed.intersection(admission.auth.injections.into()));
         let session_context = stravia_runtime_contract::hook::SessionContext {
+            custom_headers: gw.hook_runtime().custom_headers(&headers),
             tools_fixed: false,
             request_id: ctx.request_id.clone(),
             run_id: stravia_runtime_contract::identifier::new_type_id(

@@ -36,6 +36,7 @@ pub trait DynamicPlatformToolLoader: Send + Sync + 'static {
 
 #[derive(Clone, Default)]
 pub struct HookRuntime {
+    pub(super) forwarded_request_headers: Vec<http::HeaderName>,
     pub(super) hooks: Arc<[Arc<dyn Hook>]>,
     pub(super) tools: PlatformToolRegistry,
     pub(super) dynamic_tool_loaders: Arc<[Arc<dyn DynamicPlatformToolLoader>]>,

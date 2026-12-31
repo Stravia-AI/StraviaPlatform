@@ -1211,6 +1211,7 @@ mod tests {
         let run = crate::hook::HookRuntime::new(Vec::new())
             .begin(
                 stravia_runtime_contract::hook::SessionContext {
+                    custom_headers: Default::default(),
                     tools_fixed: false,
                     request_id: "req-1".into(),
                     run_id: "leg-run".into(),

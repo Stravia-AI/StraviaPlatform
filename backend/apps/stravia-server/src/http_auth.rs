@@ -27,6 +27,13 @@ pub(crate) struct AdminHttpState {
 }
 
 impl AdminHttpState {
+    fn session_cookie<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        self.auth_provider
+            .session_cookie_names()
+            .iter()
+            .find_map(|name| cookie(headers, name))
+            .or_else(|| cookie(headers, ACCESS_COOKIE))
+    }
     #[cfg(test)]
     pub(crate) fn single_admin(auth: stravia_admin::identity::AdminAuth, mode: AdminMode) -> Self {
         Self {
@@ -164,7 +171,7 @@ pub(crate) async fn require_admin(
 
     let token = match state.mode {
         AdminMode::Desktop => bearer_token(request.headers()),
-        AdminMode::Server => cookie(request.headers(), ACCESS_COOKIE),
+        AdminMode::Server => state.session_cookie(request.headers()),
     };
     let Some(token) = token else {
         return auth_error(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -204,8 +211,6 @@ pub(crate) async fn require_admin(
                     return forbidden();
                 }
                 resource.project_id = Some(project);
-            } else if !principal.is_instance_admin() {
-                return forbidden();
             }
             if let Some(name) = id_param {
                 let Some(id) = param(name) else {
@@ -254,7 +259,7 @@ pub(crate) async fn require_admin(
 async fn auth_state(State(state): State<AdminHttpState>, headers: HeaderMap) -> Response {
     let token = match state.mode {
         AdminMode::Desktop => bearer_token(&headers),
-        AdminMode::Server => cookie(&headers, ACCESS_COOKIE),
+        AdminMode::Server => state.session_cookie(&headers),
     };
     let principal = match token {
         Some(token) => match state.auth_provider.authenticate(token).await {
@@ -347,7 +352,7 @@ async fn logout(
     if let Err(response) = validate_web_request(origin.as_deref(), &headers, false) {
         return *response;
     }
-    let session_id = if let Some(token) = cookie(&headers, ACCESS_COOKIE) {
+    let session_id = if let Some(token) = state.session_cookie(&headers) {
         match state.auth_provider.authenticate(token).await {
             Ok(principal) => Some(principal.session_id),
             Err(AuthError::Unauthorized) => None,
@@ -392,7 +397,7 @@ async fn change_credentials(
     if let Err(response) = validate_web_request(origin.as_deref(), &headers, true) {
         return *response;
     }
-    let Some(token) = cookie(&headers, ACCESS_COOKIE) else {
+    let Some(token) = state.session_cookie(&headers) else {
         return auth_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     let principal = match state.auth_provider.authenticate(token).await {

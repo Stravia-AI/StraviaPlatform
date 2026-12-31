@@ -25,6 +25,9 @@ struct ProjectAdmin;
 
 #[async_trait::async_trait]
 impl stravia_admin::identity::AdminAuthProvider for ProjectAdmin {
+    fn session_cookie_names(&self) -> &[&str] {
+        &["custom_session"]
+    }
     async fn authenticate(&self, _: &str) -> Result<AdminPrincipal, AuthError> {
         Ok(AdminPrincipal {
             user_id: "user".into(),
@@ -64,14 +67,29 @@ struct ResourcePolicy;
 impl AdminAuthorizer for ResourcePolicy {
     async fn authorize(
         &self,
-        _: &AdminPrincipal,
+        principal: &AdminPrincipal,
         action: AdminAction,
         target: &AdminResourceRef<'_>,
     ) -> Result<(), AuthorizationDenied> {
+        if target.kind == "report" {
+            assert_eq!(action, AdminAction::Read);
+            assert_eq!(target.project_id, None);
+            assert_eq!(target.id, Some("summary"));
+            assert!(!principal.is_instance_admin());
+            return Ok(());
+        }
         assert_eq!(action, AdminAction::Write);
         match target.kind {
             "http_route" => assert_eq!(target.id, Some("/global")),
-            "settings" => assert_eq!(target.project_id, None),
+            "settings" => {
+                assert_eq!(target.project_id, None);
+                if !principal.is_instance_admin() {
+                    return Err(AuthorizationDenied::forbidden(
+                        "forbidden",
+                        "Access denied.",
+                    ));
+                }
+            }
             "widget" => {
                 assert!(matches!(target.project_id, Some("proj_a" | "proj_b")));
                 if target.id == Some("locked") {
@@ -82,6 +100,47 @@ impl AdminAuthorizer for ResourcePolicy {
             kind => panic!("unexpected resource: {kind}"),
         }
         Ok(())
+    }
+}
+
+#[tokio::test]
+async fn session_cookie_and_unscoped_resource_use_configured_providers() {
+    for custom in [false, true] {
+        let mut routes = MountedHttpRoutes::default().with_scoped_admin_routes(
+            AdminRouteScope::Resource {
+                kind: "report",
+                id_param: Some("id"),
+                project_param: None,
+            },
+            Router::new().route("/report/{id}", get(|| async { StatusCode::OK })),
+        );
+        if custom {
+            routes = routes
+                .with_admin_auth_provider(Arc::new(ProjectAdmin))
+                .with_admin_authorizer(Arc::new(ResourcePolicy));
+        }
+        let (app, token, _dir) = gateway_and_token(
+            routes,
+            AdminMode::Server,
+            AdminEntryPolicy::new(&[], &[]).unwrap(),
+        )
+        .await;
+        for name in ["custom_session", crate::http_auth::ACCESS_COOKIE] {
+            let request = Request::builder()
+                .uri("/api/v1/report/summary")
+                .extension(ConnectInfo("127.0.0.1:1".parse::<SocketAddr>().unwrap()))
+                .header(header::HOST, "localhost")
+                .header(header::COOKIE, format!("{name}={token}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let expected = if custom || name == crate::http_auth::ACCESS_COOKIE {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(response.status(), expected, "{name} custom={custom}");
+        }
     }
 }
 

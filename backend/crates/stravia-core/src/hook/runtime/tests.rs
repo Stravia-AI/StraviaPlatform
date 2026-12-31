@@ -146,8 +146,40 @@ fn anonymous_principal_cannot_be_constructed() {
     Principal::new("anonymous");
 }
 
+#[test]
+fn custom_headers_only_include_explicit_non_sensitive_values() {
+    let mut runtime = HookRuntime::default();
+    let mut headers = http::HeaderMap::new();
+    let names = [
+        "X-Trace-Ref",
+        "Authorization",
+        "Cookie",
+        "Proxy-Authorization",
+        "X-Api-Key",
+        "X-Goog-Api-Key",
+        "X-Stravia-Csrf",
+        "X-Duplicate",
+        "X-Private",
+    ];
+    for name in names {
+        headers.insert(name, http::HeaderValue::from_static("sample"));
+    }
+    headers.append("x-duplicate", http::HeaderValue::from_static("other"));
+    headers.get_mut("x-private").unwrap().set_sensitive(true);
+    headers.insert("x-ignored", http::HeaderValue::from_static("other"));
+    assert!(runtime.custom_headers(&headers).is_empty());
+    runtime
+        .set_forwarded_request_headers(names.map(String::from).into())
+        .unwrap();
+    assert_eq!(
+        runtime.custom_headers(&headers),
+        std::collections::BTreeMap::from([("x-trace-ref".into(), "sample".into())])
+    );
+}
+
 fn session_context() -> SessionContext {
     SessionContext {
+        custom_headers: Default::default(),
         tools_fixed: false,
         request_id: "req-1".into(),
         run_id: "run-1".into(),

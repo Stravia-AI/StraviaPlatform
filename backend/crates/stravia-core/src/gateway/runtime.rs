@@ -877,6 +877,9 @@ impl Gateway {
             ext.agent_definitions,
         )
         .await?;
+        internal
+            .hook_runtime
+            .set_forwarded_request_headers(ext.forwarded_request_headers)?;
         gw = internal.clone_with_owner(true);
         drop(internal);
         // 两类周期任务共用起点，避免各自首次轮询的延迟改变错峰相位。

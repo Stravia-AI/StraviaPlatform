@@ -169,6 +169,11 @@ pub trait AdminAuthProvider: Send + Sync {
         "single_admin"
     }
 
+    /// 服务端按声明顺序读取的额外会话 Cookie 名，均未提供时使用原生会话。
+    fn session_cookie_names(&self) -> &[&str] {
+        &[]
+    }
+
     async fn authenticate(&self, access_token: &str) -> Result<AdminPrincipal, AuthError>;
 
     /// 按稳定 ID 读取当前有效用户及凭据代次，不缓存角色或项目权限。
@@ -922,6 +927,7 @@ mod tests {
             .expect("create admin");
         let provider = SingleAdminAuthProvider::new(auth);
         assert_eq!(provider.auth_mode(), "single_admin");
+        assert!(provider.session_cookie_names().is_empty());
 
         let tokens = provider
             .login("rootadmin", "strong-password")

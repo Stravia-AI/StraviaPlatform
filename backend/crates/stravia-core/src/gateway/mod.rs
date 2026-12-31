@@ -28,6 +28,8 @@ pub struct GatewayExtensions {
     pub model_routing_hold_provider: Option<Arc<dyn ModelRoutingHoldProvider>>,
     pub allowance_suspension_observer: Option<Arc<dyn AllowanceSuspensionObserver>>,
     pub hooks: Vec<Arc<dyn Hook>>,
+    /// 仅向进程内 Hook 提供非敏感请求头，不影响上游请求。
+    pub forwarded_request_headers: Vec<String>,
     pub platform_tools: Vec<Arc<dyn PlatformTool>>,
     pub dynamic_tool_loaders: Vec<Arc<dyn crate::hook::DynamicPlatformToolLoader>>,
     pub public_tools: Vec<Arc<dyn PublicTool>>,
