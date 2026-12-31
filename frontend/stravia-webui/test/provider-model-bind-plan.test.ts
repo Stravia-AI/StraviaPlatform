@@ -16,6 +16,7 @@ import { batchBindInput, batchBindRows } from '../src/lib/components/provider-mo
 import {
   declarationChanges,
   declarationOptions,
+  modalityCellChanges,
   selectedPurposes,
   withDeclaredOperations,
 } from '../src/lib/components/provider-model-catalog/operations.js'
@@ -118,10 +119,62 @@ describe('provider operation declaration', () => {
       'modalities.input': ['audio'],
       'modalities.output': ['text'],
     })
-    expect(declarationChanges(['infer'], { input: [], output: ['text'] })).toEqual({
-      operations: ['infer'],
-      'modalities.output': ['text'],
-    })
+    expect(declarationChanges(['infer'], { input: [], output: ['text'] })).toEqual({ operations: ['infer'] })
+  })
+
+  test('adding search does not pin an existing inference output', () => {
+    const initial = { operations: ['infer'] as ProviderModelOperation[], modalities: { output: ['text'] } }
+    const operations: ProviderModelOperation[] = ['infer', 'web_search']
+    const cost = emptyPriceForm()
+    const result = buildProviderModelChanges(initial, { ...initial, operations }, cost, cost, new Set(['operations']))
+    expect(result.changes).toEqual({ operations })
+  })
+
+  test('only the final selection supplements explicitly edited modalities', () => {
+    const modalities = { output: ['audio'] }
+    const draft = { operations: ['infer'] as ProviderModelOperation[], modalities }
+    const cost = emptyPriceForm()
+    const submit = () => buildProviderModelChanges({}, draft, cost, cost, new Set(['operations'])).changes
+    expect(submit()['modalities.output']).toEqual(['audio', 'text'])
+    draft.operations = ['image_generation']
+    expect(submit()['modalities.output']).toEqual(['audio', 'image'])
+    expect(modalityCellChanges(undefined, modalities, draft.operations)).toEqual(submit())
+    draft.operations = ['web_search']
+    expect(submit()).toEqual({ operations: ['web_search'], 'modalities.output': ['audio'] })
+  })
+
+  test('inline edits distinguish omitted directions from an explicit empty selection', () => {
+    expect(modalityCellChanges(undefined, {})).toEqual({})
+    expect(modalityCellChanges(undefined, { input: [] })).toEqual({ 'modalities.input': [] })
+    expect(modalityCellChanges({ output: [] }, { output: [] })).toEqual({})
+  })
+
+  test('adding another purpose preserves a manually edited route and destination mode', () => {
+    const routes = [makeRoute('m', 'inference')]
+    const current = { purpose: 'inference', mode: 'create', newRouteId: 'custom', existingRouteId: 'm' } as const
+    const model = makeModel('m', ['inference', 'image_generation'])
+    expect(initialBindSelection(model, routes, 'p', modelResolver([model]), undefined, current)).toEqual(current)
+  })
+
+  test('an empty saved purpose list allows a fresh declaration on retry', async () => {
+    let saved: RoutePurpose[] | undefined
+    let saves = 0
+    const attempt = () =>
+      confirmProviderBind({
+        purpose: 'inference',
+        operations: ['infer'],
+        saved,
+        load: () => Promise.resolve({ metadata: {}, revision: saves + 1 }),
+        update: () => Promise.resolve({ route_purposes: ++saves === 1 ? [] : (['inference'] as RoutePurpose[]) }),
+        onSaved: (value) => {
+          saved = value
+        },
+        bind: () => Promise.resolve('bound'),
+      })
+    expect(await attempt()).toBeUndefined()
+    expect(saved).toBeUndefined()
+    expect(await attempt()).toBe('bound')
+    expect(saves).toBe(2)
   })
 
   test('preserves absent directions and explicit empty declarations without pinning unrelated fields', () => {

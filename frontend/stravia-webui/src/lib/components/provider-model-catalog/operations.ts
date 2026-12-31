@@ -39,12 +39,27 @@ export function declarationChanges(operations: ProviderModelOperation[], modalit
     const values = new Set(modalities?.[target])
     for (const option of options) {
       const required = option[target]
-      if (!required || !operations.includes(option.operation)) continue
+      if (!required || values.has(required) || !operations.includes(option.operation)) continue
       values.add(required)
       changes[`modalities.${target}`] = [...values]
     }
   }
   return changes
+}
+
+export function modalityCellChanges(
+  confirmed: ProviderModelModalities | null | undefined,
+  draft: ProviderModelModalities,
+  operations?: ProviderModelOperation[],
+): ProviderModelChanges {
+  const changes: ProviderModelChanges = {}
+  for (const target of ['input', 'output'] as const) {
+    const values = draft[target]
+    if (values && JSON.stringify(values) !== JSON.stringify(confirmed?.[target])) {
+      changes[`modalities.${target}`] = [...values]
+    }
+  }
+  return operations ? { ...changes, ...declarationChanges(operations, draft) } : changes
 }
 
 export function withDeclaredOperations(
