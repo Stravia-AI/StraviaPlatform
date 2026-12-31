@@ -133,10 +133,16 @@ fn command(cmd: &str, pg: bool, source: &str, target: &str, failure: Option<&str
         );
     } else {
         ensure!(output.status.success(), "{cmd}: {msg}");
-        assert_eq!(
-            report["tables"].as_object().expect("table summaries").len(),
-            87
-        );
+        // 0017、0018 分别把两张引用表折叠进归属表，不再独立计入报告。
+        let tables = report["tables"].as_object().expect("table summaries");
+        assert_eq!(tables.len(), 85);
+        for (parent, folded) in [
+            ("turn_nodes", "turn_node_contents"),
+            ("observation_events", "observation_event_contents"),
+        ] {
+            assert!(tables.contains_key(parent));
+            assert!(!tables.contains_key(folded));
+        }
         assert_eq!(
             report["tables"]["provider_model_fingerprints"][0]["summary"]["metrics"]["rows"],
             "2"
