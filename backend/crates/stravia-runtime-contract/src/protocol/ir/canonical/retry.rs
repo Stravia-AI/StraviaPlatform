@@ -99,7 +99,7 @@ impl<'a> serde::Serializer for Identity<'a> {
     }
 
     fn serialize_char(self, value: char) -> Result<()> {
-        self.hasher.update(&[b'c']);
+        self.hasher.update(b"c");
         self.hasher.update(&(value as u32).to_le_bytes());
         Ok(())
     }
