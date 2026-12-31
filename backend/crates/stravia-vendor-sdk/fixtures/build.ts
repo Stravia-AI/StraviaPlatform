@@ -1,4 +1,5 @@
-import { mkdir, copyFile, writeFile } from 'node:fs/promises'
+import { mkdir, copyFile, rename, writeFile } from 'node:fs/promises'
+import { availableParallelism } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -117,36 +118,94 @@ const lifecycle = [
   ],
 ] as const
 
+const jobs: Array<(target: string) => Promise<void>> = []
+const compiler = Bun.spawnSync(['rustc', '-vV'], { cwd: root })
+if (!compiler.success) throw new Error('Failed to identify fixture compiler')
+const inputs = new Bun.CryptoHasher('sha256').update(compiler.stdout)
+for (const key of Object.keys(process.env).sort()) {
+  if (
+    /^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_PROFILE_|CARGO_TARGET_WASM32_|SOURCE_DATE_EPOCH|STRAVIA_FIXTURE_)/.test(
+      key,
+    )
+  )
+    inputs.update(JSON.stringify([key, process.env[key]]))
+}
+for (const pattern of [
+  'Cargo.toml',
+  'Cargo.lock',
+  'rust-toolchain.toml',
+  '.cargo/config.toml',
+  'patches/*+*.patch',
+  'backend/crates/stravia-vendor-sdk/Cargo.toml',
+  'backend/crates/stravia-vendor-sdk/fixtures/build.ts',
+  'backend/crates/stravia-vendor-sdk/{build-support,src,wit}/**/*',
+  'backend/crates/stravia-protocol-contract/Cargo.toml',
+  'backend/crates/stravia-protocol-contract/src/**/*',
+]) {
+  for (const path of [...new Bun.Glob(pattern).scanSync(root)].sort())
+    inputs.update(path).update(await Bun.file(resolve(root, path)).bytes())
+}
+const common = inputs.digest('hex')
+const fingerprints = new Map<string, string>()
+for (const directory of Object.keys(fixturePackages)) {
+  const hash = new Bun.CryptoHasher('sha256').update(common)
+  for (const path of [...new Bun.Glob(`${directory}/**/*`).scanSync(fixtures)].sort())
+    hash.update(path).update(await Bun.file(resolve(fixtures, path)).bytes())
+  fingerprints.set(directory, hash.digest('hex'))
+}
+
 async function buildFixture(
   directory: keyof typeof fixturePackages,
   library: string,
   name: string,
   env: Record<string, string>,
 ) {
-  const child = Bun.spawn(
-    [
-      'cargo',
-      'build',
-      '--locked',
-      '--release',
-      '--target',
-      'wasm32-wasip2',
-      '--target-dir',
-      target,
-      '--manifest-path',
-      resolve(root, 'Cargo.toml'),
-      '--package',
-      fixturePackages[directory],
-    ],
-    {
-      cwd: root,
-      env: { ...process.env, ...env },
-      stdout: 'inherit',
-      stderr: 'inherit',
-    },
+  const destination = resolve(output, `${name}.wasm`)
+  const stamp = resolve(output, `${name}.sha256`)
+  const key = JSON.stringify([fingerprints.get(directory), library, env])
+  const digest = async () =>
+    new Bun.CryptoHasher('sha256')
+      .update(key)
+      .update(await Bun.file(destination).bytes())
+      .digest('hex')
+  if (
+    (await Bun.file(stamp).exists()) &&
+    (await Bun.file(destination).exists()) &&
+    (await Bun.file(stamp).text()) === (await digest())
   )
-  if ((await child.exited) !== 0) throw new Error(`Failed to build ${name}`)
-  await copyFile(resolve(target, `wasm32-wasip2/release/${library}.wasm`), resolve(output, `${name}.wasm`))
+    return
+  jobs.push(async (target) => {
+    const child = Bun.spawn(
+      [
+        'cargo',
+        'build',
+        '--locked',
+        '--profile',
+        'wasm-test',
+        '--jobs',
+        String(Math.max(1, Math.floor(availableParallelism() / workers))),
+        '--target',
+        'wasm32-wasip2',
+        '--target-dir',
+        target,
+        '--manifest-path',
+        resolve(root, 'Cargo.toml'),
+        '--package',
+        fixturePackages[directory],
+      ],
+      {
+        cwd: root,
+        env: { ...process.env, ...env },
+        stdout: 'inherit',
+        stderr: 'inherit',
+      },
+    )
+    if ((await child.exited) !== 0) throw new Error(`Failed to build ${name}`)
+    const pending = `${destination}.${process.pid}.tmp`
+    await copyFile(resolve(target, `wasm32-wasip2/wasm-test/${library}.wasm`), pending)
+    await rename(pending, destination)
+    await writeFile(stamp, await digest())
+  })
 }
 
 await mkdir(output, { recursive: true })
@@ -214,6 +273,14 @@ for (const profile of managementProfiles) {
     STRAVIA_FIXTURE_PROFILE: profile,
   })
 }
+// 同一 package 的不同环境变体会覆盖同名 wasm，每道独占一个 Cargo target。
+const workers = Math.min(4, availableParallelism(), jobs.length)
+await Promise.all(
+  Array.from({ length: workers }, async (_, lane) => {
+    const directory = resolve(target, `lane-${lane}`)
+    for (let i = lane; i < jobs.length; i += workers) await jobs[i](directory)
+  }),
+)
 console.log(
-  `Built ${4 + lifecycle.length + networkFixtures.length + capabilityProfiles.length + managementProfiles.length} real test components in ${output}`,
+  `Built ${jobs.length + 1} of ${4 + lifecycle.length + networkFixtures.length + capabilityProfiles.length + managementProfiles.length} real test components in ${output}`,
 )
