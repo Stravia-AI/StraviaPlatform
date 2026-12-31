@@ -21,6 +21,14 @@ from tests.e2e.admin.test_stravia_cli_tools import ARTICLE, web  # noqa: F401
 pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 
 
+def assert_login_required(result):
+    assert result.returncode == 3 and not result.stdout
+    error = json.loads(result.stderr)
+    assert error["code"] == "login_required" and error["retryable"] is False
+    assert error["suggested_cmd"] == "stravia auth login"
+    assert "`stravia auth login`" in error["message"]
+
+
 def devices(env):
     status, active = http_request("GET", env["admin"] + "/api/v1/cli/devices", headers=env["auth"])
     assert status == 200
@@ -36,8 +44,7 @@ def test_password_change_and_recovery_require_fresh_approval(cli, stravia_binary
         assert browser.request("PUT", "/api/v1/auth/credentials", {
             "current_password": "correct horse battery staple", "password": replacement,
         })[0] == 204
-        failed = cli("tools", "list", "--json")
-        assert failed.returncode == 3 and not failed.stdout and "stravia login" in failed.stderr
+        assert_login_required(cli("tools", "list", "--json"))
         assert not path.exists()
         browser = _login(base, password=replacement)
         authorize(cli, {"admin": base, "auth": browser.auth_headers()})
@@ -51,8 +58,7 @@ def test_password_change_and_recovery_require_fresh_approval(cli, stravia_binary
         ])
         try:
             wait_until_ready(base + "/api/v1/auth/state")
-            rejected = cli("project", "list", "--json")
-            assert rejected.returncode == 3 and not rejected.stdout and "stravia login" in rejected.stderr
+            assert_login_required(cli("project", "list", "--json"))
             assert not path.exists()
         finally:
             stop_stravia_server(process, logs)
@@ -104,8 +110,7 @@ def test_delayed_approval_cannot_replace_new_login_or_undo_logout(cli, admin_env
                 advance_idle(admin_env, device, 30)
             if action == "revoked":
                 assert http_request("DELETE", base + "/api/v1/cli/devices/" + device, headers=auth)[0] == 204
-            rejected = cli("logout", "--json")
-            assert rejected.returncode == 3 and not rejected.stdout and "stravia login" in rejected.stderr
+            assert_login_required(cli("logout", "--json"))
             assert not (tmp_path / "home/.stravia-cli/credentials.json").exists()
         active = devices(admin_env)
         status, consent = http_request("POST", base + "/api/v1/cli/authorize", {
@@ -181,7 +186,8 @@ def test_temporary_failures_preserve_login_and_lost_writes_are_not_replayed(cli,
         advance_idle(admin_env, device, 29)
         for fault in (("me", 503), ("me", 400), ("me", 401), ("token", 503), ("token", 401)):
             result = cli("status", "--json")
-            assert result.returncode == 1 and not result.stdout and "stravia login" not in result.stderr
+            assert result.returncode == 1 and not result.stdout
+            assert "stravia login" not in result.stderr and "stravia auth login" not in result.stderr
             assert saved.read_bytes() == original
         fault = None
         read = cli("read", ARTICLE)
