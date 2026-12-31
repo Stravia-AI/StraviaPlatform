@@ -1,5 +1,6 @@
 import adapter from '@sveltejs/adapter-static'
 import { copyFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, isAbsolute, posix, relative, sep } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -29,12 +30,24 @@ export function hostBoundaryPlugin(): Plugin {
   const sourceRoot = cleanPath(fileURLToPath(new URL('./src/', import.meta.url)))
   const generatedRoot = cleanPath(fileURLToPath(new URL('./.svelte-kit/', import.meta.url)))
   const vendorRoot = cleanPath(dawnroofRoot)
+  const uiPackage = createRequire(`${dawnroofRoot}package.json`)
   const allowed = ['lib/host/', 'lib/components/ui/'].map((dir) => sourceRoot + dir)
   const message = 'External extensions must import #host/* instead of private host sources'
   return {
     name: 'stravia-host-boundary',
     enforce: 'pre',
     async resolveId(source, importer, options) {
+      // 严格模式保留原包名，按 exports 解析。直接导入供应目录仍受下方边界检查。
+      if (/^@dawnroof\/ui(?:[/?#]|$)/.test(source)) {
+        if (/[?#]/.test(source)) this.error(message)
+        try {
+          const file = uiPackage.resolve(source)
+          if (cleanPath(file).startsWith(vendorRoot)) return file
+        } catch (cause) {
+          this.error(`${message}: ${String(cause)}`)
+        }
+        this.error(message)
+      }
       const from = importer && !importer.startsWith('\0') ? cleanPath(importer) : undefined
       const external = from && !from.startsWith(sourceRoot) && !from.startsWith(generatedRoot)
       const resolve = (id: string) => this.resolve(id, importer, { ...options, skipSelf: true })
@@ -178,10 +191,19 @@ export default defineConfig(({ mode }) => {
         '@tanstack/svelte-virtual',
       ],
       alias: [
-        { find: /^@dawnroof\/ui\/tokens$/, replacement: `${dawnroofRoot}tokens/tokens.css` },
-        { find: /^@dawnroof\/ui\/components\/(.+)$/, replacement: `${dawnroofRoot}src/components/$1.svelte` },
-        { find: /^@dawnroof\/ui\/utils\/(.+)$/, replacement: `${dawnroofRoot}src/utils/$1.ts` },
-        { find: /^@dawnroof\/ui\/ui\/(.+)$/, replacement: `${dawnroofRoot}src/ui/$1/index.ts` },
+        // Tailwind 单独解析 CSS，需要保留精确别名；Vite 也只放行这个固定文件。
+        {
+          find: /^@dawnroof\/ui\/tokens$/,
+          replacement: `${dawnroofRoot}tokens/tokens.css`,
+          customResolver: (file) => file,
+        },
+        ...(strictHost
+          ? []
+          : [
+              { find: /^@dawnroof\/ui\/components\/(.+)$/, replacement: `${dawnroofRoot}src/components/$1.svelte` },
+              { find: /^@dawnroof\/ui\/utils\/(.+)$/, replacement: `${dawnroofRoot}src/utils/$1.ts` },
+              { find: /^@dawnroof\/ui\/ui\/(.+)$/, replacement: `${dawnroofRoot}src/ui/$1/index.ts` },
+            ]),
         ...hostAliases,
         ...(strictHost ? [] : [{ find: '#lib', replacement: libRoot }]),
         { find: /^#app-css$/, replacement: appCssFile },

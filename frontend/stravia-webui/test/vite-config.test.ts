@@ -29,8 +29,19 @@ for (const strict of [false, true]) {
       try {
         const resolver = server.environments.client.pluginContainer
         if (strict) {
+          for (const [source, file] of [
+            ['@dawnroof/ui/ui/button', 'src/ui/button/index.ts'],
+            ['@dawnroof/ui', 'src/index.ts'],
+            ['@dawnroof/ui/components/route-page', 'src/components/route-page.svelte'],
+            ['@dawnroof/ui/utils/clock', 'src/utils/clock.ts'],
+            ['@dawnroof/ui/tokens', 'tokens/tokens.css'],
+          ]) {
+            expect((await resolver.resolveId(source, external))?.id).toEndWith(`/vendor/dawnroof-ui/${file}`)
+          }
           for (const source of [
-            '@dawnroof/ui/ui/button',
+            '@dawnroof/ui/ui/button?raw',
+            '@dawnroof/ui/src/index.ts',
+            '@dawnroof/ui/utils/../../../../src/lib/auth',
             '../stravia-webui/vendor/dawnroof-ui/src/ui/button/index.ts',
             '#lib/auth.js',
             '#lib?raw',
