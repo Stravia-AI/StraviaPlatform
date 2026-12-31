@@ -2,7 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import { maxRpmLimit, parseRpmLimit } from '#lib/rpm-limit.js'
 import * as Field from '#lib/components/ui/field/index.js'
-import SettingRow, { type SettingRowIds } from './setting-row.svelte'
+import SettingRow from './setting-row.svelte'
 import RpmNumberInput from './rpm-number-input.svelte'
 
 let {
@@ -56,7 +56,7 @@ const message = $derived(parseRpmLimit(value) === undefined ? m.rpm_limit_invali
       description={help}
       controlSize="setting"
       class="group-data-disabled/field:[&_label]:opacity-50 group-data-[invalid=true]/field:[&_label]:text-destructive">
-      {#snippet children({ descriptionId }: SettingRowIds)}
+      {#snippet children({ descriptionId }: { descriptionId: string | undefined })}
         <div class="flex w-full min-w-0 flex-col gap-1">{@render control(descriptionId)}</div>
       {/snippet}
     </SettingRow>
