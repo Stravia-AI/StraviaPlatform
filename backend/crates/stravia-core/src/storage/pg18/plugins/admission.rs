@@ -62,24 +62,22 @@ impl Lease<'_> {
     where
         for<'e> &'e mut C: sqlx::Executor<'e, Database = sqlx::Postgres>,
     {
-        let count: i64 = sqlx::query_scalar(
-            "UPDATE vendor_atomic_checkpoints SET fork_count=LEAST(fork_count+1,2) \
-             WHERE principal=$1 AND checkpoint_id=$2 RETURNING fork_count",
+        // 最后一条语句只在父行仍存在且计数饱和时标记分叉；线性首叉也必须返回父行。
+        sqlx::query(
+            "WITH parent AS ( \
+                UPDATE vendor_atomic_checkpoints SET fork_count=LEAST(fork_count+1,2) \
+                WHERE principal=$1 AND checkpoint_id=$2 RETURNING fork_count \
+             ), branch AS ( \
+                UPDATE vendor_atomic_lineages SET branched=true FROM parent \
+                WHERE principal=$1 AND admission_id=$3 AND parent.fork_count>1 \
+             ) SELECT fork_count FROM parent",
         )
         .bind(self.principal)
         .bind(parent)
-        .fetch_optional(&mut *conn)
+        .bind(self.admission)
+        .fetch_optional(conn)
         .await?
         .ok_or(PluginError::MissingLineage)?;
-        if count > 1 {
-            sqlx::query(
-                "UPDATE vendor_atomic_lineages SET branched=true WHERE principal=$1 AND admission_id=$2",
-            )
-            .bind(self.principal)
-            .bind(self.admission)
-            .execute(conn)
-            .await?;
-        }
         Ok(())
     }
 
