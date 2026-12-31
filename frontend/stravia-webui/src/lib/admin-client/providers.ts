@@ -41,6 +41,7 @@ import {
   providerOauthLogout,
   providerOauthBind,
   providerUpdateOauth,
+  type ProviderModelChanges,
   type ProviderModelSpecification,
 } from '#lib/generated/admin/index.js'
 import type {
@@ -178,7 +179,7 @@ export const providers = {
         })
       ).data.data,
     ),
-  updateModel: async (provider_id: string, model_id: string, changes: Record<string, unknown>, revision: number) =>
+  updateModel: async (provider_id: string, model_id: string, changes: ProviderModelChanges, revision: number) =>
     modelDetail(
       (await providerModelUpdate({ ...adminSdk, path: { provider_id }, body: { model_id, revision, changes } })).data
         .data,

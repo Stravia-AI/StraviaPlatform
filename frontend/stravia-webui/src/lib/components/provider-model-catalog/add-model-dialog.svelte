@@ -3,7 +3,16 @@ import { untrack } from 'svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId, routePurposeLabels } from '#lib/logical-model.js'
 import type { SearchComboboxOption } from '#lib/search-combobox-option.js'
-import type { BindRouteInput, ProviderModelSummary, Route, RoutePurpose } from '#lib/types.js'
+import type {
+  BindRouteInput,
+  ProviderModelOperation,
+  ProviderModelSummary,
+  Route,
+  RoutePurpose,
+  VendorCapability,
+} from '#lib/types.js'
+import OperationSelect from './operation-select.svelte'
+import { selectedPurposes } from './operations.js'
 import {
   buildProviderBindInput,
   compatibleRoutesForPurpose,
@@ -12,6 +21,7 @@ import {
   initialBindSelection,
   purposeUsedByProviderModel,
   supportedRoutePurposes,
+  type BindConfirmation,
   type BindDestinationMode,
   type ResolveModel,
 } from './bind-plan.js'
@@ -35,7 +45,9 @@ interface Props {
   submitting: boolean
   submitError: string
   onOpenChange: (open: boolean) => void
-  onConfirm: (input: BindRouteInput, meta: { mode: BindDestinationMode; routeId: string }) => void
+  channelCapabilities: readonly VendorCapability[]
+  savedPurposes?: RoutePurpose[]
+  onConfirm: (input: BindRouteInput, meta: BindConfirmation) => void
 }
 
 let {
@@ -48,15 +60,20 @@ let {
   submitting,
   submitError,
   onOpenChange,
+  channelCapabilities,
+  savedPurposes,
   onConfirm,
 }: Props = $props()
 
-const purposes = $derived(model ? supportedRoutePurposes(model) : [])
+const eligible = $derived(model ? supportedRoutePurposes(model) : [])
+const declaring = $derived(eligible.length === 0)
+let operations = $state<ProviderModelOperation[]>([])
+const purposes = $derived(declaring ? selectedPurposes(operations) : eligible)
 const isMultiPurpose = $derived(purposes.length > 1)
 
 const initialSelection = $derived.by(() => {
   if (!open || !model) return null
-  const activeModel = model
+  const activeModel = { id: model.id, route_purposes: purposes }
   const activeProviderId = providerId
   const activePreferredPurpose = preferredPurpose
   return untrack(() =>
@@ -99,7 +116,8 @@ const duplicateNewRouteId = $derived(
 )
 
 const canSubmit = $derived.by(() => {
-  if (!model || submitting || purposes.length === 0) return false
+  if (!model || submitting || !purposes.includes(selectedPurpose)) return false
+  if (savedPurposes && !savedPurposes.includes(selectedPurpose)) return false
   if (effectiveMode === 'existing') return existingRouteId.trim().length > 0
   return trimmedNewRouteId.length > 0 && !duplicateNewRouteId
 })
@@ -137,7 +155,7 @@ function purposeHint(purpose: RoutePurpose): { label: string; variant: 'secondar
 
 function handleSubmit(event: SubmitEvent): void {
   event.preventDefault()
-  if (!model || submitting) return
+  if (!model || !canSubmit) return
   if (effectiveMode === 'create') {
     if (!trimmedNewRouteId) {
       validationError = m.provider_model_catalog_confirm_add_new_route_id_required()
@@ -160,7 +178,7 @@ function handleSubmit(event: SubmitEvent): void {
     existingRouteId,
     newRouteId: trimmedNewRouteId,
   })
-  onConfirm(input, { mode: effectiveMode, routeId: targetRouteId })
+  onConfirm(input, { mode: effectiveMode, routeId: targetRouteId, operations: declaring ? operations : undefined })
 }
 
 const displayError = $derived(validationError || submitError)
@@ -178,11 +196,15 @@ const displayError = $derived(validationError || submitError)
     showCloseButton={!submitting}
     onEscapeKeydown={(event: KeyboardEvent) => submitting && event.preventDefault()}>
     {#snippet header()}
-      <Dialog.Title>{m.provider_model_catalog_confirm_add_title()}</Dialog.Title>
+      <Dialog.Title>
+        {declaring ? m.provider_declaration_title() : m.provider_model_catalog_confirm_add_title()}
+      </Dialog.Title>
       <Dialog.Description>
-        {isMultiPurpose
-          ? m.provider_model_catalog_confirm_add_multi_purpose_description()
-          : m.provider_model_catalog_confirm_add_conflict_description()}
+        {declaring
+          ? m.provider_declaration_description()
+          : isMultiPurpose
+            ? m.provider_model_catalog_confirm_add_multi_purpose_description()
+            : m.provider_model_catalog_confirm_add_conflict_description()}
       </Dialog.Description>
     {/snippet}
 
@@ -193,96 +215,108 @@ const displayError = $derived(validationError || submitError)
           <span class="truncate font-technical text-xs text-muted-foreground">{model.id}</span>
         </div>
 
-        <Field.Field orientation="vertical">
-          <Field.Label id="confirm-add-purpose-label">{m.route_purpose_label()}</Field.Label>
-          <div role="radiogroup" aria-labelledby="confirm-add-purpose-label" class="grid gap-2">
-            {#each purposes as purpose (purpose)}
-              {@const checked = selectedPurpose === purpose}
-              {@const hint = purposeHint(purpose)}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={checked}
-                disabled={submitting}
-                class={[
-                  'flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-left text-sm transition-colors',
-                  checked
-                    ? 'border-brand bg-accent/60 text-foreground'
-                    : 'border-border bg-background text-foreground hover:bg-muted/50',
-                  submitting && 'pointer-events-none opacity-60',
-                ]}
-                onclick={() => selectPurpose(purpose)}>
-                <span class="flex min-w-0 items-center gap-2.5">
-                  <span
-                    aria-hidden="true"
+        {#if declaring && !savedPurposes}
+          <OperationSelect
+            {channelCapabilities}
+            value={operations}
+            disabled={submitting}
+            presets
+            onChange={(next: ProviderModelOperation[]) => (operations = next)} />
+        {/if}
+        {#if purposes.length > 0}
+          {#if !declaring || isMultiPurpose}
+            <Field.Field orientation="vertical">
+              <Field.Label id="confirm-add-purpose-label">
+                {declaring ? m.provider_declaration_bind_one() : m.route_purpose_label()}
+              </Field.Label>
+              <div role="radiogroup" aria-labelledby="confirm-add-purpose-label" class="grid gap-2">
+                {#each purposes as purpose (purpose)}
+                  {@const checked = selectedPurpose === purpose}
+                  {@const hint = purposeHint(purpose)}
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={checked}
+                    disabled={submitting || (savedPurposes && !savedPurposes.includes(purpose))}
                     class={[
-                      'grid size-4 shrink-0 place-items-center rounded-full border',
-                      checked ? 'border-brand' : 'border-input',
-                    ]}>
-                    {#if checked}
-                      <span class="size-2 rounded-full bg-brand"></span>
-                    {/if}
-                  </span>
-                  <span class="truncate font-medium">{routePurposeLabels[purpose]()}</span>
-                </span>
-                <Badge variant={hint.variant} class="shrink-0">{hint.label}</Badge>
-              </button>
-            {/each}
-          </div>
-        </Field.Field>
+                      'flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-left text-sm transition-colors',
+                      checked
+                        ? 'border-brand bg-accent/60 text-foreground'
+                        : 'border-border bg-background text-foreground hover:bg-muted/50',
+                      submitting && 'pointer-events-none opacity-60',
+                    ]}
+                    onclick={() => selectPurpose(purpose)}>
+                    <span class="flex min-w-0 items-center gap-2.5">
+                      <span
+                        aria-hidden="true"
+                        class={[
+                          'grid size-4 shrink-0 place-items-center rounded-full border',
+                          checked ? 'border-brand' : 'border-input',
+                        ]}>
+                        {#if checked}
+                          <span class="size-2 rounded-full bg-brand"></span>
+                        {/if}
+                      </span>
+                      <span class="truncate font-medium">{routePurposeLabels[purpose]()}</span>
+                    </span>
+                    <Badge variant={hint.variant} class="shrink-0">{hint.label}</Badge>
+                  </button>
+                {/each}
+              </div>
+            </Field.Field>
+          {/if}
+          {#if compatibleRoutes.length > 0}
+            <Field.Field orientation="vertical">
+              <Field.Label id="confirm-add-destination-label">
+                {m.provider_model_catalog_confirm_add_destination_label()}
+              </Field.Label>
+              <SegmentedControl
+                ariaLabelledby="confirm-add-destination-label"
+                options={modeOptions}
+                value={effectiveMode}
+                disabled={submitting}
+                onValueChange={handleModeChange} />
+            </Field.Field>
+          {/if}
 
-        {#if compatibleRoutes.length > 0}
-          <Field.Field orientation="vertical">
-            <Field.Label id="confirm-add-destination-label">
-              {m.provider_model_catalog_confirm_add_destination_label()}
-            </Field.Label>
-            <SegmentedControl
-              ariaLabelledby="confirm-add-destination-label"
-              options={modeOptions}
-              value={effectiveMode}
-              disabled={submitting}
-              onValueChange={handleModeChange} />
-          </Field.Field>
+          {#if effectiveMode === 'existing'}
+            <Field.Field orientation="vertical">
+              <Field.Label for="confirm-add-existing-route">
+                {m.provider_model_catalog_confirm_add_existing_route_label()}
+              </Field.Label>
+              <SearchCombobox
+                id="confirm-add-existing-route"
+                value={existingRouteId}
+                options={existingRouteOptions}
+                placeholder={m.provider_model_catalog_confirm_add_existing_route_placeholder()}
+                emptyText={m.common_no_matching_models()}
+                ariaLabel={m.provider_model_catalog_confirm_add_existing_route_label()}
+                disabled={submitting}
+                onValueChange={(value: string) => {
+                  existingRouteId = value
+                  validationError = ''
+                }} />
+            </Field.Field>
+          {:else}
+            <Field.Field orientation="vertical">
+              <Field.Label for="confirm-add-new-route-id">
+                {m.provider_model_catalog_confirm_add_new_route_id_label()}
+              </Field.Label>
+              <Input
+                id="confirm-add-new-route-id"
+                class="font-technical"
+                bind:value={newRouteId}
+                disabled={submitting}
+                oninput={() => (validationError = '')}
+                required />
+              {#if duplicateNewRouteId}
+                <p class="text-xs text-destructive" role="alert">
+                  {m.provider_model_catalog_confirm_add_new_route_id_exists({ id: trimmedNewRouteId })}
+                </p>
+              {/if}
+            </Field.Field>
+          {/if}
         {/if}
-
-        {#if effectiveMode === 'existing'}
-          <Field.Field orientation="vertical">
-            <Field.Label for="confirm-add-existing-route">
-              {m.provider_model_catalog_confirm_add_existing_route_label()}
-            </Field.Label>
-            <SearchCombobox
-              id="confirm-add-existing-route"
-              value={existingRouteId}
-              options={existingRouteOptions}
-              placeholder={m.provider_model_catalog_confirm_add_existing_route_placeholder()}
-              emptyText={m.common_no_matching_models()}
-              ariaLabel={m.provider_model_catalog_confirm_add_existing_route_label()}
-              disabled={submitting}
-              onValueChange={(value: string) => {
-                existingRouteId = value
-                validationError = ''
-              }} />
-          </Field.Field>
-        {:else}
-          <Field.Field orientation="vertical">
-            <Field.Label for="confirm-add-new-route-id">
-              {m.provider_model_catalog_confirm_add_new_route_id_label()}
-            </Field.Label>
-            <Input
-              id="confirm-add-new-route-id"
-              class="font-technical"
-              bind:value={newRouteId}
-              disabled={submitting}
-              oninput={() => (validationError = '')}
-              required />
-            {#if duplicateNewRouteId}
-              <p class="text-xs text-destructive" role="alert">
-                {m.provider_model_catalog_confirm_add_new_route_id_exists({ id: trimmedNewRouteId })}
-              </p>
-            {/if}
-          </Field.Field>
-        {/if}
-
         {#if displayError && !duplicateNewRouteId}
           <p class="text-sm text-destructive" role="alert">{displayError}</p>
         {/if}
@@ -295,9 +329,13 @@ const displayError = $derived(validationError || submitError)
       </Button>
       <Button type="submit" form="confirm-add-provider-model-form" disabled={!canSubmit} aria-busy={submitting}>
         {#if submitting}<Spinner data-icon="inline-start" />{/if}
-        {effectiveMode === 'existing'
-          ? m.provider_model_catalog_confirm_add_submit_existing()
-          : m.provider_model_catalog_confirm_add_submit_create()}
+        {savedPurposes
+          ? m.common_retry()
+          : declaring
+            ? m.provider_declaration_submit()
+            : effectiveMode === 'existing'
+              ? m.provider_model_catalog_confirm_add_submit_existing()
+              : m.provider_model_catalog_confirm_add_submit_create()}
       </Button>
     {/snippet}
   </Dialog.Layout>

@@ -7,6 +7,27 @@ use tokio::sync::Mutex;
 
 use super::*;
 
+#[test]
+fn catalog_operations_are_validated_in_both_indexes() -> anyhow::Result<()> {
+    let mut root =
+        json!({"lab/demo": {"id":"lab/demo", "name":"Demo", "operations":["audio_speech"]}});
+    let body = serde_json::to_vec(&root)?;
+    assert_eq!(
+        parse_canonical_models(&body)?["lab/demo"]["operations"],
+        json!(["audio_speech"])
+    );
+    let scope = parse_scope(&body, "1", "test")?;
+    assert_eq!(
+        scope.models[0].metadata["operations"],
+        json!(["audio_speech"])
+    );
+    root["lab/demo"]["operations"] = json!(["embedding"]);
+    let invalid = serde_json::to_vec(&root)?;
+    assert!(parse_canonical_models(&invalid).is_err());
+    assert!(parse_scope(&invalid, "2", "test").is_err());
+    Ok(())
+}
+
 #[derive(Clone)]
 struct ScriptedSource {
     state: Arc<Mutex<SourceState>>,

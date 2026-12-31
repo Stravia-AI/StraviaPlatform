@@ -52,13 +52,17 @@ struct Level {
 }
 
 fn infer_only(model: &mut DiscoveredModel, input: Option<Vec<String>>) {
-    let mut input = input.unwrap_or_else(|| vec!["text".into()]);
-    input.retain(|kind| matches!(kind.as_str(), "text" | "image"));
+    model.metadata.insert("schema_version".into(), 2.into());
+    model
+        .metadata
+        .insert("operations".into(), serde_json::json!(["infer"]));
     model.capabilities.push(Capability::Infer.as_str().into());
-    model.metadata.insert(
-        "modalities".into(),
-        serde_json::json!({"input":input,"output":["text"]}),
-    );
+    if let Some(mut input) = input {
+        input.retain(|kind| matches!(kind.as_str(), "text" | "image"));
+        model
+            .metadata
+            .insert("modalities".into(), serde_json::json!({"input":input}));
+    }
 }
 
 pub(super) fn discover(
@@ -66,7 +70,7 @@ pub(super) fn discover(
     provider: &ProviderSnapshot,
     request: DiscoverRequest,
 ) -> Result<DiscoverResponse, PluginError> {
-    if let Some(response) = explicit_discovery(provider, |model| infer_only(model, None))? {
+    if let Some(response) = explicit_discovery(provider, |_| {})? {
         if response.models.is_empty() {
             return Err(invalid("Empty static model list"));
         }

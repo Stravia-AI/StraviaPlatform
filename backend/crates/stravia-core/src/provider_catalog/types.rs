@@ -109,6 +109,7 @@ pub struct CatalogModel {
     pub name: String,
     pub status: Option<String>,
     pub release_date: Option<String>,
+    pub operations: Option<Vec<crate::provider_models::ModelOperation>>,
     pub capabilities: Option<CatalogCapabilities>,
     pub limits: Option<CatalogLimits>,
     pub cost: Option<CatalogCost>,
