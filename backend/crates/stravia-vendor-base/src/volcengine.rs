@@ -832,11 +832,19 @@ mod tests {
             next_cursor: None,
         };
         ensure_existing_image_capabilities(&mut unlabeled);
+        assert_eq!(unlabeled.models[0].capabilities, vec!["media_image"]);
         assert_eq!(
-            unlabeled.models[0].capabilities,
-            vec!["infer", "media_image"]
+            unlabeled.models[0].metadata["operations"],
+            json!(["image_generation"])
         );
         assert_eq!(unlabeled.models[1].capabilities, vec!["media_image"]);
+        unlabeled.models[1]
+            .metadata
+            .insert("operations".into(), json!([]));
+        unlabeled.models[1].capabilities.clear();
+        ensure_existing_image_capabilities(&mut unlabeled);
+        assert_eq!(unlabeled.models[1].metadata["operations"], json!([]));
+        assert!(unlabeled.models[1].capabilities.is_empty());
     }
 
     #[test]

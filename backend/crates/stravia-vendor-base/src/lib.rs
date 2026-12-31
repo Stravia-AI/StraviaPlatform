@@ -110,24 +110,24 @@ fn is_static_profile(provider_id: &str) -> bool {
         || metadata::CATALOG_VENDOR_IDS.contains(&provider_id)
 }
 
-/// 给既有模型追加 `media_image` 能力；若该模型原本未显式声明任何操作能力且
-/// 支持文本输出（或未声明输出模态），同时补上 `infer`，避免把原本可用的推理
-/// 模型收窄成纯生图模型。
+/// 生图适配器只声明生图，不额外推断聊天能力。
 pub(crate) fn add_media_image_capability(model: &mut stravia_vendor_sdk::DiscoveredModel) {
-    let has_operation_capability = model.capabilities.iter().any(|capability| {
-        matches!(
-            capability.as_str(),
-            "infer" | "search" | "media_image" | "image_output"
-        )
-    });
-    let outputs_text = model
+    if model
         .metadata
-        .get("modalities")
-        .and_then(|modalities| modalities.get("output"))
-        .and_then(serde_json::Value::as_array)
-        .is_none_or(|list| list.iter().any(|value| value.as_str() == Some("text")));
-    if !has_operation_capability && outputs_text {
-        model.capabilities.push(Capability::Infer.as_str().into());
+        .get("operations")
+        .is_some_and(|value| value.as_array().is_none_or(Vec::is_empty))
+    {
+        return;
+    }
+    model.metadata.insert("schema_version".into(), 2.into());
+    let operations = model
+        .metadata
+        .entry("operations".into())
+        .or_insert_with(|| serde_json::json!([]));
+    if let Some(values) = operations.as_array_mut()
+        && !values.iter().any(|v| v == "image_generation")
+    {
+        values.push("image_generation".into());
     }
     if !model
         .capabilities
@@ -262,7 +262,6 @@ pub fn execute(
     let minimax_discovery = operation == Operation::Discover && minimax::supports(&provider_id);
     let volcengine_discovery =
         operation == Operation::Discover && volcengine::supports(&provider_id);
-    let deepseek_discovery = operation == Operation::Discover && deepseek::supports(&provider_id);
     let volcengine_context =
         volcengine_discovery.then(|| volcengine::DiscoveryContext::from_provider(input.provider()));
     let alibaba_discovery = operation == Operation::Discover && alibaba::supports(&provider_id);
@@ -292,8 +291,6 @@ pub fn execute(
                 volcengine::discover(host, ctx, response, restrict_models)?
             } else if let Some(ctx) = alibaba_context.as_ref() {
                 alibaba::discover(host, ctx, response, restrict_models)?
-            } else if deepseek_discovery {
-                deepseek::decorate_discovery(response)
             } else {
                 response
             };
@@ -413,9 +410,6 @@ pub fn execute(
             restrict_models,
         )
         .map(OperationOutput::Discover),
-        OperationOutput::Discover(response) if deepseek_discovery => Ok(OperationOutput::Discover(
-            deepseek::decorate_discovery(response),
-        )),
         output => Ok(output),
     }
 }

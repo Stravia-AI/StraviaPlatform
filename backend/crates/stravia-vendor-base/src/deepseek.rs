@@ -5,9 +5,8 @@ use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ir::{AiErrorKind, ServerToolUsage, Usage};
 use stravia_vendor_common::common;
 use stravia_vendor_sdk::{
-    Capability, DiscoverResponse, DiscoveredModel, ErrorKind, GuestHost, PluginError,
-    ProviderDescriptor, ProviderSnapshot, SearchRequest, SearchResponse, SearchSource,
-    read_http_body,
+    Capability, ErrorKind, GuestHost, PluginError, ProviderDescriptor, ProviderSnapshot,
+    SearchRequest, SearchResponse, SearchSource, read_http_body,
 };
 
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -27,35 +26,6 @@ pub(crate) fn configure_descriptor(descriptor: &mut ProviderDescriptor) {
         channel.capabilities.insert(Capability::Search);
         descriptor.capabilities.insert(Capability::Search);
     }
-}
-
-pub(crate) fn decorate_discovery(mut response: DiscoverResponse) -> DiscoverResponse {
-    for model in &mut response.models {
-        if !model
-            .capabilities
-            .iter()
-            .any(|cap| cap == Capability::Infer.as_str())
-        {
-            model.capabilities.push(Capability::Infer.as_str().into());
-        }
-        if is_search_model(model)
-            && !model
-                .capabilities
-                .iter()
-                .any(|cap| cap == Capability::Search.as_str())
-        {
-            model.capabilities.push(Capability::Search.as_str().into());
-        }
-    }
-    response
-}
-
-fn is_search_model(model: &DiscoveredModel) -> bool {
-    model.id.to_ascii_lowercase().contains("flash")
-        || model
-            .family
-            .as_deref()
-            .is_some_and(|family| family.to_ascii_lowercase().contains("flash"))
 }
 
 pub(crate) fn search(
@@ -782,40 +752,38 @@ mod tests {
     }
 
     #[test]
-    fn decorate_discovery_marks_only_flash_models_for_search() {
-        let response = decorate_discovery(DiscoverResponse {
-            models: vec![
-                DiscoveredModel {
-                    id: "deepseek-flash".into(),
-                    display_name: "DeepSeek Flash".into(),
-                    family: Some("deepseek-flash".into()),
-                    selector: None,
-                    capabilities: Vec::new(),
-                    metadata: BTreeMap::new(),
-                },
-                DiscoveredModel {
-                    id: "deepseek-chat".into(),
-                    display_name: "DeepSeek Chat".into(),
-                    family: Some("deepseek".into()),
-                    selector: None,
-                    capabilities: Vec::new(),
-                    metadata: BTreeMap::new(),
-                },
-                DiscoveredModel {
-                    id: "deepseek-v4-pro".into(),
-                    display_name: "DeepSeek V4 Pro".into(),
-                    family: Some("deepseek-thinking".into()),
-                    selector: None,
-                    capabilities: Vec::new(),
-                    metadata: BTreeMap::new(),
-                },
-            ],
-            next_cursor: None,
-        });
-
-        assert_eq!(response.models[0].capabilities, vec!["infer", "search"]);
-        assert_eq!(response.models[1].capabilities, vec!["infer"]);
-        assert_eq!(response.models[2].capabilities, vec!["infer"]);
+    fn search_is_declared_by_the_model_not_its_name() {
+        for id in [
+            "deepseek-flash",
+            "deepseek-chat",
+            "deepseek-v4-pro",
+            "deepseek-flash-zy",
+        ] {
+            let rows = json!([
+                {"id":id,"family":"deepseek-flash"},
+                {"id":"other", "capabilities":["search"]}
+            ]);
+            let provider = ProviderSnapshot {
+                operation_metadata: BTreeMap::from([
+                    (
+                        "models_source".into(),
+                        json!(stravia_vendor_sdk::MODELS_SOURCE_CATALOG),
+                    ),
+                    ("catalog_models".into(), rows),
+                ]),
+                ..provider_snapshot(None)
+            };
+            let response = crate::generic::explicit_discovery("deepseek", &provider)
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.models[0].id, id);
+            assert!(response.models[0].capabilities.is_empty());
+            assert!(!response.models[0].metadata.contains_key("operations"));
+            assert_eq!(
+                response.models[1].metadata["operations"],
+                json!(["web_search"])
+            );
+        }
     }
 
     #[test]
