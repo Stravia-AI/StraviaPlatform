@@ -1,5 +1,4 @@
 use super::*;
-use stravia_core::provider_models::ModelModalities;
 
 impl AdminService {
     pub async fn test_provider_models(&self, id: &str) -> anyhow::Result<Vec<String>> {
@@ -61,9 +60,7 @@ impl AdminService {
         let metadata = record.metadata;
         let max_output_tokens = metadata.effective_output();
         let context_window = metadata.registered_context().unwrap_or(0);
-        let modalities = metadata
-            .modalities
-            .unwrap_or_else(ModelModalities::text_only);
+        let modalities = metadata.modalities.unwrap_or_default();
         let prices = metadata.cost.map(|cost| cost.prices).unwrap_or_default();
         Ok(ModelCapabilities {
             provider: provider

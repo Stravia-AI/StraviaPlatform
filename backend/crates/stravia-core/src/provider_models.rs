@@ -368,6 +368,51 @@ impl ProviderModelMetadata {
         metadata.validate()?;
         Ok(metadata)
     }
+    /// 手动登记保留本地价格等管理字段；仅声明部分使用目录和预设缺省值。
+    pub fn from_manual_value(
+        model_id: &str,
+        template: Option<Value>,
+        mut value: Value,
+    ) -> anyhow::Result<Self> {
+        let object = value
+            .as_object_mut()
+            .context("Provider Model metadata must be an object")?;
+        object.remove("provenance");
+        // 旧客户端用显式输出模态表达用途；空白表单不属于 v1 快照。
+        let legacy = !object.contains_key("schema_version")
+            && !object.contains_key("operations")
+            && object
+                .get("modalities")
+                .and_then(|m| m.get("output"))
+                .is_some()
+            && template
+                .as_ref()
+                .is_none_or(|t| t.get("operations").is_none());
+        if legacy {
+            return Self::from_value(model_id, value);
+        }
+        let mut declarations = Map::new();
+        for key in ["operations", "features", "modalities", "capabilities"] {
+            if let Some(field) = object.get(key) {
+                declarations.insert(key.into(), field.clone());
+            }
+        }
+        declarations.insert("schema_version".into(), Value::from(2));
+        let mut resolved = Self::from_discovery(model_id, template, Value::Object(declarations))?;
+        for source in resolved.provenance.values_mut() {
+            if *source == DeclarationSource::Upstream {
+                *source = DeclarationSource::User;
+            }
+        }
+        object.entry("schema_version").or_insert(Value::from(2));
+        let mut metadata = Self::from_value(model_id, value)?;
+        metadata.operations = resolved.operations;
+        metadata.features = resolved.features;
+        metadata.modalities = resolved.modalities;
+        metadata.provenance = resolved.provenance;
+        Ok(metadata)
+    }
+
     pub fn from_source_value(model_id: &str, value: Value) -> anyhow::Result<Self> {
         Self::from_discovery(model_id, None, value)
     }
@@ -478,6 +523,12 @@ impl ProviderModelMetadata {
         let declared_modalities = self.modalities.is_some();
         declared_limit
             || declared_modalities
+            || self.provenance.values().any(|source| {
+                matches!(
+                    source,
+                    DeclarationSource::Upstream | DeclarationSource::Catalog
+                )
+            })
             || self.open_weights.is_some()
             || self.reasoning_efforts.is_some()
             || self.cost.is_some()
@@ -1912,9 +1963,20 @@ pub struct ProviderModelSummary {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelSpecification {
+    pub schema_version: u32,
+    pub operations: Vec<ModelOperation>,
+    pub features: Vec<String>,
     pub reasoning_efforts: Option<Vec<String>>,
     pub limit: Option<ModelLimit>,
-    pub modalities: Option<ModelModalities>,
+    pub modalities: Option<DeclaredModalities>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeclaredModalities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<String>>,
 }
 
 impl ProviderModelSummary {
@@ -1932,9 +1994,23 @@ impl ProviderModelSummary {
             snapshot_state: record.snapshot_state.clone(),
             selection_policy: record.selection_policy,
             specification: ModelSpecification {
+                schema_version: 2,
+                operations: record.metadata.effective_operations().into_owned(),
+                features: record.metadata.features.clone(),
                 reasoning_efforts: record.metadata.reasoning_efforts.clone(),
                 limit: record.metadata.registered_limit(),
-                modalities: Some(record.metadata.effective_modalities().clone()),
+                modalities: record.metadata.modalities.as_ref().map(|m| {
+                    let direction = |key: &str, values: &[String]| {
+                        (record.metadata.schema_version < 2
+                            || record.metadata.provenance.contains_key(key)
+                            || !values.is_empty())
+                        .then(|| values.to_vec())
+                    };
+                    DeclaredModalities {
+                        input: direction("modalities.input", &m.input),
+                        output: direction("modalities.output", &m.output),
+                    }
+                }),
             },
             revision: record.revision,
         }
@@ -1973,10 +2049,6 @@ impl ProviderModelDetail {
                 Vec::new()
             };
         record.metadata.limit = record.metadata.registered_limit();
-        record
-            .metadata
-            .modalities
-            .get_or_insert_with(ModelModalities::text_only);
         Self {
             id: record.model_id,
             available,
@@ -2093,6 +2165,48 @@ mod tests {
         assert_eq!(model_id_match_key("Zhipu/GLM-4.6"), "glm-4.6");
         assert_eq!(model_id_match_key("  glm-4.6  "), "glm-4.6");
         assert_eq!(model_id_match_key(""), "");
+    }
+
+    #[test]
+    fn manual_declarations_use_template_unless_replaced() -> anyhow::Result<()> {
+        use super::{DeclarationSource, ModelOperation};
+        let template = json!({"id":"lab/model", "operations":["infer"], "features":["tool-use"], "modalities":{"output":["text"]}});
+        let inherited = ProviderModelMetadata::from_manual_value(
+            "model",
+            Some(template.clone()),
+            json!({"name":"custom"}),
+        )?;
+        assert_eq!(inherited.operations, [ModelOperation::Infer]);
+        assert_eq!(
+            inherited.provenance["operations"],
+            DeclarationSource::Catalog
+        );
+        let cleared = ProviderModelMetadata::from_manual_value(
+            "model",
+            Some(template),
+            json!({
+                "operations":[],"modalities":{"input":[]},"provenance":{"operations":"legacy"}
+            }),
+        )?;
+        assert!(cleared.operations.is_empty());
+        assert_eq!(cleared.provenance["operations"], DeclarationSource::User);
+        assert_eq!(cleared.features, ["tool-use"]);
+        assert_eq!(
+            cleared.to_value()?["modalities"],
+            json!({"input":[],"output":["text"]})
+        );
+        let bare = ProviderModelMetadata::from_manual_value("whisper-1-zy", None, json!({}))?;
+        assert!(bare.operations.is_empty());
+        assert!(bare.modalities.is_none());
+        let legacy = ProviderModelMetadata::from_manual_value(
+            "model",
+            None,
+            json!({"capabilities":["media_image", "future-tag"]}),
+        )?;
+        assert_eq!(legacy.operations, [ModelOperation::ImageGeneration]);
+        assert_eq!(legacy.features, ["future-tag"]);
+        assert!(legacy.to_value()?.get("capabilities").is_none());
+        Ok(())
     }
 
     #[test]

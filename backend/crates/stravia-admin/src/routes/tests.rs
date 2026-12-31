@@ -325,7 +325,7 @@ async fn route_candidates_and_writes_use_registered_outputs_not_read_fallbacks()
             .expect("registered model");
         assert_eq!(summary.route_purposes, expected, "{id}");
         if id == "missing" {
-            assert_eq!(detail.metadata.effective_modalities().output, vec!["text"]);
+            assert!(detail.metadata.modalities.is_none());
         }
         for modality in [Inference, ImageGeneration] {
             let result = admin
@@ -359,14 +359,16 @@ async fn route_candidates_and_writes_use_registered_outputs_not_read_fallbacks()
         prepared.metadata.to_value()?,
     )
     .await?;
-    admin
+    let error = admin
         .create_model(modality_route_input(
             "prepared",
             &provider.id,
             Inference,
             &[("prepared", true)],
         ))
-        .await?;
+        .await
+        .expect_err("preparing a model must not authorize inference");
+    assert!(error.to_string().contains("ROUTE_PURPOSE_MISMATCH"));
     let detail = admin.get_provider_model(&provider.id, "missing").await?;
     admin
         .update_provider_model_selection(
@@ -496,7 +498,7 @@ async fn copy_provider_targets_resolves_aliases_and_rejects_partial_inventory() 
             &admin,
             &source.id,
             id,
-            json!({"modalities":{"output":["image"]}}),
+            json!({"operations":["image_generation"], "modalities":{"output":["image"]}}),
         )
         .await?;
     }
@@ -1412,7 +1414,7 @@ async fn historical_route_requires_explicit_modality_and_generation_does_not_bin
 }
 
 #[tokio::test]
-async fn missing_model_modalities_default_to_text_without_overriding_declarations()
+async fn missing_model_modalities_remain_undeclared_without_overriding_declarations()
 -> anyhow::Result<()> {
     let (_data_dir, gateway, provider) = route_fixture().await?;
     let admin = gateway.admin();
@@ -1423,23 +1425,17 @@ async fn missing_model_modalities_default_to_text_without_overriding_declaration
         prepared.snapshot_state,
         stravia_core::provider_models::SnapshotState::Unregistered
     );
-    assert_eq!(
-        prepared.metadata.to_value()?["modalities"],
-        json!({"input": ["text"], "output": ["text"]})
-    );
+    assert!(prepared.metadata.modalities.is_none());
+    assert!(prepared.metadata.operations.is_empty());
     assert!(prepared.metadata.limit.is_none());
     assert!(prepared.metadata.reasoning_efforts.is_none());
 
     for (id, metadata, expected) in [
-        (
-            "metadata-free-model",
-            json!({}),
-            json!({"input": ["text"], "output": ["text"]}),
-        ),
+        ("metadata-free-model", json!({}), Value::Null),
         (
             "null-modalities-model",
             json!({"modalities": null}),
-            json!({"input": ["text"], "output": ["text"]}),
+            Value::Null,
         ),
         (
             "audio-model",
@@ -1476,9 +1472,128 @@ async fn missing_model_modalities_default_to_text_without_overriding_declaration
             expected
         );
         let capabilities = admin.get_model_capabilities(&provider.id, id).await?;
-        assert_eq!(json!(capabilities.input_modalities), expected["input"]);
-        assert_eq!(json!(capabilities.output_modalities), expected["output"]);
+        assert_eq!(
+            json!(capabilities.input_modalities),
+            expected.get("input").cloned().unwrap_or(json!([]))
+        );
+        assert_eq!(
+            json!(capabilities.output_modalities),
+            expected.get("output").cloned().unwrap_or(json!([]))
+        );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_operations_pin_replace_restore_and_fail_closed() -> anyhow::Result<()> {
+    use stravia_core::provider_models::{
+        ModelOperation, NewProviderModelRecord, ProviderModelField, ProviderModelMetadata,
+        ProviderModelPresence, ProviderModelSourceKind, RestoreProviderModelSync, SnapshotState,
+        SourceStamp, UpdateProviderModel,
+    };
+    let (_dir, gateway, provider) = route_fixture().await?;
+    let admin = gateway.admin();
+    let id = "declared-zy";
+    let metadata = ProviderModelMetadata::from_discovery(
+        id,
+        Some(json!({"operations":["infer"], "features":["new-tag"]})),
+        json!({"operations":["image_generation"], "modalities":{"input":[]}}),
+    )?;
+    gateway
+        .storage
+        .provider_models()
+        .create(
+            NewProviderModelRecord {
+                provider_id: provider.id.clone(),
+                model_id: id.into(),
+                source_kind: ProviderModelSourceKind::Discovered,
+                snapshot_state: SnapshotState::Imported {
+                    source: SourceStamp::Discovery,
+                    pinned: Default::default(),
+                },
+                source_metadata: Some(metadata.clone()),
+                metadata_source_provider_id: None,
+                presence: ProviderModelPresence::Present,
+                selection_policy: ProviderModelSelectionPolicy::Auto,
+                metadata,
+            },
+            None,
+        )
+        .await?;
+    let detail = admin.get_provider_model(&provider.id, id).await?;
+    let update = |revision, operations| UpdateProviderModel {
+        revision,
+        changes: BTreeMap::from([("operations".into(), operations)]),
+    };
+    assert!(
+        admin
+            .update_provider_model(
+                &provider.id,
+                id,
+                update(detail.revision, json!(["embedding"]))
+            )
+            .await
+            .is_err()
+    );
+    let pinned = admin
+        .update_provider_model(&provider.id, id, update(detail.revision, json!([])))
+        .await?;
+    assert_eq!(pinned.pinned_fields, [ProviderModelField::Operations]);
+    assert!(pinned.route_purposes.is_empty());
+    assert_eq!(pinned.metadata.features, ["new-tag"]);
+    assert_eq!(
+        pinned.metadata.to_value()?["modalities"],
+        json!({"input":[]})
+    );
+    let summary = admin
+        .list_provider_models(&provider.id)
+        .await?
+        .models
+        .into_iter()
+        .find(|m| m.id == id)
+        .unwrap();
+    let spec = serde_json::to_value(summary.specification)?;
+    assert_eq!(spec["schema_version"], 2);
+    assert_eq!(spec["operations"], json!([]));
+    assert_eq!(spec["features"], json!(["new-tag"]));
+    assert_eq!(spec["modalities"], json!({"input":[]}));
+    let err = admin
+        .bind_route(BindRouteInput::Provider {
+            route_id: None,
+            purpose: None,
+            provider_id: provider.id.clone(),
+            model: id.into(),
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+        })
+        .await
+        .expect_err("one-click must not invent a purpose");
+    assert!(err.to_string().contains("ROUTE_PURPOSE_UNREGISTERED"));
+    let updated = admin
+        .update_provider_model(
+            &provider.id,
+            id,
+            update(pinned.revision, json!(["audio_speech"])),
+        )
+        .await?;
+    assert_eq!(updated.metadata.operations, [ModelOperation::AudioSpeech]);
+    let restored = admin
+        .restore_provider_model_sync(
+            &provider.id,
+            id,
+            RestoreProviderModelSync {
+                revision: updated.revision,
+                fields: vec!["operations".into()],
+            },
+        )
+        .await?;
+    assert_eq!(
+        restored.metadata.operations,
+        [ModelOperation::ImageGeneration]
+    );
+    assert!(restored.pinned_fields.is_empty());
     Ok(())
 }
 
