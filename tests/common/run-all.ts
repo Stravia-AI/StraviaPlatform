@@ -1,16 +1,16 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { watchInterrupts, withLocalPg18, type Interrupt } from "./local-pg18";
 import { clearPostgresEnvironment } from "./test-environment";
 import { randomUUID } from "node:crypto";
 import {
   createWriteStream,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
-import { availableParallelism, tmpdir, totalmem } from "node:os";
+import { availableParallelism, constants, tmpdir, totalmem } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { finished } from "node:stream/promises";
 import {
@@ -96,16 +96,13 @@ const results: Result[] = [];
 const rustManifest: RustManifest[] = [];
 const preparationFailures: unknown[] = [];
 const children = new Set<ChildProcess>();
-let interrupted: "SIGINT" | "SIGTERM" | undefined;
+let interrupted: Interrupt | undefined;
 let cleaning = false;
 
-function interrupt(signal: "SIGINT" | "SIGTERM") {
-  if (interrupted) return;
-  interrupted = signal;
+function interrupt(signal: Interrupt) {
+  interrupted ??= signal;
   if (!cleaning) for (const child of children) child.kill(signal);
 }
-const onInterrupt = () => interrupt("SIGINT");
-const onTerminate = () => interrupt("SIGTERM");
 
 async function run(
   name: string,
@@ -125,7 +122,7 @@ async function run(
     stdio: ["ignore", "pipe", "pipe"],
   });
   // 等待服务启动命令返回，避免清理与守护进程创建并发。
-  if (name !== "postgres-start" && name !== "postgres-local-start") children.add(child);
+  if (name !== "postgres-start") children.add(child);
   let captured = "";
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
@@ -209,6 +206,7 @@ async function runRustBinaries(
         DB_URL: postgresUrls[worker],
         STRAVIA_TEST_POSTGRES_URL: postgresUrls[worker],
         STRAVIA_TEST_PG18_URL: postgresUrls[worker],
+        STRAVIA_TEST_PG18_TEMPLATE_CACHE: "1",
         STRAVIA_TEST_PG_BIN: pgBin,
         STRAVIA_TEST_CACHE_DIR: join(repository, "target", "test-runtime-cache"),
       };
@@ -280,34 +278,7 @@ const compose = [
 let ownsCompose = false;
 // Linux 用 /dev/stdin 给 initdb 传随机口令；Windows 保留 Compose 服务。
 const localBin = process.platform === "linux" ? environment.STRAVIA_TEST_PG_BIN : undefined;
-const data = join(temporaryDirectory, "pgdata");
-let localStarted = false;
-
-async function startLocalPostgres(bin: string, password: string) {
-  const version = await run(
-    "postgres-version",
-    [join(bin, "postgres"), "--version"],
-    { capture: true },
-  );
-  if (!/^postgres \(PostgreSQL\) 18\./.test(version))
-    throw new Error("Expected PostgreSQL 18");
-  const init = spawnSync(
-    join(bin, "initdb"),
-    [
-      "-D",
-      data,
-      "-U",
-      "stravia",
-      "--auth=scram-sha-256",
-      "--pwfile=/dev/stdin",
-      "--encoding=UTF8",
-      "--locale-provider=builtin",
-      "--builtin-locale=C.UTF-8",
-    ],
-    { env: environment, input: `${password}\n`, encoding: "utf8" },
-  );
-  if (init.error) throw init.error;
-  if (init.status !== 0) throw new Error(`initdb failed: ${init.stderr}`);
+async function reserveLoopbackPort() {
   const probe = createServer();
   await new Promise<void>((ok, fail) =>
     probe.once("error", fail).listen(0, "127.0.0.1", ok),
@@ -318,20 +289,7 @@ async function startLocalPostgres(bin: string, password: string) {
   );
   if (!address || typeof address === "string")
     throw new Error("Expected loopback TCP port");
-  const options = `-h 127.0.0.1 -p ${address.port} -c unix_socket_directories= -c synchronous_commit=off -c max_connections=300 -c max_locks_per_transaction=256`;
-  await run("postgres-local-start", [
-    join(bin, "pg_ctl"),
-    "-D",
-    data,
-    "-l",
-    join(logDirectory, "postgres.log"),
-    "-o",
-    options,
-    "-w",
-    "start",
-  ]);
-  localStarted = true;
-  return `127.0.0.1:${address.port}`;
+  return address.port;
 }
 let failure: unknown;
 
@@ -391,14 +349,20 @@ async function runMatrix() {
     `Workers: Rust ${rustProcesses} x ${rustThreads}, Python ${pythonWorkers}, Chromium ${browserWorkers}`,
   );
   const password = randomUUID().replaceAll("-", "");
-  if (!localBin) await startCompose(password);
-  const address = localBin
-    ? await startLocalPostgres(localBin, password)
-    : (
-        await run("postgres-port", [...compose, "port", "postgres", "5432"], {
-          capture: true,
-        })
-      ).trim();
+  if (localBin) {
+    const port = await reserveLoopbackPort();
+    return withLocalPg18(() => runServices(password, `127.0.0.1:${port}`), {
+      port,
+      password,
+      log: join(logDirectory, "postgres.log"),
+    });
+  }
+  await startCompose(password);
+  const address = await run("postgres-port", [...compose, "port", "postgres", "5432"], { capture: true });
+  return runServices(password, address.trim());
+}
+
+async function runServices(password: string, address: string) {
   const port = /^127\.0\.0\.1:(\d+)$/.exec(address)?.[1];
   if (!port)
     throw new Error(
@@ -820,32 +784,13 @@ async function loadRustBinaries(
   );
 }
 
-process.once("SIGINT", onInterrupt);
-process.once("SIGTERM", onTerminate);
+const unwatch = watchInterrupts(interrupt);
 try {
   await runMatrix();
 } catch (error) {
   failure = error;
 } finally {
   cleaning = true;
-  try {
-    // pg_ctl -w 超时也可能留下仍在启动的进程；停机失败时保留现场，绝不删除活动数据目录。
-    if (localBin && (localStarted || existsSync(join(data, "postmaster.pid")))) {
-      localStarted = true;
-      await run("postgres-local-stop", [
-        join(localBin, "pg_ctl"),
-        "-D",
-        data,
-        "-m",
-        "fast",
-        "-w",
-        "stop",
-      ]);
-      localStarted = false;
-    }
-  } catch (error) {
-    failure = failure ? new AggregateError([failure, error]) : error;
-  }
   try {
     if (ownsCompose)
       await run("postgres-cleanup", [
@@ -865,8 +810,6 @@ try {
       : error;
   }
   try {
-    if (localStarted)
-      throw new Error(`Postgres may still be running in ${data}`);
     rmSync(temporaryDirectory, {
       recursive: true,
       force: true,
@@ -908,9 +851,8 @@ if (failure) {
   console.error(failure);
   process.exitCode = 1;
 }
-process.off("SIGINT", onInterrupt);
-process.off("SIGTERM", onTerminate);
+unwatch();
 if (interrupted) {
-  process.exitCode = interrupted === "SIGINT" ? 130 : 143;
-  process.kill(process.pid, interrupted);
+  process.exitCode = 128 + constants.signals[interrupted];
+  if (process.platform !== "win32") process.kill(process.pid, interrupted);
 }
