@@ -996,9 +996,7 @@ async fn discovery_projection_skips_only_proven_incompatible_corrupt_candidates(
             .discover_parent(&owner, &mut Arc::new(replay), &mut workspace)
             .await;
         if expect_error {
-            let error = result
-                .err()
-                .expect("corrupt generation must fail discovery");
+            let error = result.expect_err("corrupt generation must fail discovery");
             assert_eq!(
                 error,
                 TurnUnavailable::Decode("invalid generation payload".into()),
