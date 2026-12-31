@@ -242,6 +242,17 @@ test('project usage pins every query, preserves time and separates billing from 
   await expect(metrics).toContainText('$17')
 })
 
+async function expectPresetRail(page: Page, labels: string[]) {
+  const buttons = page.locator('[data-date-time-range-picker] button[title][aria-pressed]')
+  await expect(buttons).toHaveText(labels)
+  await page.evaluate(() => document.fonts.ready)
+  expect(
+    await buttons.evaluateAll((items) =>
+      items.filter((el) => el.scrollWidth > el.clientWidth).map((el) => el.textContent),
+    ),
+  ).toEqual([])
+}
+
 test.describe('statistics absolute time windows', () => {
   test.use({ timezoneId: 'UTC' })
 
@@ -251,30 +262,30 @@ test.describe('statistics absolute time windows', () => {
     await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
     await page.goto('/stats')
     const trigger = page.locator('[data-time-window-picker] button[aria-expanded]')
-    await expect(trigger).toContainText('最近 24 小时')
+    await expect(trigger).toContainText('近 24 小时')
     expect(await trigger.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
     expect(
       await trigger.locator(':scope > span').evaluate((el) => el.scrollWidth - el.clientWidth),
     ).toBeLessThanOrEqual(0)
 
     await trigger.click()
-    await expect(page.locator('[data-date-time-range-picker] button[title][aria-pressed]')).toHaveText([
-      '最近 6 小时',
-      '最近 24 小时',
-      '最近 3 天',
-      '最近 7 天',
-      '最近半个月',
-      '最近一个月',
-      '最近一季度',
-      '最近一年',
+    await expectPresetRail(page, [
+      '近 6 小时',
+      '近 24 小时',
+      '近 3 天',
+      '近 7 天',
+      '近半个月',
+      '近一个月',
+      '近一季度',
+      '近一年',
     ])
-    for (const label of ['最近半个月', '最近一个月', '最近一季度', '最近一年']) {
+    for (const label of ['近半个月', '近一个月', '近一季度', '近一年']) {
       await expect(
         page.locator('[data-date-time-range-picker]').getByRole('button', { name: label, exact: true }),
       ).toBeVisible()
     }
-    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: '最近半个月', exact: true }).click()
-    await expect(trigger).toContainText('最近半个月')
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: '近半个月', exact: true }).click()
+    await expect(trigger).toContainText('近半个月')
     expect(await trigger.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
     expect(
       await trigger.locator(':scope > span').evaluate((el) => el.scrollWidth - el.clientWidth),
@@ -301,7 +312,8 @@ test.describe('statistics absolute time windows', () => {
     for (const [index, [label, hours, seriesBucket]] of presets.entries()) {
       await page.locator('[data-time-window-picker] button[aria-expanded]').click()
       if (index === 0) {
-        await expect(page.locator('[data-date-time-range-picker] button[title][aria-pressed]')).toHaveText(
+        await expectPresetRail(
+          page,
           presets.map(([optionLabel]) => optionLabel),
         )
       }
