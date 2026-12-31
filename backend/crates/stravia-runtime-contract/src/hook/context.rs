@@ -739,17 +739,42 @@ impl ContextSnapshot {
                 occurrences.entry(key).or_default().previous.push(item.id());
             }
         }
+        let common_prefix = &old[..common];
         let needs_occurrences = previous.is_some() && common < self.items.len();
         self.checkpoints.clear();
         self.checkpoints.reserve(self.items.len());
         let initial = initial_digest(self.system.as_deref());
-        for (index, item) in self.items.iter_mut().enumerate() {
-            item.write_canonical(&mut canonical);
-            if index < common {
-                *item.id_mut() = old[index].id().clone();
+        // 工具轮之间常重复相同的短回复。只保留一个条目的规范帧和首次摘要，
+        // 逐字节核对完整纯文本投影；序号与 checkpoint 仍按各自的域重新计算。
+        let mut reply = Vec::new();
+        let mut recent: Option<(usize, [u8; 32])> = None;
+        for index in 0..self.items.len() {
+            let (prior, rest) = self.items.split_at_mut(index);
+            let item = &mut rest[0];
+            let plain = item.plain_text();
+            let (bytes, first) = if needs_occurrences
+                && matches!(plain, Some((Role::Assistant, text)) if text.len() <= 512)
+            {
+                let digest = match recent {
+                    Some((i, digest)) if prior[i].plain_text() == plain => digest,
+                    _ => {
+                        item.write_canonical(&mut reply);
+                        ContextItemId::original_digest(&reply, 0)
+                    }
+                };
+                recent = Some((index, digest));
+                (&reply, Some(digest))
+            } else {
+                item.write_canonical(&mut canonical);
+                (
+                    &canonical,
+                    needs_occurrences.then(|| ContextItemId::original_digest(&canonical, 0)),
+                )
+            };
+            if let Some(previous_item) = common_prefix.get(index) {
+                *item.id_mut() = previous_item.id().clone();
             }
-            if needs_occurrences {
-                let first = ContextItemId::original_digest(&canonical, 0);
+            if let Some(first) = first {
                 let group = occurrences.entry(first).or_default();
                 if index >= common {
                     *item.id_mut() = if let Some(id) = group.previous.pop() {
@@ -758,7 +783,7 @@ impl ContextSnapshot {
                         let digest = if group.seen == 0 {
                             first
                         } else {
-                            ContextItemId::original_digest(&canonical, group.seen)
+                            ContextItemId::original_digest(bytes, group.seen)
                         };
                         ContextItemId(crate::identifier::encode_digest(&digest))
                     };
@@ -772,8 +797,8 @@ impl ContextSnapshot {
             let digest = blake3_slices(&[
                 CHECKPOINT_DOMAIN,
                 prefix.as_bytes(),
-                &(canonical.len() as u64).to_be_bytes(),
-                &canonical,
+                &(bytes.len() as u64).to_be_bytes(),
+                bytes,
             ]);
             self.checkpoints.push(ContextCheckpoint {
                 after: Some(item.id().clone()),
@@ -848,6 +873,46 @@ mod tests {
                 item.first_digest(),
                 ContextItemId::original_digest(&expected, 0)
             );
+        }
+    }
+
+    #[test]
+    fn repeated_replies_keep_exact_occurrence_and_checkpoint_bytes() {
+        let mut tagged = AiItem::output_text("a\n中");
+        tagged.meta = Some(crate::protocol::ir::AiItemMetadata::boxed(
+            serde_json::json!({"id":"x"}),
+        ));
+        let request = AiRequest::new(
+            "model",
+            vec![
+                AiItem::output_text("a\n中"),
+                message("a\n中"),
+                tagged,
+                AiItem::output_text("a\n中"),
+                AiItem::output_text("b\n中"),
+                AiItem::output_text("a\n中"),
+                AiItem::output_text("x".repeat(513)),
+            ],
+        );
+        let snapshot = ContextSnapshot::from_request(&request, ContextCompleteness::Full);
+        let mut prefix = initial_digest(None);
+        let mut seen = HashMap::new();
+        for (item, checkpoint) in snapshot.items.iter().zip(&snapshot.checkpoints) {
+            let bytes = serde_json::to_vec(&item.canonical_value()).unwrap();
+            let occurrence = seen.entry(bytes.clone()).or_insert(0);
+            let digest = ContextItemId::original_digest(&bytes, *occurrence);
+            assert_eq!(
+                item.id().as_str(),
+                crate::identifier::encode_digest(&digest)
+            );
+            *occurrence += 1;
+            prefix = hash_hex(&blake3_slices(&[
+                CHECKPOINT_DOMAIN,
+                prefix.as_bytes(),
+                &(bytes.len() as u64).to_be_bytes(),
+                &bytes,
+            ]));
+            assert_eq!(checkpoint.digest, prefix);
         }
     }
 

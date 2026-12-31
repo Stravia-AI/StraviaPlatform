@@ -17,11 +17,14 @@ use stravia_protocol_contract::protocol::ir::{
 
 use crate::guest::{ErrorKind, ModelErrorKind, PluginError};
 
-#[cfg(target_arch = "wasm32")]
 mod bindings {
     wit_bindgen::generate!({
         world: "codec-imports",
         path: "wit",
+        with: {
+            "stravia:net/types@1.1.0": crate::bindings::stravia::net::types,
+            "stravia:net/http@1.1.0": crate::bindings::stravia::net::http,
+        },
         generate_all,
     });
 }
@@ -340,25 +343,67 @@ impl EndpointCapabilitiesSpec {
     }
 }
 
+pub(crate) use bindings::stravia::inference::http as inference_http;
+
+#[derive(Debug, Clone)]
+pub struct RequestHandle(pub(crate) u64);
+
+pub struct BodyHandle(pub(crate) u64);
+
+pub struct PreparedInference {
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: BodyHandle,
+    pub native_compaction: bool,
+}
+
+impl RequestHandle {
+    pub fn read(self) -> Result<AiRequest, PluginError> {
+        crate::guest::decode_request(&crate::envelope::raw_payload(inference_http::read(self.0)))
+    }
+
+    pub fn encode_from_handle(
+        self,
+        model: &str,
+        output_limit: Option<u32>,
+        capability: MidConversationSystem,
+    ) -> Result<PreparedInference, PluginError> {
+        let options = json!({ "mid_conversation_system": capability });
+        let raw = inference_http::encode_from_handle(
+            self.0,
+            model,
+            output_limit,
+            options.to_string().as_bytes(),
+        )
+        .map_err(|err| map_err(err).into_request_plugin_error())?;
+        Ok(PreparedInference {
+            path: raw.path,
+            headers: raw.headers,
+            body: BodyHandle(raw.body),
+            native_compaction: raw.native_compaction,
+        })
+    }
+}
+
+fn map_err(err: bindings::stravia::codec::transform::CodecError) -> CodecError {
+    let raw_error = err
+        .raw_error
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+    CodecError {
+        code: err.code,
+        message: err.message,
+        model_error_kind: err.model_error_kind,
+        raw_error,
+    }
+}
+
 // ── Wasm32 implementation (direct WIT imports) ───────────────────────────────
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use super::*;
     use bindings::stravia::codec::{open_responses, transform};
-
-    fn map_err(err: transform::CodecError) -> CodecError {
-        let raw_error = err
-            .raw_error
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
-        CodecError {
-            code: err.code,
-            message: err.message,
-            model_error_kind: err.model_error_kind,
-            raw_error,
-        }
-    }
 
     fn decode_encoded_request(
         raw: transform::EncodedRequest,

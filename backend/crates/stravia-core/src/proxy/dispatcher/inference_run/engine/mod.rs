@@ -727,15 +727,7 @@ fn prepare_orchestration<'a>(
         let (mut generation_chain_write, client_request) = if !compact {
             match begin_generation_chain(&gw, principal.clone(), request, &ctx).await {
                 Ok(mut write) => {
-                    if crate::generation_chain::generation_session_fingerprint(write.request())
-                        .is_none()
-                    {
-                        let root_id = write.root_id().to_owned();
-                        crate::generation_chain::set_generation_session_id(
-                            write.request_mut(),
-                            root_id,
-                        );
-                    }
+                    write.ensure_root_session();
                     request = write.request_shared();
                     let client_request = Arc::clone(write.admission_input());
                     (Some(write), client_request)

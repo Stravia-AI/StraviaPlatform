@@ -1808,7 +1808,12 @@ fn vendor_infer_request_clamps_explicit_max_tokens_to_target_context_and_output(
             "output": 262_144
         })))
         .expect("encode_for_host");
-    let decoded: AiRequest = serde_json::from_slice(&encoded.input.body).expect("decode AiRequest");
+    let stravia_vendor_runtime::ExecutionInput::Inference {
+        request: decoded, ..
+    } = encoded
+    else {
+        panic!("expected inference")
+    };
     assert_eq!(decoded.generation.max_tokens, Some(262_000));
     // 原共享请求不被污染，确保重试到其他目标时保留调用方原始预算
     assert_eq!(shared.generation.max_tokens, Some(393_216));
@@ -1817,7 +1822,12 @@ fn vendor_infer_request_clamps_explicit_max_tokens_to_target_context_and_output(
     let (_, encoded) = VendorRequest::Infer(Arc::clone(&shared))
         .encode_for_host(make_snapshot(json!({ "context": 8_192 })))
         .expect("encode_for_host");
-    let decoded: AiRequest = serde_json::from_slice(&encoded.input.body).expect("decode AiRequest");
+    let stravia_vendor_runtime::ExecutionInput::Inference {
+        request: decoded, ..
+    } = encoded
+    else {
+        panic!("expected inference")
+    };
     assert_eq!(decoded.generation.max_tokens, Some(8_192));
 }
 

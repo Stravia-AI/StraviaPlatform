@@ -3174,6 +3174,24 @@ async fn reuploaded_identical_media_continues_the_persisted_generation() {
     round_one.stage(&mut answer, &generation_source(), None);
     round_one.persist().await.expect("persist first round");
 
+    let mut hydrated = chain
+        .begin(
+            owner.clone(),
+            responses_request(vec![
+                image_item(&first.id),
+                AiItem::output_text("same answer"),
+                image_item(&second.id),
+            ]),
+        )
+        .await
+        .expect("hydrate new input after discovering the parent");
+    assert_eq!(hydrated.parent_id(), Some(round_one.id()));
+    assert!(!store::request_has_response_artifact_references(
+        hydrated.request()
+    ));
+    hydrated.ensure_root_session();
+    assert!(hydrated.effective_prefix_view().is_none());
+
     let mut round_two = chain
         .begin(
             owner.clone(),

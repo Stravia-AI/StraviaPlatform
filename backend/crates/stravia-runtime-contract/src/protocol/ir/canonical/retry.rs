@@ -21,9 +21,10 @@ enum Path {
 
 fn digest(value: &(impl Serialize + ?Sized), path: Path) -> Result<Hash> {
     let mut hasher = blake3::Hasher::new();
+    // 保留类型标签与长度帧，只合批写入；重试身份不能替换成历史或 Hook 的条目摘要。
     value.serialize(Identity {
         path,
-        hasher: &mut hasher,
+        hasher: &mut super::Blake3Writer::new(&mut hasher),
     })?;
     Ok(hasher.finalize().into())
 }
@@ -32,13 +33,13 @@ pub(super) fn request_hash(request: &AiRequest) -> Result<Hash> {
     digest(request, Path::Request)
 }
 
-struct Identity<'a> {
+struct Identity<'a, 'h> {
     path: Path,
-    hasher: &'a mut blake3::Hasher,
+    hasher: &'a mut super::Blake3Writer<'h>,
 }
 
 // 每个值从非零类型标签开始。定长标量直接跟字节，变长值带长度，容器以 0 结束。
-impl Identity<'_> {
+impl Identity<'_, '_> {
     fn bytes(&mut self, tag: u8, value: &[u8]) {
         self.hasher.update(&[tag]);
         self.hasher.update(&(value.len() as u64).to_le_bytes());
@@ -75,14 +76,14 @@ macro_rules! scalar_methods {
     };
 }
 
-impl<'a> serde::Serializer for Identity<'a> {
+impl<'a, 'h> serde::Serializer for Identity<'a, 'h> {
     type Ok = ();
     type Error = serde_json::Error;
     type SerializeSeq = Self;
     type SerializeTuple = Self;
     type SerializeTupleStruct = Self;
     type SerializeTupleVariant = Self;
-    type SerializeMap = Object<'a>;
+    type SerializeMap = Object<'a, 'h>;
     type SerializeStruct = Self;
     type SerializeStructVariant = Self;
 
@@ -190,7 +191,7 @@ impl<'a> serde::Serializer for Identity<'a> {
         Ok(self)
     }
 
-    fn serialize_map(self, len: Option<usize>) -> Result<Object<'a>> {
+    fn serialize_map(self, len: Option<usize>) -> Result<Object<'a, 'h>> {
         Ok(Object {
             hasher: self.hasher,
             entries: Vec::with_capacity(len.unwrap_or_default()),
@@ -218,7 +219,7 @@ impl<'a> serde::Serializer for Identity<'a> {
 
 macro_rules! sequence_impl {
     ($trait:ident, $method:ident) => {
-        impl $trait for Identity<'_> {
+        impl $trait for Identity<'_, '_> {
             type Ok = ();
             type Error = serde_json::Error;
             fn $method<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
@@ -239,13 +240,13 @@ sequence_impl!(SerializeTuple, serialize_element);
 sequence_impl!(SerializeTupleStruct, serialize_field);
 sequence_impl!(SerializeTupleVariant, serialize_field);
 
-struct Object<'a> {
-    hasher: &'a mut blake3::Hasher,
+struct Object<'a, 'h> {
+    hasher: &'a mut super::Blake3Writer<'h>,
     entries: Vec<(Hash, Hash)>,
     pending_key: Option<Hash>,
 }
 
-impl SerializeMap for Object<'_> {
+impl SerializeMap for Object<'_, '_> {
     type Ok = ();
     type Error = serde_json::Error;
 
@@ -287,7 +288,7 @@ impl SerializeMap for Object<'_> {
 
 macro_rules! struct_impl {
     ($trait:ident) => {
-        impl $trait for Identity<'_> {
+        impl $trait for Identity<'_, '_> {
             type Ok = ();
             type Error = serde_json::Error;
             fn serialize_field<T: Serialize + ?Sized>(

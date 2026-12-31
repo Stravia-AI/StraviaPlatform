@@ -44,6 +44,7 @@ pub trait ComponentSource: Send + Sync {
 pub(super) struct Resident {
     /// 让运行时 Engine 本地的 `Weak<Component>` 编译记录在驻留期间保持可升级。
     _component: Arc<Component>,
+    pub(super) handles: bool,
     /// 绑定组件自身 Engine 的 blueprint，因此由另一个 `VendorRuntime` 驱动
     /// 插件时也不会改用调用方的 Engine。
     pub(super) prepared: bindings::VendorPre<StoreState>,
@@ -53,8 +54,10 @@ impl Resident {
     pub(super) fn new(
         component: Arc<Component>,
         prepared: bindings::VendorPre<StoreState>,
+        imports: &std::collections::BTreeMap<String, String>,
     ) -> Self {
         Self {
+            handles: imports.contains_key("stravia:inference"),
             _component: component,
             prepared,
         }
@@ -289,7 +292,8 @@ impl Residency {
             .compiled_component(&self.digest, compile)
             .await
             .map_err(|error| format!("compile component: {error:?}"))?;
-        self.runtime
+        let imports = self
+            .runtime
             .validate_imports(&component)
             .map_err(|error| format!("validate imports: {error:?}"))?;
         let prepared = VendorRuntime::prepare(&component)
@@ -307,7 +311,7 @@ impl Residency {
             }
             self.unverified.store(false, Ordering::Release);
         }
-        Ok(Resident::new(component, prepared))
+        Ok(Resident::new(component, prepared, &imports))
     }
 
     /// 凭记录恢复的插件首次装入就失败，说明记录已不可信（宿主校验规则变化、

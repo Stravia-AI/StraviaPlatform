@@ -77,6 +77,7 @@ async fn accepts_compatible_vendor_abi_before_descriptor_admission() {
             "net/websocket",
             "state/store",
             "codec/transform",
+            "inference/http",
             "codec/open-responses",
         ] {
             let name = format!("stravia:{interface}@{version}");
@@ -134,6 +135,7 @@ async fn rejects_incompatible_vendor_abi_before_descriptor_admission() {
             "net/websocket",
             "state/store",
             "codec/transform",
+            "inference/http",
             "codec/open-responses",
         ] {
             let name = format!("stravia:{interface}@{version}");
@@ -176,6 +178,7 @@ async fn rejects_newer_minor_with_structured_error() {
         ("state/store", "1.2.3", "1.1.0"),
         ("state/volatile", "1.2.3", "1.1.0"),
         ("state/journal", "1.2.3", "1.1.0"),
+        ("inference/http", "1.1.0", "1.0.0"),
         ("codec/transform", "1.1.0", "1.0.0"),
         ("codec/open-responses", "1.1.0", "1.0.0"),
         ("platform/helpers", "2.1.0", "2.0.0"),
