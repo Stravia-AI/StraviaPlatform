@@ -1,7 +1,7 @@
 import { clearPostgresEnvironment } from "./test-environment";
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -95,6 +95,36 @@ test("真实 libtest 逐二进制发现宏展开与模块全名，只精确执�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform === "win32")(
+  "nextest 跨临时目录复用缓存且保留显式覆盖",
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "stravia-cargo-"));
+    try {
+      writeFileSync(
+        join(dir, "cargo"),
+        '#!/bin/sh\nprintf "%s" "$STRAVIA_TEST_CACHE_DIR"\n',
+        { mode: 0o700 },
+      );
+      const run = (subcommand: string, cache = "") =>
+        execFileSync(
+          process.execPath,
+          [join(import.meta.dir, "run-in-tempdir.ts"), "cargo", subcommand],
+          {
+            env: { ...process.env, PATH: dir, STRAVIA_TEST_CACHE_DIR: cache },
+            encoding: "utf8",
+          },
+        );
+      expect(run("nextest")).toBe(
+        resolve(import.meta.dir, "../../target/test-runtime-cache"),
+      );
+      expect(run("nextest", dir)).toBe(dir);
+      expect(run("test")).toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("隔离矩阵清除所有 PG 前缀变量，保留显式测试配置", () => {
   const env = {
