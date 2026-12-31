@@ -5569,6 +5569,81 @@ test.describe('Interaction Observation canvas', () => {
     await expect(page.getByRole('complementary', { name: 'Observation details' })).toHaveCount(0)
   })
 
+  test('long canvas collapses one selected group or all directly from partial expansion', async ({ page }) => {
+    await page.setViewportSize({ width: 1600, height: 1100 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await installObservationFixture(page, false, false, false, undefined, startedAt, [longCanvas()])
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains' }).click()
+    const controls = page.locator('.spine-controls button')
+    const capsule = page.locator('.capsule').filter({ hasText: 'T2–T11' })
+    const groups = page.locator('.turn-rail .grouped')
+    const local = page.getByRole('button', { name: 'Collapse T2–T11' })
+    const details = page.getByRole('complementary', { name: 'Observation details' })
+    const collapse = page.getByRole('button', { name: 'Collapse chains' })
+    await expect(controls).toHaveText(['Expand all'])
+    await expect(groups).toHaveCount(4)
+    await expect(local).toHaveCount(0)
+    for (const action of [local, collapse]) {
+      await capsule.click()
+      await expect(controls).toHaveText(['Expand all', 'Collapse chains'])
+      await expect(groups).toHaveCount(3)
+      await expect(local).toBeInViewport()
+      const first = page.locator('[data-id="turn-2"]')
+      const before = (await first.boundingBox())!
+      await page.locator(action === local ? '[data-id="turn-2"] .turn' : '[data-id="turn-3"] .turn').click()
+      await expect(details).toBeVisible()
+      await action.click()
+      await expect(details).toHaveCount(0)
+      await expect(groups).toHaveCount(4)
+      await expect(capsule).toBeInViewport()
+      if (action === local) {
+        const after = (await capsule.boundingBox())!
+        expect(Math.abs(after.y + after.height / 2 - before.y - before.height / 2)).toBeLessThan(1)
+      }
+      await expect(controls).toHaveText(['Expand all'])
+    }
+    await controls.click()
+    await expect(controls).toHaveText(['Collapse chains'])
+    await expect(groups).toHaveCount(0)
+    await expect(local).toHaveCount(0)
+    await collapse.click()
+    await expect(groups).toHaveCount(4)
+    await expect(controls).toHaveText(['Expand all'])
+  })
+
+  test('long canvas keeps the active rail when a shorter chain has the newest heartbeat', async ({ page }) => {
+    await page.setViewportSize({ width: 1600, height: 1000 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const roots = Array.from({ length: 14 }, (_, index) => {
+      const id = `chain-${index}`
+      const length = index === 0 ? 14 : 1 + (index % 2)
+      const interactions = Array.from({ length }, (_, i) =>
+        interaction(
+          `${id}-${i}`,
+          id,
+          i ? `${id}-${i - 1}` : null,
+          `Code ${i + 1}`,
+          routeIds.cinder,
+          i === length - 1 ? 'running' : 'completed',
+          index * 15000 + i * 1000,
+        ),
+      )
+      return { id, interactions, last_active_at: interactions.at(-1)!.last_active_at }
+    })
+    // 首屏只返回第一条链。先加载短链，避免长链末三轮因首屏最新上下文而固定展开。
+    await installObservationFixture(page, false, false, false, undefined, startedAt, roots.reverse())
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains' }).click()
+    await expect(page.getByRole('button', { name: '14 active' })).toBeVisible()
+    const rail = page.locator('.turn-rail')
+    await expect(rail).toBeVisible()
+    await expect(rail.locator('button')).toHaveText(['·T1', '⋮T2–13', '·T14'])
+    await rail.locator('.grouped').click()
+    await expect(page.locator('[data-id="chain-0-1"] article')).toHaveClass(/node-selected/)
+    await expect(rail.locator('button')).toHaveCount(14)
+  })
+
   test('long canvas keeps capsule keyboard anchor and expanded turns through live append', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' })

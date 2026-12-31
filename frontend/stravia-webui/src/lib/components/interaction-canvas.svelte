@@ -29,6 +29,9 @@ import {
   updateVisiblePins,
   turnGraph,
   turnPath,
+  spineSession,
+  expandGroup,
+  collapseGroup,
   projectSpines,
   type Capsule,
 } from '#lib/interaction-spine-collapse.js'
@@ -44,6 +47,7 @@ import {
   compensateViewport,
   shelfWidth,
   interactionNodeWidth,
+  expandedNodeHeight,
   interactionNodeHeight,
 } from '#lib/interaction-node-geometry.js'
 import type { LayoutPosition } from '#lib/interaction-layout.worker.js'
@@ -80,6 +84,7 @@ interface Props {
   followPaused: boolean
   newActivityAvailable: boolean
   fitProgress?: number
+  onclear: () => void
   onselect: (interaction: InteractionSummary) => void
   onloadmore: () => void
   onfitall: () => void
@@ -105,6 +110,7 @@ let {
   followPaused,
   newActivityAvailable,
   fitProgress,
+  onclear,
   onselect,
   onloadmore,
   onfitall,
@@ -127,6 +133,9 @@ const interactionNodeHandles: NodeHandle[] = [
     height: 1,
   },
 ]
+const expandedHandles = interactionNodeHandles.map((handle) =>
+  handle.type === 'source' ? { ...handle, y: expandedNodeHeight - 0.5 } : handle,
+)
 const capsuleHandles = interactionNodeHandles.map((handle) =>
   handle.type === 'source' ? { ...handle, y: capsuleHeight - 0.5 } : handle,
 )
@@ -143,6 +152,10 @@ let activeOpen = $state(false)
 // 只高亮定位目标，不写入 XYFlow 的 selected，避免触发检查器。
 let activeTarget = $state<string>()
 setInteractionCanvasState({
+  get expanded() {
+    return projection.expanded
+  },
+  collapse: collapseSection,
   get turns() {
     return graph.turns
   },
@@ -183,19 +196,14 @@ const activeItems = $derived(
 )
 
 const graph = $derived(turnGraph(roots.flatMap((root) => root.interactions)))
-const endpoint = $derived(graph.turns.get(selectedId ?? '') ?? graph.active ?? graph.deepest)
+const endpoint = $derived(graph.turns.get(selectedId ?? '') ?? graph.endpoint)
 const path = $derived(turnPath(endpoint))
 // 会话记忆只在提交投影时追加；显式展开/收起通过替换会话触发布局。
-let session = $derived.by(() => ({
-  epoch,
-  pins: new Set<string>(),
-  expandAll: false,
-  hidden: new Map<string, Capsule>(),
-}))
+let session = $derived(spineSession(epoch))
 const plan = $derived.by(() => {
   const selected = session.hidden.get(selectedId ?? '')
   const pins = selected ? new Set([...session.pins, ...selected.members.map((t) => t.item.id)]) : session.pins
-  return projectSpines(graph, { latestId, selectedId, filtering, revealed, pins, expandAll: session.expandAll })
+  return projectSpines(graph, { ...session, latestId, selectedId, filtering, revealed, pins })
 })
 let anchor: { from: string; to: string } | undefined
 // 等待 worker 时沿用上一次投影，避免先卸载胶囊、下一帧才出现新卡片。
@@ -223,6 +231,7 @@ let baseNodes = $derived.by<FlowInteractionNode[]>(() => {
         !capsule &&
         current &&
         current.data.interaction === interaction &&
+        current.height === position.height &&
         current.position.x === position.x &&
         current.position.y === position.y &&
         current.ariaLabel === ariaLabel
@@ -236,8 +245,8 @@ let baseNodes = $derived.by<FlowInteractionNode[]>(() => {
         position,
         width: interactionNodeWidth,
         height: position.height,
-        handles: capsule ? capsuleHandles : interactionNodeHandles,
-        measured: current?.measured,
+        handles: capsule ? capsuleHandles : projection.expanded.has(id) ? expandedHandles : interactionNodeHandles,
+        measured: current?.height === position.height ? current.measured : undefined,
         data: {
           interaction,
           capsule,
@@ -427,7 +436,7 @@ async function acceptLayout(
       camera,
       canvasElement.clientWidth,
       canvasElement.clientHeight,
-      anchor,
+      anchor && { from: anchor.from, to: plan.visibleId(anchor.to) },
       (id) => plan.visibleId(projection.capsules.get(id)?.members[0].item.id ?? id),
     )
     if (camera.x !== adjusted.x || camera.y !== adjusted.y) void setViewport(adjusted, { duration: 0 })
@@ -461,7 +470,7 @@ function requestLayout(): void {
     startedAt: Math.min(...root.interactions.map((interaction) => interaction.started_at)),
     interactions: root.interactions.flatMap(({ id }) => {
       const capsule = plan.hidden.get(id)
-      if (!capsule) return [{ id, height: interactionNodeHeight }]
+      if (!capsule) return [{ id, height: plan.expanded.has(id) ? expandedNodeHeight : interactionNodeHeight }]
       return capsule.members[0].item.id === id ? [{ id: capsule.id, height: capsuleHeight }] : []
     }),
   }))
@@ -513,9 +522,9 @@ async function fitLoaded(): Promise<void> {
     const anchor =
       (selectedId ? positions.get(selectedId) : undefined) ??
       (latestId ? positions.get(latestId) : undefined) ??
-      nodes[0].position
+      positions.get(nodes[0].id)!
     if (bounds.width * zoom > width) viewport.x = width / 2 - (anchor.x + interactionNodeWidth / 2) * zoom
-    if (bounds.height * zoom > height) viewport.y = height / 2 - (anchor.y + interactionNodeHeight / 2) * zoom
+    if (bounds.height * zoom > height) viewport.y = height / 2 - (anchor.y + anchor.height / 2) * zoom
   }
   // fitView 会等待全图完成 DOM 测量；虚拟画布直接用已知几何定位，不等待屏外节点。
   await setViewport(viewport, { duration: instant ? 0 : cameraDuration(240) })
@@ -533,7 +542,7 @@ export async function focusNode(id: string, automatic = false, context = automat
   if (blocked()) return
   activeTarget = automatic || context || id === selectedId ? undefined : id
   const capsule = plan.hidden.get(id) ?? projection.hidden.get(id)
-  if (capsule) pin(capsule)
+  if (capsule) session = expandGroup(session, capsule)
   const seq = ++cameraSeq
   // 显式定位优先于首轮自动取景，避免新挂载画布覆盖目标节点。
   keyboardOrder = null
@@ -555,7 +564,7 @@ export async function focusNode(id: string, automatic = false, context = automat
   hasFramedViewport = true
 
   const centerX = target.x + interactionNodeWidth / 2
-  const centerY = target.y + interactionNodeHeight / 2
+  const centerY = target.y + target.height / 2
   // 居中阅读时上下给运行状态和缩放按钮留出空间；整条链的总览由“适配全部”负责。
   const { clientWidth: width, clientHeight: height } = canvasElement
   const controls = canvasElement.querySelector<HTMLElement>('.canvas-controls')
@@ -566,13 +575,13 @@ export async function focusNode(id: string, automatic = false, context = automat
     Math.min(
       1,
       (width - 32) / (shelf ? shelfWidth : interactionNodeWidth),
-      (height - 2 * insetY) / (shelf ? 2 * interactionNodeHeight + 64 : interactionNodeHeight),
+      (height - 2 * insetY) / (shelf ? 2 * interactionNodeHeight + 64 : target.height),
     ),
   )
   let camera = { x: width / 2 - centerX * zoom, y: height / 2 - centerY * zoom, zoom }
   if (shelf) {
     if (target.x + interactionNodeWidth <= shelfWidth) camera.x = (width - shelfWidth * zoom) / 2
-    camera.y = Math.min(insetY, height - insetY - (target.y + interactionNodeHeight) * zoom)
+    camera.y = Math.min(insetY, height - insetY - (target.y + target.height) * zoom)
   } else if (context) {
     const parent = graph.turns.get(id)?.parent
     if (parent?.parent) {
@@ -691,17 +700,13 @@ function resumeFollow(): void {
   if (latestId) void focusNode(latestId, false, true)
 }
 
-function pin(capsule: Capsule) {
-  session = { ...session, pins: new Set([...session.pins, ...capsule.members.map((t) => t.item.id)]) }
-}
-
 async function expandCapsule(capsule: Capsule, keyboard: boolean) {
   onmanualmove()
   keyboardOrder = null
   const seq = ++cameraSeq
   const id = capsule.members[0].item.id
   anchor = { from: capsule.id, to: id }
-  pin(capsule)
+  session = expandGroup(session, capsule)
   await tick()
   await pendingLayout
   if (keyboard && seq === cameraSeq)
@@ -710,11 +715,22 @@ async function expandCapsule(capsule: Capsule, keyboard: boolean) {
       ?.focus({ preventScroll: true })
 }
 
-function toggleSpines() {
+function collapseSection(first: string) {
   cameraSeq++
   keyboardOrder = null
   onmanualmove()
-  session = { epoch, pins: new Set(), expandAll: projection.capsules.size > 0, hidden: new Map() }
+  if (selectedId && session.groups.get(first)?.includes(selectedId)) onclear()
+  session = collapseGroup(session, first)
+  // 等布局提交时再解析目标，届时检查器已同步清除选中态。
+  anchor = { from: first, to: first }
+}
+
+function setSpines(expandAll: boolean) {
+  cameraSeq++
+  keyboardOrder = null
+  onmanualmove()
+  if (!expandAll && projection.selectedWillFold) onclear()
+  session = spineSession(epoch, expandAll)
 }
 
 function jump(id: string) {
@@ -870,10 +886,17 @@ export async function focusLatest(): Promise<void> {
       {/if}
     </Panel>
     {#if projection.canCollapse}
-      <Panel position="top-right" class="spine-controls">
-        <Button variant="secondary" size="sm" onclick={toggleSpines} title={m.observation_turn_help()}>
-          {projection.capsules.size ? m.observation_expand_all() : m.observation_collapse_spine()}
-        </Button>
+      <Panel position="top-right" class="spine-controls flex gap-1">
+        {#if projection.capsules.size}
+          <Button variant="secondary" size="sm" onclick={() => setSpines(true)} title={m.observation_turn_help()}>
+            {m.observation_expand_all()}
+          </Button>
+        {/if}
+        {#if projection.hasExpanded}
+          <Button variant="secondary" size="sm" onclick={() => setSpines(false)} title={m.observation_turn_help()}>
+            {m.observation_collapse_spine()}
+          </Button>
+        {/if}
       </Panel>
     {/if}
     <Panel position="bottom-left" class="canvas-controls">

@@ -2,6 +2,7 @@ import type { LayoutRequest, LayoutRoot } from './interaction-layout'
 
 export const interactionNodeWidth = 288
 export const interactionNodeHeight = 256
+export const expandedNodeHeight = interactionNodeHeight + 56
 export const capsuleHeight = 76
 export const rootGap = 56
 export const shelfWidth = 4 * interactionNodeWidth + 3 * rootGap
@@ -29,7 +30,7 @@ export function contextViewport(target: Point, previous: Point[], width: number,
   const left = Math.min(target.x, ...previous.map((p) => p.x))
   const right = Math.max(target.x, ...previous.map((p) => p.x)) + interactionNodeWidth
   const top = Math.min(target.y, ...previous.map((p) => p.y))
-  const bottom = target.y + interactionNodeHeight
+  const bottom = target.y + (target.height ?? interactionNodeHeight)
   const available = height - 2 * inset
   if ((right - left) * 0.72 <= width - 32 && previous.length > 1 && (bottom - top) * 0.72 > height - inset) {
     // 短视口优先完整展示最近两轮，不在顶栏下仅露出上一张卡的尾部。
