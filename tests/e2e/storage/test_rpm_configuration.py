@@ -133,7 +133,9 @@ def test_destination_rpm_limits_and_restart(
         status, body = request("GET", f"models/{route_id}")
         assert status == 200, body
         target = body["data"]["targets"][0]
-        destination = {"provider_id": target["provider_id"], "model": target["model"], "rpm_limit": 3}
+        # 10 RPM 的 GCRA 突发为 2，第三次发送约等 6 秒：超过首选预算，
+        # 但在单目标总预算和 HTTP 客户端的 15 秒超时内。
+        destination = {"provider_id": target["provider_id"], "model": target["model"], "rpm_limit": 10}
         config["destinations"] = [destination]
         status, body = put_config(config)
         assert status == 200, body
@@ -164,6 +166,7 @@ def test_destination_rpm_limits_and_restart(
         assert status == 200, body
         env["auth"] = session.auth_headers()
         assert request("GET", "user-quota/rpm")[1]["data"] == {"rpm_limit": 1}
+        assert request("GET", "settings/rpm_admission")[1]["data"]["setting"]["value"] == config
         _, body = request("GET", f"api-keys/{key['id']}")
         assert body["data"]["rpm_limit"] == 1
         status, body = infer()
