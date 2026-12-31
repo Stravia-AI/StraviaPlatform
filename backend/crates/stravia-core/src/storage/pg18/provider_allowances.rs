@@ -27,6 +27,15 @@ const EXPIRED: &str =
 impl AllowanceSample {
     pub async fn record(pool: &sqlx::PgPool, samples: Vec<Self>) -> sqlx::Result<()> {
         let mut transaction = pool.begin().await?;
+        // 同批通常只有一个 Provider；持锁至整批提交，避免删除侧清理后留下孤行。
+        let providers: std::collections::BTreeSet<_> =
+            samples.iter().map(|s| s.provider_id.as_str()).collect();
+        for id in providers {
+            sqlx::query("SELECT id FROM providers WHERE id=$1 FOR KEY SHARE")
+                .bind(id)
+                .fetch_one(&mut *transaction)
+                .await?;
+        }
         for sample in samples {
             sqlx::query(
                         "INSERT INTO provider_allowance_samples (
@@ -234,16 +243,31 @@ impl Pg18DomainStore {
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
-        sqlx::query("SELECT id FROM providers WHERE id=$1 FOR NO KEY UPDATE")
-            .bind(&s.provider_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
+        // 在持锁查询中取数据库时钟，下一条语句直接绑定常量以便规划期裁剪。
+        let history_since: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT now() - interval '30 days' FROM providers WHERE id=$1 FOR NO KEY UPDATE",
+        )
+        .bind(&s.provider_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| match err {
+            sqlx::Error::RowNotFound => DbError::ForeignKeyViolation {
+                constraint: None,
+                message: "allowance sample provider does not exist".into(),
+            },
+            other => map_sqlx_error(other),
+        })?;
+        // 长期无采样时以本次值建立新基线；迟到样本和超长心跳仍须覆盖整个去重窗口。
+        let dedup_since = s
+            .sampled_at
+            .checked_sub_signed(heartbeat)
+            .ok_or_else(|| DbError::Other("invalid heartbeat interval".into()))?;
         let previous: Option<Sample> = sqlx::query_as(
             "SELECT * FROM provider_allowance_samples_v2
              WHERE provider_id=$1 AND account_identity=$2 AND raw_item_key=$3
                AND model_id IS NOT DISTINCT FROM $4 AND item_kind=$5
                AND window_seconds IS NOT DISTINCT FROM $6 AND pool_group IS NOT DISTINCT FROM $7
+               AND sampled_at >= $8
              ORDER BY sampled_at DESC,id DESC LIMIT 1",
         )
         .bind(&s.provider_id)
@@ -253,6 +277,8 @@ impl Pg18DomainStore {
         .bind(&s.item_kind)
         .bind(s.window_seconds)
         .bind(&s.pool_group)
+        .bind(history_since.min(dedup_since))
+        .persistent(false)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
@@ -415,4 +441,42 @@ impl Pg18DomainStore {
         .map_err(map_sqlx_error)?;
         Ok(result.rows_affected() == 1)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn allowance_stale_history_and_missing_provider() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let store = Pg18DomainStore::new(db.pool().clone());
+    let pool = db.pool().primary();
+    let old = Utc::now() - TimeDelta::days(31);
+    let spec = stravia_db::partition_maintainer::CE_MONTHLY_PARTITION_TABLES
+        .iter()
+        .find(|s| s.parent_table == "provider_allowance_samples_v2")
+        .unwrap();
+    db.pool()
+        .partition_maintainer()
+        .ensure_monthly_partitions(spec, old)
+        .await?;
+    sqlx::query("INSERT INTO providers(id,name,protocol,base_url,api_key) VALUES ('a','a','openai','https://example.invalid','')").execute(pool).await?;
+    let mut sample: Sample = sqlx::query_as("INSERT INTO provider_allowance_samples_v2(provider_id,account_identity,raw_item_key,item_kind,item_state,event_kind,sampled_at,is_heartbeat) VALUES ('a','acct','daily','credits','active','refresh',$1,false) RETURNING *").bind(old).fetch_one(pool).await?;
+    let heartbeat = TimeDelta::minutes(5);
+    assert!(!store.record_allowance_sample(&sample, heartbeat).await?);
+    sample.sampled_at = Utc::now();
+    assert!(
+        !store
+            .record_allowance_sample(&sample, TimeDelta::days(32))
+            .await?
+    );
+    assert!(store.record_allowance_sample(&sample, heartbeat).await?);
+    assert!(!sqlx::query_scalar::<_, bool>("SELECT is_heartbeat FROM provider_allowance_samples_v2 ORDER BY sampled_at DESC LIMIT 1").fetch_one(pool).await?);
+    sqlx::query("DELETE FROM providers WHERE id='a'")
+        .execute(pool)
+        .await?;
+    assert!(matches!(
+        store.record_allowance_sample(&sample, heartbeat).await,
+        Err(DbError::ForeignKeyViolation { .. })
+    ));
+    db.cleanup().await?;
+    Ok(())
 }

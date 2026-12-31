@@ -211,8 +211,8 @@ impl ObservationStore {
                          DELETE FROM observation_tail_source_index t USING removed r WHERE t.partition_day=$2 AND t.partition_day=r.partition_day AND t.run_id=r.run_id",
                         "DELETE FROM target_attempt_observations WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM model_turn_observations WHERE partition_day=$2 AND interaction_id=$1",
-                        // 子 Run 可以跨日，只有父 Run 可裁剪到已锁定的交互日。
-                        "UPDATE inference_run_observations SET parent_run_id=NULL WHERE parent_run_id IN (SELECT id FROM inference_run_observations WHERE partition_day=$2 AND interaction_id=$1)",
+                        // 子 Run 可在后续日分叉；旧导入没有 parent_partition_day 提示。
+                        "UPDATE inference_run_observations SET parent_run_id=NULL,parent_partition_day=NULL WHERE partition_day >= $2 AND (parent_partition_day IS NULL OR parent_partition_day=$2) AND parent_run_id IN (SELECT id FROM inference_run_observations WHERE partition_day=$2 AND interaction_id=$1)",
                         "DELETE FROM inference_run_observations WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM interaction_observations WHERE partition_day=$2 AND id=$1",
                     ] {

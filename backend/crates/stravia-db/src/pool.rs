@@ -4,6 +4,58 @@
 //! 当配置了 `direct_url` 时按需建立独立轻量直连池承接迁移、咨询锁与维护任务。
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// 对实际调用点计时，不把事务启动、SQL 执行和 Tokio 队列混算成池等待。
+/// 桶 0 为 <1 µs，桶 n 为 [2^(n-1), 2^n) µs，末桶包含溢出。
+pub struct WaitHistogram {
+    phase: &'static str,
+    buckets: [AtomicU64; 27],
+}
+
+pub static PG_ACQUIRE: WaitHistogram = WaitHistogram::new("pg.acquire");
+pub static PG_FIRST_ROW: WaitHistogram = WaitHistogram::new("pg.member_first_row");
+pub static INDEX_QUEUE: WaitHistogram = WaitHistogram::new("history_index.blocking_queue");
+
+impl WaitHistogram {
+    const fn new(phase: &'static str) -> Self {
+        Self {
+            phase,
+            buckets: [const { AtomicU64::new(0) }; 27],
+        }
+    }
+
+    pub fn record_since(&self, start: Instant) {
+        self.record(start.elapsed());
+    }
+
+    fn record(&self, elapsed: Duration) {
+        let bucket = (u128::BITS - elapsed.as_micros().leading_zeros()) as usize;
+        let bucket = bucket.min(self.buckets.len() - 1);
+        let count = self.buckets[bucket].fetch_add(1, Ordering::Relaxed) + 1;
+        // 热路径只累加；按桶指数采样累计值，不为每次请求产生日志。
+        if count.is_power_of_two() {
+            tracing::debug!(target: "stravia::perf", phase = self.phase, bucket, count, "wait_histogram");
+        }
+    }
+
+    pub fn snapshot(&self) -> [u64; 27] {
+        std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed))
+    }
+}
+
+#[test]
+fn waits_use_exclusive_microsecond_buckets() {
+    let histogram = WaitHistogram::new("test");
+    for micros in [0, 1, 2, 3, 4, u64::MAX] {
+        histogram.record(Duration::from_micros(micros));
+    }
+    let counts = histogram.snapshot();
+    assert_eq!(&counts[..4], &[1, 1, 2, 1]);
+    assert_eq!(counts[26], 1);
+    assert_eq!(counts.iter().sum::<u64>(), 6);
+}
 
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};

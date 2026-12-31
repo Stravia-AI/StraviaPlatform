@@ -562,11 +562,8 @@ impl Window {
     {
         let out = Self::capture(output)?;
         let mut window = if let Some(mut window) = Self::capture(input) {
-            if window.append(out.clone()) {
-                window
-            } else {
-                out
-            }
+            // capture 已限制输出本身的大小；append 只需丢弃超预算的输入前缀。
+            window.append(out).then_some(window)?
         } else {
             out
         };
@@ -1187,18 +1184,22 @@ impl TailIndex {
         input: Option<&Window>,
         candidates: &[(String, String, &Window)],
     ) -> TailAssociation {
-        let result =
-            |status: &str, source: Option<&(String, String)>, count, units, bytes, start| {
-                TailAssociation {
-                    source_run_id: source.map(|s| s.0.clone()),
-                    source_interaction_id: source.map(|s| s.1.clone()),
-                    status: status.into(),
-                    candidate_count: count,
-                    matched_units: units,
-                    matched_bytes: bytes,
-                    input_start: start,
-                }
-            };
+        let result = |status: &str,
+                      source: Option<&(String, String, &Window)>,
+                      count,
+                      units,
+                      bytes,
+                      start| {
+            TailAssociation {
+                source_run_id: source.map(|s| s.0.clone()),
+                source_interaction_id: source.map(|s| s.1.clone()),
+                status: status.into(),
+                candidate_count: count,
+                matched_units: units,
+                matched_bytes: bytes,
+                input_start: start,
+            }
+        };
         let Some(input) = input else {
             return result("resource_limit", None, 0, 0, 0, None);
         };
@@ -1316,8 +1317,7 @@ impl TailIndex {
         match accepted.as_slice() {
             [] => result("no_match", None, 0, 0, 0, None),
             [(source, (_, _, units, bytes, start))] => {
-                let pair = (source.0.clone(), source.1.clone());
-                result("inferred", Some(&pair), 1, *units, *bytes, Some(*start))
+                result("inferred", Some(source), 1, *units, *bytes, Some(*start))
             }
             _ => {
                 // 结束位置更晚的来源是线性回放中更近的祖先；同位置精确匹配优先于行前缀补齐。
@@ -1343,8 +1343,7 @@ impl TailIndex {
                     .count()
                     == 1
                 {
-                    let pair = (source.0.clone(), source.1.clone());
-                    result("inferred", Some(&pair), 1, *units, *bytes, Some(*start))
+                    result("inferred", Some(source), 1, *units, *bytes, Some(*start))
                 } else {
                     result("ambiguous", None, accepted.len(), 0, 0, None)
                 }
