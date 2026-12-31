@@ -668,9 +668,10 @@ impl ObservationStore {
         if digests.is_empty() {
             return Ok(HashMap::new());
         }
+        type DigestLookupRow = (Vec<u8>, Vec<u8>, i64, i64, Vec<u8>);
         let mut out = HashMap::new();
         for chunk in digests.chunks(200) {
-            let rows: Vec<(Vec<u8>, Vec<u8>, i64, i64, Vec<u8>)> = match self {
+            let rows: Vec<DigestLookupRow> = match self {
                 Self::Sqlite(pool, _) => {
                     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                         "SELECT digest, digest, CAST(format AS BIGINT), raw_len, body FROM contents WHERE digest IN (",
@@ -2247,10 +2248,12 @@ impl ObservationStore {
                 };
                 let result = write_ordered_sqlite(
                     &mut tx,
-                    None,
-                    interaction_id,
-                    run_id,
-                    &principal,
+                    OrderedRun {
+                        day: None,
+                        interaction_id,
+                        run_id,
+                        principal: &principal,
+                    },
                     batch,
                     &sequences,
                     current_sequence,
@@ -2270,10 +2273,12 @@ impl ObservationStore {
                     .ok_or(sqlx::Error::RowNotFound)?;
                 let result = write_ordered_postgres(
                     &mut tx,
-                    Some(day),
-                    interaction_id,
-                    run_id,
-                    &principal,
+                    OrderedRun {
+                        day: Some(day),
+                        interaction_id,
+                        run_id,
+                        principal: &principal,
+                    },
                     batch,
                     &[],
                     current_sequence,
@@ -6000,6 +6005,13 @@ finish_ordered!(
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis
 );
 
+struct OrderedRun<'a> {
+    day: Option<NaiveDate>,
+    interaction_id: &'a str,
+    run_id: &'a str,
+    principal: &'a str,
+}
+
 /// 有序事件批在事务内的写入。块、工具结果与用量确认各有专门步骤，其余事件走共用的
 /// `record_event_*`。
 macro_rules! backend_ordered_writer {
@@ -6019,10 +6031,12 @@ macro_rules! backend_ordered_writer {
     ) => {
         async fn $write(
             tx: &mut sqlx::ConnectionHandle<'_, $db>,
-            day: Option<NaiveDate>,
-            interaction_id: &str,
-            run_id: &str,
-            principal: &str,
+            OrderedRun {
+                day,
+                interaction_id,
+                run_id,
+                principal,
+            }: OrderedRun<'_>,
             batch: PreparedBatch<'_>,
             sequences: &[i64],
             mut current_sequence: i64,

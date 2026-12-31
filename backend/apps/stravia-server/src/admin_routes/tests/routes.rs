@@ -346,7 +346,8 @@ async fn route_atomic_snapshot_create_disabled_patch_and_id_boundary() -> anyhow
     assert_eq!(duplicate.status(), StatusCode::CONFLICT);
     let error: stravia_api_contract::ErrorEnvelope =
         serde_json::from_slice(&to_bytes(duplicate.into_body(), usize::MAX).await?)?;
-    assert_eq!(error.code, "HTTP_409");
+    assert_eq!(error.code, "ROUTE_ID_CONFLICT");
+    assert_eq!(error.params, Some(json!({"route_id": "Public"})));
     assert!(
         gateway
             .storage
