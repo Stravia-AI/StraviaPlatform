@@ -309,10 +309,6 @@ impl StoreState {
                 let object = value
                     .as_object_mut()
                     .ok_or_else(|| codec_err("invalid", "expected object body"))?;
-                for key in patch.remove {
-                    object.remove(&key);
-                }
-                object.extend(patch.set);
                 let store = object.get("store").and_then(Value::as_bool);
                 if endpoint == OPEN_RESPONSES_2026_04_24
                     && store == Some(false)

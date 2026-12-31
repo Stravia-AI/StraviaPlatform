@@ -391,9 +391,6 @@ pub struct EncodePatch {
     /// continuation id for the connection's tip check.
     pub responses_websocket: bool,
     pub include_input_gaps: bool,
-    /// Small top-level wire edits, applied before framing.
-    pub remove: Vec<String>,
-    pub set: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

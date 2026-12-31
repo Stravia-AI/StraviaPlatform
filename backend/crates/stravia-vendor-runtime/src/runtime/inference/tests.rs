@@ -143,6 +143,42 @@ fn route_hints_override_stale_metadata_without_exposing_tools() {
 }
 
 #[tokio::test]
+async fn inference_endpoint_rejects_wire_overrides_of_hard_output_limit() {
+    for (key, value) in [
+        ("max_output_tokens", serde_json::json!(512)),
+        ("max_tokens", serde_json::json!(512)),
+        ("max_completion_tokens", serde_json::json!(512)),
+        (
+            "generationConfig",
+            serde_json::json!({"maxOutputTokens":512}),
+        ),
+    ] {
+        for patch in [
+            serde_json::json!({"target_controls":true,"set":{(key):value}}),
+            serde_json::json!({"target_controls":true,"remove":[key]}),
+        ] {
+            let mut s = state(Deadline::from_now(Duration::from_secs(10)));
+            s.operation = Some(Operation::Infer);
+            let mut source = AiRequest::new("source", vec![AiItem::output_text("hello")]);
+            source.generation.max_tokens = Some(512);
+            s.handles = slot(Arc::new(source));
+            let id = s.handles.as_ref().unwrap().id;
+            let error = http::Host::encode_from_handle(
+                &mut s,
+                id,
+                "target".into(),
+                Some(256),
+                serde_json::to_vec(&patch).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(error.code, "invalid", "{patch}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn handle_patch_applies_before_framing_and_rejects_reuse() {
     let mut s = state(Deadline::from_now(Duration::from_secs(10)));
     s.operation = Some(Operation::Infer);
@@ -150,13 +186,15 @@ async fn handle_patch_applies_before_framing_and_rejects_reuse() {
     source.generation.temperature = Some(0.7);
     source.generation.presence_penalty = Some(0.1);
     source.generation.max_tokens = Some(512);
+    source.parameters.metadata = Some([("route".into(), "test".into())].into());
+    source.parameters.background = Some(true);
+    source.parameters.store = Some(false);
     source.parameters.continuation = Some(Continuation::PreviousResponse("resp_tip".into()));
     s.handles = slot(Arc::new(source));
     let id = s.handles.as_ref().unwrap().id;
     let patch = serde_json::json!({
         "responses_websocket":true,"remove_sampling_params":true,"remove_penalty_and_stop_params":true,
-        "set":{"client_metadata":{"route":"test"},"background":true,"store":false},
-        "unstored_prompt_cache_key":"affinity", "remove":["instructions"]
+        "unstored_prompt_cache_key":"affinity"
     });
     let encoded = http::Host::encode_from_handle(
         &mut s,
@@ -181,7 +219,8 @@ async fn handle_patch_applies_before_framing_and_rejects_reuse() {
         .unwrap();
     let frame: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(frame["type"], "response.create");
-    assert_eq!(frame["client_metadata"]["route"], "test");
+    assert_eq!(frame["metadata"]["route"], "test");
+    assert!(frame.get("client_metadata").is_none());
     assert_eq!(frame["prompt_cache_key"], "affinity");
     assert_eq!(frame["max_output_tokens"], 256);
     for key in [
