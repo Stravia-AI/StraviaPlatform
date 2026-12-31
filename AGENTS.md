@@ -75,6 +75,8 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 
 `task test:all` 覆盖全部本地测试面，前置条件为锁定依赖、浏览器、Docker 与本地 `postgres:18`、`redis:8-alpine` 镜像；自动创建并清理仅监听 loopback 的独立容器，不使用调用者的数据库或 Redis。五分钟从启动计到测试与清理完成（含检查与增量构建，冷构建不承诺），超时或任一失败返回非零；不得以跳过测试、缩短产品 TTL、丢弃大输入边界或重试掩盖失败来满足时限。需要生产凭据的 live-upstream、S3 等 opt-in 测试不在其内，须单独满足前置条件。日志与计时在 `target/test-results/all/`。
 
+CI 为 PostgreSQL 存储 E2E 提供 `redis:8-alpine`。`task test:all` 则在本地启动隔离容器并自动注入 `STRAVIA_TEST_REDIS_URL`，无需调用者设置。
+
 ### 单个测试的最快路径
 
 先跑目标用例，通过后再扩大验证；单例调试不必先跑全量。`<…>` 替换为实际目标：

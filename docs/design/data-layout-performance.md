@@ -28,7 +28,7 @@ Server 的数据库连接只归应用可写的 `server.toml`；默认在所选�
 ## 统一派生缓存与 Server 配置
 
 [`RuntimeCache`](../../backend/crates/stravia-core/src/runtime_cache.rs) 只保存可丢弃的派生数据。
-PostgreSQL 默认使用进程内 `LocalCache`。服务端可按需配置 Valkey / Redis-compatible 外部缓存；使用外部缓存时不再叠加本地缓存。
+PostgreSQL 默认使用进程内 `LocalCache`，启动不要求外部缓存。服务端可通过 `cache.redis_url` 启用 Valkey 或 Redis 兼容缓存，替代进程内的 `LocalCache`。
 
 ```toml
 [cache]
@@ -275,4 +275,4 @@ FTS5 只遍历一次词位游标，不重新分词。自动升级将词位在快
 | --- | --- |
 | `sonic-rs` | `serde_json` 任意精度和 `RawValue` 互操作不能保持所需语义；共享子树还可能钉住整块 arena，难以可靠计量。 |
 | `EcoString` | 已拥有的 `String` 到平台文本的边界反而多次复制；现行 `Arc<String>` 可接管旧缓冲并在需要时共享。 |
-| `Foyer` | 磁盘层增加恢复、解码、校验和写入开销；减少正文 SQL 不等于改善端到端延迟，保持 LocalCache / Redis。 |
+| `Foyer` | 磁盘层增加恢复、解码、校验和写入开销；减少正文 SQL 不等于改善端到端延迟，保持默认 LocalCache 和可选的外部缓存。 |

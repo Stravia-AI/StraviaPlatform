@@ -17,7 +17,7 @@
 | 文档 | 唯一负责范围 | 不负责 |
 | --- | --- | --- |
 | [architecture.md](architecture.md) | 系统总览、端到端请求管线、协议转换与 Hook 运行时、路由/限流/模型目录、共享出站代理、Nix 部署与 `patch-crate` 开发准备 | 观测明细、可逆脱敏细节、插件运行时细节、SQL 表结构逐列说明 |
-| [data-layout-performance.md](data-layout-performance.md) | PostgreSQL 存储后端、LocalCache/Redis 派生缓存与 Server 配置、共享正文存储与引用回收、Generation Chain 物化、持久化与迁移原则 | 观测事件语义、具体数据库列定义 |
+| [data-layout-performance.md](data-layout-performance.md) | PostgreSQL 存储后端、默认进程内缓存与可选 Valkey / Redis 兼容缓存、共享正文存储与引用回收、Generation Chain 物化、持久化与迁移原则 | 观测事件语义、具体数据库列定义 |
 | [open-responses.md](open-responses.md) | Open Responses 2026-04-24 日期协议契约、Canonical Item 与表达能力省略、HTTP/SSE/WebSocket、Response Chain / Target Continuation、Responses 原生压缩 | 通用网关 Hook、自定义插件运行时 |
 | [vendor-plugins.md](vendor-plugins.md) | Vendor 身份与信任边界、Wasmtime Component / WIT 契约、受控出站网络（rama + patched rustls / Egress Shape / Slot Header）、自定义协议与思考等级映射、核心供应商集成要点 | 插件市场分发与安装生命周期、发版签名步骤、图片生成适配器细节 |
 | [plugin-marketplace.md](plugin-marketplace.md) | 插件源与签名目录信任、`.wasm.zst` 分发、市场/本地导入/内置插件的统一安装、更新、覆盖与卸载生命周期 | 插件发布构建与签名操作（见 `releasing.md`） |

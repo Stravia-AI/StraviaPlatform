@@ -86,7 +86,7 @@ docker run --rm \
 
 ### First Run
 
-1. **Initialize** — Open <http://127.0.0.1:23471/setup>, paste the one-time setup token from the console, connect to an external PostgreSQL 18 database, and create the admin account. Redis is optional.
+1. **Initialize** — Open <http://127.0.0.1:23471/setup>, paste the one-time setup token from the console, connect to an external PostgreSQL 18 database, and create the admin account. The server defaults to an in-process cache; a Valkey or Redis-compatible external cache is optional.
 2. **Add a Provider** — Configure an API key or OAuth channel (e.g., Codex, Claude Code, Grok, Devin). Stravia syncs its model catalog automatically.
 3. **Create a Model Route** — Choose the route purpose (chat, image generation, or web search) and bind matching upstream targets; the **Model ID** is the route clients call.
 4. **Create an API Key & Connect** — Open **Connect clients** to generate a ready-to-apply config patch for Claude Code, Codex CLI, Gemini CLI, or OpenCode (Desktop can apply it directly).
@@ -111,7 +111,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 > **Upgrading an existing instance:** Stop Stravia and back up **both** the complete data directory (including installed Wasm plugins and local files) **and** any external database — a remote PostgreSQL dump alone is incomplete.
 > - **Inbound MCP has been retired.** Before upgrading, retrieve any private results you need with the original API Key. They stay with that Key and do not migrate to the CLI. Existing `/mcp` configurations no longer work; update clients manually. Stravia does not rewrite third-party settings automatically.
 > - **Upload instructions may turn on automatically.** If transparent injection is enabled for a Key and a usable upload URL is configured, upgrading can enable upload instructions and temporary upload grants even if instructions were previously off.
-> - **Upgrading from v0.8.x:** Upgrade to **v0.9.0** before installing any later version. It is the last release with automatic SQLite migration to PostgreSQL 18. If your server has no bundled PostgreSQL runtime, configure an external PostgreSQL 18 target first. For a legacy PostgreSQL database, use `stravia-tools migrate-v2` offline and verify with `stravia-tools verify-v2`. Redis is optional.
+> - **Upgrading from v0.8.x:** Upgrade to **v0.9.0** before installing any later version. It is the last release with automatic SQLite migration to PostgreSQL 18. If your server has no bundled PostgreSQL runtime, configure an external PostgreSQL 18 target first. For a legacy PostgreSQL database, use `stravia-tools migrate-v2` offline and verify with `stravia-tools verify-v2`.
 > - **Route purpose upgrades** preserve existing chat routes while separating image-generation and external web-search routes ([details](docs/design/media-generation.md#route-与-provider-接入)).
 > - **History storage upgrades** rewrite conversation and request history once at startup; larger histories require proportionally more time and temporary disk space, and older binaries cannot read upgraded databases. Rollback requires restoring your backup.
 
@@ -251,8 +251,10 @@ Before invoking `cargo` directly or opening the workspace in an IDE, run `task p
 | `task dev:desktop` | Start Tauri desktop app in development mode |
 | `task check` | Run WebUI check, ESLint, `rustfmt`, and Cargo checks |
 | `task test` | Run WebUI and Rust unit tests |
-| `task test:all` | Run the full local test matrix (isolated Docker PG/Redis + E2E) |
-| `DB_URL=… STRAVIA_TEST_REDIS_URL=… task test:e2e` | Run Proxy, Admin, PostgreSQL 18 storage, and v1 upgrade E2E tests |
+| `task test:all` | Run the full local test matrix; starts isolated `postgres:18` and `redis:8-alpine` containers and sets the test URLs automatically |
+| `DB_URL=… STRAVIA_TEST_REDIS_URL=… task test:e2e` | Run Proxy, Admin, PostgreSQL 18 storage, and v1 upgrade E2E tests with isolated test services |
+
+When running the PostgreSQL storage E2E tests directly, supply `DB_URL` and `STRAVIA_TEST_REDIS_URL`. CI supplies `redis:8-alpine` for this suite.
 
 ---
 
