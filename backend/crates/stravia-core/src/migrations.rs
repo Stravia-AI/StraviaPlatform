@@ -5264,17 +5264,7 @@ mod tests {
             "0064 must keep SQLite PRAGMA foreign_keys = ON"
         );
 
-        let local_pool = sqlite_pool().await;
-        let prefix = Migrator::with_migrations(
-            SQLITE_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 63)
-                .cloned()
-                .collect(),
-        );
-        super::run_sqlite_migrator(&local_pool, &prefix, None)
-            .await
-            .unwrap();
+        let local_pool = sqlite_pool_through(63).await;
         sqlx::query("INSERT INTO settings(name, value) VALUES ('web_search_config', ?)")
             .bind(r#"{"revision":4,"enabled":true,"backend":{"kind":"local","model_id":"m1"},"max_turns":12,"total_time_seconds":600,"updated_at":"2026-08-11T00:00:00Z"}"#)
             .execute(&local_pool)
@@ -5296,10 +5286,7 @@ mod tests {
         assert!(!parsed.enabled);
         assert_eq!(parsed.backend, None);
 
-        let external_pool = sqlite_pool().await;
-        super::run_sqlite_migrator(&external_pool, &prefix, None)
-            .await
-            .unwrap();
+        let external_pool = sqlite_pool_through(63).await;
         sqlx::query("INSERT INTO settings(name, value) VALUES ('web_search_config', ?)")
             .bind(r#"{"revision":9,"enabled":true,"backend":{"kind":"external","route_id":"ext-search"},"max_turns":10,"total_time_seconds":300,"updated_at":"2026-08-11T00:00:00Z"}"#)
             .execute(&external_pool)
