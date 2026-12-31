@@ -1,4 +1,4 @@
-//! 日表跟随动态保留期；月表预建和 GIN 清理由独立的维护循环负责。
+//! 日表跟随动态保留期；月表预建、卸旧和 GIN 清理由独立的维护循环负责。
 use chrono::{DateTime, Utc};
 use std::num::NonZeroU32;
 use stravia_db::{
@@ -11,8 +11,6 @@ pub fn monthly_and_gin() -> PartitionMaintainerConfig {
     let mut config = PartitionMaintainerConfig::default();
     config.plan.daily_specs.clear();
     config.plan.daily_detach_order.clear();
-    // 月表仅预建；有跨表外键，不能在此循环卸载。
-    config.plan.monthly_detach_order.clear();
     config
 }
 
@@ -95,11 +93,17 @@ mod tests {
         let maintainer = db.pool().partition_maintainer();
         let config = monthly_and_gin();
         let daily = daily_plan(NonZeroU32::new(365).unwrap());
-        assert_eq!(daily.daily_specs.len(), 12);
-        assert_eq!(config.plan.monthly_specs.len(), 6);
-        assert!(config.plan.monthly_detach_order.is_empty());
+        assert_eq!(daily.daily_specs.len(), 11);
+        assert_eq!(config.plan.monthly_specs.len(), 8);
+        assert_eq!(
+            config.plan.monthly_detach_order,
+            stravia_db::CE_MONTHLY_DETACH_ORDER
+        );
         for spec in &config.plan.monthly_specs {
-            if matches!(spec.parent_table, "billing_entries" | "audit_events") {
+            if matches!(
+                spec.parent_table,
+                "billing_entries" | "audit_events" | "usage_rollups_15m" | "model_rollups_15m"
+            ) {
                 assert_eq!(spec.retention_units, None);
             }
         }

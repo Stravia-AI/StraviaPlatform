@@ -5,6 +5,8 @@
 //! https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CachePointBlock.html .
 //! Model `compat` gates follow omp's resolved model contract, not protocol identity:
 //! https://github.com/can1357/oh-my-pi/blob/v18.10.4/packages/ai/src/providers/openai-shared.ts .
+mod wire;
+
 use serde_json::{Map, Value};
 use stravia_protocol_contract::protocol::ids::{MidConversationSystem, Protocol, ProtocolEndpoint};
 use stravia_protocol_contract::protocol::ir::AiRequest;
@@ -68,7 +70,7 @@ pub(crate) fn encode_for_transport(
     request: AiRequest,
     websocket_url: Option<&str>,
 ) -> Result<EncodedRequest, PluginError> {
-    encode_deferred(provider, protocol, request, websocket_url)?
+    encode_deferred(provider, protocol, request, websocket_url, false)?
         .into_json()
         .map_err(|err| err.into_request_plugin_error())
 }
@@ -78,6 +80,7 @@ pub(crate) fn encode_deferred(
     protocol: &str,
     mut request: AiRequest,
     websocket_url: Option<&str>,
+    keep_wire: bool,
 ) -> Result<EncodedRequest<EncodedBody>, PluginError> {
     request.normalize_parameters();
     legalize_model_controls(provider, &mut request);
@@ -98,7 +101,7 @@ pub(crate) fn encode_deferred(
     if endpoint == Some(stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01) {
         stravia_vendor_common::common::apply_anthropic_egress_metadata(provider, &mut request);
     }
-    let encoded = match endpoint {
+    let mut encoded = match endpoint {
         Some(id)
             if matches!(
                 id.protocol,
@@ -125,11 +128,8 @@ pub(crate) fn encode_deferred(
     if sampling.is_empty() && !deepseek_chat && !official_responses && !reasoning_model {
         return Ok(encoded);
     }
-    let mut encoded = encoded
-        .into_json()
-        .map_err(|err| err.into_request_plugin_error())?;
-    if let Some(body) = encoded.body.as_object_mut() {
-        body.extend(sampling);
+    let apply = |body: &mut Map<String, Value>| {
+        body.extend(sampling.clone());
         if deepseek_chat
             && body.get("tool_choice").is_some_and(|choice| {
                 choice == "required"
@@ -159,6 +159,18 @@ pub(crate) fn encode_deferred(
                 body.insert("max_completion_tokens".into(), cap);
             }
         }
+    };
+    if keep_wire
+        && let EncodedBody::Wire(bytes) = &mut encoded.body
+        && wire::rewrite(bytes, &apply).is_some()
+    {
+        return Ok(encoded);
+    }
+    let mut encoded = encoded
+        .into_json()
+        .map_err(|err| err.into_request_plugin_error())?;
+    if let Some(body) = encoded.body.as_object_mut() {
+        apply(body);
     }
     Ok(encoded.map_body(EncodedBody::Json))
 }

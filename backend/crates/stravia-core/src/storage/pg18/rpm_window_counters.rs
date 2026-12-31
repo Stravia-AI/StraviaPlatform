@@ -38,13 +38,25 @@ impl<'a> RpmSubject<'a> {
     }
 }
 
-const COUNT: &str = "SELECT coalesce(sum(request_count),0) FROM rpm_window_counters
-    WHERE scope=$1 AND subject_id=$2 AND window_start > statement_timestamp()-interval '60 seconds'
-      AND window_start <= statement_timestamp()";
-const INCREMENT: &str =
-    "INSERT INTO rpm_window_counters AS c(scope,subject_id,window_start,request_count)
-    VALUES ($1,$2,clock_timestamp(),1) ON CONFLICT(scope,subject_id,window_start)
-    DO UPDATE SET request_count=c.request_count+1 RETURNING request_count";
+const COUNT: &str =
+    "SELECT coalesce(sum(hits),0) FROM rpm_window_hits($1,$2,statement_timestamp())";
+
+// 无条件累加和多主体准入共用同一条写入路径。旧整秒行若恰好冲突，原计数的偏移均为 0。
+macro_rules! increment {
+    ($source:literal) => {
+        concat!(
+            "INSERT INTO rpm_window_counters AS c(scope,subject_id,window_start,request_count,offsets_us)
+             SELECT scope,subject_id,date_trunc('second',statement_timestamp()),1,
+                    ARRAY[extract(microseconds FROM statement_timestamp())::int % 1000000] FROM ",
+            $source,
+            " ON CONFLICT(scope,subject_id,window_start) DO UPDATE SET
+                request_count=c.request_count+1,
+                offsets_us=coalesce(c.offsets_us,array_fill(0,ARRAY[c.request_count])) || excluded.offsets_us
+              RETURNING request_count"
+        )
+    };
+}
+const INCREMENT: &str = increment!("(VALUES ($1::smallint,$2::text)) s(scope,subject_id)");
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RpmRejection {
@@ -129,24 +141,24 @@ impl Pg18DomainStore {
                     .map_err(map_sqlx_error)?;
             }
         }
-        let denied: Option<(i64,i64)> = sqlx::query_as(
+        let denied: Option<(i64,i64)> = sqlx::query_as(concat!(
             "WITH subjects AS (
                 SELECT * FROM unnest($1::smallint[],$2::text[],$3::bigint[]) WITH ORDINALITY s(scope,subject_id,cap,pos)
              ), history AS (
-                SELECT pos,cap,window_start,sum(request_count) OVER (PARTITION BY pos ORDER BY window_start DESC) AS hits
-                FROM subjects JOIN rpm_window_counters USING(scope,subject_id)
-                WHERE window_start>statement_timestamp()-interval '60 seconds' AND window_start<=statement_timestamp()
+                SELECT pos,cap,started,hits,offsets_us,
+                       sum(hits) OVER (PARTITION BY pos ORDER BY started DESC) AS running
+                FROM subjects CROSS JOIN LATERAL rpm_window_hits(scope,subject_id,statement_timestamp())
              ), blocked AS (
                 SELECT pos,1::bigint AS retry FROM subjects WHERE cap=0
                 UNION ALL
-                SELECT pos,ceil(extract(epoch FROM max(window_start)+interval '60 seconds'-statement_timestamp()))::bigint
-                FROM history WHERE cap>0 AND hits>=cap GROUP BY pos
-             ), admitted AS (
-                INSERT INTO rpm_window_counters AS c(scope,subject_id,window_start,request_count)
-                SELECT scope,subject_id,statement_timestamp(),1 FROM subjects WHERE NOT EXISTS (SELECT FROM blocked)
-                ON CONFLICT(scope,subject_id,window_start) DO UPDATE SET request_count=c.request_count+1
-             ) SELECT pos-1,retry FROM blocked ORDER BY pos LIMIT 1",
-        ).bind(&scopes).bind(&ids).bind(&maxima).fetch_optional(&mut *tx).await.map_err(map_sqlx_error)?;
+                SELECT pos,ceil(extract(epoch FROM started + interval '60 seconds' - statement_timestamp()
+                    + coalesce((SELECT us FROM unnest(offsets_us) us ORDER BY us DESC
+                                OFFSET (cap - (running - hits) - 1) LIMIT 1),0) * interval '1 microsecond'))::bigint
+                FROM history WHERE running >= cap AND running - hits < cap
+             ), admitted AS (",
+                increment!("subjects WHERE NOT EXISTS (SELECT FROM blocked)"),
+             ") SELECT pos-1,retry FROM blocked ORDER BY pos LIMIT 1",
+        )).bind(&scopes).bind(&ids).bind(&maxima).fetch_optional(&mut *tx).await.map_err(map_sqlx_error)?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(denied.map(|(pos, retry)| RpmRejection {
             subject_index: pos as usize,
@@ -166,6 +178,8 @@ impl Pg18DomainStore {
     pub async fn prune_rpm_windows(&self, batch: u32) -> Result<u64, DbError> {
         sqlx::query("DELETE FROM rpm_window_counters WHERE ctid IN (
             SELECT ctid FROM rpm_window_counters WHERE window_start > '-infinity' AND window_start <= statement_timestamp()-interval '60 seconds'
+            AND (offsets_us IS NULL OR window_start <= statement_timestamp()-interval '61 seconds'
+                 OR NOT EXISTS (SELECT FROM unnest(offsets_us) us WHERE window_start + us * interval '1 microsecond' > statement_timestamp()-interval '60 seconds'))
             ORDER BY window_start LIMIT $1 FOR UPDATE SKIP LOCKED)")
             .bind(i64::from(batch)).execute(self.pool.primary()).await.map(|result|result.rows_affected()).map_err(map_sqlx_error)
     }

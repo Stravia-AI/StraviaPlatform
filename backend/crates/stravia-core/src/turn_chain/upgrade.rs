@@ -44,6 +44,11 @@ use std::collections::HashMap;
 use format2::{put_postgres_prepared, put_sqlite_prepared};
 
 mod format2;
+
+#[cfg(test)]
+pub(crate) fn legacy_content_key(bytes: &[u8]) -> String {
+    format2::content_key(bytes)
+}
 mod normalize;
 mod retention;
 mod v3_content;

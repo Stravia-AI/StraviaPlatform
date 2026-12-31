@@ -332,9 +332,9 @@ export type CatalogChannelView = {
 };
 
 export type CatalogComponents = {
-    schemas: {
+    schemas?: {
         [key: string]: unknown;
-    };
+    } | null;
 };
 
 export type CatalogModelView = {
@@ -1957,12 +1957,15 @@ export type ManagementCommand = {
     permissions: Array<Permission>;
     request_body_required: boolean;
     request_schema: unknown;
+    response_mode?: string | null;
     response_schema: unknown;
     secret_output: boolean;
     /**
      * Present only for operations with a separate shared-key permission.
      */
     shared_key_allowed?: boolean | null;
+    summary: string;
+    timeout_hint_secs?: number | null;
 };
 
 export type MappingOrigin = 'generated' | 'overridden';
@@ -6983,6 +6986,32 @@ export type CliManagementCatalogData = {
     query?: {
         project_id?: string;
         global?: boolean;
+        /**
+         * Use none to omit component schemas.
+         */
+        schemas?: string;
+        /**
+         * Select by operation_id or space-separated command path.
+         */
+        operation?: string;
+        /**
+         * Execution metadata under a space-separated command path; view=paths lists matching paths only.
+         */
+        command?: string;
+        /**
+         * groups, commands or paths
+         */
+        view?: string;
+        group?: string;
+        search?: string;
+        /**
+         * skeleton, request, response or all
+         */
+        section?: string;
+        /**
+         * Select a reachable schema by name.
+         */
+        schema?: string;
     };
     url: '/cli/v2/catalog';
 };
@@ -7923,10 +7952,22 @@ export type ObservationClientErrorGroupsData = {
     body?: never;
     path?: never;
     query: {
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         start_at?: number;
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         end_at?: number;
         live_window?: boolean;
+        /**
+         * Unix ms; anchor for 24 h windows without explicit bounds. Example: 1735689600000.
+         */
         anchor_at?: number;
+        /**
+         * 24 h windows back from anchor_at, e.g. 1 for the previous window.
+         */
         window_index?: number;
         limit?: number;
         provider?: string;
@@ -7961,10 +8002,22 @@ export type ObservationClientErrorListData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         start_at?: number;
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         end_at?: number;
         live_window?: boolean;
+        /**
+         * Unix ms; anchor for 24 h windows without explicit bounds. Example: 1735689600000.
+         */
         anchor_at?: number;
+        /**
+         * 24 h windows back from anchor_at, e.g. 1 for the previous window.
+         */
         window_index?: number;
         cursor?: string;
         limit?: number;
@@ -8034,6 +8087,10 @@ export type ObservationContentsData = {
     path?: never;
     query: {
         ids: string;
+        /**
+         * Comma-separated interaction IDs (1–64); interaction_id is accepted as an alias
+         */
+        interaction_ids: string;
         project_id?: string;
     };
     url: '/observations/contents';
@@ -8164,10 +8221,22 @@ export type ObservationInteractionForestData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         start_at?: number;
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         end_at?: number;
         live_window?: boolean;
+        /**
+         * Unix ms; anchor for 24 h windows without explicit bounds. Example: 1735689600000.
+         */
         anchor_at?: number;
+        /**
+         * 24 h windows back from anchor_at, e.g. 1 for the previous window.
+         */
         window_index?: number;
         cursor?: string;
         limit?: number;
@@ -8231,10 +8300,22 @@ export type ObservationInteractionDetailData = {
         id: string;
     };
     query?: {
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         start_at?: number;
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         end_at?: number;
         live_window?: boolean;
+        /**
+         * Unix ms; anchor for 24 h windows without explicit bounds. Example: 1735689600000.
+         */
         anchor_at?: number;
+        /**
+         * 24 h windows back from anchor_at, e.g. 1 for the previous window.
+         */
         window_index?: number;
         cursor?: string;
         limit?: number;
@@ -8364,7 +8445,13 @@ export type ObservationPlatformErrorListData = {
     query?: {
         domain?: string;
         subject_id?: string;
+        /**
+         * Unix ms; [start_at,end_at), either bound optional; no rounding or span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms; [start_at,end_at), either bound optional; no rounding or span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
         limit?: number;
         cursor?: string;
@@ -8448,9 +8535,21 @@ export type ObservationRejectionListData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         start_at?: number;
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         end_at?: number;
+        /**
+         * Unix ms; anchor for 24 h windows without explicit bounds. Example: 1735689600000.
+         */
         anchor_at?: number;
+        /**
+         * 24 h windows back from anchor_at, e.g. 1 for the previous window.
+         */
         window_index?: number;
         cursor?: string;
         limit?: number;
@@ -8539,10 +8638,22 @@ export type ObservationUpstreamErrorListData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         start_at?: number;
+        /**
+         * Unix ms; pair [start_at,end_at), 0 < span <= 24 h; no rounding. Example: 1735689600000,1735690500000. Live mode ignores upper bound.
+         */
         end_at?: number;
         live_window?: boolean;
+        /**
+         * Unix ms; anchor for 24 h windows without explicit bounds. Example: 1735689600000.
+         */
         anchor_at?: number;
+        /**
+         * 24 h windows back from anchor_at, e.g. 1 for the previous window.
+         */
         window_index?: number;
         cursor?: string;
         limit?: number;
@@ -11028,7 +11139,13 @@ export type RedactionDiscoveryListData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms; [start_at,end_at), either bound optional; no rounding or span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms; [start_at,end_at), either bound optional; no rounding or span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
         cursor?: string;
         limit?: number;
@@ -11300,7 +11417,13 @@ export type StatsApiKeysData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
         project_id?: string;
     };
@@ -11329,7 +11452,13 @@ export type StatsModelsData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
         provider_ids?: string;
         api_key_ids?: string;
@@ -11363,7 +11492,13 @@ export type StatsOverviewData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
         provider_ids?: string;
         api_key_ids?: string;
@@ -11396,7 +11531,13 @@ export type StatsProjectsData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
     };
     url: '/stats/projects';
@@ -11424,7 +11565,13 @@ export type StatsProvidersData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
     };
     url: '/stats/providers';
@@ -11452,6 +11599,9 @@ export type StatsRuntimeResourcesData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Preset window: hour, day or month. Example: hour.
+         */
         range?: 'hour' | 'day' | 'month';
     };
     url: '/stats/runtime-resources';
@@ -11479,8 +11629,17 @@ export type StatsSeriesData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
+        /**
+         * Seconds; positive multiple of 900 (15 min), e.g. 3600.
+         */
         bucket?: number;
         provider_ids?: string;
         api_key_ids?: string;
@@ -11513,7 +11672,13 @@ export type StatsSourcesData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
         project_id?: string;
     };
@@ -11542,7 +11707,13 @@ export type StatsWorkersData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         start_at?: number;
+        /**
+         * Unix ms (milliseconds); pair [start_at,end_at), 0 < start_at < end_at; 15-minute grid (900000 ms); no span cap. Example: 1735689600000,1735690500000.
+         */
         end_at?: number;
     };
     url: '/stats/workers';
@@ -14833,6 +15004,9 @@ export type WorkerTelemetryData = {
         worker_id: string;
     };
     query?: {
+        /**
+         * Preset window: 1h, 6h, 24h or 7d. Example: 1h.
+         */
         window?: WorkerTelemetryHistoryWindow;
     };
     url: '/workers/{worker_id}/telemetry/history';

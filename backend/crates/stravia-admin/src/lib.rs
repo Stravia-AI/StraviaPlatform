@@ -86,7 +86,7 @@ pub use stravia_core::interaction_observation::{
     ObservationStream, ObservationUpdate, RejectionDetail, RejectionPage, RejectionQuery,
     RejectionSummary, RootChange, RootChangesBaseline, RootChangesPage, RootChangesQuery,
     RunDetail, TraceManifest, UpstreamAttemptTiming, UpstreamErrorDetail, UpstreamErrorPage,
-    UpstreamErrorQuery, UpstreamErrorSummary, UsageCoverage,
+    UpstreamErrorQuery, UpstreamErrorSummary, UsageCoverage, validate_content_interactions,
 };
 pub use stravia_core::performance::PerformanceRecordingState;
 

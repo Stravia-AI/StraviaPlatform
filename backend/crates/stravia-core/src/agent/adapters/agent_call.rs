@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn parse_accepts_exact_paths_and_rejects_legacy_identity_fields() {
-        let artifact_id = "a".repeat(stravia_runtime_contract::identifier::DIGEST_ID_LEN);
+        let artifact_id = "a".repeat(stravia_runtime_contract::identifier::LEGACY_DIGEST_ID_LEN);
         let turn_id = "b".repeat(stravia_runtime_contract::identifier::ID_LEN);
         let parsed = parse_agent_call_input(serde_json::json!({
             "prompt": "question",
@@ -703,7 +703,7 @@ mod tests {
         );
         let artifact_path = format!(
             "stravia://artifacts/{}",
-            "a".repeat(stravia_runtime_contract::identifier::DIGEST_ID_LEN)
+            "a".repeat(stravia_runtime_contract::identifier::LEGACY_DIGEST_ID_LEN)
         );
         let error = parse_agent_call_input(arguments(
             "x".repeat(MAX_AGENT_CALL_INPUT_BYTES - previous_path.len()),

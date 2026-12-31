@@ -66,6 +66,7 @@ pub(super) async fn hydrate_interaction<
 >(
     reader: &mut super::query::InteractionReader<S, P>,
     id: &str,
+    days: &[chrono::NaiveDate],
     events: &mut [ObservationEvent],
 ) -> anyhow::Result<()> {
     use super::query::InteractionReader;
@@ -75,7 +76,9 @@ pub(super) async fn hydrate_interaction<
     }
     let rows = match reader {
         InteractionReader::Sqlite(conn) => load_rows_sqlite(conn, &sequences).await?,
-        InteractionReader::Postgres(conn) => load_rows_postgres(conn, &sequences).await?,
+        InteractionReader::Postgres(conn) => {
+            load_rows_postgres(conn, &sequences, Some(days)).await?
+        }
     };
     let ids: Vec<_> = rows
         .refs
@@ -376,23 +379,26 @@ async fn load_rows(store: &ObservationStore, sequences: &[i64]) -> anyhow::Resul
         }
         ObservationStore::Postgres(pool, _) => {
             let mut connection = pool.acquire().await?;
-            load_rows_postgres(&mut connection, sequences).await
+            load_rows_postgres(&mut connection, sequences, None).await
         }
     }
 }
 
 /// 池读取与建索引事务读取同一组行；按连接实现，事务内读取才能看到未提交的写入。
 macro_rules! row_loader {
-    ($name:ident, $connection:ty, $db:ty) => {
+    ($name:ident, $connection:ty, $db:ty, $refs:literal $(, $days:ident)?) => {
         async fn $name(
             connection: &mut $connection,
             sequences: &[i64],
+            $($days: Option<&[chrono::NaiveDate]>,)?
         ) -> anyhow::Result<BodyRows> {
             let mut rows = BodyRows {
                 blocks: HashMap::new(),
                 refs: HashMap::new(),
                 tool_results: HashMap::new(),
             };
+            // 日期数组需在规划时可见，否则通用计划仍会锁定所有叶表。
+            let persistent = true $(&& $days.is_none())?;
             for chunk in sequences.chunks(SEQUENCE_BATCH) {
                 let mut query = sqlx::QueryBuilder::<$db>::new(
                     "SELECT sequence,model_turn_id,attempt_id,item_ordinal,complete,envelope FROM observation_events WHERE item_ordinal IS NOT NULL AND sequence IN (",
@@ -402,7 +408,10 @@ macro_rules! row_loader {
                     separated.push_bind(*sequence);
                 }
                 separated.push_unseparated(")");
-                for row in query.build().fetch_all(&mut *connection).await? {
+                $(if let Some(days) = $days {
+                    query.push(" AND partition_day=ANY(").push_bind(days).push(")");
+                })?
+                for row in query.build().persistent(persistent).fetch_all(&mut *connection).await? {
                     let envelope: Option<Vec<u8>> = row.try_get("envelope")?;
                     rows.blocks.insert(
                         row.try_get("sequence")?,
@@ -422,14 +431,18 @@ macro_rules! row_loader {
                     );
                 }
                 let mut query = sqlx::QueryBuilder::<$db>::new(
-                    "SELECT sequence,content_id,tool_id,is_error FROM observation_event_contents WHERE sequence IN (",
+                    $refs,
                 );
                 let mut separated = query.separated(",");
                 for sequence in chunk {
                     separated.push_bind(*sequence);
                 }
-                separated.push_unseparated(") ORDER BY sequence,ordinal");
-                for row in query.build().fetch_all(&mut *connection).await? {
+                separated.push_unseparated(")");
+                $(if let Some(days) = $days {
+                    query.push(" AND partition_day=ANY(").push_bind(days).push(")");
+                })?
+                query.push(" ORDER BY sequence,ordinal");
+                for row in query.build().persistent(persistent).fetch_all(&mut *connection).await? {
                     let sequence = row.try_get("sequence")?;
                     let content_id = row.try_get("content_id")?;
                     if let Some(tool_id) = row.try_get::<Option<String>, _>("tool_id")? {
@@ -451,5 +464,13 @@ macro_rules! row_loader {
     };
 }
 
-row_loader!(load_rows_sqlite, sqlx::SqliteConnection<'_>, sqlx::Sqlite);
-row_loader!(load_rows_postgres, sqlx::PgConnection<'_>, sqlx::Postgres);
+row_loader!(
+    load_rows_sqlite,
+    sqlx::SqliteConnection<'_>,
+    sqlx::Sqlite,
+    "SELECT sequence,content_id,tool_id,is_error FROM observation_event_contents WHERE sequence IN ("
+);
+row_loader!(load_rows_postgres, sqlx::PgConnection<'_>, sqlx::Postgres,
+    "SELECT sequence,t.content_id,t.tool_id,t.is_error FROM observation_events e CROSS JOIN LATERAL
+        unnest(e.content_ids,e.tool_ids,e.tool_is_errors) WITH ORDINALITY t(content_id,tool_id,is_error,ordinal)
+        WHERE e.content_ids IS NOT NULL AND sequence IN (", days);

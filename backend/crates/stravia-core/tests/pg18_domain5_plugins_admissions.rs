@@ -170,6 +170,51 @@ async fn admissions_prefix_epoch_and_ee_pin() -> anyhow::Result<()> {
 }
 
 const PROVIDER: &str = "INSERT INTO providers(id,name,vendor,protocol,base_url,api_key) VALUES('p','test','v','test','https://example.invalid','')";
+#[tokio::test]
+#[ignore = "PG 18"]
+async fn pruning_commits_batches_without_blocking_publishers() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = db.pool().primary();
+    let store = Pg18DomainStore::new(db.pool().clone());
+    let s = store.prompt_admissions();
+    s.insert_at_epoch(&prompt("parent"), 0).await?;
+    for i in 0..257 {
+        s.insert_at_epoch(&prompt(&format!("old-{i:03}")), 0)
+            .await?;
+    }
+    // 第二批删除停在触发器，第一批应已提交，且持键共享锁的父节点仍可接入新子节点。
+    sqlx::raw_sql(
+        "CREATE FUNCTION gate_prune() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(52004); RETURN OLD; END $$;
+         CREATE TRIGGER gate_prune BEFORE DELETE ON prompt_admissions
+         FOR EACH ROW WHEN (OLD.id='old-256') EXECUTE FUNCTION gate_prune()",
+    )
+    .execute(pool)
+    .await?;
+    let mut gate = pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(52004)")
+        .fetch_one(&mut *gate)
+        .await?;
+    sqlx::query("SELECT FROM prompt_admissions WHERE id='parent' FOR KEY SHARE")
+        .fetch_one(&mut *gate)
+        .await?;
+    let other = Pg18DomainStore::new(db.pool().clone());
+    let prune = tokio::spawn(async move { other.prompt_admissions().prune_before(1002).await });
+    blocked_by(&db, pid).await?;
+    assert!(s.get("u", "old-000").await?.is_none());
+    let child = PromptAdmission {
+        parent_id: Some("parent".into()),
+        created_at_ms: 1002,
+        ..prompt("live")
+    };
+    tokio::time::timeout(Duration::from_secs(5), s.insert_at_epoch(&child, 0)).await??;
+    gate.commit().await?;
+    assert_eq!(prune.await??, 257);
+    assert!(s.get("u", "parent").await?.is_some());
+    assert_eq!(s.get("u", "live").await?, Some(child));
+    db.cleanup().await
+}
+
 fn winner<T>(a: Result<T, PluginError>, b: Result<T, PluginError>, expected: PluginError) -> T {
     match (a, b) {
         (Ok(value), Err(e)) | (Err(e), Ok(value)) => {
@@ -543,6 +588,12 @@ async fn journal_fork_retention_and_fences() -> anyhow::Result<()> {
             .await?;
     let unlock = async {
         blocked_by(&db, pid).await?;
+        // 等待复制时尚未占有未饱和的父行，包括键共享锁。
+        sqlx::query(
+            "SELECT FROM vendor_atomic_checkpoints WHERE checkpoint_id='cp' FOR UPDATE NOWAIT",
+        )
+        .fetch_one(&mut *gate)
+        .await?;
         let earliest: chrono::DateTime<chrono::Utc> =
             sqlx::query_scalar("SELECT clock_timestamp()+interval '120 seconds'")
                 .fetch_one(&mut *gate)
@@ -603,7 +654,7 @@ async fn journal_fork_retention_and_fences() -> anyhow::Result<()> {
     assert_eq!(s.collect_plugin_state(10, Duration::ZERO).await?.deleted, 1);
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM contents WHERE gc_candidate_at IS NOT NULL"
+            "SELECT count(*) FROM contents WHERE gc_candidate_at IS NULL AND gc_mark_xid IS NULL AND scope_id IN (SELECT scope_id FROM content_gc_dirty_scopes)"
         )
         .fetch_one(db.pool().primary())
         .await?,
@@ -690,7 +741,26 @@ async fn expired_unpublished_fork_returns_slot_before_concurrent_forks() -> anyh
         s.release_plugin_lease(abandoned).await,
         Err(PluginError::Stale)
     );
+    let linear_state = async |id: &str| {
+        sqlx::query_as::<_, (i64, bool)>(
+            "SELECT c.fork_count, l.branched FROM vendor_atomic_checkpoints c \
+             JOIN vendor_atomic_lineages l USING(principal) WHERE c.checkpoint_id='cp' AND l.admission_id=$1",
+        ).bind(id).fetch_one(pool).await
+    };
+    assert_eq!(linear_state(abandoned.admission).await?, (1, false));
     s.abandon_plugin_fork(abandoned, "cp").await?;
+    assert_eq!(linear_state(abandoned.admission).await?, (0, false));
+    s.admit_plugin(&child("retry"), 0, Some("cp"), "l", 1)
+        .await?;
+    assert_eq!(linear_state("retry").await?, (1, false));
+    s.abandon_plugin_fork(
+        Lease {
+            admission: "retry",
+            ..lease
+        },
+        "cp",
+    )
+    .await?;
     assert_eq!(
         s.abandon_plugin_fork(abandoned, "cp").await,
         Err(PluginError::Stale)
@@ -718,6 +788,22 @@ async fn expired_unpublished_fork_returns_slot_before_concurrent_forks() -> anyh
         .await?,
         [false, true]
     );
+    for admission in ["x", "y"] {
+        s.abandon_plugin_fork(Lease { admission, ..lease }, "cp")
+            .await?;
+    }
+    // 饱和路径只持键共享锁，可与非键更新并行。
+    let mut gate = pool.begin().await?;
+    sqlx::query("SELECT FROM vendor_atomic_checkpoints WHERE checkpoint_id='cp' FOR NO KEY UPDATE")
+        .fetch_one(&mut *gate)
+        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        s.admit_plugin(&child("z"), 0, Some("cp"), "l", 1),
+    )
+    .await??;
+    gate.commit().await?;
+    assert_eq!(linear_state("z").await?, (2, true));
     db.cleanup().await
 }
 

@@ -722,7 +722,7 @@ async fn execute_connected(
         let staged: Vec<_> = same
             .clone()
             .chain(mapping::EXTRA.split_whitespace())
-            .filter(|t| !(direct.contains(t) || sqlite.is_some() && copy::NODE_PARTS.contains(t)))
+            .filter(|t| !direct.contains(t))
             .collect();
         // 先导出 FTS，再连续报告按表加载，避免加载进度中途回跳。
         let warnings = src
@@ -735,7 +735,7 @@ async fn execute_connected(
         let mut tx = sqlx::Connection::begin(&mut *db).await?;
         preflight::constraints(&mut tx, staging).await?;
         progress.check()?;
-        mapping::prepare(&mut tx, progress, staging, &mut src)
+        mapping::prepare(&mut tx, progress, staging)
             .await
             .context("preparing v1 folds")?;
         let mut plan = Vec::new();
@@ -822,7 +822,7 @@ async fn execute_connected(
             .map_err(|e| verify::failure(table, e))?;
             rows.insert(table.into(), summary);
         }
-        verify::integrity(&mut snapshot, source_db.as_mut())
+        verify::integrity(&mut snapshot)
             .await
             .map_err(|e| match MigrationError::sanitize(e) {
                 error @ MigrationError::VerifyFailed { .. } => error,
@@ -906,6 +906,8 @@ async fn partitions(
             "provider_allowance_samples"
                 | "worker_telemetry_buckets"
                 | "worker_telemetry_gpu_buckets"
+                | "usage_rollups_15m"
+                | "model_rollups_15m"
         ) {
             continue;
         }

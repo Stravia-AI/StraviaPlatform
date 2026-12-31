@@ -1119,6 +1119,23 @@ impl ContentSummary {
 
 /// 内容端点一次请求允许的最大 id 数。
 pub const MAX_OBSERVATION_CONTENT_IDS: usize = 256;
+pub const MAX_OBSERVATION_CONTENT_INTERACTIONS: usize = 64;
+
+/// 在逐项鉴权及查询前统一限制交互范围。
+pub fn validate_content_interactions(interactions: &[String]) -> Result<(), ObservationQueryError> {
+    if !(1..=MAX_OBSERVATION_CONTENT_INTERACTIONS).contains(&interactions.len())
+        || interactions.iter().any(|id| {
+            id.is_empty()
+                || id.len() > 256
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+    {
+        return Err(ObservationQueryError::InvalidFilter);
+    }
+    Ok(())
+}
 
 /// 内容端点的结果：遮蔽后的正文与供条件请求使用的 ETag（不含引号）。
 pub struct ObservationContentBatch {
@@ -1159,6 +1176,7 @@ pub struct ObservationContent {
 
 /// 读取侧的内部结果：对外正文加上只用于 ETag 的内容摘要，摘要不进入响应。
 pub struct VisibleContent {
+    pub owners: Vec<String>,
     pub content: ObservationContent,
     pub digest: crate::content_store::ContentDigest,
 }

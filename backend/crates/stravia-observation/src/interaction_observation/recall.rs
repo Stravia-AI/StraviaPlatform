@@ -616,10 +616,10 @@ impl RecallInteraction<'_> {
         let Some((sequence, tool_id)) = row else {
             return Ok(None);
         };
-        let sql = "SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,e.rejection_id,e.kind,e.attrs FROM observation_events e WHERE e.interaction_id=$1 AND (e.sequence=$2 OR (e.sequence>$2 AND ((e.kind='platform_tool_finished' AND e.tool_id=$3) OR (e.kind='client_tool_result' AND EXISTS (SELECT 1 FROM observation_event_contents tr WHERE tr.sequence=e.sequence AND tr.tool_id=$3))))) ORDER BY e.sequence";
+        macro_rules! tool_query { ($matches:literal) => {concat!("SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,e.rejection_id,e.kind,e.attrs FROM observation_events e WHERE e.interaction_id=$1 AND (e.sequence=$2 OR (e.sequence>$2 AND ((e.kind='platform_tool_finished' AND e.tool_id=$3) OR (e.kind='client_tool_result' AND ",$matches,")))) ORDER BY e.sequence")};}
         let mut events = match store {
             ObservationStore::Sqlite(pool, _) => query::map_sqlite_events(
-                sqlx::query(sql)
+                sqlx::query(tool_query!("EXISTS (SELECT 1 FROM observation_event_contents tr WHERE tr.sequence=e.sequence AND tr.tool_id=$3)"))
                     .bind(&self.id)
                     .bind(sequence)
                     .bind(tool_id.as_deref())
@@ -627,7 +627,7 @@ impl RecallInteraction<'_> {
                     .await?,
             )?,
             ObservationStore::Postgres(pool, _) => query::map_postgres_events(
-                sqlx::query(sql)
+                sqlx::query(tool_query!("$3=ANY(e.tool_ids)"))
                     .bind(&self.id)
                     .bind(sequence)
                     .bind(tool_id.as_deref())

@@ -98,7 +98,7 @@ pub async fn fingerprint(
 }
 
 mod direct;
-pub use direct::{DIRECT, NODE_PARTS, direct};
+pub use direct::{DIRECT, direct};
 
 pub fn text<'a>(bytes: &'a [u8], table: &str, column: &str, id: i64) -> Result<&'a [u8]> {
     std::str::from_utf8(bytes).map_err(|_| preflight::row(table, column, "invalid_utf8", id))?;

@@ -110,18 +110,20 @@ export const observations = {
       'events',
     ),
   contents: async (
+    interactionIds: string[],
     ids: number[],
     etag: string | null,
     project_id?: string,
     onReplay?: () => void,
     signal?: AbortSignal,
   ): Promise<ObservationContentsResponse> => {
+    const query = { interaction_ids: interactionIds.join(','), ids: ids.join(','), project_id }
     const { data, response, error } = await observationContents({
       ...adminSdk,
       signal,
       ...(onReplay ? { fetch: observationFetch(onReplay) } : {}),
       throwOnError: false,
-      query: { ids: ids.join(','), project_id },
+      query,
       headers: etag === null ? {} : { 'If-None-Match': etag },
       cache: 'no-store',
     })

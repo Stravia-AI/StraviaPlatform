@@ -1327,13 +1327,13 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
                         return Ok(removed);
                     }
                     // 在同一语句快照读取级联删除前的正文引用。
-                    let (count, released): (i64, Vec<i64>) = sqlx::query_as("WITH deleted AS (
+                    let (count, scopes): (i64, Vec<i64>) = sqlx::query_as("WITH deleted AS (
                         DELETE FROM history_markers m WHERE reference=ANY($1)
                         AND (pending_until <= $2 OR published_at <= $3)
                         AND NOT EXISTS (SELECT 1 FROM turn_node_markers r WHERE r.reference=m.reference)
                         AND NOT EXISTS (SELECT 1 FROM public_tool_executions p WHERE p.marker_reference=m.reference)
                         RETURNING reference)
-                        SELECT count(*), ARRAY(SELECT content_id FROM history_marker_contents JOIN deleted USING(reference)) FROM deleted")
+                        SELECT count(*), ARRAY(SELECT DISTINCT c.scope_id FROM history_marker_contents r JOIN deleted USING(reference) JOIN contents c ON c.id=r.content_id) FROM deleted")
                         .bind(&claimed).bind(now).bind(threshold).fetch_one(&mut *tx).await.map_err(storage)?;
                     sqlx::query(
                         "UPDATE history_markers SET gc_candidate_at=NULL WHERE reference=ANY($1)",
@@ -1342,9 +1342,11 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
                     .execute(&mut *tx)
                     .await
                     .map_err(storage)?;
-                    crate::content_store::postgres::enqueue_unreferenced(&mut tx, &released)
+                    sqlx::query(crate::content_store::postgres::DIRTY_SCOPES)
+                        .bind(scopes)
+                        .execute(&mut *tx)
                         .await
-                        .map_err(segment_storage)?;
+                        .map_err(storage)?;
                     tx.commit().await.map_err(storage)?;
                     removed += count as u64;
                 }

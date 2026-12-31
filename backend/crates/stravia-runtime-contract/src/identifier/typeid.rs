@@ -19,7 +19,7 @@ use uuid::{ContextV7, Timestamp, Uuid};
 
 pub const TYPEID_SUFFIX_LEN: usize = 26;
 
-const BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+pub(super) const BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 /// TypeID 规范前缀表（编译期穷举，消除裸字符串前缀拼写错误）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -530,7 +530,7 @@ pub fn decode_uuid_base32(suffix: &str) -> Option<Uuid> {
 }
 
 #[inline]
-fn decode_base32_char(ch: u8) -> Option<u8> {
+pub(super) fn decode_base32_char(ch: u8) -> Option<u8> {
     match ch {
         b'0'..=b'9' => Some(ch - b'0'),
         b'a'..=b'h' => Some(ch - b'a' + 10),

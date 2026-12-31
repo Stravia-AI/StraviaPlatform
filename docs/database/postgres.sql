@@ -1,5 +1,5 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0015
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0021
 -- (backend/migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
@@ -70,6 +70,34 @@ COMMENT ON EXTENSION pg_trgm IS 'text similarity measurement and index searching
 
 
 --
+-- Name: delete_provider_samples(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delete_provider_samples() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    DELETE FROM provider_allowance_samples WHERE provider_id = OLD.id;
+    DELETE FROM provider_allowance_samples_v2 WHERE provider_id = OLD.id;
+    RETURN OLD;
+END $$;
+
+
+--
+-- Name: delete_worker_telemetry(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delete_worker_telemetry() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    -- 同月 GPU 叶子由复合外键级联。
+    DELETE FROM worker_telemetry_buckets WHERE worker_id = OLD.id;
+    RETURN OLD;
+END $$;
+
+
+--
 -- Name: ensure_observation_projection(regclass, regclass); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -99,6 +127,42 @@ CREATE FUNCTION public.ensure_observation_projection(parent regclass, child regc
             RAISE EXCEPTION 'invalid projection trigger on %', child;
         END IF;
     END $$;
+
+
+--
+-- Name: rpm_window_hits(smallint, text, timestamp with time zone); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rpm_window_hits(s smallint, subject text, as_of timestamp with time zone) RETURNS TABLE(started timestamp with time zone, hits integer, offsets_us integer[])
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT window_start, coalesce(cardinality(active), request_count), active
+    FROM (
+        SELECT window_start, request_count,
+            CASE WHEN c.offsets_us IS NOT NULL AND
+                      (window_start <= as_of - interval '60 seconds' OR window_start + interval '1 second' > as_of)
+                 THEN ARRAY(SELECT us FROM unnest(c.offsets_us) us
+                            WHERE window_start + us * interval '1 microsecond' > as_of - interval '60 seconds'
+                              AND window_start + us * interval '1 microsecond' <= as_of)
+                 ELSE c.offsets_us END AS active
+        FROM rpm_window_counters c
+        WHERE scope = s AND subject_id = subject
+          AND window_start >= date_trunc('second', as_of) - interval '60 seconds' AND window_start <= as_of
+          AND (c.offsets_us IS NOT NULL OR window_start > as_of - interval '60 seconds')
+    ) buckets
+$$;
+
+
+--
+-- Name: stravia_prefix_bytes(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stravia_prefix_bytes(value text) RETURNS bytea
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+    AS $$
+    SELECT CASE WHEN length(value)=64 AND translate(value,'0123456789abcdefABCDEF','')=''
+        THEN decode(value,'hex') ELSE sha256(convert_to(value,'UTF8')) END
+$$;
 
 
 --
@@ -401,6 +465,16 @@ CREATE TABLE public.cli_grants (
 
 
 --
+-- Name: content_gc_dirty_scopes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.content_gc_dirty_scopes (
+    scope_id bigint NOT NULL,
+    marked_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL
+);
+
+
+--
 -- Name: content_scopes; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -438,12 +512,17 @@ CREATE TABLE public.contents (
     body bytea,
     external_key text,
     gc_candidate_at timestamp with time zone,
+    created_xid xid8 DEFAULT pg_current_xact_id() NOT NULL,
+    gc_mark_xid xid8,
+    legacy_digest bytea,
     CONSTRAINT contents_check CHECK ((((storage_kind = 0) AND (body IS NOT NULL) AND (external_key IS NULL)) OR ((storage_kind = 1) AND (body IS NULL) AND (external_key IS NOT NULL) AND (length(btrim(external_key)) > 0)))),
     CONSTRAINT contents_digest_check CHECK ((octet_length(digest) = 32)),
     CONSTRAINT contents_format_check CHECK ((format = ANY (ARRAY[0, 1]))),
+    CONSTRAINT contents_legacy_digest_check CHECK ((octet_length(legacy_digest) = 32)),
     CONSTRAINT contents_raw_len_check CHECK ((raw_len >= 0)),
     CONSTRAINT contents_storage_kind_check CHECK ((storage_kind = ANY (ARRAY[0, 1])))
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='500', autovacuum_vacuum_cost_limit='1000');
 ALTER TABLE ONLY public.contents ALTER COLUMN body SET STORAGE EXTERNAL;
 
 
@@ -525,7 +604,8 @@ CREATE TABLE public.history_marker_contents (
     ordinal bigint NOT NULL,
     content_id bigint NOT NULL,
     CONSTRAINT history_marker_contents_ordinal_check CHECK ((ordinal >= 0))
-);
+)
+WITH (autovacuum_vacuum_scale_factor='0.05', autovacuum_vacuum_threshold='200');
 
 
 --
@@ -828,7 +908,7 @@ CREATE TABLE public.model_rollups_15m (
     cache_write_tokens_sum bigint DEFAULT 0 NOT NULL,
     cache_write_tokens_known bigint DEFAULT 0 NOT NULL
 )
-WITH (fillfactor='75', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
+PARTITION BY RANGE (bucket_start);
 
 
 --
@@ -944,23 +1024,6 @@ PARTITION BY RANGE (partition_day);
 
 
 --
--- Name: observation_event_contents; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.observation_event_contents (
-    partition_day date NOT NULL,
-    sequence bigint NOT NULL,
-    ordinal bigint NOT NULL,
-    content_id bigint NOT NULL,
-    tool_id text,
-    is_error boolean,
-    CONSTRAINT observation_event_contents_check CHECK (((tool_id IS NULL) = (is_error IS NULL))),
-    CONSTRAINT observation_event_contents_ordinal_check CHECK ((ordinal >= 0))
-)
-PARTITION BY RANGE (partition_day);
-
-
---
 -- Name: observation_event_keys; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -991,6 +1054,10 @@ CREATE TABLE public.observation_events (
     item_ordinal bigint,
     complete boolean,
     envelope bytea,
+    content_ids bigint[],
+    tool_ids text[],
+    tool_is_errors boolean[],
+    CONSTRAINT obs_events_content_arrays_chk CHECK ((((content_ids IS NULL) OR (cardinality(content_ids) > 0)) AND ((tool_ids IS NULL) = (tool_is_errors IS NULL)) AND ((tool_ids IS NULL) OR ((content_ids IS NOT NULL) AND (cardinality(tool_ids) = cardinality(content_ids)) AND (cardinality(tool_is_errors) = cardinality(content_ids)))))),
     CONSTRAINT observation_events_check CHECK ((((item_ordinal IS NULL) AND (complete IS NULL) AND (model_turn_id IS NULL) AND (attempt_id IS NULL) AND (envelope IS NULL)) OR ((item_ordinal IS NOT NULL) AND (item_ordinal >= 0) AND (complete IS NOT NULL) AND (interaction_id IS NOT NULL) AND (run_id IS NOT NULL) AND (kind = ANY (ARRAY['model_thinking'::text, 'client_visible_content'::text])))))
 )
 PARTITION BY RANGE (partition_day);
@@ -1139,7 +1206,8 @@ CREATE TABLE public.prompt_admissions (
     CONSTRAINT prompt_admissions_history_count_check CHECK ((history_count >= 0)),
     CONSTRAINT prompt_admissions_ordinal_check CHECK ((ordinal >= 0)),
     CONSTRAINT prompt_admissions_user_turn_index_check CHECK (((user_turn_index IS NULL) OR (user_turn_index >= 0)))
-);
+)
+WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='500');
 
 
 --
@@ -1179,7 +1247,8 @@ CREATE TABLE public.provider_allowance_latest (
     lease_owner text,
     lease_until timestamp with time zone,
     CONSTRAINT provider_allowance_latest_check CHECK (((lease_owner IS NULL) = (lease_until IS NULL)))
-);
+)
+WITH (fillfactor='70', autovacuum_vacuum_scale_factor='0.01', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -1622,6 +1691,7 @@ CREATE UNLOGGED TABLE public.rpm_window_counters (
     subject_id text NOT NULL,
     window_start timestamp with time zone NOT NULL,
     request_count integer DEFAULT 0 NOT NULL,
+    offsets_us integer[],
     CONSTRAINT rpm_window_counters_request_count_check CHECK ((request_count >= 0)),
     CONSTRAINT rpm_window_counters_scope_check CHECK ((scope = ANY (ARRAY[1, 2, 3, 4, 5]))),
     CONSTRAINT rpm_window_counters_subject_id_check CHECK ((length(btrim(subject_id)) > 0))
@@ -1675,9 +1745,12 @@ CREATE TABLE public.stats_rollup_outbox (
     bucket_start timestamp with time zone NOT NULL,
     payload jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    dead boolean DEFAULT false NOT NULL,
+    retry_at timestamp with time zone,
     CONSTRAINT stats_rollup_outbox_payload_check CHECK ((jsonb_typeof(payload) = 'object'::text)),
     CONSTRAINT stats_rollup_outbox_source_kind_check CHECK ((source_kind = ANY (ARRAY[1, 2, 3, 4])))
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.01', autovacuum_vacuum_threshold='50', autovacuum_vacuum_cost_limit='1000');
 
 
 --
@@ -1775,26 +1848,14 @@ CREATE TABLE public.turn_node_compactions (
 
 
 --
--- Name: turn_node_contents; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.turn_node_contents (
-    node_pk bigint NOT NULL,
-    scope_id bigint NOT NULL,
-    ordinal bigint NOT NULL,
-    content_id bigint NOT NULL,
-    CONSTRAINT turn_node_contents_ordinal_check CHECK ((ordinal >= 0))
-);
-
-
---
 -- Name: turn_node_markers; Type: TABLE; Schema: public; Owner: -
 --
 
 CREATE TABLE public.turn_node_markers (
     node_pk bigint NOT NULL,
     reference text NOT NULL
-);
+)
+WITH (autovacuum_vacuum_scale_factor='0.05', autovacuum_vacuum_threshold='200');
 
 
 --
@@ -1823,18 +1884,27 @@ CREATE TABLE public.turn_nodes (
     gc_candidate_at timestamp with time zone,
     created_at timestamp with time zone NOT NULL,
     prefix_namespace text,
-    prefix_fingerprint text,
+    prefix_fingerprint bytea,
     prefix_item_count bigint,
     prefix_completed_at timestamp with time zone,
     prefix_projection_version bigint,
-    prefix_controls_fingerprint text,
-    prefix_context_fingerprint text,
+    prefix_controls_fingerprint bytea,
+    prefix_context_fingerprint bytea,
     atomic_checkpoint_principal text,
     atomic_checkpoint_id text,
+    content_ids bigint[] DEFAULT '{}'::bigint[] NOT NULL,
+    created_xid xid8 DEFAULT pg_current_xact_id() NOT NULL,
+    is_checkpoint boolean DEFAULT false NOT NULL,
+    prev_checkpoint_pk bigint,
     CONSTRAINT turn_nodes_check CHECK (((atomic_checkpoint_principal IS NULL) = (atomic_checkpoint_id IS NULL))),
     CONSTRAINT turn_nodes_kind_check CHECK ((kind = ANY (ARRAY['response'::text, 'agent'::text, 'web_search'::text]))),
-    CONSTRAINT turn_nodes_payload_version_check CHECK ((payload_version > 0))
-);
+    CONSTRAINT turn_nodes_payload_version_check CHECK ((payload_version > 0)),
+    CONSTRAINT turn_nodes_prefix_context_fingerprint_check CHECK ((octet_length(prefix_context_fingerprint) = 32)),
+    CONSTRAINT turn_nodes_prefix_controls_fingerprint_check CHECK ((octet_length(prefix_controls_fingerprint) = 32)),
+    CONSTRAINT turn_nodes_prefix_fingerprint_check CHECK ((octet_length(prefix_fingerprint) = 32)),
+    CONSTRAINT turn_nodes_prev_checkpoint_valid CHECK (((prev_checkpoint_pk IS NULL) OR (is_checkpoint AND (parent_pk IS NOT NULL) AND (prev_checkpoint_pk <> node_pk))))
+)
+WITH (fillfactor='90', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='500');
 ALTER TABLE ONLY public.turn_nodes ALTER COLUMN payload SET STORAGE EXTERNAL;
 
 
@@ -1919,7 +1989,7 @@ CREATE TABLE public.usage_rollups_15m (
     CONSTRAINT usage_rollups_15m_tenant_id_check CHECK ((length(btrim(tenant_id)) > 0)),
     CONSTRAINT usage_rollups_15m_tps_excluded_attempt_count_check CHECK ((tps_excluded_attempt_count >= 0))
 )
-WITH (fillfactor='75', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
+PARTITION BY RANGE (bucket_start);
 ALTER TABLE ONLY public.usage_rollups_15m ALTER COLUMN tenant_id SET STATISTICS 1000;
 ALTER TABLE ONLY public.usage_rollups_15m ALTER COLUMN owner_user_id SET STATISTICS 1000;
 
@@ -1970,7 +2040,8 @@ CREATE TABLE public.vendor_atomic_cells (
     revision bigint NOT NULL,
     payload bytea,
     journal_head text
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -1986,7 +2057,8 @@ CREATE TABLE public.vendor_atomic_checkpoint_cells (
     revision bigint NOT NULL,
     payload bytea,
     journal_head text
-);
+)
+WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -2002,7 +2074,8 @@ CREATE TABLE public.vendor_atomic_checkpoints (
     boundary_head text,
     model_turn_cursor text,
     fork_count bigint DEFAULT 0 NOT NULL
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -2063,7 +2136,8 @@ CREATE TABLE public.vendor_atomic_lineages (
     boundary_head text,
     model_turn_cursor text,
     branched boolean DEFAULT false NOT NULL
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -2646,6 +2720,14 @@ ALTER TABLE ONLY public.cli_grants
 
 
 --
+-- Name: content_gc_dirty_scopes content_gc_dirty_scopes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.content_gc_dirty_scopes
+    ADD CONSTRAINT content_gc_dirty_scopes_pkey PRIMARY KEY (scope_id);
+
+
+--
 -- Name: content_scopes content_scopes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2675,14 +2757,6 @@ ALTER TABLE ONLY public.contents
 
 ALTER TABLE ONLY public.contents
     ADD CONSTRAINT contents_scope_id_digest_key UNIQUE (scope_id, digest);
-
-
---
--- Name: contents contents_scope_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.contents
-    ADD CONSTRAINT contents_scope_id_id_key UNIQUE (scope_id, id);
 
 
 --
@@ -2907,14 +2981,6 @@ ALTER TABLE ONLY public.native_compactions
 
 ALTER TABLE ONLY public.observation_ephemeral_refs
     ADD CONSTRAINT observation_ephemeral_refs_pkey PRIMARY KEY (principal, ref_kind, ref_key, run_id, partition_day);
-
-
---
--- Name: observation_event_contents observation_event_contents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.observation_event_contents
-    ADD CONSTRAINT observation_event_contents_pkey PRIMARY KEY (sequence, ordinal, partition_day);
 
 
 --
@@ -3222,22 +3288,6 @@ ALTER TABLE ONLY public.turn_node_compactions
 
 
 --
--- Name: turn_node_contents turn_node_contents_node_pk_content_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_node_contents
-    ADD CONSTRAINT turn_node_contents_node_pk_content_id_key UNIQUE (node_pk, content_id);
-
-
---
--- Name: turn_node_contents turn_node_contents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_node_contents
-    ADD CONSTRAINT turn_node_contents_pkey PRIMARY KEY (node_pk, ordinal);
-
-
---
 -- Name: turn_node_markers turn_node_markers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3259,14 +3309,6 @@ ALTER TABLE ONLY public.turn_node_redaction_mappings
 
 ALTER TABLE ONLY public.turn_nodes
     ADD CONSTRAINT turn_nodes_id_key UNIQUE (id);
-
-
---
--- Name: turn_nodes turn_nodes_node_pk_scope_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_nodes
-    ADD CONSTRAINT turn_nodes_node_pk_scope_id_key UNIQUE (node_pk, scope_id);
 
 
 --
@@ -3697,10 +3739,10 @@ CREATE UNIQUE INDEX idx_cli_grants_refresh ON public.cli_grants USING btree (ref
 
 
 --
--- Name: idx_contents_gc_candidate; Type: INDEX; Schema: public; Owner: -
+-- Name: idx_contents_legacy_digest; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_contents_gc_candidate ON public.contents USING btree (gc_candidate_at, id) WHERE (gc_candidate_at IS NOT NULL);
+CREATE INDEX idx_contents_legacy_digest ON public.contents USING btree (legacy_digest) WHERE (legacy_digest IS NOT NULL);
 
 
 --
@@ -3973,7 +4015,7 @@ CREATE INDEX idx_model_changes_search_trgm ON public.model_changes USING gin (se
 -- Name: idx_model_rollups_15m_window; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_model_rollups_15m_window ON public.model_rollups_15m USING btree (filter_scope, model_kind, bucket_start);
+CREATE INDEX idx_model_rollups_15m_window ON ONLY public.model_rollups_15m USING btree (filter_scope, model_kind, bucket_start);
 
 
 --
@@ -4089,20 +4131,6 @@ CREATE INDEX idx_observation_ephemeral_refs_run ON ONLY public.observation_ephem
 
 
 --
--- Name: idx_observation_event_contents_content; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_observation_event_contents_content ON ONLY public.observation_event_contents USING btree (content_id);
-
-
---
--- Name: idx_observation_event_contents_tool; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_observation_event_contents_tool ON ONLY public.observation_event_contents USING btree (tool_id, sequence) WHERE (tool_id IS NOT NULL);
-
-
---
 -- Name: idx_observation_event_keys_day; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4163,6 +4191,13 @@ CREATE INDEX idx_observation_events_run ON ONLY public.observation_events USING 
 --
 
 CREATE INDEX idx_observation_events_tool ON ONLY public.observation_events USING btree (tool_id, sequence) WHERE (tool_id IS NOT NULL);
+
+
+--
+-- Name: idx_observation_events_tool_ids; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_observation_events_tool_ids ON ONLY public.observation_events USING gin (tool_ids) WITH (fastupdate=off) WHERE (tool_ids IS NOT NULL);
 
 
 --
@@ -4369,6 +4404,13 @@ CREATE INDEX idx_spend_ledgers_next_reset ON public.spend_ledgers USING btree (n
 
 
 --
+-- Name: idx_stats_rollup_outbox_live; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_stats_rollup_outbox_live ON public.stats_rollup_outbox USING btree (id) WHERE (NOT dead);
+
+
+--
 -- Name: idx_target_attempts_analytics; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4425,13 +4467,6 @@ CREATE INDEX idx_turn_node_compactions_record ON public.turn_node_compactions US
 
 
 --
--- Name: idx_turn_node_contents_content; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_turn_node_contents_content ON public.turn_node_contents USING btree (content_id);
-
-
---
 -- Name: idx_turn_node_markers_reference; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4453,10 +4488,10 @@ CREATE INDEX idx_turn_nodes_atomic_checkpoint ON public.turn_nodes USING btree (
 
 
 --
--- Name: idx_turn_nodes_created_at; Type: INDEX; Schema: public; Owner: -
+-- Name: idx_turn_nodes_created_xid; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_turn_nodes_created_at ON public.turn_nodes USING btree (created_at, node_pk);
+CREATE INDEX idx_turn_nodes_created_xid ON public.turn_nodes USING brin ((((created_xid)::text)::numeric)) WITH (pages_per_range='32', autosummarize='on');
 
 
 --
@@ -4488,6 +4523,13 @@ CREATE INDEX idx_turn_nodes_prefix_projection ON public.turn_nodes USING btree (
 
 
 --
+-- Name: idx_turn_nodes_prev_checkpoint; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_turn_nodes_prev_checkpoint ON public.turn_nodes USING btree (prev_checkpoint_pk) WHERE (prev_checkpoint_pk IS NOT NULL);
+
+
+--
 -- Name: idx_turn_nodes_scope; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4498,21 +4540,21 @@ CREATE INDEX idx_turn_nodes_scope ON public.turn_nodes USING btree (scope_id);
 -- Name: idx_usage_rollups_15m_end_user; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_usage_rollups_15m_end_user ON public.usage_rollups_15m USING btree (tenant_id, end_user_id, bucket_start) WHERE (end_user_id IS NOT NULL);
+CREATE INDEX idx_usage_rollups_15m_end_user ON ONLY public.usage_rollups_15m USING btree (tenant_id, end_user_id, bucket_start) WHERE (end_user_id IS NOT NULL);
 
 
 --
 -- Name: idx_usage_rollups_15m_owner_user; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_usage_rollups_15m_owner_user ON public.usage_rollups_15m USING btree (owner_user_id, bucket_start) WHERE (owner_user_id IS NOT NULL);
+CREATE INDEX idx_usage_rollups_15m_owner_user ON ONLY public.usage_rollups_15m USING btree (owner_user_id, bucket_start) WHERE (owner_user_id IS NOT NULL);
 
 
 --
 -- Name: idx_usage_rollups_15m_window; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_usage_rollups_15m_window ON public.usage_rollups_15m USING btree (scope, bucket_start);
+CREATE INDEX idx_usage_rollups_15m_window ON ONLY public.usage_rollups_15m USING btree (scope, bucket_start);
 
 
 --
@@ -4562,6 +4604,13 @@ CREATE INDEX idx_vendor_atomic_checkpoint_cells_journal_head ON public.vendor_at
 --
 
 CREATE INDEX idx_vendor_atomic_checkpoint_cells_provider ON public.vendor_atomic_checkpoint_cells USING btree (provider_id, vendor_id);
+
+
+--
+-- Name: idx_vendor_atomic_checkpoints_admission; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_vendor_atomic_checkpoints_admission ON public.vendor_atomic_checkpoints USING btree (principal, admission_id);
 
 
 --
@@ -4810,6 +4859,20 @@ CREATE STATISTICS public.stats_turn_nodes_scope_kind (ndistinct, dependencies) O
 
 
 --
+-- Name: providers delete_provider_samples; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER delete_provider_samples AFTER DELETE ON public.providers FOR EACH ROW EXECUTE FUNCTION public.delete_provider_samples();
+
+
+--
+-- Name: workers delete_worker_telemetry; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER delete_worker_telemetry AFTER DELETE ON public.workers FOR EACH ROW EXECUTE FUNCTION public.delete_worker_telemetry();
+
+
+--
 -- Name: admin_sessions admin_sessions_identity_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4954,14 +5017,6 @@ ALTER TABLE ONLY public.native_compactions
 
 
 --
--- Name: observation_event_contents observation_event_contents_content_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_event_contents
-    ADD CONSTRAINT observation_event_contents_content_id_fkey FOREIGN KEY (content_id) REFERENCES public.contents(id) ON DELETE RESTRICT;
-
-
---
 -- Name: project_models project_models_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5015,22 +5070,6 @@ ALTER TABLE ONLY public.provider_allowance_reset_baselines
 
 ALTER TABLE ONLY public.provider_allowance_reset_requests
     ADD CONSTRAINT provider_allowance_reset_requests_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id) ON DELETE CASCADE;
-
-
---
--- Name: provider_allowance_samples provider_allowance_samples_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.provider_allowance_samples
-    ADD CONSTRAINT provider_allowance_samples_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id) ON DELETE CASCADE;
-
-
---
--- Name: provider_allowance_samples_v2 provider_allowance_samples_v2_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.provider_allowance_samples_v2
-    ADD CONSTRAINT provider_allowance_samples_v2_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id) ON DELETE CASCADE;
 
 
 --
@@ -5122,22 +5161,6 @@ ALTER TABLE ONLY public.turn_node_compactions
 
 
 --
--- Name: turn_node_contents turn_node_contents_node_pk_scope_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_node_contents
-    ADD CONSTRAINT turn_node_contents_node_pk_scope_id_fkey FOREIGN KEY (node_pk, scope_id) REFERENCES public.turn_nodes(node_pk, scope_id) ON DELETE CASCADE;
-
-
---
--- Name: turn_node_contents turn_node_contents_scope_id_content_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.turn_node_contents
-    ADD CONSTRAINT turn_node_contents_scope_id_content_id_fkey FOREIGN KEY (scope_id, content_id) REFERENCES public.contents(scope_id, id) ON DELETE RESTRICT;
-
-
---
 -- Name: turn_node_markers turn_node_markers_node_pk_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5183,6 +5206,14 @@ ALTER TABLE ONLY public.turn_nodes
 
 ALTER TABLE ONLY public.turn_nodes
     ADD CONSTRAINT turn_nodes_parent_pk_scope_id_kind_fkey FOREIGN KEY (parent_pk, scope_id, kind) REFERENCES public.turn_nodes(node_pk, scope_id, kind) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
+-- Name: turn_nodes turn_nodes_prev_checkpoint_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.turn_nodes
+    ADD CONSTRAINT turn_nodes_prev_checkpoint_fk FOREIGN KEY (prev_checkpoint_pk, scope_id, kind) REFERENCES public.turn_nodes(node_pk, scope_id, kind) DEFERRABLE INITIALLY DEFERRED;
 
 
 --
@@ -5303,22 +5334,6 @@ ALTER TABLE ONLY public.worker_replica_routes
 
 ALTER TABLE ONLY public.worker_replica_routes
     ADD CONSTRAINT worker_replica_routes_worker_id_fkey FOREIGN KEY (worker_id) REFERENCES public.workers(id) ON DELETE CASCADE;
-
-
---
--- Name: worker_telemetry_buckets worker_telemetry_buckets_worker_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.worker_telemetry_buckets
-    ADD CONSTRAINT worker_telemetry_buckets_worker_id_fkey FOREIGN KEY (worker_id) REFERENCES public.workers(id) ON DELETE CASCADE;
-
-
---
--- Name: worker_telemetry_gpu_buckets worker_telemetry_gpu_buckets_worker_id_bucket_start_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.worker_telemetry_gpu_buckets
-    ADD CONSTRAINT worker_telemetry_gpu_buckets_worker_id_bucket_start_fkey FOREIGN KEY (worker_id, bucket_start) REFERENCES public.worker_telemetry_buckets(worker_id, bucket_start) ON DELETE CASCADE;
 
 
 --

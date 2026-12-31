@@ -1,4 +1,4 @@
-//! 不可变准入。发布者共享 epoch 行，删除/回收者独占；EE 的键共享锁仍由 stravia-db 取得。
+//! 不可变准入。发布和分批回收共享 epoch 行，全清独占；EE 的键共享锁仍由 stravia-db 取得。
 use super::{
     Connection, Pg18DomainStore,
     plugins::{PluginError, required},
@@ -256,27 +256,38 @@ impl PromptAdmissionStore for Pg18DomainStore {
         .collect()
     }
     async fn prune_before(&self, cutoff_ms: i64) -> anyhow::Result<u64> {
-        let mut tx = self.pool.primary().begin().await?;
-        exclusive(&mut tx).await?;
+        let cutoff = time(cutoff_ms)?;
         let mut total = 0;
         loop {
-            let count = sqlx::query(
-                "WITH victims AS (SELECT a.id FROM prompt_admissions a WHERE a.created_at<$1 AND \
-                 NOT EXISTS(SELECT FROM prompt_admissions c WHERE c.parent_id=a.id) ORDER BY \
-                 a.created_at,a.id LIMIT 256 FOR UPDATE) DELETE FROM prompt_admissions WHERE id \
-                 IN (SELECT id FROM victims)",
+            let mut tx = self.pool.primary().begin().await?;
+            // 与全清、整主体删除互斥，但不阻塞发布。正在接入子节点或被 EE 固定的行留待下次。
+            sqlx::query("SELECT epoch FROM prompt_admission_epoch WHERE id=1 FOR SHARE")
+                .fetch_one(&mut *tx)
+                .await?;
+            let victims: Vec<String> = sqlx::query_scalar(
+                "SELECT a.id FROM prompt_admissions a WHERE a.created_at<$1 AND \
+                 NOT EXISTS(SELECT FROM prompt_admissions c WHERE c.parent_id=a.id) \
+                 ORDER BY a.created_at,a.id LIMIT 256 FOR UPDATE OF a SKIP LOCKED",
             )
-            .bind(time(cutoff_ms)?)
+            .bind(cutoff)
+            .fetch_all(&mut *tx)
+            .await?;
+            if victims.is_empty() {
+                tx.commit().await?;
+                return Ok(total);
+            }
+            // 候选快照与取得行锁之间可能已有子节点提交。用新语句快照复核，避免 FK 拒绝整批。
+            let count = sqlx::query(
+                "DELETE FROM prompt_admissions a WHERE a.id=ANY($1) AND \
+                 NOT EXISTS(SELECT FROM prompt_admissions c WHERE c.parent_id=a.id)",
+            )
+            .bind(&victims)
             .execute(&mut *tx)
             .await?
             .rows_affected();
-            if count == 0 {
-                break;
-            }
+            tx.commit().await?;
             total += count;
         }
-        tx.commit().await?;
-        Ok(total)
     }
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64> {
         required(&[principal])?;

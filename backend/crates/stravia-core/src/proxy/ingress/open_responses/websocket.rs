@@ -264,14 +264,19 @@ struct StreamForwardProgress {
 
 impl StreamForwardProgress {
     fn observe_delivered(&mut self, event: &str) {
-        let Ok(body) = serde_json::from_str::<Value>(event) else {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some((kind, sequence)) = crate::proxy::ingress::host_json::event(event)
+            && !matches!(kind, "response.created" | "response.failed")
+        {
+            self.observe_sequence(sequence);
+            return;
+        }
+        let Ok(mut body) = serde_json::from_str::<Value>(event) else {
             return;
         };
-        if let Some(sequence_number) = body.get("sequence_number").and_then(Value::as_u64) {
-            self.next_sequence_number = self.next_sequence_number.max(sequence_number + 1);
-        }
+        self.observe_sequence(body.get("sequence_number").and_then(Value::as_u64));
         if body.get("type").and_then(Value::as_str) == Some("response.created") {
-            self.response = body.get("response").cloned();
+            self.response = body.get_mut("response").map(Value::take);
         }
         if body.get("type").and_then(Value::as_str) == Some("response.failed") {
             self.terminal_failure = Some(
@@ -282,6 +287,33 @@ impl StreamForwardProgress {
             );
         }
     }
+
+    fn observe_sequence(&mut self, sequence: Option<u64>) {
+        if let Some(number) = sequence {
+            self.next_sequence_number = self.next_sequence_number.max(number + 1);
+        }
+    }
+}
+
+fn terminal_event(text: &str) -> bool {
+    let terminal = |kind: &str| {
+        matches!(
+            kind,
+            "response.completed" | "response.failed" | "response.incomplete"
+        )
+    };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some((kind, _)) = crate::proxy::ingress::host_json::event(text) {
+        return terminal(kind);
+    }
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .is_some_and(|event| {
+            event
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(terminal)
+        })
 }
 
 async fn serve(
@@ -298,14 +330,7 @@ async fn serve(
     let writer = tokio::spawn(async move {
         while let Some(message) = outgoing_rx.recv().await {
             if let Message::Text(text) = &message.message
-                && serde_json::from_str::<Value>(text)
-                    .ok()
-                    .is_some_and(|event| {
-                        matches!(
-                            event.get("type").and_then(Value::as_str),
-                            Some("response.completed" | "response.failed" | "response.incomplete")
-                        )
-                    })
+                && terminal_event(text)
             {
                 writer_terminal_started.store(true, Ordering::Release);
             }
@@ -1204,6 +1229,29 @@ mod tests {
         assert!(origins.allows("https://console.example"));
         assert!(origins.allows("tauri://localhost"));
         assert!(!origins.allows("https://console.example.attacker.test"));
+    }
+
+    #[test]
+    fn stream_metadata_preserves_duplicate_keys_and_delivery_progress() {
+        assert!(!terminal_event(
+            r#"{"type":"response.failed","type":"response.output_text.delta"}"#
+        ));
+        assert!(terminal_event(
+            r#"{"type":"delta","type":"response.completed"}"#
+        ));
+        assert!(!terminal_event(r#"{"type":"response.completed"} extra"#));
+        let mut progress = StreamForwardProgress::default();
+        progress.observe_delivered(
+            r#"{"type":"response.created","sequence_number":0,"response":{"id":"r"}}"#,
+        );
+        assert_eq!(progress.response.as_ref().unwrap()["id"], "r");
+        progress.observe_delivered(
+            r#"{"type":"response.output_text.delta","sequence_number":7,"delta":"\ud83c\udfb5"}"#,
+        );
+        assert_eq!(progress.next_sequence_number, 8);
+        progress.observe_delivered(r#"{"type":"response.failed","sequence_number":10,"response":{"error":{"code":"failed"}}}"#);
+        assert_eq!(progress.terminal_failure.as_deref(), Some("failed"));
+        assert_eq!(progress.next_sequence_number, 11);
     }
 
     #[tokio::test]

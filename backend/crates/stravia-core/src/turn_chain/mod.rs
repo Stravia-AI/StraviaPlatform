@@ -4,6 +4,15 @@ use std::time::Duration;
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::turn_chain::*;
 
+// SQLite LEFT JOIN 的 NULL 须在组装逻辑节点时按存储损坏处理，不能变成 SQL 解码错误。
+struct AncestorPayload(Option<content::StoredPayload>);
+
+impl From<Option<Vec<u8>>> for AncestorPayload {
+    fn from(payload: Option<Vec<u8>>) -> Self {
+        Self(payload.map(content::StoredPayload::Encoded))
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct StoredAncestorRow {
     node_pk: i64,
@@ -13,7 +22,8 @@ struct StoredAncestorRow {
     id: String,
     parent_id: Option<String>,
     payload_version: i64,
-    payload: Option<Vec<u8>>,
+    #[sqlx(try_from = "Option<Vec<u8>>")]
+    payload: AncestorPayload,
     created_at: i64,
 }
 

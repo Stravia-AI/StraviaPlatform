@@ -10,7 +10,6 @@ pub const DIRECT: &[&str] = &[
     "contents",
     "vendor_atomic_cells",
     "vendor_atomic_checkpoint_cells",
-    "turn_node_contents",
     "history_marker_contents",
     "turn_node_markers",
     "vendor_atomic_lineages",
@@ -18,34 +17,15 @@ pub const DIRECT: &[&str] = &[
     "vendor_atomic_checkpoints",
     "history_markers",
     "instance_window_counts",
-    "turn_nodes",
     "model_turn_observations",
     "target_attempt_observations",
     "observation_tail_sources",
-    "observation_events",
-    "observation_event_contents",
-];
-
-pub const NODE_PARTS: &[&str] = &[
-    "turn_node_payloads",
-    "turn_node_retention",
-    "turn_node_atomic_checkpoints",
-    "turn_node_gc",
 ];
 
 fn joins(table: &str) -> &'static str {
     match table {
-        "turn_nodes" => {
-            "LEFT JOIN turn_node_payloads p USING(node_pk) LEFT JOIN turn_node_retention r USING(node_pk) LEFT JOIN turn_node_atomic_checkpoints a USING(node_pk)"
-        }
         "model_turn_observations" | "target_attempt_observations" | "observation_tail_sources" => {
             "LEFT JOIN interaction_observations i ON i.id=s.interaction_id"
-        }
-        "observation_events" => {
-            "LEFT JOIN interaction_observations i ON i.id=s.interaction_id LEFT JOIN rejected_request_observations r ON r.id=s.rejection_id LEFT JOIN history_search_progress h ON h.interaction_id=s.interaction_id"
-        }
-        "observation_event_contents" => {
-            "LEFT JOIN observation_events e ON e.sequence=s.sequence LEFT JOIN interaction_observations i ON i.id=e.interaction_id LEFT JOIN rejected_request_observations r ON r.id=e.rejection_id"
         }
         _ => "",
     }
@@ -54,29 +34,14 @@ fn joins(table: &str) -> &'static str {
 fn expression(table: &str, col: &str, source: &[String]) -> Result<String> {
     Ok(match (table, col) {
         ("instance_window_counts", "shard_id") => "0",
+        ("contents", "legacy_digest") => "s.digest AS legacy_digest",
         ("contents", "gc_candidate_at") => {
             "CASE WHEN s.id IN (SELECT content_id FROM content_gc) THEN 1 END"
         }
         ("history_markers", "gc_candidate_at") => {
             "CASE WHEN s.reference IN (SELECT reference FROM history_marker_gc) THEN 1 END"
         }
-        ("turn_nodes", "gc_candidate_at") => {
-            "CASE WHEN s.node_pk IN (SELECT node_pk FROM turn_node_gc) THEN 1 END"
-        }
-        ("turn_nodes", "payload") => "p.payload",
-        ("turn_nodes", "deleting") => "coalesce(r.deleting,0)",
-        ("turn_nodes", "atomic_checkpoint_principal") => "a.principal",
-        ("turn_nodes", "atomic_checkpoint_id") => "a.checkpoint_id",
-        ("observation_events", "partition_day") => {
-            "coalesce(i.started_at,r.occurred_at,s.occurred_at)"
-        }
-        ("observation_event_contents", "partition_day") => {
-            "coalesce(i.started_at,r.occurred_at,e.occurred_at)"
-        }
         (_, "partition_day") => "i.started_at",
-        ("observation_events", "commit_xid") => {
-            "CASE WHEN s.sequence<=h.last_event_sequence THEN 0 ELSE 1 END"
-        }
         _ => {
             let name = mapping::source_column(source, col)
                 .ok_or_else(|| anyhow::anyhow!("missing mapping: {table}.{col}"))?;
@@ -98,7 +63,6 @@ struct Encoder<'a> {
     table: &'a str,
     cols: Vec<(String, String)>,
     now: i64,
-    xid: i64,
 }
 impl Encoder<'_> {
     fn encode(
@@ -112,16 +76,12 @@ impl Encoder<'_> {
         let id = fp.rows as i64 + 1;
         buf.extend(i16::try_from(self.cols.len())?.to_be_bytes());
         let mut generated = None;
+        let mut legacy_digest = None;
         for (i, (name, ty)) in self.cols.iter().enumerate() {
             let is_null = row.try_get_raw(i)?.is_null();
             // 与 fingerprint 的 SELECT 保持原列序；摘要只比较跨事务稳定的状态。
-            if name == "gc_candidate_at" || name == "commit_xid" {
-                let (flag, value) = if name == "commit_xid" {
-                    let tail = row.try_get::<i64, _>(i)? == 1;
-                    (tail, Some(if tail { self.xid } else { 3 }))
-                } else {
-                    (!is_null, (!is_null).then_some(self.now))
-                };
+            if name == "gc_candidate_at" {
+                let (flag, value) = (!is_null, (!is_null).then_some(self.now));
                 generated = Some((buf.len(), value));
                 field(buf, Some(&[u8::from(flag)]))?;
                 continue;
@@ -132,6 +92,21 @@ impl Encoder<'_> {
             }
             let dirty = |kind| preflight::row(self.table, name, kind, id);
             match ty.as_str() {
+                "bytea" if self.table == "contents" && name == "digest" => {
+                    let old: &[u8] = row.try_get(i)?;
+                    let digest = stravia_db::baseline::upgrade_content_digest(
+                        row.try_get("format")?,
+                        row.try_get("raw_len")?,
+                        row.try_get("body")?,
+                        old,
+                    )
+                    .map_err(|_| dirty("invalid_content"))?;
+                    legacy_digest = (old != digest).then_some(old);
+                    field(buf, Some(&digest))?;
+                }
+                "bytea" if self.table == "contents" && name == "legacy_digest" => {
+                    field(buf, legacy_digest)?
+                }
                 "bytea" => field(buf, Some(row.try_get::<&[u8], _>(i)?))?,
                 "text" => field(
                     buf,
@@ -179,7 +154,7 @@ impl Encoder<'_> {
         }
         fp.add(&buf[start..]);
         if let Some((offset, value)) = generated {
-            // 将摘要用的 1 字节布尔字段替换成 COPY 用的时间戳、xid8 或 NULL。
+            // 将摘要用的 1 字节布尔字段替换成 COPY 用的时间戳 或 NULL。
             if let Some(value) = value {
                 buf[offset..offset + 4].copy_from_slice(&8i32.to_be_bytes());
                 buf.splice(offset + 4..offset + 5, value.to_be_bytes());
@@ -252,7 +227,7 @@ pub async fn direct(
     migrate: bool,
     stop: &AtomicBool,
 ) -> Result<(String, Fingerprint)> {
-    let cols:Vec<(String,String)>=sqlx::query_as("SELECT attname::text,format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped AND attgenerated='' AND attname NOT IN ('storage_kind','external_key') ORDER BY attnum").bind(table).fetch_all(&mut *db).await?;
+    let cols:Vec<(String,String)>=sqlx::query_as("SELECT attname::text,format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped AND attgenerated='' AND attname NOT IN ('storage_kind','external_key','created_xid','gc_mark_xid') ORDER BY attnum").bind(table).fetch_all(&mut *db).await?;
     let source: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
         .bind(table)
         .fetch_all(&mut *src)
@@ -270,19 +245,7 @@ pub async fn direct(
     }
     let columns = names.join(",");
     let (now,plain):(i64,bool)=sqlx::query_as("SELECT (extract(epoch FROM now())*1000000)::bigint-946684800000000,relkind='r' FROM pg_class WHERE oid=to_regclass($1)").bind(table).fetch_one(&mut *db).await?;
-    let xid = if table == "observation_events" && migrate {
-        sqlx::query_scalar("SELECT pg_current_xact_id()::text::bigint")
-            .fetch_one(&mut *db)
-            .await?
-    } else {
-        0
-    };
-    let encoder = Encoder {
-        table,
-        cols,
-        now,
-        xid,
-    };
+    let encoder = Encoder { table, cols, now };
     // PostgreSQL 禁止在分区父表上使用 COPY FREEZE。
     let freeze = if plain { ", FREEZE" } else { "" };
     let sql =

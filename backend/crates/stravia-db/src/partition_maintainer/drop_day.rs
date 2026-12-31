@@ -19,14 +19,14 @@ pub(super) fn tail_cleanup_sql(child: &str) -> String {
 
 pub(super) fn append_cleanup(sql: &mut String, parent: &str, child: &str, day: Option<NaiveDate>) {
     match parent {
-        // 候选不等于删除授权。GC 在持有正文行锁后用新快照重检全部域和跨日引用。
-        "observation_event_contents" => {
-            let _ = write!(
-                sql,
-                "UPDATE contents SET gc_candidate_at=now() WHERE gc_candidate_at IS NULL AND id IN (SELECT content_id FROM {child});"
-            );
-        }
         "observation_events" => {
+            if day.is_none() {
+                let _ = write!(sql,"DO $dirty$ BEGIN IF to_regclass('content_gc_dirty_scopes') IS NOT NULL THEN
+                    INSERT INTO content_gc_dirty_scopes(scope_id)
+                    SELECT DISTINCT s.id FROM {child} e JOIN observation_member_index m ON m.id=e.interaction_id AND m.partition_day=e.partition_day
+                    JOIN content_scopes s ON s.principal='api-key:'||m.principal ORDER BY s.id
+                    ON CONFLICT (scope_id) DO UPDATE SET marked_at = clock_timestamp(); END IF; END $dirty$;");
+            }
             let _ = write!(sql,"INSERT INTO history_retention_watermarks AS w (name, position)
                 SELECT 'observation_events.sequence', max(sequence) FROM {child} HAVING max(sequence) IS NOT NULL
                 ON CONFLICT (name) DO UPDATE SET position=greatest(w.position,excluded.position), updated_at=now()
@@ -90,13 +90,8 @@ impl PartitionMaintainer {
         validate_detach_parent(parent)?;
         validate_sql_identifier("parent_table", parent)?;
         validate_sql_identifier("child_table", child)?;
-        let contents = if parent == "observation_event_contents" {
-            ", ONLY contents"
-        } else {
-            ""
-        };
         let mut sql = format!(
-            "{BEGIN_DDL} LOCK TABLE ONLY {parent}, {child}{contents} IN ACCESS EXCLUSIVE MODE NOWAIT;"
+            "{BEGIN_DDL} LOCK TABLE ONLY {parent}, {child} IN ACCESS EXCLUSIVE MODE NOWAIT;"
         );
         append_drop(&mut sql, parent, child, pending, None);
         // 锁超时的 ErrorResponse 可能先于服务端清理到达；返回前等到回滚完成，
@@ -116,7 +111,17 @@ impl PartitionMaintainer {
 
     /// 迁移独占连接和维护器会话锁，不能另借池连接（单连接模式会互等）。
     pub(crate) async fn recover_pending_days(conn: &mut sqlx::PgConnection) -> Result<(), DbError> {
-        for &parent in CE_DAILY_DETACH_ORDER {
+        let legacy = sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('observation_event_contents') IS NOT NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx_error)?;
+        for parent in legacy
+            .then_some("observation_event_contents")
+            .into_iter()
+            .chain(CE_DAILY_DETACH_ORDER.iter().copied())
+        {
             for child in Self::pending_on_connection(conn, parent).await? {
                 Self::drop_on_connection(conn, parent, &child, true).await?;
             }
@@ -247,10 +252,19 @@ impl PartitionMaintainer {
             .bind(day)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO content_gc_dirty_scopes(scope_id)
+            SELECT DISTINCT s.id FROM interaction_observations_p{suffix} i
+            JOIN content_scopes s ON s.principal='api-key:'||i.principal ORDER BY s.id
+            ON CONFLICT (scope_id) DO UPDATE SET marked_at = clock_timestamp()"
+        )))
+        .persistent(false)
+        .execute(&mut *tx)
+        .await?;
         // PG 对多语句分别计时。将所有 DDL 放入一个匿名块，超出预算时服务端
         // 取消整个块，避免持锁跨过多个超时窗口。标识符仅来自 CE 常量和日期。
         let mut sql = format!(
-            "DO $retention$ BEGIN LOCK TABLE ONLY {}, {children}, ONLY contents IN ACCESS EXCLUSIVE MODE NOWAIT; ",
+            "DO $retention$ BEGIN LOCK TABLE ONLY {}, {children} IN ACCESS EXCLUSIVE MODE NOWAIT; ",
             CE_DAILY_DETACH_ORDER.join(", ONLY ")
         );
         for parent in CE_DAILY_DETACH_ORDER {

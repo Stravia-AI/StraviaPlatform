@@ -221,6 +221,11 @@ impl Fixture {
     /// 等墙钟推进到下一毫秒并返回边界 `t`：此前写入的 `created_at` / 发布时刻都 `<= t`，
     /// 此后写入的都 `> t`。用于把 `now` 精确放在两次写入之间；不是用 sleep 掩盖竞态。
     async fn tick(&self) -> i64 {
+        if let Db::Postgres(pool) = &self.db {
+            crate::content_store::postgres::wait_for_fixture_watermark(pool)
+                .await
+                .expect("fixture bodies predate GC watermark");
+        }
         // PostgreSQL 的 clock_timestamp() 还有亚毫秒部分，边界向上取整。
         let boundary = now_ms() + 1;
         while now_ms() <= boundary {
@@ -2057,8 +2062,16 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
         "inference_run_observations",
         "observation_events",
         "observation_events WHERE item_ordinal IS NOT NULL",
-        "observation_event_contents",
-        "observation_event_contents WHERE tool_id IS NOT NULL",
+        match fx.db {
+            Db::Sqlite(_) => "observation_event_contents",
+            Db::Postgres(_) => "observation_events WHERE cardinality(content_ids) > 0",
+        },
+        match fx.db {
+            Db::Sqlite(_) => "observation_event_contents WHERE tool_id IS NOT NULL",
+            Db::Postgres(_) => {
+                "observation_events WHERE cardinality(array_remove(tool_ids, NULL)) > 0"
+            }
+        },
     ] {
         assert!(
             fx.count(table).await > 0,
@@ -2069,7 +2082,6 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
 
     let mut tables: Vec<String> = [
         "turn_nodes",
-        "turn_node_contents",
         "turn_node_markers",
         "turn_node_redaction_mappings",
         "turn_node_compactions",
@@ -2084,7 +2096,6 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
         "inference_run_observations",
         "rejected_request_observations",
         "observation_events",
-        "observation_event_contents",
         "contents",
         "content_scopes",
     ]
@@ -2094,11 +2105,18 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
     tables.extend(fx.queue_tables().await);
     // PG 18 将载荷、保留状态和回收标记折叠进主表；清空主表同时覆盖这些状态。
     if matches!(fx.db, Db::Sqlite(_)) {
-        tables.extend(["turn_node_payloads".into(), "turn_node_retention".into()]);
+        tables.extend([
+            "observation_event_contents".into(),
+            "turn_node_contents".into(),
+            "turn_node_payloads".into(),
+            "turn_node_retention".into(),
+        ]);
         assert!(
             tables.iter().any(|table| table == "turn_node_gc"),
             "queue discovery finds the reclaim queues: {tables:?}"
         );
+    } else {
+        tables.push("content_gc_dirty_scopes".into());
     }
     for table in tables {
         assert_eq!(fx.count(&table).await, 0, "{table} must be empty");
@@ -2509,70 +2527,28 @@ async fn postgres_node_reclaim_and_publication_progress_during_commit() {
     run_postgres(1, node_reclaim_and_publication_progress_during_commit).await;
 }
 
-/// Marker 回收整批释放的正文按 ID 全局有序入队：同批里先处理的 Marker 的正文 ID 更大时，
-/// 回收在等待一个更小 ID 的行锁期间不得已持有更大 ID 的锁。Observation 清理按升序一次性
-/// 取同类行锁（这里的持锁者），否则两边互相等待，PostgreSQL 会中止其中一个事务。
-async fn marker_reclaim_orders_content_locks_across_its_whole_batch(fx: Fixture) {
+/// Marker 回收只登记作用域。正在清理的正文留给下轮，其他孤儿照常回收。
+async fn marker_reclaim_skips_locked_contents(fx: Fixture) {
     let pool = fx.pg().clone();
-    let mut created = 0;
-    // 处理顺序是 reference 升序；找一对“先处理的正文 ID 更大”的 Marker。
-    let (high, low) = loop {
-        fx.thinking_marker(&format!("{} body", fx.unique("ordered")), true)
-            .await;
-        created += 1;
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT m.reference, c.content_id FROM history_markers m \
-             JOIN history_marker_contents c ON c.reference = m.reference ORDER BY m.reference",
-        )
-        .fetch_all(&pool)
-        .await
-        .expect("marker contents in sweep order");
-        assert_eq!(rows.len(), created, "one body per thinking marker");
-        let inverted = rows.iter().enumerate().find_map(|(index, (_, first))| {
-            rows[index + 1..]
-                .iter()
-                .find(|(_, later)| later < first)
-                .map(|(_, later)| (*first, *later))
-        });
-        if let Some(pair) = inverted {
-            break pair;
-        }
-        assert!(
-            created < 32,
-            "random references never produced an inversion"
-        );
-    };
+    for i in 0..3 {
+        fx.thinking_marker(&format!("body {i}"), true).await;
+    }
+    assert_eq!(fx.count("history_marker_contents").await, 3);
     let t = fx.tick().await;
     let n = fx.window();
-
     let mut purge = pool.begin().await.expect("purge transaction");
-    sqlx::query("SELECT id FROM contents WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(low)
-        .fetch_one(&mut *purge)
+    sqlx::query("SELECT id FROM contents ORDER BY id DESC LIMIT 2 FOR NO KEY UPDATE")
+        .fetch_all(&mut *purge)
         .await
-        .expect("purge locks the lower content id first");
-    let holder = backend_pid(&mut purge).await;
-
-    let reclaiming = fx.maintenance.sweep_history(t + n);
-    let purging = async {
-        wait_until_blocked_by(&pool, holder).await;
-        tokio::time::timeout(
-            Duration::from_secs(15),
-            sqlx::query("SELECT id FROM contents WHERE id = $1 FOR NO KEY UPDATE")
-                .bind(high)
-                .fetch_one(&mut *purge),
-        )
-        .await
-        .expect("purge must not wait for the marker reclaim")
-        .expect("purge must not be chosen as a deadlock victim");
-        purge.commit().await.expect("finish purge");
-    };
-    let (swept, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(reclaiming, purging)
-    })
-    .await
-    .expect("marker reclaim resumes once the purge ends");
-    swept.expect("marker reclaim must not be chosen as a deadlock victim");
+        .expect("lock two of three bodies");
+    fx.sweep_without_waiting(t + n).await;
+    assert_eq!(fx.count("contents").await, 2);
+    assert_eq!(fx.count("history_markers").await, 0);
+    assert_eq!(fx.count("content_gc_dirty_scopes").await, 1);
+    purge.commit().await.expect("finish purge");
+    fx.sweep(t + n).await;
+    assert_eq!(fx.count("contents").await, 0);
+    assert_eq!(fx.count("content_gc_dirty_scopes").await, 0);
     let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_markers")
         .fetch_one(&pool)
         .await
@@ -2581,12 +2557,8 @@ async fn marker_reclaim_orders_content_locks_across_its_whole_batch(fx: Fixture)
 }
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires local PG 18 binaries"]
-async fn postgres_marker_reclaim_orders_content_locks_across_its_whole_batch() {
-    run_postgres(
-        1,
-        marker_reclaim_orders_content_locks_across_its_whole_batch,
-    )
-    .await;
+async fn postgres_marker_reclaim_skips_locked_contents() {
+    run_postgres(1, marker_reclaim_skips_locked_contents).await;
 }
 
 /// 启动恢复多行更新 Marker：与回收事务互斥，回收事务在途时等待，结束后完成。

@@ -1,9 +1,9 @@
 //! 节点载荷的正文外置。一条 stored node payload 是一个 descriptor：
-//! `{"data": <正文位置为 null 的载荷>, "slots": [...]}`；`turn_node_contents`
-//! 持有权威的 `ordinal -> content_id` 映射，descriptor 不携带内容 ID。
+//! `{"data": <正文位置为 null 的载荷>, "slots": [...]}`；PG18 的 `turn_nodes.content_ids`
+//! （旧库为 `turn_node_contents`）持有权威的 `ordinal -> content_id` 映射。
 //!
-//! 正文单元由 IR 的 [`item_content_units`] 唯一确定：历史条目先整体作为 JSON
-//! 信封单元，再把它内部的文本/JSON 正文取成嵌套槽。数组元素按原字节保存，
+//! 正文单元由 IR 的 [`item_content_units`] 唯一确定。带调用 ID 的薄工具信封
+//! 留在 descriptor，其余条目仍用 JSON 信封槽，正文使用嵌套槽。
 //! 类型化解析只用于确定位置；解析失败时整条保持不透明 JSON 单元，绝不重排或
 //! 改写原字节。文本单元保存原始 UTF-8，跨协议投影文本因此可以逐字节往返。
 //!
@@ -25,7 +25,7 @@ use crate::content_store::{self, Content, ContentDigest, Slot};
 pub(super) use crate::content_store::LookupScope;
 pub(super) use crate::content_store::prepare_missing;
 
-/// 数组元素是原始历史条目。元素整体是信封单元，内部正文由 IR 定义。
+/// 数组元素是原始历史条目，内部正文由 IR 定义。
 const ITEM_ARRAY_KEYS: &[&str] = &[
     "items",
     "input",
@@ -48,6 +48,12 @@ pub(crate) struct Encoded {
     pub(super) raw_bytes: usize,
 }
 
+// 段帧已整体解压。保留明文到恢复阶段，避免逐节点再压缩、解压。
+pub(super) enum StoredPayload {
+    Encoded(Vec<u8>),
+    Plain(Vec<u8>),
+}
+
 pub(super) struct StoredNode {
     pub node_pk: i64,
     pub scope_id: i64,
@@ -57,8 +63,7 @@ pub(super) struct StoredNode {
     pub kind: TurnNodeKind,
     pub parent_id: Option<TurnNodeId>,
     pub payload_version: u32,
-    /// Storage-codec encoded descriptor as selected from `turn_node_payloads`.
-    pub payload: Vec<u8>,
+    pub payload: StoredPayload,
 }
 
 // 投影要求节点别名为 n。顺序由恢复器核验，SQL 不为每个节点建立聚合排序表。
@@ -66,6 +71,9 @@ macro_rules! reference_projection {
     (sqlite) => {
         "(SELECT json_group_array(json_array(c.scope_id,c.ordinal,c.content_id)) \
          FROM turn_node_contents c WHERE c.node_pk=n.node_pk) AS content_references"
+    };
+    (pg18) => {
+        "n.content_ids"
     };
     (postgres) => {
         "COALESCE((SELECT json_agg(json_build_array(c.scope_id,c.ordinal,c.content_id)) \
@@ -219,8 +227,36 @@ enum Pending {
     },
 }
 
-/// 一个历史条目：正文位置置空后的条目信封是一个 JSON 单元，正文单元按 IR 正文
-/// 规则逐个外置。类型化解析失败时整条保持不透明 JSON 单元，原字节原样保留。
+/// 仅判定已抽取正文后的信封是否值得单独存储，不在此推断正文位置。
+/// 大参数、扩展字段仍走共享 JSON 单元，避免在每份 descriptor 中复制。
+fn inline_tool_envelope(item: &Value, bytes: usize) -> bool {
+    const MAX_ENVELOPE_BYTES: usize = 1024;
+    if bytes > MAX_ENVELOPE_BYTES {
+        return false;
+    }
+    let has_call_id = |value: &Value| {
+        ["call_id", "tool_call_id", "tool_use_id"]
+            .iter()
+            .any(|key| value.get(key).is_some_and(Value::is_string))
+    };
+    has_call_id(item)
+        || item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    has_call_id(block)
+                        || (block.get("type").and_then(Value::as_str) == Some("tool_use")
+                            && block.get("id").is_some_and(Value::is_string))
+                })
+            })
+        || item
+            .pointer("/tool_calls/0/id")
+            .is_some_and(Value::is_string)
+}
+
+/// 正文单元按 IR 正文规则逐个外置。类型化解析失败或没有可拆正文时，
+/// 整条保持不透明 JSON 单元，原字节原样保留。
 fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> anyhow::Result<()> {
     let mut pending = Vec::new();
     // 只有本进程刚序列化的强类型数组允许走纯文本路径。其他任意 JSON
@@ -294,12 +330,15 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
         }
     }
     let raw = serde_json::to_vec(&*target)?;
-    let envelope = state.intern(
-        content_store::content_digest(ContentFormat::Json, &raw),
-        ContentFormat::Json,
-        raw,
-    );
-    state.slots.push(Slot::json(path.to_owned(), envelope));
+    if pending.is_empty() || !inline_tool_envelope(target, raw.len()) {
+        let envelope = state.intern(
+            content_store::content_digest(ContentFormat::Json, &raw),
+            ContentFormat::Json,
+            raw,
+        );
+        state.slots.push(Slot::json(path.to_owned(), envelope));
+        *target = Value::Null;
+    }
     for unit in pending {
         match unit {
             Pending::Text {
@@ -329,7 +368,6 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
             }
         }
     }
-    *target = Value::Null;
     Ok(())
 }
 
@@ -430,7 +468,8 @@ pub(super) async fn link_sqlite(
     Ok(())
 }
 
-/// 同 SQLite 的引用约束；用数组位置恢复零基 ordinal，避免每行重复绑定节点与 scope。
+/// 仅供 v1 旧领域 fixture 重写引用。
+#[cfg(test)]
 pub(super) async fn link_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     node_pk: i64,
@@ -518,12 +557,22 @@ pub(super) async fn put_sqlite(
 
 pub(super) const INLINE_CONTENT_LIMIT: usize = 16;
 
-pub(super) async fn put_postgres(
+#[cfg(test)]
+pub(super) async fn put_legacy_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     node_pk: i64,
     scope_id: i64,
     contents: &mut [Content],
 ) -> anyhow::Result<()> {
+    let ids = intern_postgres(connection, scope_id, contents).await?;
+    link_postgres(connection, node_pk, scope_id, &ids).await
+}
+
+pub(super) async fn put_postgres(
+    connection: &mut sqlx::PgConnection<'_>,
+    scope_id: i64,
+    contents: &mut [Content],
+) -> anyhow::Result<Vec<i64>> {
     // Extraction 已按摘要去重。小批在事务外备好全部正文，按摘要顺序锁定已有行、
     // 插入缺失行，再按原 ordinal 建引用。并发冲突可能在本语句快照内不可见；
     // 此时不写任何引用，交回通用 intern 用新快照重读、加锁并处理 GC 竞争。
@@ -545,21 +594,20 @@ pub(super) async fn put_postgres(
             .collect::<Option<(Vec<_>, Vec<_>, Vec<_>, Vec<_>, Vec<_>)>>()
     {
         // 同一行迭代器拆成等长列，批量大小不再改变预编译语句文本。
-        let linked = sqlx::query(
+        let ids: Vec<i64> = sqlx::query_scalar(
             "WITH input(ord,digest,format,raw_len,body) AS (\
                 SELECT * FROM unnest($1::bigint[], $2::bytea[], $3::smallint[], $4::bigint[], $5::bytea[])\
              ), locked AS MATERIALIZED (\
                 SELECT c.digest,c.id FROM contents c JOIN input i USING(digest) \
-                WHERE c.scope_id=$6 ORDER BY c.digest FOR KEY SHARE OF c\
+                WHERE c.scope_id=$6 AND c.gc_candidate_at IS NULL ORDER BY c.digest FOR KEY SHARE OF c\
              ), added AS (\
                 INSERT INTO contents(scope_id,digest,format,raw_len,body) \
                 SELECT $6,i.digest,i.format,i.raw_len,i.body FROM input i \
                 WHERE NOT EXISTS (SELECT 1 FROM locked l WHERE l.digest=i.digest) ORDER BY i.digest \
-                ON CONFLICT(scope_id,digest) DO NOTHING RETURNING digest,id\
+                ON CONFLICT(scope_id,digest) DO UPDATE SET gc_candidate_at=NULL,gc_mark_xid=NULL \
+                WHERE contents.gc_candidate_at IS NOT NULL AND contents.storage_kind=0 RETURNING digest,id\
              ), resolved AS (SELECT * FROM locked UNION ALL SELECT * FROM added) \
-             INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) \
-             SELECT $7,$6,i.ord,r.id FROM input i JOIN resolved r USING(digest) \
-             WHERE (SELECT count(*) FROM resolved)=(SELECT count(*) FROM input)",
+             SELECT r.id FROM input i JOIN resolved r USING(digest) ORDER BY i.ord",
         )
             .bind(ordinals)
             .bind(digests)
@@ -567,20 +615,13 @@ pub(super) async fn put_postgres(
             .bind(lengths)
             .bind(bodies)
             .bind(scope_id)
-            .bind(node_pk)
-            .execute(&mut *connection)
-            .await?
-            .rows_affected();
-        if linked != 0 {
-            anyhow::ensure!(
-                linked == contents.len() as u64,
-                "incomplete turn content links"
-            );
-            return Ok(());
+            .fetch_all(&mut *connection)
+            .await?;
+        if ids.len() == contents.len() {
+            return Ok(ids);
         }
     }
-    let ids = intern_postgres(connection, scope_id, contents).await?;
-    link_postgres(connection, node_pk, scope_id, &ids).await
+    intern_postgres(connection, scope_id, contents).await
 }
 
 /// 恢复前的结构校验：归属、ordinal 连续、descriptor 槽位可解析。
@@ -638,8 +679,11 @@ fn plan_restore_filtered(
 
     let mut descriptors = Vec::with_capacity(nodes.len());
     for node in nodes.iter_mut() {
-        let encoded = std::mem::take(&mut node.payload);
-        descriptors.push(content_store::decode_descriptor(&encoded)?);
+        let payload = std::mem::replace(&mut node.payload, StoredPayload::Encoded(Vec::new()));
+        descriptors.push(match payload {
+            StoredPayload::Encoded(bytes) => content_store::decode_descriptor(&bytes)?,
+            StoredPayload::Plain(bytes) => serde_json::from_slice(&bytes)?,
+        });
     }
 
     let chain_matcher = match filter {
@@ -1100,6 +1144,90 @@ restore_upgrade_backend!(
 );
 
 #[cfg(test)]
+mod envelope_tests {
+    use super::*;
+    use crate::history_marker::syntax;
+    use crate::turn_chain::{Principal, SqlTurnChainStore, TurnChainStore, TurnCommit};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn pg18_thin_tool_envelopes_share_bodies_and_round_trip() -> anyhow::Result<()> {
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let store = SqlTurnChainStore::postgres(
+            pool.clone(),
+            crate::history_retention::HistoryRetention::for_tests(),
+        );
+        let text: Vec<_> = (0..1000)
+            .map(|i| json!({"role":"user","content":format!("text-{i}")}))
+            .collect();
+        let mut tools = Vec::new();
+        for i in 0..500 {
+            let id = format!("call-{i}");
+            tools.push(json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"lookup","input":{"i":i}}]}));
+            tools.push(if i % 2 == 0 {
+                json!({"role":"tool","tool_call_id":id,"content":format!("result-{i}")})
+            } else {
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":{"result":i}}]})
+            });
+        }
+        let projected = syntax::render_text_projection_span(&syntax::new_reference(), 0, "shared");
+        let mixed = vec![
+            json!({"role":"tool","tool_call_id":"a","content":projected}),
+            json!({"role":"tool","tool_call_id":"b","content":"shared"}),
+            json!({"role":"tool","call_id":"c","content":"shared"}),
+            json!({"role":"assistant","tool_calls":[{"id":"d","name":"lookup","arguments":"{}"}],"content":"shared"}),
+            json!({"role":"assistant","content":[{"type":"tool_use","id":"e","name":"lookup","input":{}},{"type":"text","text":"shared"}]}),
+            json!({"role":"invalid","tool_call_id":"bad","content":"shared","unknown":[null,42]}),
+            json!({"role":"tool","tool_call_id":"large","content":"shared","extra":"x".repeat(2048)}),
+        ];
+        for (name, items, expected) in [
+            ("text", text, 1001),
+            ("tools", tools, 1000),
+            // 投影与普通正文共享一行；损坏条目和大信封各占一行。
+            ("mixed", mixed, 3),
+        ] {
+            let principal = Principal::new(name);
+            let id = TurnNodeId::agent();
+            let payload = json!({"messages":items});
+            store
+                .commit(TurnCommit {
+                    atomic_checkpoint_id: None,
+                    id: id.clone(),
+                    kind: TurnNodeKind::Agent,
+                    parent_id: None,
+                    principal: principal.clone(),
+                    payload_version: 1,
+                    payload: payload.clone(),
+                    marker_references: Vec::new(),
+                    redaction_references: Vec::new(),
+                    compaction_record_ids: Vec::new(),
+                    reusable_prefix: None,
+                })
+                .await?;
+            let restored = store
+                .materialize(&principal, TurnNodeKind::Agent, &id)
+                .await?;
+            assert_eq!(
+                serde_json::to_vec(&restored[0].payload)?,
+                serde_json::to_vec(&payload)?
+            );
+            let (count, nodes): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM contents WHERE scope_id=s.id), \
+                        (SELECT count(*) FROM turn_nodes WHERE scope_id=s.id) \
+                 FROM content_scopes s WHERE s.principal=$1",
+            )
+            .bind(principal.continuation_key())
+            .fetch_one(&pool)
+            .await?;
+            eprintln!("{name}: {count} contents, {nodes} turn_nodes");
+            assert_eq!((count, nodes), (expected, 1), "{name}");
+        }
+        db.cleanup().await
+    }
+}
+
+#[cfg(test)]
 mod upgrade_tests {
     use super::*;
 
@@ -1144,13 +1272,13 @@ mod upgrade_tests {
             kind: TurnNodeKind::Response,
             parent_id: None,
             payload_version: 1,
-            payload: content_store::encode_descriptor(
+            payload: StoredPayload::Encoded(content_store::encode_descriptor(
                 &serde_json::json!({"first": null, "second": null}),
                 &[
                     Slot::text("/first".to_owned(), 0),
                     Slot::text("/second".to_owned(), 0),
                 ],
-            )?,
+            )?),
         })
     }
 

@@ -8,6 +8,86 @@ pub struct Lease<'a> {
     pub id: &'a str,
 }
 impl Lease<'_> {
+    // 原生 PG18 连接与 PluginStore 的诊断连接共用锁序。返回值是签租约后才需更新的父节点。
+    pub(crate) async fn insert_lineage<'a, C>(
+        &self,
+        conn: &mut C,
+        epoch: i64,
+        parent: Option<&'a str>,
+    ) -> Result<Option<&'a str>>
+    where
+        for<'e> &'e mut C: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let (head, cursor, count): (Option<String>, Option<String>, i64) = match parent {
+            Some(id) => sqlx::query_as(
+                "SELECT boundary_head,model_turn_cursor,fork_count FROM vendor_atomic_checkpoints \
+                 WHERE principal=$1 AND checkpoint_id=$2",
+            )
+            .bind(self.principal)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(PluginError::MissingLineage)?,
+            None => (None, None, 0),
+        };
+        // 饱和后只防 GC；未饱和时不能先持键共享锁再升级，末尾的 UPDATE 会再次确认父行存在。
+        let branched = count >= 2;
+        if branched {
+            sqlx::query(
+                "SELECT 1 FROM vendor_atomic_checkpoints WHERE principal=$1 AND checkpoint_id=$2 \
+                 FOR KEY SHARE",
+            )
+            .bind(self.principal)
+            .bind(parent)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(PluginError::MissingLineage)?;
+        }
+        sqlx::query(
+            "INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at,history_epoch,\
+             boundary_head,model_turn_cursor,branched) VALUES($1,$2,clock_timestamp(),$3,$4,$5,$6)",
+        )
+        .bind(self.principal)
+        .bind(self.admission)
+        .bind(epoch)
+        .bind(head)
+        .bind(cursor)
+        .bind(branched)
+        .execute(conn)
+        .await?;
+        Ok(parent.filter(|_| !branched))
+    }
+
+    pub(crate) async fn finish_fork<C>(&self, conn: &mut C, parent: &str) -> Result<()>
+    where
+        for<'e> &'e mut C: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let count: i64 = sqlx::query_scalar(
+            "UPDATE vendor_atomic_checkpoints SET fork_count=LEAST(fork_count+1,2) \
+             WHERE principal=$1 AND checkpoint_id=$2 RETURNING fork_count",
+        )
+        .bind(self.principal)
+        .bind(parent)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(PluginError::MissingLineage)?;
+        if count > 1 {
+            sqlx::query(
+                "UPDATE vendor_atomic_lineages SET branched=true WHERE principal=$1 AND admission_id=$2",
+            )
+            .bind(self.principal)
+            .bind(self.admission)
+            .execute(conn)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) const RETURN_LINEAR_FORK: &str = "UPDATE vendor_atomic_checkpoints SET fork_count=0 \
+        WHERE principal=$1 AND checkpoint_id=$2 AND fork_count=1";
+    pub(crate) const SATURATED_FORK: &str = "SELECT 1 FROM vendor_atomic_checkpoints \
+        WHERE principal=$1 AND checkpoint_id=$2 AND fork_count>=2";
+
     async fn lock_lineage(&self, conn: &mut Connection) -> Result<()> {
         required(&[self.principal, self.admission, self.id])?;
         let epoch: i64 =
@@ -84,34 +164,8 @@ impl Pg18DomainStore {
             admission: &a.id,
             id: lease,
         };
-        if inserted {
-            sqlx::query(
-                "INSERT INTO \
-                 vendor_atomic_lineages(principal,admission_id,created_at,history_epoch) \
-                 VALUES($1,$2,clock_timestamp(),$3)",
-            )
-            .bind(&a.principal)
-            .bind(&a.id)
-            .bind(epoch)
-            .execute(&mut *tx)
-            .await?;
-            if let Some(checkpoint) = parent {
-                sqlx::query(
-                    "WITH fork AS (UPDATE vendor_atomic_checkpoints SET fork_count=fork_count+1 \
-                     WHERE principal=$1 AND checkpoint_id=$2 RETURNING \
-                     boundary_head,model_turn_cursor,fork_count)
-                    UPDATE vendor_atomic_lineages g SET \
-                     boundary_head=f.boundary_head,model_turn_cursor=f.model_turn_cursor,\
-                     branched=f.fork_count>1 FROM fork f WHERE principal=$1 AND admission_id=$3 \
-                     RETURNING g.admission_id",
-                )
-                .bind(&a.principal)
-                .bind(checkpoint)
-                .bind(&a.id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(PluginError::MissingLineage)?;
-            }
+        let pending = if inserted {
+            scope.insert_lineage(&mut *tx, epoch, parent).await?
         } else {
             sqlx::query(
                 "SELECT FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2 AND \
@@ -138,7 +192,8 @@ impl Pg18DomainStore {
                 tx.commit().await?;
                 return Ok(false);
             }
-        }
+            None
+        };
         // 已有准入不得再次复制。FK 触发器延至整条语句末尾，须先按原顺序锁住复制涉及
         // 的 provider，避免阻塞在 provider 时已经起租。RETURNING 聚合保证空集也按序执行。
         let granted = sqlx::query(
@@ -172,6 +227,9 @@ impl Pg18DomainStore {
         .await?;
         if granted.rows_affected() == 0 {
             return Err(PluginError::Limit.into());
+        }
+        if let Some(id) = pending {
+            scope.finish_fork(&mut *tx, id).await?;
         }
         tx.commit().await?;
         Ok(inserted)
@@ -226,15 +284,22 @@ impl Pg18DomainStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(PluginError::Stale)?;
-        sqlx::query(
-            "UPDATE vendor_atomic_checkpoints SET fork_count=fork_count-1 WHERE principal=$1 AND \
-             checkpoint_id=$2 AND fork_count>0 RETURNING fork_count",
-        )
-        .bind(l.principal)
-        .bind(parent)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(PluginError::Stale)?;
+        if sqlx::query(Lease::RETURN_LINEAR_FORK)
+            .bind(l.principal)
+            .bind(parent)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 0
+        {
+            // 已分叉时只归还租约；缺失或从未分叉的父节点仍拒绝归还。
+            sqlx::query(Lease::SATURATED_FORK)
+                .bind(l.principal)
+                .bind(parent)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(PluginError::Stale)?;
+        }
         tx.commit().await?;
         Ok(())
     }

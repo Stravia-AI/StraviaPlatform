@@ -1046,7 +1046,7 @@ fn prepare_orchestration<'a>(
             .unwrap_or_else(|| (request.model.clone(), None));
         // Admission carries the received client items plus the facts Generation
         // Chain already confirmed; Run Attribution derives every grouping signal.
-        let observer = ingress_observer.admit(
+        let observer = ingress_observer.admit_with_prefix(
             RunStart {
                 id: ctx.request_id.clone(),
                 principal: key_id.to_owned(),
@@ -1067,6 +1067,9 @@ fn prepare_orchestration<'a>(
                 generation_root_id: generation_root_id.clone(),
                 generation_parent_id,
             },
+            generation_chain_write
+                .as_ref()
+                .and_then(|write| write.prefix_view()),
         );
         // Generation Chain has removed restored parent history from this verified
         // delta. Only newly submitted results belong to this run.

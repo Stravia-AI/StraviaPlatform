@@ -415,9 +415,8 @@ async fn normalized_content(pool: &DbPool, url: &str, key: InteractionKey<'_>) -
         serde_json::to_vec(&stravia_runtime_contract::protocol::ir::AiItem::output_text(""))?
             .into(),
     )?;
-    sqlx::query("WITH event AS (INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind,complete,item_ordinal,envelope)
-            VALUES ($1,$2,$2,now(),'client_visible_content',true,0,$3),($1,$2,$2,now(),'user_input_recorded',NULL,NULL,NULL) RETURNING sequence,kind)
-        INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id) SELECT $1,sequence,0,CASE WHEN kind='client_visible_content' THEN $4 ELSE $5 END FROM event")
+    sqlx::query("INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind,complete,item_ordinal,envelope,content_ids)
+            VALUES ($1,$2,$2,now(),'client_visible_content',true,0,$3,ARRAY[$4::bigint]),($1,$2,$2,now(),'user_input_recorded',NULL,NULL,NULL,ARRAY[$5::bigint])")
         .bind(key.day).bind(key.interaction_id).bind(envelope).bind(ids[0]).bind(ids[1]).execute(pool.primary()).await?;
     let shared = PgTsvectorSearchBackend::new(pool.clone());
     let (a, b) = tokio::try_join!(shared.index_interaction(key), shared.index_interaction(key))?;
@@ -447,7 +446,7 @@ async fn normalized_content(pool: &DbPool, url: &str, key: InteractionKey<'_>) -
             .await?;
         }
         let seq = insert(pool.primary(), bad, "no fallback").await?;
-        sqlx::query("INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id) VALUES ($1,$2,0,$3)").bind(key.day).bind(seq).bind(ids[0]).execute(pool.primary()).await?;
+        sqlx::query("UPDATE observation_events SET content_ids=ARRAY[$3::bigint],commit_xid=pg_current_xact_id() WHERE partition_day=$1 AND sequence=$2").bind(key.day).bind(seq).bind(ids[0]).execute(pool.primary()).await?;
         let err = shared
             .index_interaction(bad)
             .await
@@ -786,11 +785,6 @@ async fn missing_and_prune(
         .await?,
         3
     );
-    m.detach_and_drop_partition_concurrently(
-        "observation_event_contents",
-        &format!("observation_event_contents_p{suffix}"),
-    )
-    .await?;
     interrupt_detach(pool, "observation_events", key.day).await?;
     let blocked = backend.prune_partition(key.day).await;
     eprintln!("F5 pending source: {blocked:?}");

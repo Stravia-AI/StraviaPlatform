@@ -95,12 +95,21 @@ impl PreparedAdmission {
 }
 
 impl AdmissionFacts {
+    #[cfg(test)]
     pub(super) fn prepare(self, run_id: &str) -> PreparedAdmission {
+        self.prepare_with_prefix(run_id, None)
+    }
+
+    pub(super) fn prepare_with_prefix(
+        self,
+        run_id: &str,
+        prefix: Option<&stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
+    ) -> PreparedAdmission {
         let items = &self.client_request.items;
         let received_input = Window::capture_received_input(items);
         let input_overflow = received_input.is_none() && !items.is_empty();
         let (canonical_fingerprint, fingerprint_gap) =
-            request_fingerprint(&self.client_request, run_id);
+            request_fingerprint(&self.client_request, run_id, prefix);
         PreparedAdmission {
             has_new_user: self.has_new_user,
             has_matching_pending_tool_result: self.has_matching_pending_tool_result,
@@ -888,7 +897,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             let Some(interaction) = self.tail.interaction(&run) else {
                 continue;
             };
-            loaded.push((run, interaction.to_owned(), window.clone()));
+            loaded.push((run, interaction.to_owned(), window));
         }
         let Ok(rows) = self
             .evidence
@@ -905,7 +914,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                 continue;
             }
             if let Some(window) = self.tail.window(run) {
-                loaded.push((run.clone(), interaction.clone(), window.clone()));
+                loaded.push((run.clone(), interaction.clone(), window));
             } else {
                 unloaded.push(WindowSource {
                     run,
@@ -918,8 +927,10 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         if loaded.len() + unloaded.len() > MAX_CANDIDATES {
             return (None, Some(tail_status_event("resource_limit")));
         }
+        // 缓存窗口直接借用；冷路径只保留证据层已经捕获的窗口。
+        let windows;
         if !unloaded.is_empty() {
-            let windows = match self
+            windows = match self
                 .evidence
                 .source_windows(principal, &unloaded, generation_parent_id, false, workspace)
                 .await
@@ -927,12 +938,12 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                 Ok(windows) if windows.len() == unloaded.len() => windows,
                 _ => return (None, Some(tail_status_event("index_unavailable"))),
             };
-            for (source, window) in unloaded.into_iter().zip(windows) {
+            for (source, window) in unloaded.into_iter().zip(&windows) {
                 match window {
                     SourceWindow::Captured(window) => loaded.push((
                         source.run.to_owned(),
                         source.interaction.to_owned(),
-                        *window,
+                        window.as_ref(),
                     )),
                     SourceWindow::Unavailable => {
                         return (None, Some(tail_status_event("index_unavailable")));
@@ -943,11 +954,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                 }
             }
         }
-        let refs: Vec<_> = loaded
-            .iter()
-            .map(|(run, interaction, window)| (run.clone(), interaction.clone(), window))
-            .collect();
-        let event = TailIndex::associate_loaded(Some(input), &refs);
+        let event = TailIndex::associate_loaded(Some(input), &loaded);
         if matches!(&event, RunEvent::RetainedTailAssociated { status, .. } if status == "no_match")
             && let Some((diagnostic, marker_event)) = self
                 .delivered_marker_source(
@@ -1100,8 +1107,8 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                 };
             }
         };
-        let source_window = if let Some(window) = self.tail.window(&source_run_id) {
-            window.clone()
+        let visible_hash = if let Some(window) = self.tail.window(&source_run_id) {
+            window.delivered_visible_text_hash()
         } else {
             let sources = [WindowSource {
                 run: &source_run_id,
@@ -1115,7 +1122,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                 .await
             {
                 Ok(mut windows) if windows.len() == 1 => match windows.pop().unwrap() {
-                    SourceWindow::Captured(window) => *window,
+                    SourceWindow::Captured(window) => window.delivered_visible_text_hash(),
                     SourceWindow::Unavailable => {
                         return Some((None, tail_status_event("index_unavailable")));
                     }
@@ -1126,7 +1133,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                 _ => return Some((None, tail_status_event("index_unavailable"))),
             }
         };
-        if source_window.delivered_visible_text_hash() != Some(markers.visible_text_hash) {
+        if visible_hash != Some(markers.visible_text_hash) {
             return None;
         }
         let event = RunEvent::RetainedTailAssociated {
@@ -1155,8 +1162,16 @@ impl<E: AttributionEvidence> RunAttribution<E> {
 /// significant, including history beyond the diagnostic tail window. A request
 /// that cannot serialize falls back to a unique value so it never merges.
 /// Process-local only; never persisted or serialized.
-fn request_fingerprint(request: &AiRequest, run_id: &str) -> (String, bool) {
-    match canonical::retry_request_hash(request) {
+fn request_fingerprint(
+    request: &Arc<AiRequest>,
+    run_id: &str,
+    prefix: Option<&stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
+) -> (String, bool) {
+    let digest = match prefix.filter(|view| view.matches_request(request)) {
+        Some(view) => view.retry_request_hash(),
+        None => canonical::retry_request_hash(request),
+    };
+    match digest {
         Ok(hash) => (canonical::hash_hex(&hash), false),
         Err(_) => (format!("unavailable:{run_id}"), true),
     }

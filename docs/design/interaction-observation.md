@@ -152,7 +152,7 @@ Attempt 自身没有聚合 coverage；Run 与 Interaction 的覆盖同时报告�
 
 普通时间线保存准入／执行／交付／终态、模型轮、尝试、工具、使用量、归属和 gap。以 `sequence` 唯一标识一条不可变事实，正文引用共享内容存储；结构见 [SQLite](../database/sqlite.sql)、[PostgreSQL](../database/postgres.sql) 与[共享正文存储](data-layout-performance.md#共享正文存储与引用回收)。
 
-`observation_events` 保留事件当时的准入、状态、错误及规范项元数据。回放历史水位时不从当前 Run 反推旧状态。`observation_event_contents` 按事件和项内序号关联正文；工具结果同一行保留调用 ID 和错误标记。按交互读取可见输出、按调用 ID 查工具结果各有独立的部分索引，不再额外维护一份块表或工具结果表。Run、Interaction 和尝试的当前摘要仍用于列表、结算和活动判断，不能代替历史事实。
+`observation_events` 保留事件当时的准入、状态、错误及规范项元数据。回放历史水位时不从当前 Run 反推旧状态。PostgreSQL 18 在事件行内按项序保存 `content_ids`；工具结果另用等长的 `tool_ids` 和 `tool_is_errors` 记录调用 ID 与错误标记。SQLite v1 仍以 `observation_event_contents` 保存引用。正文端点要求 `interaction_ids`（1–64 个，亦接受 `interaction_id`），只返回指定交互中已授权、符合项目范围的正文。按交互读取可见输出、按调用 ID 查工具结果各有独立的部分索引，不再额外维护一份块表或工具结果表。Run、Interaction 和尝试的当前摘要仍用于列表、结算和活动判断，不能代替历史事实。
 
 - `model_thinking` 与 `client_visible_content` 按真实 Canonical Item 收口，保留 item 与 part 边界。成功保存完整项；可处理的失败或取消仅保存已收到部分并标未完成。崩溃可丢失未落盘项。
 - 可读思考不是客户端可见输出，不含签名、密文或混淆快照；WS 可见正文仅来自实际发成功的消息。物理分块不制造逻辑项。见 [ADR-0062](../adr/0062-persist-diagnostic-content-at-canonical-item-boundaries.md)。

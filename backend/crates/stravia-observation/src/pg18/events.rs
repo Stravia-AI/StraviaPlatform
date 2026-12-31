@@ -106,23 +106,27 @@ impl ObservationTx {
                 Some(&r.id),
                 None,
             ),
-            Source::Rejection(r) => (r.day, None, None, Some(&r.id)),
+            Source::Rejection(r) => {
+                anyhow::ensure!(
+                    event.contents.is_empty(),
+                    "rejection events cannot reference contents"
+                );
+                (r.day, None, None, Some(&r.id))
+            }
         };
         let item = event.item.as_ref();
+        let tools = event.contents.iter().any(|c| c.tool.is_some());
         let sequence: i64 = sqlx::query_scalar("INSERT INTO observation_events
-            (partition_day,interaction_id,run_id,rejection_id,occurred_at,kind,attrs,item_ordinal,complete,model_turn_id,attempt_id,envelope)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING sequence")
+            (partition_day,interaction_id,run_id,rejection_id,occurred_at,kind,attrs,item_ordinal,complete,model_turn_id,attempt_id,envelope,content_ids,tool_ids,tool_is_errors)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING sequence")
             .bind(day).bind(interaction).bind(run).bind(rejection).bind(event.occurred_at).bind(event.kind)
             .bind(event.attrs.map(Payload::bytes).transpose()?).bind(item.map(|i| i.ordinal)).bind(item.map(|i| i.complete))
             .bind(item.and_then(|i| i.turn)).bind(item.and_then(|i| i.attempt))
-            .bind(event.item.and_then(|i| i.envelope).map(Payload::bytes).transpose()?).fetch_one(&mut *self.0).await?;
-        if !event.contents.is_empty() {
-            sqlx::query("INSERT INTO observation_event_contents (partition_day,sequence,ordinal,content_id,tool_id,is_error)
-                SELECT $1,$2,n-1,id,tool,err FROM unnest($3::bigint[],$4::text[],$5::boolean[]) WITH ORDINALITY c(id,tool,err,n)")
-                .bind(day).bind(sequence).bind(event.contents.iter().map(|c| c.id).collect::<Vec<_>>())
-                .bind(event.contents.iter().map(|c| c.tool.map(|t|t.0)).collect::<Vec<_>>())
-                .bind(event.contents.iter().map(|c| c.tool.map(|t|t.1)).collect::<Vec<_>>()).execute(&mut *self.0).await?;
-        }
+            .bind(event.item.and_then(|i| i.envelope).map(Payload::bytes).transpose()?)
+            .bind((!event.contents.is_empty()).then(||event.contents.iter().map(|c|c.id).collect::<Vec<_>>()))
+            .bind(tools.then(||event.contents.iter().map(|c|c.tool.map(|t|t.0)).collect::<Vec<_>>()))
+            .bind(tools.then(||event.contents.iter().map(|c|c.tool.map(|t|t.1)).collect::<Vec<_>>()))
+            .fetch_one(&mut *self.0).await?;
         if let Some(id) = rejection {
             sqlx::query("UPDATE rejected_request_observations SET last_event_sequence=greatest(last_event_sequence,$3) WHERE partition_day=$1 AND id=$2")
                 .bind(day).bind(id).bind(sequence).execute(&mut *self.0).await?;

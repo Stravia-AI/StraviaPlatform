@@ -133,13 +133,7 @@ pub(crate) fn execute_inference(
     } else {
         None
     };
-    let encoded = crate::parameters::encode_deferred(provider, protocol, request, None)?;
-    let mut headers = common::header_pairs(&encoded.headers);
-    set_header(&mut headers, "content-type", "application/json".into());
-    apply_auth_headers(vendor_id, provider, protocol, &mut headers)?;
-    append_official_session_headers(vendor_id, provider, &mut headers);
-    let url = inference_url(vendor_id, provider, protocol, &encoded.path)?;
-    if vendor_id == "custom"
+    let websocket = vendor_id == "custom"
         && protocol == OPEN_RESPONSES_PROTOCOL
         && operation == Operation::Infer
         && provider.transport_preference() != TransportPreference::HttpOnly
@@ -147,8 +141,24 @@ pub(crate) fn execute_inference(
             .options
             .get("use_websocket")
             .and_then(Value::as_bool)
-            == Some(true)
-    {
+            == Some(true);
+    let ensure_reasoning = provider.provider_id == "custom"
+        && protocol == OPENAI_CHAT_PROTOCOL
+        && provider
+            .options
+            .get("ensure_reasoning_field")
+            .and_then(Value::as_bool)
+            == Some(true);
+    let reasoning_field = reasoning_source.unwrap_or("reasoning_content");
+    let rewrite_reasoning = ensure_reasoning || reasoning_field != "reasoning_content";
+    let keep_wire = !websocket && !rewrite_reasoning && protocol != GEMINI_PROTOCOL;
+    let encoded = crate::parameters::encode_deferred(provider, protocol, request, None, keep_wire)?;
+    let mut headers = common::header_pairs(&encoded.headers);
+    set_header(&mut headers, "content-type", "application/json".into());
+    apply_auth_headers(vendor_id, provider, protocol, &mut headers)?;
+    append_official_session_headers(vendor_id, provider, &mut headers);
+    let url = inference_url(vendor_id, provider, protocol, &encoded.path)?;
+    if websocket {
         let mut url = url::Url::parse(&url)
             .map_err(|_| common::plugin_error(ErrorKind::Invalid, "invalid Responses URL"))?;
         let scheme = match url.scheme() {
@@ -187,20 +197,11 @@ pub(crate) fn execute_inference(
             classify_open_responses_error,
         );
     }
-    let ensure_reasoning = provider.provider_id == "custom"
-        && protocol == OPENAI_CHAT_PROTOCOL
-        && provider
-            .options
-            .get("ensure_reasoning_field")
-            .and_then(Value::as_bool)
-            == Some(true);
-    let reasoning_field = reasoning_source.unwrap_or("reasoning_content");
-    let rewrite_reasoning = ensure_reasoning || reasoning_field != "reasoning_content";
     let body = match encoded {
         stravia_vendor_common::EncodedRequest {
             body: stravia_vendor_sdk::codec::EncodedBody::Wire(bytes),
             ..
-        } if !rewrite_reasoning && protocol != GEMINI_PROTOCOL => bytes,
+        } if keep_wire => bytes,
         other => {
             let mut body = other
                 .into_json()

@@ -180,7 +180,7 @@ impl NodeRow {
             parent_id: self.parent_id.map(TurnNodeId::new),
             payload_version: u32::try_from(self.payload_version)
                 .context("invalid history payload version")?,
-            payload: self.payload,
+            payload: content::StoredPayload::Encoded(self.payload),
         })
     }
 }

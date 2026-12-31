@@ -1021,10 +1021,7 @@ impl GenerationChainStore {
         let can_cache_for_admission = matches!(client_request, Cow::Borrowed(_));
         let prefix_view = can_cache_for_admission.then(|| {
             stravia_runtime_contract::protocol::ir::CanonicalPrefixView::for_request(
-                workspace
-                    .last_hash_cache
-                    .as_ref()
-                    .map(|cache| &cache.prefix_view),
+                workspace.last_hash_cache.as_ref(),
                 &snapshot,
             )
         });
@@ -1041,65 +1038,28 @@ impl GenerationChainStore {
         let session_fingerprint = generation_session_fingerprint(&client_request);
         let mut context_fingerprints = Vec::with_capacity(limit - min_len + 1);
         let mut prefix_units = Vec::with_capacity(limit);
-        let mut admission_prefixes = if can_cache_for_admission {
-            Vec::with_capacity(limit)
-        } else {
-            Vec::new()
-        };
-        let mut context =
-            stravia_runtime_contract::protocol::ir::canonical::history_context_hash(&[]);
-        let mut semantic_units = 0usize;
-        let mut admission_units_ok = can_cache_for_admission;
-        let mut start_idx = 0usize;
-
-        // 若同一请求的严格前缀（例如刚跑完 begin() 的 0..N-1）已在 workspace 缓存，
-        // 且本次只查询更长的窗口（如仅完整窗口 N），直接从 tail_hash 续算剩余项，避免整段重算 SHA-256。
-        if can_cache_for_admission
-            && let Some(cached) = workspace.last_hash_cache.as_ref()
-            && cached.matches_request(&snapshot)
-            && cached.controls_hash() == controls_hash
-            && cached.hashed_items <= limit
-            && cached.hashed_items > 0
-            && min_len > cached.hashed_items
-        {
-            for (units, hash) in &cached.prefixes {
-                prefix_units.push(u32::try_from(*units).unwrap_or(u32::MAX));
-                admission_prefixes.push((*units, *hash));
-            }
-            context = cached.tail_hash;
-            semantic_units = cached.tail_units;
-            start_idx = cached.hashed_items;
-        }
-
-        for (idx, item) in client_request.items[start_idx..limit].iter().enumerate() {
-            let item_len = start_idx + idx + 1;
-            // 计数与摘要共用借用投影，不为大文本生成临时 Value 副本。
-            let (next, units) =
-                stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash_with_count(
-                    &context, item,
-                );
-            context = next;
-            semantic_units += units;
-            if admission_units_ok {
-                match i64::try_from(semantic_units) {
-                    Ok(count) => admission_prefixes.push((count, context)),
-                    Err(_) => admission_units_ok = false,
-                }
-            }
+        let cached = prefix_view
+            .as_ref()
+            .map(DiscoveryHashCache::history_prefixes);
+        let (mut context, mut semantic_units) =
+            stravia_runtime_contract::protocol::ir::canonical::history_context_hash_with_count(&[]);
+        for (idx, item) in client_request.items[..limit].iter().enumerate() {
+            let item_len = idx + 1;
+            (context, semantic_units) = if let Some(prefixes) = cached {
+                prefixes[item_len]
+            } else {
+                // 剥离控制项后投影与原请求不同，不得读取原快照的滚动摘要。
+                let (next, units) = item.append_history(&context);
+                (next, semantic_units + units)
+            };
             let units = u32::try_from(semantic_units).unwrap_or(u32::MAX);
             prefix_units.push(units);
             if item_len >= min_len {
                 context_fingerprints.push((context, units));
             }
         }
-        if admission_units_ok && let Some(prefix_view) = prefix_view {
-            workspace.last_hash_cache = Some(DiscoveryHashCache {
-                prefix_view,
-                hashed_items: limit,
-                tail_hash: context,
-                tail_units: semantic_units,
-                prefixes: admission_prefixes,
-            });
+        if prefix_view.is_some() {
+            workspace.last_hash_cache = prefix_view;
         }
 
         let mut candidate_count = 0_u64;

@@ -133,10 +133,16 @@ fn command(cmd: &str, pg: bool, source: &str, target: &str, failure: Option<&str
         );
     } else {
         ensure!(output.status.success(), "{cmd}: {msg}");
-        assert_eq!(
-            report["tables"].as_object().expect("table summaries").len(),
-            87
-        );
+        // 0017、0018 分别把两张引用表折叠进归属表，不再独立计入报告。
+        let tables = report["tables"].as_object().expect("table summaries");
+        assert_eq!(tables.len(), 85);
+        for (parent, folded) in [
+            ("turn_nodes", "turn_node_contents"),
+            ("observation_events", "observation_event_contents"),
+        ] {
+            assert!(tables.contains_key(parent));
+            assert!(!tables.contains_key(folded));
+        }
         assert_eq!(
             report["tables"]["provider_model_fingerprints"][0]["summary"]["metrics"]["rows"],
             "2"
@@ -206,6 +212,14 @@ async fn roundtrip(pg: bool, source: &str) -> Result<()> {
     command("migrate-v2", pg, source, &url, None)?;
     command("verify-v2", pg, source, &url, None)?;
     let pool = PgPool::connect(&url).await?;
+    let migrated: bool = sqlx::query_scalar("SELECT
+        (SELECT max(version)=21 FROM _stravia_migrations)
+        AND (SELECT prev_checkpoint_pk IS NULL FROM turn_nodes WHERE node_pk=31)
+        AND (SELECT octet_length(digest)=32 AND digest<>legacy_digest AND encode(legacy_digest,'hex')='4891f7ef07d4eebbf571a6ac0a12f07be2e983317254cb14355e0388ab278ee1' FROM contents WHERE id=101)
+        AND (SELECT count(*)=2 FROM pg_partitioned_table WHERE partrelid IN ('usage_rollups_15m'::regclass,'model_rollups_15m'::regclass))
+        AND NOT EXISTS (SELECT dead,retry_at FROM stats_rollup_outbox)")
+        .fetch_one(&pool).await?;
+    assert!(migrated);
     let ok:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM pg_partitioned_table WHERE partdefid<>0) AND (SELECT owner_user_id='u' AND cost_custom_nanos=9007199254740993 FROM usage_rollups_15m WHERE scope='api_key') AND (SELECT guarded_allowance_keys=ARRAY['q'] AND vendor_recovery_kinds=ARRAY['models'] FROM providers WHERE id='p') AND NOT EXISTS(SELECT FROM provider_allowance_samples_v2) AND (SELECT count(*)=1 FROM provider_allowance_samples) AND (SELECT partition_day='2024-01-31' FROM observation_events WHERE sequence=77) AND nextval(pg_get_serial_sequence('observation_events','sequence'))=79").fetch_one(&pool).await?;
     assert!(ok);
     let indexed:bool=sqlx::query_scalar("SELECT segment_count=1 AND merged_tokens='abc def'::tsvector AND (SELECT tokens='abc:1 def:2'::tsvector FROM history_search_segments WHERE id=1) FROM history_search_interactions WHERE interaction_id='i'").fetch_one(&pool).await?;
@@ -277,7 +291,7 @@ async fn roundtrip(pg: bool, source: &str) -> Result<()> {
             AND (SELECT call_payload='{"a":[true,null],"b":9007199254740993}'::jsonb FROM history_markers WHERE reference='marker')
             AND (SELECT partition_day='2024-01-31' AND usage_recorded AND cost_usd_nanos=9007199254740993 FROM target_attempt_observations WHERE id='t')
             AND (SELECT partition_day='2024-01-31' AND finished_at IS NULL FROM model_turn_observations WHERE id='turn')
-            AND (SELECT partition_day='2024-01-31' AND is_error AND content_id=101 FROM observation_event_contents WHERE sequence=76)
+            AND (SELECT partition_day='2024-01-31' AND content_ids=ARRAY[101::bigint] AND tool_ids=ARRAY['tool'] AND tool_is_errors=ARRAY[true] FROM observation_events WHERE sequence=76)
             AND (SELECT partition_day='2024-01-31' AND extract(epoch FROM expires_at)*1000=1706745600011 FROM observation_tail_sources WHERE run_id='r')
             AND NOT EXISTS(SELECT FROM pg_class WHERE relnamespace=quote_ident(current_schema())::regnamespace AND starts_with(relname,'_stravia_v1_'))"#).fetch_one(&pool).await?;
         assert!(direct);
@@ -388,7 +402,7 @@ async fn sqlite_fixture(db: &Path) -> Result<SqlitePool> {
     .await?;
     stravia_core::migrations::migrate_sqlite(&pool, None).await?;
     sqlx::raw_sql(FIXTURE).execute(&pool).await?;
-    sqlx::raw_sql("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES (101,17,zeroblob(32),0,2,X'00FF'); INSERT INTO content_gc VALUES (101); INSERT INTO turn_node_payloads VALUES (31,X'00FF'); INSERT INTO history_search_segments VALUES (1,'i','p','i',77,0,1,1706745600010,0,7); INSERT INTO history_search_segments_fts(rowid,tokens) VALUES (1,'abc def')").execute(&pool).await?;
+    sqlx::raw_sql("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES (101,17,X'4891f7ef07d4eebbf571a6ac0a12f07be2e983317254cb14355e0388ab278ee1',0,2,X'00ff0000000000020000000000000001'); INSERT INTO content_gc VALUES (101); INSERT INTO turn_node_payloads VALUES (31,X'00FF'); INSERT INTO history_search_segments VALUES (1,'i','p','i',77,0,1,1706745600010,0,7); INSERT INTO history_search_segments_fts(rowid,tokens) VALUES (1,'abc def')").execute(&pool).await?;
     Ok(pool)
 }
 const DIRECT_ROWS: &str = r#"INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,branched) VALUES ('p','a',-1,1);
@@ -530,7 +544,7 @@ async fn pg16_to_pg18() -> Result<()> {
     assert_eq!(v, 16);
     stravia_core::migrations::migrate_postgres(&pool, None).await?;
     sqlx::raw_sql(FIXTURE).execute(&pool).await?;
-    sqlx::raw_sql("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES (101,17,decode(repeat('00',32),'hex'),0,2,decode('00ff','hex')); INSERT INTO content_gc VALUES (101); INSERT INTO turn_node_payloads VALUES (31,decode('00ff','hex')); INSERT INTO history_search_segments VALUES (1,'i','p','i',77,0,1,1706745600010,0,7,'abc:1 def:2'); ALTER DATABASE postgres SET default_transaction_read_only=on").execute(&pool).await?;
+    sqlx::raw_sql("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES (101,17,decode('4891f7ef07d4eebbf571a6ac0a12f07be2e983317254cb14355e0388ab278ee1','hex'),0,2,decode('00ff0000000000020000000000000001','hex')); INSERT INTO content_gc VALUES (101); INSERT INTO turn_node_payloads VALUES (31,decode('00ff','hex')); INSERT INTO history_search_segments VALUES (1,'i','p','i',77,0,1,1706745600010,0,7,'abc:1 def:2'); ALTER DATABASE postgres SET default_transaction_read_only=on").execute(&pool).await?;
     roundtrip(true, &url).await?;
     sqlx::raw_sql("ALTER TABLE target_attempt_observations DROP CONSTRAINT target_attempt_observations_image_count_check;
  INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) VALUES ('r','i','openai','x','completed',false,1706745599999,1706745600000);

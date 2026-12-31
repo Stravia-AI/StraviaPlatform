@@ -17,6 +17,7 @@ import pytest
 from tests.common.helpers import download_observation_bundle, http_request
 from tests.common.observation_contents import (
     assert_summary_has_only_refs,
+    contents_url,
     etag_of,
     fetch_contents,
     fetch_contents_raw,
@@ -108,28 +109,33 @@ def test_contents_endpoint_validates_ids_and_hides_everything_not_referenced_by_
     assert status == 200, response
     summary = _completed(admin_env, route_id)
     visible_ids = ref_ids(summary["input"]) + ref_ids(summary["output"])
+    interaction_ids = [summary["id"]]
     assert visible_ids
 
     for bad in ("", "0", "-1", "abc", "1,,2", "1,", "1.5", ",".join(str(i) for i in range(1, 258))):
-        status, headers, raw = fetch_contents_raw(admin_env, bad)
+        status, headers, raw = fetch_contents_raw(admin_env, interaction_ids, bad)
         body = json.loads(raw)
         assert status == 400 and body["code"] == "invalid_observation_ids", (bad, status, body)
-    status, body = http_request(
-        "GET", f"{admin_env['admin']}/api/v1/observations/contents", headers=admin_env["auth"],
-    )
+    endpoint = f"{admin_env['admin']}/api/v1/observations/contents"
+    status, body = http_request("GET", f"{endpoint}?interaction_ids={summary['id']}", headers=admin_env["auth"])
     assert status == 400 and body["code"] == "invalid_observation_ids", body
+    status, body = http_request("GET", f"{endpoint}?ids={visible_ids[0]}", headers=admin_env["auth"])
+    assert status == 400 and body["code"] == "invalid_observation_filter", body
+    for invalid in ([], [f"i{i}" for i in range(65)]):
+        status, _, raw = fetch_contents_raw(admin_env, invalid, visible_ids)
+        assert status == 400 and json.loads(raw)["code"] == "invalid_observation_filter", raw
 
     # Turn Chain 里的系统提示正文共享同一个内容存储，但不是 Observation 的引用：
     # 扫描整段 id 范围，端点返回的每一项都必须是摘要引用的正文，系统提示绝不出现。
-    returned = fetch_contents(admin_env, list(range(1, 257)))
+    returned = fetch_contents(admin_env, interaction_ids, list(range(1, 257)))
     assert set(visible_ids) <= set(returned)
     assert SYSTEM_ONLY not in json.dumps(returned)
     # 未知 id 静默省略，不报错也不占位。
-    assert fetch_contents(admin_env, [10**9, visible_ids[0]]).keys() == {visible_ids[0]}
+    assert fetch_contents(admin_env, interaction_ids, [10**9, visible_ids[0]]).keys() == {visible_ids[0]}
     # 重复 id 去重，顺序按首次出现。
     status, body = http_request(
         "GET",
-        f"{admin_env['admin']}/api/v1/observations/contents?ids={visible_ids[-1]},{visible_ids[0]},{visible_ids[-1]}",
+        contents_url(admin_env, interaction_ids, [visible_ids[-1], visible_ids[0], visible_ids[-1]]),
         headers=admin_env["auth"],
     )
     assert status == 200
@@ -150,13 +156,16 @@ def test_contents_etag_supports_conditional_requests_and_history_clear_hides_bod
     summary = _completed(admin_env, route_id)
     ids = ref_ids(summary["input"]) + ref_ids(summary["output"])
 
-    status, headers, raw = fetch_contents_raw(admin_env, ids)
+    interaction_ids = [summary["id"]]
+    status, headers, raw = fetch_contents_raw(admin_env, interaction_ids, ids)
     assert status == 200
     etag = etag_of(headers)
-    assert fetch_contents_raw(admin_env, ids)[1]["etag"] == etag
-    status, headers, raw = fetch_contents_raw(admin_env, ids, headers={"If-None-Match": etag})
+    assert fetch_contents_raw(admin_env, interaction_ids, ids)[1]["etag"] == etag
+    status, headers, raw = fetch_contents_raw(admin_env, interaction_ids, ids, headers={"If-None-Match": etag})
     assert status == 304 and raw == b"", (status, raw)
-    status, headers, raw = fetch_contents_raw(admin_env, ids, headers={"If-None-Match": '"not-the-current-etag"'})
+    status, headers, raw = fetch_contents_raw(
+        admin_env, interaction_ids, ids, headers={"If-None-Match": '"not-the-current-etag"'},
+    )
     assert status == 200 and etag_of(headers) == etag
 
     # 没有任何可见 Interaction 引用这些正文之后，端点把它们当作不存在。
@@ -164,18 +173,18 @@ def test_contents_etag_supports_conditional_requests_and_history_clear_hides_bod
         "DELETE", f"{admin_env['admin']}/api/v1/observations/history", headers=admin_env["auth"],
     )
     assert status == 200, cleared
-    assert fetch_contents(admin_env, ids) == {}
+    assert fetch_contents(admin_env, interaction_ids, ids) == {}
 
 
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_contents_endpoint_requires_admin(admin_env: dict[str, Any]) -> None:
-    status, _ = http_request("GET", f"{admin_env['admin']}/api/v1/observations/contents?ids=1")
+    status, _ = http_request("GET", contents_url(admin_env, ["i1"], [1]))
     assert status == 401
 
 
-def _scan_around(env: dict[str, Any], ids: list[int]) -> dict[int, dict[str, Any]]:
-    return scan_contents(env, min(ids) - 300, max(ids) + 300)
+def _scan_around(env: dict[str, Any], interaction_ids: list[str], ids: list[int]) -> dict[int, dict[str, Any]]:
+    return scan_contents(env, interaction_ids, min(ids) - 300, max(ids) + 300)
 
 
 @pytest.mark.e2e
@@ -198,11 +207,15 @@ def test_contents_serve_every_principals_observation_but_no_turn_chain_only_cont
     ids = {name: ref_ids(summary["input"]) + ref_ids(summary["output"]) for name, summary in summaries.items()}
     assert ids["a"] and ids["b"] and not set(ids["a"]) & set(ids["b"])
 
-    returned = fetch_contents(admin_env, ids["a"] + ids["b"])
+    interaction_ids = [summary["id"] for summary in summaries.values()]
+    for name, summary in summaries.items():
+        scoped = fetch_contents(admin_env, [summary["id"]], ids["a"] + ids["b"])
+        assert set(scoped) == set(ids[name])
+    returned = fetch_contents(admin_env, interaction_ids, ids["a"] + ids["b"])
     assert set(returned) == set(ids["a"] + ids["b"])
     for name in systems:
         assert "".join(str(returned[item]["body"]) for item in ref_ids(summaries[name]["input"])) == f"hello from principal {name}"
-    scanned = _scan_around(admin_env, ids["a"] + ids["b"])
+    scanned = _scan_around(admin_env, interaction_ids, ids["a"] + ids["b"])
     assert set(ids["a"] + ids["b"]) <= set(scanned)
     assert not [system for system in systems.values() if system in json.dumps(scanned)]
 
@@ -240,7 +253,7 @@ def test_contents_never_expose_protected_thinking_that_only_a_marker_references(
     )
     ids = ref_ids(detail["interaction"]["input"]) + ref_ids(detail["interaction"]["output"])
     assert ids
-    scanned = _scan_around(env, ids)
+    scanned = _scan_around(env, [interaction["id"]], ids)
     assert set(ids) <= set(scanned)
     assert "synthetic-protected" not in json.dumps(scanned)
 
@@ -269,15 +282,16 @@ def test_contents_and_detail_mask_credentials_and_hit_detail_degrades_after_mapp
             row = _wait_for("created mapping row", lambda: key_discoveries(env, f"{model}-key"))[0]
 
             ids = ref_ids(summary["input"]) + ref_ids(summary["output"])
-            returned = fetch_contents(env, ids)
+            interaction_ids = [summary["id"]]
+            returned = fetch_contents(env, interaction_ids, ids)
             assert returned
             assert SECRET not in json.dumps(returned), "the contents endpoint masks credentials"
             assert "token ***" in json.dumps(returned)
             detail = _finished_detail(env, summary["id"])
             assert detail["input_text"] == "token ***"
             # 同一组引用只要遮蔽结果不变，ETag 保持稳定。
-            first_etag = etag_of(fetch_contents_raw(env, ids)[1])
-            assert etag_of(fetch_contents_raw(env, ids)[1]) == first_etag
+            first_etag = etag_of(fetch_contents_raw(env, interaction_ids, ids)[1])
+            assert etag_of(fetch_contents_raw(env, interaction_ids, ids)[1]) == first_etag
 
             before = discovery_hit(env, row["id"])
             assert before["state"] == "available" and before["masked"] is True
@@ -290,7 +304,7 @@ def test_contents_and_detail_mask_credentials_and_hit_detail_degrades_after_mapp
             assert after == {"state": "unavailable", "field": before["field"], "reason": "missing"}
             assert SECRET not in json.dumps(after)
             # 主体已没有有效映射，内容端点不再扫描（遮蔽以现有映射为准），ETag 随正文变化而变化。
-            assert etag_of(fetch_contents_raw(env, ids)[1]) != first_etag
+            assert etag_of(fetch_contents_raw(env, interaction_ids, ids)[1]) != first_etag
         finally:
             set_enabled(env, False)
 
@@ -316,7 +330,7 @@ def test_contents_masking_is_scoped_to_each_principals_own_mappings(admin_env: d
                               [{"role": "user", "content": f"scoped {SECRET}"}])
         assert status == 200, body
         plain_summary = _completed(env, plain_route)
-        masked = fetch_contents(env, ref_ids(masked_summary["input"]))
-        plain = fetch_contents(env, ref_ids(plain_summary["input"]))
+        masked = fetch_contents(env, [masked_summary["id"]], ref_ids(masked_summary["input"]))
+        plain = fetch_contents(env, [plain_summary["id"]], ref_ids(plain_summary["input"]))
         assert [item["body"] for item in masked.values()] == ["scoped ***"]
         assert [item["body"] for item in plain.values()] == [f"scoped {SECRET}"]

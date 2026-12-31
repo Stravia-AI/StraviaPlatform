@@ -199,16 +199,11 @@ impl ObservationStore {
                 remember_deleted_sequences(&mut tx, interaction.as_slice(), rejected_max, day)
                     .await?;
                 if let (Some(id), Some(day)) = (&interaction, day) {
-                    let content_ids: Vec<i64> = sqlx::query_scalar(
-                        "SELECT DISTINCT content_id FROM observation_event_contents WHERE partition_day=$2 AND sequence IN (SELECT sequence FROM observation_events WHERE partition_day=$2 AND interaction_id=$1)",
-                    )
-                    .bind(id).bind(day)
-                    .fetch_all(&mut *tx)
-                    .await?;
+                    let scopes: Vec<i64> = sqlx::query_scalar("SELECT s.id FROM interaction_observations i JOIN content_scopes s ON s.principal='api-key:'||i.principal WHERE i.id=$1 AND i.partition_day=$2")
+                        .bind(id).bind(day).fetch_all(&mut *tx).await?;
                     for sql in [
                         "DELETE FROM history_search_interactions WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM history_search_segments WHERE partition_day=$2 AND interaction_id=$1",
-                        "DELETE FROM observation_event_contents WHERE partition_day=$2 AND sequence IN (SELECT sequence FROM observation_events WHERE partition_day=$2 AND interaction_id=$1)",
                         "DELETE FROM observation_events WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM credential_mapping_reuses WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM observation_ephemeral_refs WHERE partition_day=$2 AND interaction_id=$1",
@@ -216,8 +211,8 @@ impl ObservationStore {
                          DELETE FROM observation_tail_source_index t USING removed r WHERE t.partition_day=$2 AND t.partition_day=r.partition_day AND t.run_id=r.run_id",
                         "DELETE FROM target_attempt_observations WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM model_turn_observations WHERE partition_day=$2 AND interaction_id=$1",
-                        // 子 Run 可以跨日，只有父 Run 可裁剪到已锁定的交互日。
-                        "UPDATE inference_run_observations SET parent_run_id=NULL WHERE parent_run_id IN (SELECT id FROM inference_run_observations WHERE partition_day=$2 AND interaction_id=$1)",
+                        // 子 Run 可在后续日分叉；旧导入没有 parent_partition_day 提示。
+                        "UPDATE inference_run_observations SET parent_run_id=NULL,parent_partition_day=NULL WHERE partition_day >= $2 AND (parent_partition_day IS NULL OR parent_partition_day=$2) AND parent_run_id IN (SELECT id FROM inference_run_observations WHERE partition_day=$2 AND interaction_id=$1)",
                         "DELETE FROM inference_run_observations WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM interaction_observations WHERE partition_day=$2 AND id=$1",
                     ] {
@@ -227,7 +222,9 @@ impl ObservationStore {
                             .execute(&mut *tx)
                             .await?;
                     }
-                    crate::content_store::postgres::enqueue_unreferenced(&mut tx, &content_ids)
+                    sqlx::query(crate::content_store::postgres::DIRTY_SCOPES)
+                        .bind(scopes)
+                        .execute(&mut *tx)
                         .await?;
                 }
                 tx.commit().await?;
@@ -381,8 +378,8 @@ impl ObservationStore {
                     .fetch_all(&mut *tx)
                     .await?;
                 remember_deleted_sequences(&mut tx, &interaction_ids, rejected_max, None).await?;
-                // 引用行随交互级联删除；先记下将失去引用的正文，删除后在同一事务入 GC 队列。
-                let content_ids: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id = ANY($1))")
+                // 级联删除前只提取受影响的作用域，不把整段历史的正文 ID 带回应用。
+                let scopes: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT s.id FROM interaction_observations i JOIN content_scopes s ON s.principal='api-key:'||i.principal WHERE i.id=ANY($1) ORDER BY s.id")
                     .bind(&interaction_ids)
                     .fetch_all(&mut *tx)
                     .await?;
@@ -414,7 +411,10 @@ impl ObservationStore {
                 .bind(&interaction_ids)
                 .fetch_all(&mut *tx)
                 .await?;
-                crate::content_store::postgres::enqueue_unreferenced(&mut tx, &content_ids).await?;
+                sqlx::query(crate::content_store::postgres::DIRTY_SCOPES)
+                    .bind(scopes)
+                    .execute(&mut *tx)
+                    .await?;
                 let skipped:i64=sqlx::query_scalar("SELECT COUNT(*) FROM interaction_observations WHERE status IN ('running','waiting_client')").fetch_one(&mut *tx).await?;
                 tx.commit().await?;
                 (deleted, rejected, skipped)

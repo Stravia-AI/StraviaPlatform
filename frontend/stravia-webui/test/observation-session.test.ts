@@ -76,7 +76,7 @@ for (const [route, expected] of [
       ]) {
         expect(await read().catch((error: unknown) => error)).toMatchObject({ status: 403 })
       }
-      expect(await contents([1], null, () => {}).catch((error: unknown) => error)).toBeInstanceOf(Error)
+      expect(await contents(['i1'], [1], null, () => {}).catch((error: unknown) => error)).toBeInstanceOf(Error)
       expect(projects).toEqual(Array<string>(9).fill(expected))
     } finally {
       globalThis.fetch = original

@@ -225,12 +225,32 @@ def _output(payload):
     return hashlib.sha256("".join(text).encode()).hexdigest()
 
 
+def folded_references(connection, placeholder):
+    """Expose the PG18 arrays in ordinal order to the shared v1/v2 audit queries."""
+    if placeholder == "?":
+        return ""
+    projections = []
+    if "content_ids" in _table_columns(connection, placeholder, "turn_nodes"):
+        projections.extend([
+            "turn_node_payloads AS (SELECT node_pk,payload FROM turn_nodes)",
+            "turn_node_contents AS (SELECT node_pk,scope_id,ord-1 AS ordinal,content_id "
+            "FROM turn_nodes CROSS JOIN LATERAL unnest(content_ids) WITH ORDINALITY t(content_id,ord))",
+        ])
+    if "content_ids" in _table_columns(connection, placeholder, "observation_events"):
+        projections.append(
+            "observation_event_contents AS (SELECT sequence,ord-1 AS ordinal,content_id,t.tool_id "
+            "FROM observation_events CROSS JOIN LATERAL unnest(content_ids,tool_ids) "
+            "WITH ORDINALITY t(content_id,tool_id,ord))")
+    return "WITH " + ", ".join(projections) + " " if projections else ""
+
+
 class _SqlReader:
     def __init__(self, connection, placeholder):
         self.connection, self.placeholder = connection, placeholder
+        self.projections = folded_references(connection, placeholder)
 
     def rows(self, query, values):
-        return self.connection.execute(query.replace("?", self.placeholder), values).fetchall()
+        return self.connection.execute(self.projections + query.replace("?", self.placeholder), values).fetchall()
 
 
 class _NodeReader(_SqlReader):
@@ -527,8 +547,8 @@ def read_observation_evidence(args, directory, run_ids, *, allow_legacy=False):
         connection, placeholder, backend = _connect(args, directory)
         tables = _history_tables(connection, placeholder)
         reader = _SqlReader(connection, placeholder)
-        if "observation_event_contents" in tables and "item_ordinal" in _table_columns(
-                connection, placeholder, "observation_events"):
+        columns = _table_columns(connection, placeholder, "observation_events")
+        if "item_ordinal" in columns and ("content_ids" in columns or "observation_event_contents" in tables):
             layout, read = NORMALIZED_HISTORY, _observation_new
         else:
             layout, read = LEGACY_HISTORY, _observation_legacy

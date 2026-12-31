@@ -42,12 +42,14 @@ struct CanonicalPrefixViewInner {
     controls_hash: OnceLock<[u8; 32]>,
     history_controls_hash: OnceLock<[u8; 32]>,
     item_index: OnceLock<ItemIndex>,
+    history_prefixes: OnceLock<Vec<([u8; 32], usize)>>,
+    retry_hash: OnceLock<[u8; 32]>,
 }
 
 /// 绑定到单个不可变 `Arc<AiRequest>` 快照的共享只读规范前缀视图。
 ///
 /// 所有重量级字段（`controls_hash`、`history_controls_hash`、`leading_control_units`、
-/// `item_hashes` 与 `unit_offsets`）均按需懒计算并缓存一次；克隆仅为 `Arc` 引用计数递增。
+/// `item_hashes`、`unit_offsets`、`history_prefixes` 与 `retry_hash`）均按需计算；克隆仅递增 `Arc` 引用计数。
 #[derive(Clone)]
 pub struct CanonicalPrefixView {
     inner: Arc<CanonicalPrefixViewInner>,
@@ -88,6 +90,8 @@ impl CanonicalPrefixView {
                 controls_hash: OnceLock::new(),
                 history_controls_hash: OnceLock::new(),
                 item_index: OnceLock::new(),
+                history_prefixes: OnceLock::new(),
+                retry_hash: OnceLock::new(),
             }),
         }
     }
@@ -174,6 +178,38 @@ impl CanonicalPrefixView {
             .get_or_init(|| canonical::history_request_controls_hash(&self.inner.request))
     }
 
+    /// 以原始条目边界索引滚动摘要与累计单元数，含空前缀。仅在当前不可变快照内共享。
+    pub fn history_prefixes(&self) -> &[([u8; 32], usize)] {
+        self.inner.history_prefixes.get_or_init(|| {
+            let mut prefixes = Vec::with_capacity(self.item_count() + 1);
+            let (mut digest, mut units) = canonical::history_context_hash_with_count(&[]);
+            prefixes.push((digest, units));
+            for item in &self.inner.request.items {
+                let (next, count) =
+                    canonical::append_history_context_hash_with_count(&digest, item);
+                digest = next;
+                units += count;
+                prefixes.push((digest, units));
+            }
+            let _ = self.inner.total_units.set(units);
+            let _ = self
+                .inner
+                .leading_control_units
+                .set(prefixes[self.leading_control_items()].1);
+            prefixes
+        })
+    }
+
+    /// 重试身份覆盖整棵请求树，不能从只含模型可见信息的历史摘要推导。
+    /// 缓存成功的根摘要即可跳过所有子树；不跨请求或按客户端父 ID 查找。
+    pub fn retry_request_hash(&self) -> Result<[u8; 32], serde_json::Error> {
+        if let Some(hash) = self.inner.retry_hash.get() {
+            return Ok(*hash);
+        }
+        let hash = canonical::retry_request_hash(self.request())?;
+        Ok(*self.inner.retry_hash.get_or_init(|| hash))
+    }
+
     fn item_index(&self) -> &ItemIndex {
         self.inner.item_index.get_or_init(|| {
             let (hashes, offsets) =
@@ -208,7 +244,7 @@ impl CanonicalPrefixView {
         Arc::clone(&self.item_index().unit_offsets)
     }
 
-    /// 展开后的 canonical history unit 总数（不触发全量 SHA-256 哈希计算）。
+    /// 展开后的 canonical history unit 总数（不触发全量哈希计算）。
     pub fn total_units(&self) -> usize {
         if let Some(units) = self.inner.total_units.get() {
             return *units;
@@ -506,6 +542,48 @@ mod tests {
     }
 
     #[test]
+    fn prefix_and_retry_cache_are_snapshot_local_even_with_the_same_parent() {
+        let mut request = AiRequest::new(
+            "model",
+            vec![
+                message(Role::User, ""),
+                message(Role::User, "same"),
+                message(Role::User, "same"),
+            ],
+        );
+        request.parameters.continuation =
+            Some(Continuation::PreviousResponse("same-parent".into()));
+        let tenant_a = Arc::new(request);
+        let view = CanonicalPrefixView::new(tenant_a.clone());
+        let retry = view.retry_request_hash().unwrap();
+        assert_eq!(retry, canonical::retry_request_hash(&tenant_a).unwrap());
+        let shared = view.refresh_if_stale(&tenant_a);
+        assert!(std::ptr::eq(
+            view.history_prefixes(),
+            shared.history_prefixes()
+        ));
+        for i in 0..=tenant_a.items.len() {
+            assert_eq!(
+                view.history_prefixes()[i],
+                canonical::history_context_hash_with_count(&tenant_a.items[..i])
+            );
+        }
+        // 即使客户端提供逐字相同的请求和父 ID，另一个租户也得到独立缓存。
+        let mut tenant_b = Arc::new((*tenant_a).clone());
+        let other = view.refresh_if_stale(&tenant_b);
+        assert!(!std::ptr::eq(
+            view.history_prefixes(),
+            other.history_prefixes()
+        ));
+        assert_eq!(other.retry_request_hash().unwrap(), retry);
+        Arc::make_mut(&mut tenant_b).items.swap(0, 1);
+        let edited = other.refresh_if_stale(&tenant_b);
+        assert_ne!(edited.retry_request_hash().unwrap(), retry);
+        assert_ne!(edited.history_prefixes(), view.history_prefixes());
+        assert_eq!(shared.retry_request_hash().unwrap(), retry);
+    }
+
+    #[test]
     fn invalidates_and_recomputes_after_arc_make_mut_rewrites() {
         let mut request = Arc::new(AiRequest::new("model", vec![message(Role::User, "hello")]));
         let original_view = CanonicalPrefixView::new(Arc::clone(&request));
@@ -587,7 +665,7 @@ mod tests {
         let units = view.total_units();
         assert!(
             view.inner.item_index.get().is_none(),
-            "total_units() must not trigger full item_hashes SHA-256 computation"
+            "total_units() must not trigger full item_hashes computation"
         );
         assert_eq!(units, view.item_hashes().len());
         assert!(units >= 4);

@@ -326,6 +326,16 @@ impl Source {
                 dst.send(bytes).await?;
             }
             dst.finish().await?;
+            if table == "contents" {
+                // stage 也允许在独立会话中直接调用，ON COMMIT DROP 映射须跨批有效。
+                let mut tx = target.begin().await?;
+                let cancelled = progress.cancelled;
+                stravia_db::baseline::stage_content_digests(&mut tx, true, || {
+                    copy::check(cancelled)
+                })
+                .await?;
+                tx.commit().await?;
+            }
             return Ok(cols);
         }
         if let Self::Sqlite(db) = self {

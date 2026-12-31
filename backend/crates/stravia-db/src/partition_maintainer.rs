@@ -1,11 +1,11 @@
 //! PostgreSQL 18 声明式范围分区探测、滚动预建、GIN pending list 清理与原子卸载维护器。
 //!
 //! 严格遵循 D3、§6.3 与 §6.7 工程要点：
-//! - 全部 18 张社区版分区表与 3 张专业版分区表严禁定义 `DEFAULT` 分区；
+//! - 社区版和专业版分区表严禁定义 `DEFAULT` 分区；
 //! - `CREATE TABLE child PARTITION OF parent` 在 PG 18 中不会继承父表列级 `attstattarget`，
 //!   因此新建子分区后自动按 `PartitionSpec::skewed_columns` 补发 `SET STATISTICS 1000` 并 `ANALYZE`
 //!   （CE 表与 EE `ee_wallet_ledger` 等扩展表共用同一可扩展规格声明，不再硬编码）；
-//! - 按逆向 FK 顺序在同一事务内卸载并删除分区
+//! - 按逆向 FK 顺序卸载并删除分区，日表整族原子删除，采样和遥测月表并发卸载
 //!   （`CE_DAILY_DETACH_ORDER` / `CE_MONTHLY_DETACH_ORDER`，支持注入专业版扩展顺序）；
 //! - 后台运行器 [`PartitionMaintainer::run_until_shutdown`] 每轮巡检前先检查 `pg_inherits.inhdetachpending`
 //!   并对半卸载子表执行 `DETACH PARTITION ... FINALIZE` 善后；同时通过 `pg_inherits` 枚举叶子子分区的
@@ -40,7 +40,7 @@ const TARGET_ATTEMPT_OBSERVATIONS_SKEWED_COLS: &[&str] = &["provider_id", "upstr
 const BILLING_ENTRIES_SKEWED_COLS: &[&str] = &["tenant_id", "project_id", "api_key_id"];
 const AUDIT_EVENTS_SKEWED_COLS: &[&str] = &["tenant_id", "project_id", "action"];
 
-/// 社区版 12 张按日共分区表名清单（`PARTITION BY RANGE (partition_day)`）。
+/// 社区版 11 张按日共分区表名清单（`PARTITION BY RANGE (partition_day)`）。
 pub const CE_DAILY_PARTITION_TABLES: &[&str] = &[
     "interaction_observations",
     "inference_run_observations",
@@ -48,7 +48,6 @@ pub const CE_DAILY_PARTITION_TABLES: &[&str] = &[
     "target_attempt_observations",
     "rejected_request_observations",
     "observation_events",
-    "observation_event_contents",
     "observation_ephemeral_refs",
     "observation_tail_sources",
     "credential_mapping_reuses",
@@ -56,7 +55,7 @@ pub const CE_DAILY_PARTITION_TABLES: &[&str] = &[
     "history_search_segments",
 ];
 
-/// 社区版 12 张按日共分区完整规格（含高倾斜列统计目标声明，供 `ensure_daily_partitions` 消费）。
+/// 社区版 11 张按日共分区完整规格（含高倾斜列统计目标声明，供 `ensure_daily_partitions` 消费）。
 pub const CE_DAILY_PARTITION_SPECS: &[PartitionSpec] = &[
     PartitionSpec::daily("interaction_observations", "partition_day", 7, Some(30), "")
         .with_skewed_columns(INTERACTION_OBSERVATIONS_SKEWED_COLS),
@@ -83,13 +82,12 @@ pub const CE_DAILY_PARTITION_SPECS: &[PartitionSpec] = &[
         Some(30),
         "",
     ),
-    PartitionSpec::daily("observation_events", "partition_day", 7, Some(30), ""),
     PartitionSpec::daily(
-        "observation_event_contents",
+        "observation_events",
         "partition_day",
         7,
         Some(30),
-        "",
+        "fillfactor=95, autovacuum_vacuum_insert_scale_factor=0.05",
     ),
     PartitionSpec::daily(
         "observation_ephemeral_refs",
@@ -116,9 +114,8 @@ pub const CE_DAILY_PARTITION_SPECS: &[PartitionSpec] = &[
     PartitionSpec::daily("history_search_segments", "partition_day", 7, Some(30), ""),
 ];
 
-/// 社区版 12 张按日分区表的逆向 FK 安全卸载顺序（子表先于父表卸载）。
+/// 社区版 11 张按日分区表的逆向 FK 安全卸载顺序（子表先于父表卸载）。
 pub const CE_DAILY_DETACH_ORDER: &[&str] = &[
-    "observation_event_contents",
     "observation_events",
     "history_search_segments",
     "history_search_interactions",
@@ -132,7 +129,10 @@ pub const CE_DAILY_DETACH_ORDER: &[&str] = &[
     "interaction_observations",
 ];
 
-/// 社区版 6 张按月分区表规格（含 `[RESERVED]` 统一操作记录 `audit_events` 与高倾斜列声明）。
+const ROLLUP_STORAGE: &str =
+    "fillfactor = 75, autovacuum_vacuum_scale_factor = 0.02, autovacuum_vacuum_threshold = 50";
+
+/// 社区版月表：两张采样、两张遥测保留六个月，账单、审计和两张汇总永久保留。
 pub const CE_MONTHLY_PARTITION_TABLES: &[PartitionSpec] = &[
     PartitionSpec::monthly(
         "billing_entries",
@@ -184,17 +184,32 @@ pub const CE_MONTHLY_PARTITION_TABLES: &[PartitionSpec] = &[
         "fillfactor = 100, autovacuum_vacuum_insert_scale_factor = 0.05",
     )
     .with_skewed_columns(AUDIT_EVENTS_SKEWED_COLS),
+    PartitionSpec::monthly(
+        "usage_rollups_15m",
+        "bucket_start",
+        PartitionTimeUnit::Timestamptz,
+        2,
+        None,
+        ROLLUP_STORAGE,
+    )
+    .with_skewed_columns(&["tenant_id", "owner_user_id"]),
+    PartitionSpec::monthly(
+        "model_rollups_15m",
+        "bucket_start",
+        PartitionTimeUnit::Timestamptz,
+        2,
+        None,
+        ROLLUP_STORAGE,
+    ),
 ];
 
-/// 社区版 6 张按月分区表的逆向 FK 安全卸载顺序：
+/// 社区版可卸载月表的逆向 FK 安全卸载顺序：
 /// `worker_telemetry_gpu_buckets` 存在复合外键指向 `worker_telemetry_buckets`，必须先于父表卸载。
 pub const CE_MONTHLY_DETACH_ORDER: &[&str] = &[
     "worker_telemetry_gpu_buckets",
     "worker_telemetry_buckets",
     "provider_allowance_samples_v2",
     "provider_allowance_samples",
-    "billing_entries",
-    "audit_events",
 ];
 
 /// 社区版带有复合 GIN 索引、需定期清理 pending list 的分区父表清单（§6.3）。
@@ -210,7 +225,7 @@ pub struct GinPendingCleanupReport {
     pub total_pages_freed: u64,
 }
 
-/// 分区维护编排计划（默认涵盖全部 18 张社区版分区表，支持注入专业版扩展规格、卸载顺序与 `dry_run`）。
+/// 分区维护编排计划（默认涵盖全部社区版分区表，支持注入专业版扩展规格、卸载顺序与 `dry_run`）。
 #[derive(Debug, Clone)]
 pub struct PartitionMaintenancePlan {
     pub daily_specs: Vec<PartitionSpec>,
@@ -231,7 +246,7 @@ impl Default for PartitionMaintenancePlan {
 }
 
 impl PartitionMaintenancePlan {
-    /// 构造覆盖社区版全部 18 张分区表与 2 张复合 GIN 分区父表的默认维护计划。
+    /// 构造覆盖社区版全部分区表与 2 张复合 GIN 分区父表的默认维护计划。
     pub fn ce_default() -> Self {
         Self {
             daily_specs: CE_DAILY_PARTITION_SPECS.to_vec(),
@@ -759,12 +774,80 @@ impl PartitionMaintainer {
         Ok(ensured)
     }
 
-    /// 与在线流量争锁时快速失败；卸载、事件水位、正文入队和删除原子提交。
+    /// 月表不能在事务块中执行 CONCURRENTLY。先把删除意图绑定到实际叶子 OID，
+    /// 以便进程在 DETACH 提交后、DROP 前退出时，巡检仍能发现已脱离继承树的表。
+    /// 不按名字猜测孤表，也不覆盖用户注释。半卸载仍走既有 FINALIZE + DROP 事务。
+    async fn detach_month(&self, parent: &str, child: &str) -> Result<(), DbError> {
+        validate_sql_identifier("child_table", child)?;
+        if parse_monthly_partition_ym(parent, child).is_none() {
+            return Err(DbError::Other(format!(
+                "unknown monthly partition: {child}"
+            )));
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE ONLY {child} IN SHARE UPDATE EXCLUSIVE MODE NOWAIT"
+        )))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        let marker: String = sqlx::query_scalar(
+            "SELECT 'stravia:detach:' || c.oid FROM pg_class c
+             JOIN pg_inherits i ON c.oid=i.inhrelid
+             WHERE c.relnamespace=quote_ident(current_schema())::regnamespace
+               AND c.relname=$1 AND i.inhparent=to_regclass($2) AND NOT i.inhdetachpending
+               AND coalesce(obj_description(c.oid,'pg_class'),'stravia:detach:' || c.oid)='stravia:detach:' || c.oid"
+        ).bind(child).bind(parent).fetch_one(&mut *tx).await.map_err(map_sqlx_error)?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "COMMENT ON TABLE {child} IS '{marker}'"
+        )))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {parent} DETACH PARTITION {child} CONCURRENTLY"
+        )))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        self.drop_detached_month(child).await
+    }
+
+    async fn drop_detached_month(&self, child: &str) -> Result<(), DbError> {
+        validate_sql_identifier("child_table", child)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE ONLY {child} IN ACCESS EXCLUSIVE MODE NOWAIT"
+        )))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        sqlx::query(
+            "SELECT 1 FROM pg_class WHERE oid=to_regclass($1) AND NOT relispartition
+                     AND relnamespace=quote_ident(current_schema())::regnamespace
+                     AND obj_description(oid,'pg_class')='stravia:detach:' || oid",
+        )
+        .bind(child)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {child}")))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)
+    }
+
+    /// 日表保持事务内卸载，采样/遥测月表不阻塞父表读写。
     pub async fn detach_and_drop_partition_concurrently(
         &self,
         parent_table: &str,
         child_table: &str,
     ) -> Result<(), DbError> {
+        if CE_MONTHLY_DETACH_ORDER.contains(&parent_table) {
+            return self.detach_month(parent_table, child_table).await;
+        }
         self.drop_partition(parent_table, child_table, false).await
     }
 
@@ -784,7 +867,7 @@ impl PartitionMaintainer {
         // 与 StatsRollupWorker 的 CLAIM 一致；死信独立保留，不永久阻止观测分区回收。
         let pending: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM stats_rollup_outbox
-            WHERE NOT (payload ? '_dead') AND bucket_start >= ($1::date::timestamp AT TIME ZONE 'UTC')
+            WHERE NOT dead AND bucket_start >= ($1::date::timestamp AT TIME ZONE 'UTC')
               AND bucket_start < (($1::date + 1)::timestamp AT TIME ZONE 'UTC'))",
         )
         .bind(day)
@@ -837,6 +920,21 @@ impl PartitionMaintainer {
                 continue;
             }
             let result: Result<(), DbError> = async {
+                if CE_MONTHLY_DETACH_ORDER.contains(parent) {
+                    let detached: Vec<String> = sqlx::query_scalar(
+                        "SELECT relname FROM pg_class WHERE relnamespace=quote_ident(current_schema())::regnamespace
+                         AND relkind='r' AND NOT relispartition AND starts_with(relname,$1)
+                         AND obj_description(oid,'pg_class')='stravia:detach:' || oid"
+                    ).bind(format!("{parent}_p")).fetch_all(&self.pool).await.map_err(map_sqlx_error)?;
+                    for child in detached {
+                        if parse_monthly_partition_ym(parent, &child).is_some() {
+                            if !plan.dry_run {
+                                self.drop_detached_month(&child).await?;
+                            }
+                            report.finalized_detaches.push(child);
+                        }
+                    }
+                }
                 for child in self.list_pending_detach_partitions(parent).await? {
                     if !plan.dry_run {
                         self.finalize_and_drop_partition(parent, &child).await?;
@@ -1362,14 +1460,6 @@ fn observation_leaf_constraints(parent: &str, suffix: &str) -> Vec<(&'static str
             run,
             ("rejection_id", "rejected_request_observations"),
         ],
-        "observation_event_contents" => {
-            return vec![(
-                "sequence",
-                format!(
-                    "FOREIGN KEY (sequence, partition_day) REFERENCES observation_events_p{suffix}(sequence, partition_day) ON DELETE CASCADE"
-                ),
-            )];
-        }
         _ => return Vec::new(),
     };
     links.iter().map(|&(key, target)| (key,format!(
@@ -1400,10 +1490,13 @@ fn partition_ddl(spec: &PartitionSpec, day: NaiveDate) -> Result<(String, String
             PartitionTimeUnit::EpochMillis => utc.timestamp_millis().to_string(),
         }
     };
-    let constraints = observation_leaf_constraints(parent, &suffix)
+    let mut constraints = observation_leaf_constraints(parent, &suffix)
         .into_iter()
         .map(|(key, definition)| format!("CONSTRAINT fk_obs_{key} {definition}"))
         .collect::<Vec<_>>();
+    if parent == "worker_telemetry_gpu_buckets" {
+        constraints.push(format!("CONSTRAINT fk_telemetry_bucket FOREIGN KEY (worker_id, bucket_start) REFERENCES worker_telemetry_buckets_p{suffix}(worker_id, bucket_start) ON DELETE CASCADE"));
+    }
     let constraints = if constraints.is_empty() {
         String::new()
     } else {
@@ -1443,7 +1536,10 @@ fn validate_partition_spec(
 }
 
 fn validate_detach_parent(parent: &str) -> Result<(), DbError> {
-    if matches!(parent, "billing_entries" | "audit_events") {
+    if matches!(
+        parent,
+        "billing_entries" | "audit_events" | "usage_rollups_15m" | "model_rollups_15m"
+    ) {
         return Err(DbError::Other(format!(
             "protected partition parent: {parent}"
         )));
@@ -1549,11 +1645,11 @@ mod tests {
 
     #[test]
     fn daily_and_monthly_detach_orders_respect_foreign_key_topology() {
-        assert_eq!(CE_DAILY_PARTITION_TABLES.len(), 12);
-        assert_eq!(CE_DAILY_PARTITION_SPECS.len(), 12);
-        assert_eq!(CE_DAILY_DETACH_ORDER.len(), 12);
-        assert_eq!(CE_MONTHLY_PARTITION_TABLES.len(), 6);
-        assert_eq!(CE_MONTHLY_DETACH_ORDER.len(), 6);
+        assert_eq!(CE_DAILY_PARTITION_TABLES.len(), 11);
+        assert_eq!(CE_DAILY_PARTITION_SPECS.len(), 11);
+        assert_eq!(CE_DAILY_DETACH_ORDER.len(), 11);
+        assert_eq!(CE_MONTHLY_PARTITION_TABLES.len(), 8);
+        assert_eq!(CE_MONTHLY_DETACH_ORDER.len(), 4);
         assert_eq!(CE_GIN_PARTITION_TABLES.len(), 2);
 
         for (tbl, spec) in CE_DAILY_PARTITION_TABLES
@@ -1580,9 +1676,10 @@ mod tests {
             "worker_telemetry_gpu_buckets must be detached before worker_telemetry_buckets"
         );
         for spec in CE_MONTHLY_PARTITION_TABLES {
-            assert!(
+            assert_eq!(
                 CE_MONTHLY_DETACH_ORDER.contains(&spec.parent_table),
-                "missing monthly table {} in detach order",
+                spec.retention_units.is_some(),
+                "unexpected monthly detach policy for {}",
                 spec.parent_table
             );
         }
@@ -1666,7 +1763,7 @@ mod tests {
             .with_dry_run(true);
 
         assert!(plan.dry_run);
-        assert_eq!(plan.monthly_specs.len(), 8);
+        assert_eq!(plan.monthly_specs.len(), 10);
         let contrib_idx = plan
             .monthly_detach_order
             .iter()

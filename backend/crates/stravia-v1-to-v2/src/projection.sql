@@ -5,6 +5,17 @@ ANALYZE _stravia_v1_interaction_observations(id), _stravia_v1_history_search_pro
 CREATE INDEX ON _stravia_v1_personal_key_owners(api_key_id);
 ANALYZE _stravia_v1_personal_key_owners(api_key_id);
 
+-- 两种来源共用同一份有序投影。原始暂存列是 text，排序与唯一性检查必须按数值进行。
+ANALYZE _stravia_v1_turn_nodes(node_pk), _stravia_v1_turn_node_payloads(node_pk),
+        _stravia_v1_turn_node_retention(node_pk), _stravia_v1_turn_node_atomic_checkpoints(node_pk);
+CREATE TEMP TABLE _stravia_v1_turn_refs AS
+ SELECT node_pk, scope_id, array_agg(content_id::bigint ORDER BY ordinal::bigint) content_ids,
+        min(ordinal::bigint) = 0 AND max(ordinal::bigint) = count(*) - 1
+        AND count(DISTINCT ordinal::bigint) = count(*)
+        AND count(DISTINCT content_id::bigint) = count(*) AS valid
+ FROM _stravia_v1_turn_node_contents GROUP BY node_pk, scope_id;
+ANALYZE _stravia_v1_turn_refs(node_pk,scope_id);
+
 CREATE TEMP VIEW _stravia_v1_guard_keys AS
  SELECT provider_id,array_agg(allowance_key ORDER BY allowance_key) keys FROM _stravia_v1_provider_allowance_guards GROUP BY provider_id;
 CREATE TEMP VIEW _stravia_v1_recovery_keys AS
@@ -40,6 +51,25 @@ CREATE TEMP VIEW _stravia_v1_fold_spend_ledgers AS
 CREATE TEMP TABLE _stravia_v1_interaction_days AS SELECT id,pg_temp._stravia_v1_ms(started_at)::date partition_day FROM _stravia_v1_interaction_observations;
 CREATE UNIQUE INDEX ON _stravia_v1_interaction_days(id);
 ANALYZE _stravia_v1_interaction_days;
+
+ANALYZE _stravia_v1_observation_events(sequence,interaction_id,rejection_id),
+        _stravia_v1_observation_event_contents(sequence);
+CREATE TEMP TABLE _stravia_v1_event_days AS
+ SELECT e.sequence,coalesce(i.partition_day,pg_temp._stravia_v1_ms(r.occurred_at)::date,pg_temp._stravia_v1_ms(e.occurred_at)::date) partition_day
+ FROM _stravia_v1_observation_events e LEFT JOIN _stravia_v1_interaction_days i ON i.id=e.interaction_id
+ LEFT JOIN _stravia_v1_rejected_request_observations r ON r.id=e.rejection_id;
+CREATE UNIQUE INDEX ON _stravia_v1_event_days(sequence);
+ANALYZE _stravia_v1_event_days;
+
+CREATE TEMP TABLE _stravia_v1_event_refs AS
+ SELECT sequence, array_agg(content_id::bigint ORDER BY ordinal::bigint) content_ids,
+        CASE WHEN bool_or(tool_id IS NOT NULL) THEN array_agg(tool_id ORDER BY ordinal::bigint) END tool_ids,
+        CASE WHEN bool_or(tool_id IS NOT NULL) THEN array_agg(is_error::boolean ORDER BY ordinal::bigint) END tool_is_errors,
+        min(ordinal::bigint)=0 AND max(ordinal::bigint)=count(*)-1 AND count(DISTINCT ordinal::bigint)=count(*)
+        AND bool_and((tool_id IS NULL)=(is_error IS NULL) AND content_id IS NOT NULL) AS valid
+ FROM _stravia_v1_observation_event_contents GROUP BY sequence;
+CREATE UNIQUE INDEX ON _stravia_v1_event_refs(sequence);
+ANALYZE _stravia_v1_event_refs(sequence);
 CREATE TEMP VIEW _stravia_v1_fold_observation_ephemeral_refs AS
  SELECT principal,'1'::text ref_kind,marker_reference ref_key,run_id,interaction_id,expires_at FROM _stravia_v1_observation_delivered_markers
  UNION ALL SELECT principal,'2',tool_id,run_id,interaction_id,expires_at FROM _stravia_v1_observation_pending_tools;

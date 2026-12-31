@@ -69,7 +69,7 @@ pub(super) async fn upsert_worker_telemetry_bucket(
         .map_err(map_sqlx_error)?;
     sqlx::query("SELECT id FROM workers WHERE id=$1 FOR KEY SHARE")
         .bind(&bucket.worker_id)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
     sqlx::query(

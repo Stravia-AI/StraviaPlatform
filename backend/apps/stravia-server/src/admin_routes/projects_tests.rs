@@ -2037,8 +2037,11 @@ async fn principals_in_same_project_remain_strictly_isolated() -> anyhow::Result
         &token,
         Method::GET,
         &format!(
-            "/api/v1/observations/contents?ids={},{}",
-            obs_a.input_content_ids[0], obs_b.input_content_ids[0]
+            "/api/v1/observations/contents?ids={},{}&interaction_ids={},{}",
+            obs_a.input_content_ids[0],
+            obs_b.input_content_ids[0],
+            obs_a.interaction_id,
+            obs_b.interaction_id
         ),
         None,
     )
