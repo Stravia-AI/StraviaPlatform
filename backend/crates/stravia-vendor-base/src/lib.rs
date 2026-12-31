@@ -110,24 +110,53 @@ fn is_static_profile(provider_id: &str) -> bool {
         || metadata::CATALOG_VENDOR_IDS.contains(&provider_id)
 }
 
-/// 给既有模型追加 `media_image` 能力；若该模型原本未显式声明任何操作能力且
-/// 支持文本输出（或未声明输出模态），同时补上 `infer`，避免把原本可用的推理
-/// 模型收窄成纯生图模型。
+/// 仅用于专用适配器给既有清单追加生图。独立生图清单的新成员由 image_models 创建。
 pub(crate) fn add_media_image_capability(model: &mut stravia_vendor_sdk::DiscoveredModel) {
-    let has_operation_capability = model.capabilities.iter().any(|capability| {
-        matches!(
-            capability.as_str(),
-            "infer" | "search" | "media_image" | "image_output"
-        )
-    });
-    let outputs_text = model
+    if model
         .metadata
-        .get("modalities")
-        .and_then(|modalities| modalities.get("output"))
-        .and_then(serde_json::Value::as_array)
-        .is_none_or(|list| list.iter().any(|value| value.as_str() == Some("text")));
-    if !has_operation_capability && outputs_text {
-        model.capabilities.push(Capability::Infer.as_str().into());
+        .get("operations")
+        .is_some_and(|value| value.as_array().is_none_or(Vec::is_empty))
+    {
+        return;
+    }
+    model.metadata.insert("schema_version".into(), 2.into());
+    if !model.metadata.contains_key("operations") {
+        // 复用发现归一层翻译旧操作标签，避免新写入的整字段覆盖已有能力。
+        let mut operations = if model.capabilities.is_empty() {
+            Vec::new()
+        } else {
+            let row = serde_json::Map::from_iter([(
+                "capabilities".into(),
+                serde_json::json!(model.capabilities),
+            )]);
+            stravia_vendor_common::thinking::source_metadata(&row)
+                .get("operations")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        // 既有对话清单未声明操作时，保持旧适配器的叠加语义；纯生图输出不补推理。
+        if operations.is_empty()
+            && model
+                .metadata
+                .get("modalities")
+                .and_then(|m| m.get("output"))
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|output| output.iter().any(|v| v == "text"))
+        {
+            operations.push("infer".into());
+        }
+        model
+            .metadata
+            .insert("operations".into(), operations.into());
+    }
+    if let Some(values) = model
+        .metadata
+        .get_mut("operations")
+        .and_then(serde_json::Value::as_array_mut)
+        && !values.iter().any(|v| v == "image_generation")
+    {
+        values.push("image_generation".into());
     }
     if !model
         .capabilities
@@ -244,7 +273,6 @@ pub fn execute(
     let minimax_discovery = operation == Operation::Discover && minimax::supports(&provider_id);
     let volcengine_discovery =
         operation == Operation::Discover && volcengine::supports(&provider_id);
-    let deepseek_discovery = operation == Operation::Discover && deepseek::supports(&provider_id);
     let volcengine_context =
         volcengine_discovery.then(|| volcengine::DiscoveryContext::from_provider(input.provider()));
     let alibaba_discovery = operation == Operation::Discover && alibaba::supports(&provider_id);
@@ -274,7 +302,7 @@ pub fn execute(
                 volcengine::discover(host, ctx, response, restrict_models)?
             } else if let Some(ctx) = alibaba_context.as_ref() {
                 alibaba::discover(host, ctx, response, restrict_models)?
-            } else if deepseek_discovery {
+            } else if deepseek::supports(&provider_id) {
                 deepseek::decorate_discovery(response)
             } else {
                 response
@@ -395,9 +423,9 @@ pub fn execute(
             restrict_models,
         )
         .map(OperationOutput::Discover),
-        OperationOutput::Discover(response) if deepseek_discovery => Ok(OperationOutput::Discover(
-            deepseek::decorate_discovery(response),
-        )),
+        OperationOutput::Discover(response) if deepseek::supports(&provider_id) => Ok(
+            OperationOutput::Discover(deepseek::decorate_discovery(response)),
+        ),
         output => Ok(output),
     }
 }

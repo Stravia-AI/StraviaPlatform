@@ -567,6 +567,10 @@ mod tests {
             json!({"input":["text","image"],"output":["text","image"]})
         );
         assert_eq!(response.models[0].metadata["limit"]["context"], 42);
+        assert_eq!(
+            response.models[0].metadata["operations"],
+            json!(["infer", "image_generation"])
+        );
         merge_models(&mut response, &generation, &edits, false);
         assert_eq!(response.models.len(), 2);
         assert_eq!(
@@ -586,6 +590,34 @@ mod tests {
             response.models[0].metadata["modalities"],
             json!({"input":["text"],"output":["text","image"]})
         );
+    }
+
+    #[test]
+    fn image_overlay_preserves_explicit_operations_even_without_modalities() {
+        for (tags, expected) in [
+            (
+                vec!["infer", "search", "vision"],
+                json!(["infer", "web_search", "image_generation"]),
+            ),
+            (
+                vec!["audio_speech"],
+                json!(["audio_speech", "image_generation"]),
+            ),
+            (vec!["media_image"], json!(["image_generation"])),
+            (vec![], json!(["infer", "image_generation"])),
+        ] {
+            let mut model = DiscoveredModel {
+                id: "existing".into(),
+                display_name: "existing".into(),
+                family: None,
+                selector: None,
+                capabilities: tags.into_iter().map(str::to_owned).collect(),
+                metadata: Default::default(),
+            };
+            crate::add_media_image_capability(&mut model);
+            crate::add_media_image_capability(&mut model);
+            assert_eq!(model.metadata["operations"], expected);
+        }
     }
 
     #[test]

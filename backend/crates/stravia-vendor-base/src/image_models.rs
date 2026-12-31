@@ -45,10 +45,14 @@ pub(crate) fn merge_entry(
             family: None,
             selector: Some(id.to_owned()),
             capabilities: vec!["media_image".into()],
-            metadata: [(
-                "modalities".into(),
-                json!({"input": input, "output": ["image"]}),
-            )]
+            metadata: [
+                ("schema_version".into(), json!(2)),
+                ("operations".into(), json!(["image_generation"])),
+                (
+                    "modalities".into(),
+                    json!({"input": input, "output": ["image"]}),
+                ),
+            ]
             .into_iter()
             .collect(),
         });

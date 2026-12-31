@@ -4,7 +4,7 @@ use super::provider_model_pricing::OfficialPriceResolver;
 use super::*;
 use stravia_core::provider_models::{
     CreateManualProviderModel, ModelChangeItem, ModelChangeOutcome, ModelChangePage,
-    ModelChangeQuery, ModelChangeRecord, ModelChangeSource, ModelChangeType, ModelModalities,
+    ModelChangeQuery, ModelChangeRecord, ModelChangeSource, ModelChangeType,
     ModelSpecificationDiff, NewProviderModelRecord, ProviderModelDetail, ProviderModelField,
     ProviderModelInventory, ProviderModelLastCheck, ProviderModelMetadata, ProviderModelMutation,
     ProviderModelPresence, ProviderModelPresenceUpdate, ProviderModelReconciliation,
@@ -406,16 +406,12 @@ impl RouteModule<'_> {
         {
             return Err(provider_model_conflict(provider_id, &model_id));
         }
-        let (mut metadata, snapshot_state) = match template_id {
-            Some(template_id) => {
-                let template = self
-                    .gw
-                    .provider_catalog
-                    .canonical_model(template_id)
-                    .await?;
+        let template = self.manual_template(&model_id, template_id).await?;
+        let (mut metadata, snapshot_state) = match template {
+            Some(template) => {
                 let canonical_id = canonical_template_id(&template)?;
                 (
-                    metadata_from_canonical_template(&model_id, template)?,
+                    ProviderModelMetadata::from_catalog_value(&model_id, template)?,
                     SnapshotState::Imported {
                         source: SourceStamp::Canonical {
                             model_id: canonical_id,
@@ -424,29 +420,14 @@ impl RouteModule<'_> {
                     },
                 )
             }
-            None => match self
-                .gw
-                .provider_catalog
-                .canonical_model_matching_upstream_id(&model_id)
-                .await
-            {
-                Some(template) => {
-                    let canonical_id = canonical_template_id(&template)?;
-                    (
-                        metadata_from_canonical_template(&model_id, template)?,
-                        SnapshotState::Imported {
-                            source: SourceStamp::Canonical {
-                                model_id: canonical_id,
-                            },
-                            pinned: std::collections::BTreeSet::new(),
-                        },
-                    )
-                }
-                None => (
-                    ProviderModelMetadata::bare(&model_id),
-                    SnapshotState::Unregistered,
-                ),
-            },
+            None => (
+                ProviderModelMetadata::from_manual_value(
+                    &model_id,
+                    None,
+                    serde_json::json!({"name": model_id}),
+                )?,
+                SnapshotState::Unregistered,
+            ),
         };
         let canonical_id = match snapshot_state.source() {
             Some(SourceStamp::Canonical { model_id }) => Some(model_id.as_str()),
@@ -456,9 +437,6 @@ impl RouteModule<'_> {
             .enrich(&model_id, &mut metadata, canonical_id)
             .await?;
         let extensions = metadata.extension_value();
-        metadata
-            .modalities
-            .get_or_insert_with(ModelModalities::text_only);
         Ok(PreparedProviderModel {
             id: model_id,
             snapshot_state,
@@ -495,6 +473,21 @@ impl RouteModule<'_> {
         )
     }
 
+    async fn manual_template(
+        &self,
+        model_id: &str,
+        template_id: Option<&str>,
+    ) -> anyhow::Result<Option<Value>> {
+        match template_id {
+            Some(id) => Ok(Some(self.gw.provider_catalog.canonical_model(id).await?)),
+            None => Ok(self
+                .gw
+                .provider_catalog
+                .canonical_model_matching_upstream_id(model_id)
+                .await),
+        }
+    }
+
     pub(super) async fn prepare_manual_model(
         &self,
         provider: &Provider,
@@ -502,16 +495,14 @@ impl RouteModule<'_> {
         input: CreateManualProviderModel,
     ) -> anyhow::Result<(NewProviderModelRecord, ModelChangeRecord)> {
         let model_id = normalize_model_id(model_id)?;
-        let mut metadata = ProviderModelMetadata::from_value(&model_id, input.metadata)?;
+        let template = self
+            .manual_template(&model_id, input.template_id.as_deref())
+            .await?;
+        let mut metadata =
+            ProviderModelMetadata::from_manual_value(&model_id, template, input.metadata)
+                .map_err(invalid_changes)?;
         metadata.validate_manual_limits().map_err(invalid_changes)?;
         self.ensure_cost_currency(&metadata).await?;
-        // 模板选择仍须有效，但手动规格不保留可恢复的同步来源。
-        if let Some(template_id) = input.template_id.as_deref() {
-            self.gw
-                .provider_catalog
-                .canonical_model(template_id)
-                .await?;
-        }
         OfficialPriceResolver::new(self.gw)
             .enrich(&model_id, &mut metadata, input.template_id.as_deref())
             .await?;
@@ -1632,15 +1623,18 @@ fn specification_diff(
     before: &ProviderModelMetadata,
     after: &ProviderModelMetadata,
 ) -> anyhow::Result<Vec<ModelSpecificationDiff>> {
-    fn facts(metadata: &ProviderModelMetadata) -> anyhow::Result<[Value; 7]> {
+    fn facts(metadata: &ProviderModelMetadata) -> anyhow::Result<[Value; 9]> {
+        let modalities = metadata.declared_modalities();
         Ok([
             serde_json::to_value(&metadata.name)?,
             serde_json::to_value(metadata.registered_context())?,
             serde_json::to_value(metadata.registered_output())?,
-            serde_json::to_value(metadata.modalities.as_ref().map(|m| &m.input))?,
-            serde_json::to_value(metadata.modalities.as_ref().map(|m| &m.output))?,
+            serde_json::to_value(modalities.as_ref().and_then(|m| m.input.as_ref()))?,
+            serde_json::to_value(modalities.as_ref().and_then(|m| m.output.as_ref()))?,
             serde_json::to_value(&metadata.reasoning_efforts)?,
             serde_json::to_value(&metadata.cost)?,
+            serde_json::to_value(&metadata.operations)?,
+            serde_json::to_value(&metadata.features)?,
         ])
     }
     let before = facts(before)?;
@@ -1653,6 +1647,8 @@ fn specification_diff(
         "output_modalities",
         "reasoning_efforts",
         "price",
+        "operations",
+        "features",
     ]
     .into_iter()
     .zip(before.into_iter().zip(after))
@@ -1688,17 +1684,11 @@ fn metadata_from_discovered_model(
         .remove("reasoning_efforts_fallback")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let base = match canonical {
-        Some(value) => value,
-        None => ProviderModelMetadata::bare(model_id).to_value()?,
-    };
-    let Value::Object(mut object) = base else {
-        anyhow::bail!("Canonical Model metadata must be an object");
-    };
     // 开关型厂商在发现期补齐的默认 ["none", "high"] 只是缺省值：若目录或规范模型
     // 已显式声明更细粒度的 reasoning_efforts，必须保留目录声明。
     if discovered_efforts_is_fallback
-        && stravia_core::provider_catalog::source_reasoning_efforts(&object)?.is_some()
+        && let Some(object) = canonical.as_ref().and_then(Value::as_object)
+        && stravia_core::provider_catalog::source_reasoning_efforts(object)?.is_some()
     {
         model.metadata.remove("reasoning_efforts");
     }
@@ -1718,17 +1708,17 @@ fn metadata_from_discovered_model(
         .filter(|n| *n > 0)
         .or_else(|| discovered.registered_context());
     if context.is_some() || output.is_some() {
-        let mut limits = object
-            .remove("limit")
-            .filter(|v| !v.is_null())
-            .map(serde_json::from_value::<stravia_core::provider_models::ModelLimit>)
-            .transpose()?
-            .unwrap_or_default();
-        limits.context = context.or(limits.context);
-        limits.output = output.or(limits.output);
-        object.insert("limit".into(), serde_json::to_value(limits)?);
+        let mut limits = serde_json::Map::new();
+        if let Some(context) = context {
+            limits.insert("context".into(), context.into());
+        }
+        if let Some(output) = output {
+            limits.insert("output".into(), output.into());
+        }
+        model.metadata.insert("limit".into(), Value::Object(limits));
     }
-    object.extend(model.metadata);
+    let mut object = serde_json::Map::from_iter(model.metadata);
+    object.insert("schema_version".into(), 2.into());
     object.insert("id".into(), Value::String(model_id.to_owned()));
     let discovered_name = model.display_name.trim();
     if !has_canonical || discovered_name != model_id {
@@ -1761,19 +1751,38 @@ fn metadata_from_discovered_model(
         );
     }
     if capabilities.contains("image_input") {
-        ensure_discovered_modality(&mut object, "input", "image")?;
+        ensure_discovered_modality(&mut object, canonical.as_ref(), "input", "image")?;
     }
     if capabilities.contains("image_output") {
-        ensure_discovered_modality(&mut object, "output", "image")?;
+        ensure_discovered_modality(&mut object, canonical.as_ref(), "output", "image")?;
     }
-    ProviderModelMetadata::from_source_value(model_id, Value::Object(object))
+    ProviderModelMetadata::from_discovery(model_id, canonical, Value::Object(object))
 }
 
 fn ensure_discovered_modality(
     metadata: &mut serde_json::Map<String, Value>,
+    canonical: Option<&Value>,
     direction: &str,
     modality: &str,
 ) -> anyhow::Result<()> {
+    // 能力标签只补充模态，不替代完整声明（包括显式空数组）。
+    if metadata
+        .get("modalities")
+        .and_then(|m| m.get(direction))
+        .is_some_and(|v| !v.is_null())
+    {
+        return Ok(());
+    }
+    let mut values = canonical
+        .and_then(|c| c.get("modalities"))
+        .and_then(|m| m.get(direction))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if values.iter().any(|value| value == modality) {
+        return Ok(());
+    }
+    values.push(Value::String(modality.into()));
     let modalities = metadata
         .entry("modalities")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
@@ -1783,26 +1792,8 @@ fn ensure_discovered_modality(
     let modalities = modalities
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("Discovered Model modalities metadata must be an object"))?;
-    let values = modalities
-        .entry(direction)
-        .or_insert_with(|| Value::Array(Vec::new()))
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("Discovered Model modality list must be an array"))?;
-    if !values.iter().any(|value| value.as_str() == Some(modality)) {
-        values.push(Value::String(modality.to_owned()));
-    }
+    modalities.insert(direction.into(), Value::Array(values));
     Ok(())
-}
-
-fn metadata_from_canonical_template(
-    model_id: &str,
-    mut template: Value,
-) -> anyhow::Result<ProviderModelMetadata> {
-    template
-        .as_object_mut()
-        .expect("ProviderCatalog validates Canonical Model objects")
-        .insert("id".to_string(), Value::String(model_id.to_string()));
-    ProviderModelMetadata::from_source_value(model_id, template)
 }
 
 fn apply_provider_model_mutation(
@@ -1962,6 +1953,88 @@ mod tests {
             sync_failure_cause(&coded),
             "coded:THINKING_CONTROL_UNREPRESENTABLE"
         );
+    }
+
+    #[test]
+    fn specification_diff_distinguishes_omitted_and_empty_directions() -> anyhow::Result<()> {
+        let before = ProviderModelMetadata::from_discovery(
+            "x",
+            None,
+            serde_json::json!({"modalities":{"input":[]}}),
+        )?;
+        let after = ProviderModelMetadata::from_discovery(
+            "x",
+            None,
+            serde_json::json!({"modalities":{"output":[]}}),
+        )?;
+        let diff = specification_diff(&before, &after)?;
+        assert_eq!(diff.len(), 2);
+        assert_eq!(diff[0].field, "input_modalities");
+        assert_eq!(diff[0].before, serde_json::json!([]));
+        assert!(diff[0].after.is_null());
+        assert_eq!(diff[1].field, "output_modalities");
+        assert!(diff[1].before.is_null());
+        assert_eq!(diff[1].after, serde_json::json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn discovered_operations_and_modalities_override_catalog_independently() -> anyhow::Result<()> {
+        use stravia_core::provider_models::{DeclarationSource, ModelOperation};
+        let catalog = serde_json::json!({
+            "operations":["infer"],"features":["catalog_feature"],
+            "modalities":{"input":["text"],"output":["text"]},
+            "limit":{"context":4096,"output":1024}
+        });
+        let mut row = stravia_vendor_sdk::DiscoveredModel {
+            id: "unknown-zy".into(),
+            display_name: "unknown-zy".into(),
+            family: None,
+            selector: None,
+            capabilities: vec!["image_input".into(), "future_tag".into()],
+            metadata: BTreeMap::from([
+                ("modalities".into(), serde_json::json!({"input":[]})),
+                ("operations".into(), serde_json::json!([])),
+                ("context_window".into(), 8192.into()),
+            ]),
+        };
+        let merged = metadata_from_discovered_model(&row.id, row.clone(), Some(catalog.clone()))?;
+        assert!(merged.operations.is_empty());
+        assert_eq!(merged.provenance["operations"], DeclarationSource::Upstream);
+        assert_eq!(merged.features, ["future_tag", "image_input"]);
+        assert_eq!(
+            merged.to_value()?["modalities"],
+            serde_json::json!({"input":[],"output":["text"]})
+        );
+        assert_eq!(merged.registered_context(), Some(8192));
+        assert_eq!(merged.registered_output(), Some(1024));
+        row.metadata.clear();
+        row.capabilities.push("image_output".into());
+        let augmented = metadata_from_discovered_model(
+            &row.id,
+            row.clone(),
+            Some(serde_json::json!({"modalities":{"input":["text","image"],"output":["text"]}})),
+        )?;
+        assert_eq!(
+            augmented.to_value()?["modalities"],
+            serde_json::json!({"input":["text","image"],"output":["text","image"]})
+        );
+        assert_eq!(
+            augmented.provenance["modalities.input"],
+            DeclarationSource::Catalog
+        );
+        row.capabilities.clear();
+        let inherited = metadata_from_discovered_model(&row.id, row.clone(), Some(catalog))?;
+        assert_eq!(inherited.operations, [ModelOperation::Infer]);
+        assert_eq!(
+            inherited.provenance["operations"],
+            DeclarationSource::Catalog
+        );
+        let bare = metadata_from_discovered_model("unknown-zy", row, None)?;
+        assert!(bare.operations.is_empty());
+        assert!(bare.modalities.is_none());
+        assert!(!bare.has_specification());
+        Ok(())
     }
 
     #[test]

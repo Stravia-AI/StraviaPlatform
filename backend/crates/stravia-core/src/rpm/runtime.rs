@@ -913,15 +913,9 @@ impl SendEligibility {
         .map_err(|_| rejected())?;
         {
             let metadata = model.as_ref().map(|model| &model.metadata);
-            let capabilities = metadata
-                .and_then(|metadata| metadata.extensions.get("capabilities"))
-                .and_then(serde_json::Value::as_array);
-            let supports = |capability: &str| {
-                capabilities.is_some_and(|values| {
-                    values
-                        .iter()
-                        .any(|value| value.as_str() == Some(capability))
-                })
+            let supports = |feature: &str| {
+                metadata
+                    .is_some_and(|metadata| metadata.features.iter().any(|value| value == feature))
             };
             let modalities = metadata.map(|metadata| metadata.effective_modalities());
             if self.requires_video

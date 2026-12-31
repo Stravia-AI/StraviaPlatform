@@ -289,6 +289,32 @@ pub(crate) async fn project_basic_route_targets(
     gw: &Gateway,
     routes: &mut [RouteConfig],
 ) -> anyhow::Result<RouteModelSpecs> {
+    let specs = route_model_specs(gw, routes).await?;
+    let mut search_channels = std::collections::HashSet::new();
+    if !specs.is_empty() {
+        for provider in gw.storage.providers().list().await? {
+            if let Some(vendor) = provider.vendor.as_deref()
+                && let Ok(descriptor) = gw.vendor_plugins.descriptor(vendor.trim())
+                && descriptor.channels.iter().any(|channel| {
+                    channel.id == provider.channel.as_deref().unwrap_or("default")
+                        && channel
+                            .capabilities
+                            .contains(&stravia_vendor_sdk::Capability::Search)
+                })
+            {
+                search_channels.insert(provider.id);
+            }
+        }
+    }
+    project_with_channels(routes, &specs, |id| search_channels.contains(id));
+    Ok(specs)
+}
+
+fn project_with_channels(
+    routes: &mut [RouteConfig],
+    specs: &RouteModelSpecs,
+    search_channel: impl Fn(&str) -> bool,
+) {
     use crate::db::identity::TargetDestination;
     use std::collections::BTreeMap;
 
@@ -300,7 +326,6 @@ pub(crate) async fn project_basic_route_targets(
         route_purposes: Vec<RoutePurpose>,
     }
 
-    let specs = route_model_specs(gw, routes).await?;
     let mut projections = BTreeMap::new();
     for route in &mut *routes {
         for target in &mut route.targets {
@@ -313,8 +338,9 @@ pub(crate) async fn project_basic_route_targets(
             {
                 let key = (provider_id.to_string(), model_id.trim().to_owned());
                 if !projections.contains_key(&key)
-                    && let Some(record) = specs.get(&key).map(|spec| &spec.metadata)
+                    && let Some(spec) = specs.get(&key)
                 {
+                    let record = &spec.metadata;
                     let name = record
                         .name
                         .as_deref()
@@ -326,8 +352,7 @@ pub(crate) async fn project_basic_route_targets(
                         .modalities
                         .as_ref()
                         .is_some_and(|m| m.input.iter().any(|v| v == "image"));
-                    let route_purposes =
-                        crate::provider_models::eligible_route_purposes(record, false).collect();
+                    let route_purposes = spec.route_purposes(search_channel(&key.0));
                     projections.insert(
                         key.clone(),
                         BasicProjection {
@@ -381,7 +406,6 @@ pub(crate) async fn project_basic_route_targets(
         route.supports_image_input = all_img;
         route.refresh_supported_thinking_levels();
     }
-    Ok(specs)
 }
 
 struct GatewayMediaAdminHost(Gateway);
@@ -716,7 +740,13 @@ mod tests {
             ),
         ];
 
-        project_basic_route_targets(&gw, &mut routes).await.unwrap();
+        let specs = project_basic_route_targets(&gw, &mut routes).await.unwrap();
+        let mut search = [route("search", vec![target("search", "p1", "kimi", true)])];
+        search[0].purpose = Some(RoutePurpose::WebSearch);
+        super::project_with_channels(&mut search, &specs, |_| false);
+        assert!(search[0].targets[0].purpose_mismatch);
+        super::project_with_channels(&mut search, &specs, |id| id == "p1");
+        assert!(!search[0].targets[0].purpose_mismatch);
 
         assert_eq!(routes[0].context_window, Some(272_000));
         assert_eq!(routes[0].max_output_tokens, Some(272_000));

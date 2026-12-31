@@ -22,6 +22,7 @@ export function buildProviderModelMetadataJson(
   const value = structuredClone(metadata) as Record<string, unknown>
   value.id = detailId
   for (const key of [
+    'capabilities',
     'attachment',
     'reasoning',
     'tool_call',

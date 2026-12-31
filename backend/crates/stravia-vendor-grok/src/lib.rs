@@ -1067,6 +1067,7 @@ mod tests {
         );
 
         let grok = &resp.models[1];
+        assert_eq!(grok.metadata["operations"], json!(["infer"]));
         assert_eq!(grok.metadata["limit"]["context"], json!(500_000));
         assert_eq!(
             grok.metadata["reasoning_efforts"],

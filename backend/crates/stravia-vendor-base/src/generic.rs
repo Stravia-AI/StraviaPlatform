@@ -1236,6 +1236,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_and_openrouter_discovery_preserve_partial_declarations() {
+        let model = discovered_model(&serde_json::json!({
+            "id":"org/m-zy", "architecture":{"input_modalities":["image"], "output_modalities":[]},
+            "supported_endpoints":["/v1/responses", "/v1/audio/transcriptions"],
+            "capabilities":["reasoning", "future_tag"]
+        }))
+        .unwrap();
+        assert_eq!(model.id, "org/m-zy");
+        assert_eq!(
+            model.metadata["modalities"],
+            serde_json::json!({"input":["image"],"output":[]})
+        );
+        assert_eq!(
+            model.metadata["operations"],
+            serde_json::json!(["audio_transcription", "infer"])
+        );
+        assert_eq!(
+            model.metadata["features"],
+            serde_json::json!(["future_tag", "reasoning"])
+        );
+        let bare = discovered_model(&serde_json::json!({"id":"unknown-zy"})).unwrap();
+        assert!(!bare.metadata.contains_key("operations"));
+        assert!(!bare.metadata.contains_key("modalities"));
+    }
+
+    #[test]
     fn connection_check_uses_the_configured_endpoint_and_protocol_auth() {
         let snapshot = provider(OPENAI_CHAT_PROTOCOL, "sk-test");
         let request = connection_check_request("custom", &snapshot, OPENAI_CHAT_PROTOCOL).unwrap();

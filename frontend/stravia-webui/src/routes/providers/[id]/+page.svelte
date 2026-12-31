@@ -80,7 +80,7 @@ const routeReferencesReady = $derived.by(() => {
 })
 const provider = $derived(providersQuery.data?.find((item) => item.id === providerId))
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === provider?.vendor))
-const channel = $derived(descriptor?.channels.find((item) => item.id === provider?.channel))
+const channel = $derived(descriptor?.channels.find((item) => item.id === (provider?.channel ?? 'default')))
 const reading = ProviderAllowanceRead.use('provider')
 const allowance = $derived(reading.rows.get(providerId))
 
@@ -424,6 +424,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           </section>
         {/if}
         <ProviderModelCatalog
+          channelCapabilities={channel?.capabilities ?? []}
           {provider}
           providers={providersQuery.data ?? []}
           routes={routesQuery.data ?? []}

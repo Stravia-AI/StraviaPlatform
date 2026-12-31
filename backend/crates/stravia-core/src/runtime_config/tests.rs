@@ -89,6 +89,7 @@ async fn fingerprint_storage_contract(storage: DynStorage) -> anyhow::Result<()>
                 presence: ProviderModelPresence::Present,
                 selection_policy: ProviderModelSelectionPolicy::Auto,
                 metadata: ProviderModelMetadata {
+                    operations: vec![crate::provider_models::ModelOperation::Infer],
                     modalities: Some(crate::provider_models::ModelModalities::text_only()),
                     ..ProviderModelMetadata::bare(m)
                 },

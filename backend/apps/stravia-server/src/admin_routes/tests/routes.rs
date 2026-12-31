@@ -320,7 +320,20 @@ async fn route_atomic_snapshot_create_disabled_patch_and_id_boundary() -> anyhow
     let mut invalid = input("new");
     invalid["is_enabled"] = Value::Null;
     assert!(send(invalid).await?.status().is_client_error());
-    let created = send(input("new")).await?;
+    let undeclared = send(input("new")).await?;
+    assert!(undeclared.status().is_client_error());
+    let error: Value =
+        serde_json::from_slice(&to_bytes(undeclared.into_body(), usize::MAX).await?)?;
+    assert_eq!(error["code"], "ROUTE_PURPOSE_MISMATCH");
+    assert!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&provider.id, "new")
+            .await?
+            .is_none()
+    );
+    let created = send(input("openai/gpt-3.5-turbo")).await?;
     let status = created.status();
     let created: Value = serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await?)?;
     assert_eq!(status, StatusCode::OK, "{created}");
@@ -338,11 +351,11 @@ async fn route_atomic_snapshot_create_disabled_patch_and_id_boundary() -> anyhow
         gateway
             .storage
             .provider_models()
-            .get(&provider.id, "new")
+            .get(&provider.id, "openai/gpt-3.5-turbo")
             .await?
             .is_some()
     );
-    let duplicate = send(input("rollback")).await?;
+    let duplicate = send(input("openai/gpt-4o")).await?;
     assert_eq!(duplicate.status(), StatusCode::CONFLICT);
     let error: stravia_api_contract::ErrorEnvelope =
         serde_json::from_slice(&to_bytes(duplicate.into_body(), usize::MAX).await?)?;
@@ -352,7 +365,7 @@ async fn route_atomic_snapshot_create_disabled_patch_and_id_boundary() -> anyhow
         gateway
             .storage
             .provider_models()
-            .get(&provider.id, "rollback")
+            .get(&provider.id, "openai/gpt-4o")
             .await?
             .is_none()
     );
@@ -375,12 +388,12 @@ async fn route_atomic_snapshot_create_disabled_patch_and_id_boundary() -> anyhow
         .oneshot(
             Request::patch("/api/v1/models/Public")
                 .header("content-type", "application/json")
-                .body(Body::from(input("next").to_string()))?,
+                .body(Body::from(input("openai/gpt-4o-mini").to_string()))?,
         )
         .await?;
     assert_eq!(patch.status(), StatusCode::OK);
     let route = gateway.admin().get_model("Public").await?;
-    assert_eq!(route.targets[0].model_str(), "next");
+    assert_eq!(route.targets[0].model_str(), "openai/gpt-4o-mini");
     assert!(!route.is_enabled);
     Ok(())
 }
@@ -447,8 +460,8 @@ async fn route_unknown_fields_are_rejected_before_writing() -> anyhow::Result<()
     let provider = route_bind_provider(&gateway).await?;
     let app = create_unprotected_router(gateway.clone());
     let create = json!({"model_id":"strict","purpose":"inference",
-        "snapshots":[{"provider_id":provider.id,"model":"chat"}],
-        "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":"chat"}]});
+        "snapshots":[{"provider_id":provider.id,"model":"openai/gpt-3.5-turbo"}],
+        "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":"openai/gpt-3.5-turbo"}]});
     let submit = |request: axum::http::request::Builder, body: Value| {
         app.clone().oneshot(
             request
@@ -475,7 +488,7 @@ async fn route_unknown_fields_are_rejected_before_writing() -> anyhow::Result<()
         gateway
             .storage
             .provider_models()
-            .get(&provider.id, "chat")
+            .get(&provider.id, "openai/gpt-3.5-turbo")
             .await?
             .is_none()
     );
@@ -514,8 +527,8 @@ async fn route_action_names_remain_addressable() -> anyhow::Result<()> {
     for id in ["bind", "bind-batch", "unbind"] {
         let path = format!("/api/v1/models/{id}");
         let input = json!({"model_id":id,"purpose":"inference","is_enabled":false,
-            "snapshots":[{"provider_id":provider.id,"model":id}],
-            "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":id}]});
+            "snapshots":[{"provider_id":provider.id,"model":"openai/gpt-3.5-turbo"}],
+            "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":"openai/gpt-3.5-turbo"}]});
         let created = app
             .clone()
             .oneshot(

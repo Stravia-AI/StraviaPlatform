@@ -3119,15 +3119,15 @@ impl super::ClientToolPlan {
 fn vendor_metadata_declares_only_image_operation(
     metadata: &stravia_vendor_sdk::ModelMetadata,
 ) -> bool {
-    let mut declares_image = false;
-    for capability in &metadata.capabilities {
-        if matches!(capability.as_str(), "media_image" | "image_output") {
-            declares_image = true;
-        } else if stravia_vendor_sdk::Capability::parse(capability).is_some() {
-            return false;
-        }
-    }
-    declares_image
+    let Some(operations) = metadata
+        .extensions
+        .get("operations")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    operations.iter().any(|op| op == "image_generation")
+        && !operations.iter().any(|op| op == "infer")
 }
 
 fn vendor_metadata_supports_modality(

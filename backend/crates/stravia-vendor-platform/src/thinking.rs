@@ -12,6 +12,15 @@ pub fn source_metadata(
             !matches!(
                 key.as_str(),
                 "attachment"
+                    | "operations"
+                    | "modalities"
+                    | "input_modalities"
+                    | "output_modalities"
+                    | "features"
+                    | "supported_endpoints"
+                    | "endpoints"
+                    | "supportedGenerationMethods"
+                    | "api_supported"
                     | "capabilities"
                     | "reasoning"
                     | "tool_call"
@@ -26,6 +35,7 @@ pub fn source_metadata(
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<std::collections::BTreeMap<_, _>>();
+    crate::declarations::normalize(object, &mut metadata);
     let output = stravia_vendor_sdk::discovered_output(&metadata);
     if let Some(limit) = metadata.get_mut("limit").and_then(Value::as_object_mut) {
         // 上游明确撤销 output 时保留“有声明”这一事实，不能退化为仅发现 ID。

@@ -1,11 +1,13 @@
 import { detectBrowserTimeZone } from '@dawnroof/ui/utils/timezone'
 import { validOutputLimit } from '#lib/provider-model-editing.js'
+import { declarationChanges } from './provider-model-catalog/operations.js'
 import * as m from '#lib/paraglide/messages.js'
 import type {
   PeakPricing,
   PriceFieldName,
   ProviderModelCost,
   ProviderModelCostTier,
+  ProviderModelChanges,
   ProviderModelMetadata,
   ProviderModelPrices,
 } from '#lib/types.js'
@@ -60,7 +62,7 @@ export interface PriceFormResult {
 export type { PriceFieldName }
 
 export type ProviderModelSubmission =
-  { kind: 'create'; metadataJson: string } | { kind: 'update'; changes: Record<string, unknown> }
+  { kind: 'create'; metadataJson: string } | { kind: 'update'; changes: ProviderModelChanges }
 
 export const basePriceFields: readonly BasePriceFieldName[] = ['input', 'output', 'cache_read', 'cache_write']
 export const isoWeekdays: readonly number[] = [1, 2, 3, 4, 5, 6, 7]
@@ -371,17 +373,17 @@ export function buildProviderModelChanges(
   confirmedCost: PriceForm,
   cost: PriceForm,
   touched: ReadonlySet<string>,
-): { changes: Record<string, unknown>; errors: string[] } {
+): { changes: ProviderModelChanges; errors: string[] } {
   const errors = validatePriceForm(cost)
   if (!validOutputLimit(metadata.limit?.output)) errors.push(m.provider_model_editor_invalid_output())
   if (errors.length > 0) return { changes: {}, errors }
 
-  const changes: Record<string, unknown> = {}
+  const changes: ProviderModelChanges = {}
   const include = (key: string, current: unknown, initial: unknown): void => {
     if (touched.has(key) || JSON.stringify(current) !== JSON.stringify(initial)) changes[key] = current
   }
   const modalities = (value: ProviderModelMetadata, target: 'input' | 'output'): string[] | null =>
-    value.modalities == null ? null : [...value.modalities[target]]
+    value.modalities?.[target] ?? null
 
   include('name', metadata.name ?? null, confirmed.name ?? null)
   include('description', metadata.description ?? null, confirmed.description ?? null)
@@ -389,6 +391,9 @@ export function buildProviderModelChanges(
   include('limit.output', metadata.limit?.output ?? null, confirmed.limit?.output ?? null)
   include('modalities.input', modalities(metadata, 'input'), modalities(confirmed, 'input'))
   include('modalities.output', modalities(metadata, 'output'), modalities(confirmed, 'output'))
+  include('operations', metadata.operations ?? [], confirmed.operations ?? [])
+  if ('operations' in changes)
+    Object.assign(changes, declarationChanges(metadata.operations ?? [], metadata.modalities))
   include('reasoning_efforts', normalizedEfforts(metadata), normalizedEfforts(confirmed))
 
   for (const field of basePriceFields) {

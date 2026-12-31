@@ -262,14 +262,20 @@ pub(super) fn model_metadata(record: &ProviderModelRecord) -> anyhow::Result<Mod
         .get("selector")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let mut capabilities = extensions
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
+    // Vendor SDK 仍使用 capabilities，仅在边界生成只读投影。
+    let mut capabilities = record
+        .metadata
+        .features
+        .iter()
+        .cloned()
         .collect::<BTreeSet<_>>();
+    capabilities.extend(
+        record
+            .metadata
+            .effective_operations()
+            .iter()
+            .map(|op| op.vendor_capability().to_owned()),
+    );
     if record
         .metadata
         .modalities

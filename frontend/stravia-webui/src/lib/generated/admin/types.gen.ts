@@ -3711,6 +3711,12 @@ export type ProviderModelChanges = {
      * Pin this field, or set null to pin an unknown limit. Restore sync to follow the source.
      */
     'limit.output'?: number | null;
+    'modalities.input'?: Array<string> | null;
+    'modalities.output'?: Array<string> | null;
+    /**
+     * Replace and pin the complete operation set. An empty array disables all route purposes.
+     */
+    operations?: Array<ProviderModelOperation>;
     [key: string]: unknown;
 };
 
@@ -3739,11 +3745,22 @@ export type ProviderModelLimit = {
     output?: number | null;
 };
 
+export type ProviderModelModalities = {
+    input?: Array<string>;
+    output?: Array<string>;
+};
+
+export type ProviderModelOperation = 'infer' | 'image_generation' | 'web_search' | 'audio_speech' | 'audio_transcription';
+
 /**
- * Model metadata is open-ended; these are the shared token limits.
+ * Fields are optional on creation; responses always include schema_version, operations and features.
  */
 export type ProviderModelSpecification = {
+    features?: Array<string>;
     limit?: ProviderModelLimit | null;
+    modalities?: ProviderModelModalities | null;
+    operations?: Array<ProviderModelOperation>;
+    schema_version?: number;
     [key: string]: unknown;
 };
 

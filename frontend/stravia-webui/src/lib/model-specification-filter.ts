@@ -26,8 +26,8 @@ export function matchesSpecification(specification: ModelSpecification, filter: 
   return (
     (filter.context == null ||
       (specification.limit?.context != null && specification.limit.context >= filter.context)) &&
-    filter.inputModalities.every((modality) => specification.modalities?.input.includes(modality)) &&
-    filter.outputModalities.every((modality) => specification.modalities?.output.includes(modality)) &&
+    filter.inputModalities.every((modality) => specification.modalities?.input?.includes(modality)) &&
+    filter.outputModalities.every((modality) => specification.modalities?.output?.includes(modality)) &&
     filter.reasoningEfforts.every((effort) => specification.reasoning_efforts?.includes(effort))
   )
 }

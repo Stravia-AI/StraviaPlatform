@@ -1,8 +1,45 @@
 import { sortLogicalModels } from '#lib/logical-model.js'
 import { isTextPurpose } from '#lib/worker-text.js'
-import type { BindRouteInput, ProviderModelSummary, Route, RoutePurpose } from '#lib/types.js'
+import { declarationChanges } from './operations.js'
+import type {
+  BindRouteInput,
+  ProviderModelChanges,
+  ProviderModelDetail,
+  ProviderModelOperation,
+  ProviderModelSummary,
+  Route,
+  RoutePurpose,
+} from '#lib/types.js'
 
 export type BindDestinationMode = 'existing' | 'create'
+
+export interface BindConfirmation {
+  mode: BindDestinationMode
+  routeId: string
+  operations?: ProviderModelOperation[]
+}
+
+// 声明与绑定是两次独立提交。先记录已保存状态，重试时仅重做绑定。
+export async function confirmProviderBind<T>(params: {
+  purpose: RoutePurpose
+  operations?: ProviderModelOperation[]
+  saved?: RoutePurpose[]
+  load: () => Promise<Pick<ProviderModelDetail, 'metadata' | 'revision'>>
+  update: (changes: ProviderModelChanges, revision: number) => Promise<Pick<ProviderModelDetail, 'route_purposes'>>
+  onSaved: (purposes: RoutePurpose[] | undefined) => void
+  bind: () => Promise<T>
+}): Promise<T | undefined> {
+  let purposes = params.saved
+  if (!purposes?.length && params.operations) {
+    const { metadata, revision } = await params.load()
+    const result = await params.update(declarationChanges(params.operations, metadata.modalities), revision)
+    purposes = supportedRoutePurposes(result)
+    // 空结果仍须刷新模型，但不能锁定声明或跳过下一次保存。
+    params.onSaved(purposes.length ? purposes : undefined)
+  }
+  if (purposes && !purposes.includes(params.purpose)) return undefined
+  return params.bind()
+}
 
 export interface BindSelection {
   purpose: RoutePurpose
@@ -55,6 +92,10 @@ export function supportedRoutePurposes(model: Pick<ProviderModelSummary, 'route_
   return Array.isArray(model.route_purposes) ? model.route_purposes.filter((purpose) => !isTextPurpose(purpose)) : []
 }
 
+export function needsDeclaration(model: Pick<ProviderModelSummary, 'available' | 'route_purposes'>): boolean {
+  return model.available && supportedRoutePurposes(model).length === 0
+}
+
 export function routeReferencesProviderModel(
   route: Route,
   providerId: string,
@@ -78,12 +119,11 @@ export function findCompatibleMatchingRoute(
   const exact = findExactRouteByModelId(routes, model.id)
   if (!exact || isTextPurpose(exact.purpose)) return undefined
   const purposes = supportedRoutePurposes(model)
-  if (purposes.length === 0) return exact
   return exact.purpose != null && purposes.includes(exact.purpose) ? exact : undefined
 }
 
 /**
- * 多用途模型（如同时支持对话推理与联网搜索/图像生成的 GPT 模型）在添加时必须二次确认用途；
+ * 未声明用途时先补齐声明。多用途模型在添加时必须二次确认用途；
  * 单用途模型若存在同名但用途冲突的已有路由，也走确认框以避开直接失败。
  */
 export function needsBindConfirmation(
@@ -91,12 +131,9 @@ export function needsBindConfirmation(
   routes: readonly Route[],
 ): boolean {
   const purposes = supportedRoutePurposes(model)
-  if (purposes.length > 1) return true
-  if (purposes.length === 1) {
-    const exact = findExactRouteByModelId(routes, model.id)
-    if (exact && exact.purpose !== purposes[0]) return true
-  }
-  return false
+  if (purposes.length !== 1) return true
+  const exact = findExactRouteByModelId(routes, model.id)
+  return Boolean(exact && exact.purpose !== purposes[0])
 }
 
 export function unusedPurposesForProviderModel(
@@ -207,9 +244,11 @@ export function initialBindSelection(
   providerId: string,
   resolve: ResolveModel,
   preferredPurpose?: RoutePurpose,
+  current?: BindSelection,
 ): BindSelection | null {
   const purposes = supportedRoutePurposes(model)
   if (purposes.length === 0) return null
+  if (current && purposes.includes(current.purpose)) return current
 
   let purpose: RoutePurpose
   if (preferredPurpose && purposes.includes(preferredPurpose)) {
