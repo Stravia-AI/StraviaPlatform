@@ -1121,6 +1121,22 @@ impl ContentSummary {
 pub const MAX_OBSERVATION_CONTENT_IDS: usize = 256;
 pub const MAX_OBSERVATION_CONTENT_INTERACTIONS: usize = 64;
 
+/// 在逐项鉴权及查询前统一限制交互范围。
+pub fn validate_content_interactions(interactions: &[String]) -> Result<(), ObservationQueryError> {
+    if !(1..=MAX_OBSERVATION_CONTENT_INTERACTIONS).contains(&interactions.len())
+        || interactions.iter().any(|id| {
+            id.is_empty()
+                || id.len() > 256
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+    {
+        return Err(ObservationQueryError::InvalidFilter);
+    }
+    Ok(())
+}
+
 /// 内容端点的结果：遮蔽后的正文与供条件请求使用的 ETag（不含引号）。
 pub struct ObservationContentBatch {
     /// 仅供对象授权，不能把跨项目引用作为本项目的读取凭据。

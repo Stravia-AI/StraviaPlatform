@@ -3,6 +3,29 @@ use std::time::Duration;
 use stravia_runtime_contract::artifact::{ArtifactStore, bytes_stream};
 
 #[test]
+fn frozen_history_recomputes_on_reorder_and_copy_on_write() {
+    let first = FrozenItem::new(user_message("first"));
+    let second = FrozenItem::new(user_message("second"));
+    let mut items = [first, second];
+    let check = |items: &[FrozenItem]| {
+        let expected =
+            stravia_runtime_contract::protocol::ir::canonical::history_context_hash_with_count(
+                &owned_items(items),
+            );
+        assert_eq!(history_context_hash_with_count(items), expected);
+    };
+    check(&items);
+    let original = items.clone();
+    *items[0].make_mut() = user_message("edited");
+    check(&items);
+    check(&original);
+    items.reverse();
+    check(&items);
+    *items[0].make_mut() = user_message("changed again");
+    check(&items);
+}
+
+#[test]
 fn native_generation_controls_inherit_without_inheriting_resets() {
     use stravia_runtime_contract::protocol::ir::{
         AudioOutput, CacheRetention, CompactionControl, Modality, NativeTool, RequestParameters,
@@ -2069,7 +2092,7 @@ async fn sql_batched_prefix_rebuild_matches_full_restore_reports_history_index_a
                     redaction_references: Vec::new(),
                     compaction_record_ids: Vec::new(),
                     reusable_prefix: Some(ReusablePrefixMetadata {
-                        namespace: "stravia-generation-history-v5:legacy".into(),
+                        namespace: "stravia-generation-history-v6:legacy".into(),
                         fingerprint: id.into(),
                         item_count: 1,
                         completed_at: 456,

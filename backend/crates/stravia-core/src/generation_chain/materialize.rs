@@ -1169,7 +1169,11 @@ fn window_item_bytes(windows: &[&[FrozenItem]]) -> usize {
         bytes = bytes.saturating_add(std::mem::size_of_val(*window));
         for item in *window {
             if seen.insert(item.allocation()) {
-                bytes = bytes.saturating_add(item_retained_bytes(item.as_ref()));
+                bytes = bytes
+                    .saturating_add(item_retained_bytes(item.as_ref()))
+                    .saturating_add(
+                        std::mem::size_of::<FrozenData>() - std::mem::size_of::<AiItem>(),
+                    );
             }
         }
     }

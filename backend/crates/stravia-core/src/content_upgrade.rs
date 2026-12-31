@@ -469,7 +469,7 @@ macro_rules! backend {
                         }
                         let digests: Vec<ContentDigest> =
                             items.iter().map(Content::digest).collect();
-                        let ids = crate::content_store::$module::intern(
+                        let ids = crate::content_store::$module::intern_upgrade_v1(
                             &mut transaction,
                             scope_id,
                             &mut items,
@@ -584,9 +584,13 @@ macro_rules! backend {
                     let prepared = content::upgrade_cpu(rows, convert_marker).await?;
                     let mut transaction = connection.begin().await?;
                     for (reference, principal, payload) in prepared {
-                        let (envelope, ids) = crate::history_marker::payload::$module::
-                            intern_segment(&mut transaction, &principal, payload)
-                            .await?;
+                        let marker_content::SegmentPayload { envelope, mut contents } = payload;
+                        let ids = if contents.is_empty() {
+                            Vec::new()
+                        } else {
+                            let scope = crate::content_store::$module::resolve_scope(&mut transaction, &principal).await?;
+                            crate::content_store::$module::intern_upgrade_v1(&mut transaction, scope, &mut contents).await?
+                        };
                         crate::history_marker::payload::$module::replace_refs(
                             &mut transaction,
                             &reference,

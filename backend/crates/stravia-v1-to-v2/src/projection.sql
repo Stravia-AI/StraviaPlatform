@@ -68,6 +68,7 @@ CREATE TEMP TABLE _stravia_v1_event_refs AS
         min(ordinal::bigint)=0 AND max(ordinal::bigint)=count(*)-1 AND count(DISTINCT ordinal::bigint)=count(*)
         AND bool_and((tool_id IS NULL)=(is_error IS NULL) AND content_id IS NOT NULL) AS valid
  FROM _stravia_v1_observation_event_contents GROUP BY sequence;
+CREATE UNIQUE INDEX ON _stravia_v1_event_refs(sequence);
 ANALYZE _stravia_v1_event_refs(sequence);
 CREATE TEMP VIEW _stravia_v1_fold_observation_ephemeral_refs AS
  SELECT principal,'1'::text ref_kind,marker_reference ref_key,run_id,interaction_id,expires_at FROM _stravia_v1_observation_delivered_markers

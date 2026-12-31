@@ -3493,11 +3493,9 @@ mod tests {
             sqlx::query("INSERT INTO turn_chain_nodes (id, kind, parent_id, principal, payload_version, payload, created_at, expires_at, storage_format) VALUES (?, 'response', ?, 'api-key:alice', 1, ?, 1, ?, ?)")
                 .bind(id).bind(parent).bind(payload).bind(expires_at).bind(format).execute(&pool).await.unwrap();
         }
-        use sha2::Digest;
         let marker_reference = "abcdefghijklmnopqrstuvwxyzab";
-        let artifact_id = stravia_runtime_contract::identifier::encode_digest(
-            &sha2::Sha256::digest(b"isolated migration media").into(),
-        );
+        let artifact_id =
+            crate::turn_chain::upgrade::legacy_content_key(b"isolated migration media");
         let media = serde_json::json!({
             "type": "image", "source": {"type": "url", "url": format!("stravia://artifacts/{artifact_id}")}, "detail": "high"
         });
@@ -3510,9 +3508,7 @@ mod tests {
             ]
         });
         let content = serde_json::to_string(&historical).unwrap();
-        let key = stravia_runtime_contract::identifier::encode_digest(
-            &sha2::Sha256::digest(content.as_bytes()).into(),
-        );
+        let key = crate::turn_chain::upgrade::legacy_content_key(content.as_bytes());
         sqlx::query("INSERT INTO turn_chain_contents (principal, content_key, content) VALUES ('api-key:alice', ?, ?)")
             .bind(&key).bind(&content).execute(&pool).await.unwrap();
         sqlx::query(
@@ -4236,11 +4232,8 @@ mod tests {
             .bind(serde_json::to_string(&parent_payload).unwrap()).bind(expires_at).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO turn_chain_nodes (id,kind,parent_id,principal,payload_version,payload,created_at,expires_at,storage_format) VALUES ('pg-child','response','pg-parent','api-key:alice',6,'{\"data\":{\"items\":[null]},\"references\":1}',1,$1,1)")
             .bind(expires_at).execute(&pool).await.unwrap();
-        use sha2::Digest;
         let item_bytes = serde_json::to_string(&item).unwrap();
-        let content_key = stravia_runtime_contract::identifier::encode_digest(
-            &sha2::Sha256::digest(item_bytes.as_bytes()).into(),
-        );
+        let content_key = crate::turn_chain::upgrade::legacy_content_key(item_bytes.as_bytes());
         sqlx::query("INSERT INTO turn_chain_contents (principal,content_key,content) VALUES ('api-key:alice',$1,$2)")
             .bind(&content_key).bind(&item_bytes).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO turn_chain_content_refs (node_id,principal,path,content_key) VALUES ('pg-child','api-key:alice','/items/0',$1)")

@@ -287,10 +287,12 @@ impl GenerationChainWrite {
         delta_start: usize,
     ) -> anyhow::Result<()> {
         let principal = self.principal.continuation_key();
-        let discovery_cache = self.discovery_hash_cache.take();
-        let controls_hash = discovery_cache
+        let discovery_cache = self
+            .prefix_view
             .as_ref()
-            .map(DiscoveryHashCache::controls_hash)
+            .filter(|view| view.matches_request(&self.admission_input));
+        let controls_hash = discovery_cache
+            .map(DiscoveryHashCache::history_controls_hash)
             .unwrap_or_else(|| canonical::history_request_controls_hash(&self.admission_input));
         let controls = controls_digest_from_hash(&controls_hash);
         let explicit = self
@@ -323,22 +325,26 @@ impl GenerationChainWrite {
         } else {
             let collect_prefixes = self.parent.parent_id.is_none();
             let proof = match discovery_cache {
-                Some(cache) if cache.hashed_items <= self.admission_input.items.len() => {
-                    history_proof_from_seed(
-                        cache.tail_hash,
-                        cache.tail_units,
-                        if collect_prefixes {
-                            cache
-                                .prefixes
-                                .into_iter()
-                                .map(|(units, hash)| (units, canonical::hash_hex(&hash)))
-                                .collect()
-                        } else {
-                            Vec::new()
-                        },
-                        self.admission_input.items[cache.hashed_items..].iter(),
-                        collect_prefixes,
-                    )?
+                Some(cache) => {
+                    let edges = cache.history_prefixes();
+                    let (hash, units_total) = edges[cache.item_count()];
+                    let prefixes = if collect_prefixes {
+                        edges[1..]
+                            .iter()
+                            .map(|(digest, units)| {
+                                Ok((i64::try_from(*units)?, canonical::hash_hex(digest)))
+                            })
+                            .collect::<anyhow::Result<Vec<_>>>()?
+                    } else {
+                        Vec::new()
+                    };
+                    SeededHistoryProof {
+                        count: i64::try_from(units_total)?,
+                        hash,
+                        units_total,
+                        digest: canonical::hash_hex(&hash),
+                        prefixes,
+                    }
                 }
                 _ => history_proof_from_seed(
                     canonical::history_context_hash(&[]),

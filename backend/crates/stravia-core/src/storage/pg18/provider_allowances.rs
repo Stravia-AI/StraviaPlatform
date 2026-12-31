@@ -470,13 +470,46 @@ async fn allowance_stale_history_and_missing_provider() -> anyhow::Result<()> {
     );
     assert!(store.record_allowance_sample(&sample, heartbeat).await?);
     assert!(!sqlx::query_scalar::<_, bool>("SELECT is_heartbeat FROM provider_allowance_samples_v2 ORDER BY sampled_at DESC LIMIT 1").fetch_one(pool).await?);
+    let legacy = AllowanceSample {
+        id: "legacy".into(),
+        provider_id: "a".into(),
+        allowance_key: "daily".into(),
+        sampled_at: sample.sampled_at.timestamp_millis(),
+        used_value: Some(1.0),
+        remaining_value: None,
+        limit_value: None,
+        used_percent: None,
+        amount_unit: None,
+        currency: None,
+        reset_at: None,
+    };
+    let sample_pool = sqlx::PgPool::from_native(pool.clone());
+    AllowanceSample::record(&sample_pool, vec![legacy.clone()]).await?;
+    let mut deletion = pool.begin().await?;
     sqlx::query("DELETE FROM providers WHERE id='a'")
-        .execute(pool)
+        .execute(&mut *deletion)
         .await?;
+    // 等两个写入都确实阻塞在主体锁上再提交删除；不靠调度顺序碰运气。
+    let commit = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while sqlx::query_scalar::<_, i64>("SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))")
+                .fetch_one(&mut *deletion).await? < 2 {}
+            deletion.commit().await
+        }).await??;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (deleted, old_write, new_write) = tokio::join!(
+        commit,
+        AllowanceSample::record(&sample_pool, vec![legacy]),
+        store.record_allowance_sample(&sample, heartbeat)
+    );
+    deleted?;
+    assert!(matches!(old_write, Err(sqlx::Error::RowNotFound)));
     assert!(matches!(
-        store.record_allowance_sample(&sample, heartbeat).await,
+        new_write,
         Err(DbError::ForeignKeyViolation { .. })
     ));
+    assert!(sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS (SELECT FROM provider_allowance_samples WHERE provider_id='a') AND NOT EXISTS (SELECT FROM provider_allowance_samples_v2 WHERE provider_id='a')").fetch_one(pool).await?);
     db.cleanup().await?;
     Ok(())
 }

@@ -725,17 +725,7 @@ impl super::InteractionObservation {
         {
             return Err(ObservationQueryError::InvalidContentIds.into());
         }
-        if !(1..=MAX_OBSERVATION_CONTENT_INTERACTIONS).contains(&interactions.len())
-            || interactions.iter().any(|id| {
-                id.is_empty()
-                    || id.len() > 256
-                    || !id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            })
-        {
-            return Err(ObservationQueryError::InvalidFilter.into());
-        }
+        validate_content_interactions(interactions)?;
         self.inner
             .store
             .observation_contents(ids, interactions, project_id)

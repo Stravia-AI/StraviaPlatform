@@ -1,5 +1,5 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0019
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0021
 -- (backend/migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
@@ -70,6 +70,34 @@ COMMENT ON EXTENSION pg_trgm IS 'text similarity measurement and index searching
 
 
 --
+-- Name: delete_provider_samples(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delete_provider_samples() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    DELETE FROM provider_allowance_samples WHERE provider_id = OLD.id;
+    DELETE FROM provider_allowance_samples_v2 WHERE provider_id = OLD.id;
+    RETURN OLD;
+END $$;
+
+
+--
+-- Name: delete_worker_telemetry(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delete_worker_telemetry() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    -- 同月 GPU 叶子由复合外键级联。
+    DELETE FROM worker_telemetry_buckets WHERE worker_id = OLD.id;
+    RETURN OLD;
+END $$;
+
+
+--
 -- Name: ensure_observation_projection(regclass, regclass); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -99,6 +127,30 @@ CREATE FUNCTION public.ensure_observation_projection(parent regclass, child regc
             RAISE EXCEPTION 'invalid projection trigger on %', child;
         END IF;
     END $$;
+
+
+--
+-- Name: rpm_window_hits(smallint, text, timestamp with time zone); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rpm_window_hits(s smallint, subject text, as_of timestamp with time zone) RETURNS TABLE(started timestamp with time zone, hits integer, offsets_us integer[])
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT window_start, coalesce(cardinality(active), request_count), active
+    FROM (
+        SELECT window_start, request_count,
+            CASE WHEN c.offsets_us IS NOT NULL AND
+                      (window_start <= as_of - interval '60 seconds' OR window_start + interval '1 second' > as_of)
+                 THEN ARRAY(SELECT us FROM unnest(c.offsets_us) us
+                            WHERE window_start + us * interval '1 microsecond' > as_of - interval '60 seconds'
+                              AND window_start + us * interval '1 microsecond' <= as_of)
+                 ELSE c.offsets_us END AS active
+        FROM rpm_window_counters c
+        WHERE scope = s AND subject_id = subject
+          AND window_start >= date_trunc('second', as_of) - interval '60 seconds' AND window_start <= as_of
+          AND (c.offsets_us IS NOT NULL OR window_start > as_of - interval '60 seconds')
+    ) buckets
+$$;
 
 
 --
@@ -856,7 +908,7 @@ CREATE TABLE public.model_rollups_15m (
     cache_write_tokens_sum bigint DEFAULT 0 NOT NULL,
     cache_write_tokens_known bigint DEFAULT 0 NOT NULL
 )
-WITH (fillfactor='75', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
+PARTITION BY RANGE (bucket_start);
 
 
 --
@@ -1639,6 +1691,7 @@ CREATE UNLOGGED TABLE public.rpm_window_counters (
     subject_id text NOT NULL,
     window_start timestamp with time zone NOT NULL,
     request_count integer DEFAULT 0 NOT NULL,
+    offsets_us integer[],
     CONSTRAINT rpm_window_counters_request_count_check CHECK ((request_count >= 0)),
     CONSTRAINT rpm_window_counters_scope_check CHECK ((scope = ANY (ARRAY[1, 2, 3, 4, 5]))),
     CONSTRAINT rpm_window_counters_subject_id_check CHECK ((length(btrim(subject_id)) > 0))
@@ -1842,12 +1895,14 @@ CREATE TABLE public.turn_nodes (
     content_ids bigint[] DEFAULT '{}'::bigint[] NOT NULL,
     created_xid xid8 DEFAULT pg_current_xact_id() NOT NULL,
     is_checkpoint boolean DEFAULT false NOT NULL,
+    prev_checkpoint_pk bigint,
     CONSTRAINT turn_nodes_check CHECK (((atomic_checkpoint_principal IS NULL) = (atomic_checkpoint_id IS NULL))),
     CONSTRAINT turn_nodes_kind_check CHECK ((kind = ANY (ARRAY['response'::text, 'agent'::text, 'web_search'::text]))),
     CONSTRAINT turn_nodes_payload_version_check CHECK ((payload_version > 0)),
     CONSTRAINT turn_nodes_prefix_context_fingerprint_check CHECK ((octet_length(prefix_context_fingerprint) = 32)),
     CONSTRAINT turn_nodes_prefix_controls_fingerprint_check CHECK ((octet_length(prefix_controls_fingerprint) = 32)),
-    CONSTRAINT turn_nodes_prefix_fingerprint_check CHECK ((octet_length(prefix_fingerprint) = 32))
+    CONSTRAINT turn_nodes_prefix_fingerprint_check CHECK ((octet_length(prefix_fingerprint) = 32)),
+    CONSTRAINT turn_nodes_prev_checkpoint_valid CHECK (((prev_checkpoint_pk IS NULL) OR (is_checkpoint AND (parent_pk IS NOT NULL) AND (prev_checkpoint_pk <> node_pk))))
 )
 WITH (fillfactor='90', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='500');
 ALTER TABLE ONLY public.turn_nodes ALTER COLUMN payload SET STORAGE EXTERNAL;
@@ -1934,7 +1989,7 @@ CREATE TABLE public.usage_rollups_15m (
     CONSTRAINT usage_rollups_15m_tenant_id_check CHECK ((length(btrim(tenant_id)) > 0)),
     CONSTRAINT usage_rollups_15m_tps_excluded_attempt_count_check CHECK ((tps_excluded_attempt_count >= 0))
 )
-WITH (fillfactor='75', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
+PARTITION BY RANGE (bucket_start);
 ALTER TABLE ONLY public.usage_rollups_15m ALTER COLUMN tenant_id SET STATISTICS 1000;
 ALTER TABLE ONLY public.usage_rollups_15m ALTER COLUMN owner_user_id SET STATISTICS 1000;
 
@@ -3960,7 +4015,7 @@ CREATE INDEX idx_model_changes_search_trgm ON public.model_changes USING gin (se
 -- Name: idx_model_rollups_15m_window; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_model_rollups_15m_window ON public.model_rollups_15m USING btree (filter_scope, model_kind, bucket_start);
+CREATE INDEX idx_model_rollups_15m_window ON ONLY public.model_rollups_15m USING btree (filter_scope, model_kind, bucket_start);
 
 
 --
@@ -4468,6 +4523,13 @@ CREATE INDEX idx_turn_nodes_prefix_projection ON public.turn_nodes USING btree (
 
 
 --
+-- Name: idx_turn_nodes_prev_checkpoint; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_turn_nodes_prev_checkpoint ON public.turn_nodes USING btree (prev_checkpoint_pk) WHERE (prev_checkpoint_pk IS NOT NULL);
+
+
+--
 -- Name: idx_turn_nodes_scope; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4478,21 +4540,21 @@ CREATE INDEX idx_turn_nodes_scope ON public.turn_nodes USING btree (scope_id);
 -- Name: idx_usage_rollups_15m_end_user; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_usage_rollups_15m_end_user ON public.usage_rollups_15m USING btree (tenant_id, end_user_id, bucket_start) WHERE (end_user_id IS NOT NULL);
+CREATE INDEX idx_usage_rollups_15m_end_user ON ONLY public.usage_rollups_15m USING btree (tenant_id, end_user_id, bucket_start) WHERE (end_user_id IS NOT NULL);
 
 
 --
 -- Name: idx_usage_rollups_15m_owner_user; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_usage_rollups_15m_owner_user ON public.usage_rollups_15m USING btree (owner_user_id, bucket_start) WHERE (owner_user_id IS NOT NULL);
+CREATE INDEX idx_usage_rollups_15m_owner_user ON ONLY public.usage_rollups_15m USING btree (owner_user_id, bucket_start) WHERE (owner_user_id IS NOT NULL);
 
 
 --
 -- Name: idx_usage_rollups_15m_window; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_usage_rollups_15m_window ON public.usage_rollups_15m USING btree (scope, bucket_start);
+CREATE INDEX idx_usage_rollups_15m_window ON ONLY public.usage_rollups_15m USING btree (scope, bucket_start);
 
 
 --
@@ -4797,6 +4859,20 @@ CREATE STATISTICS public.stats_turn_nodes_scope_kind (ndistinct, dependencies) O
 
 
 --
+-- Name: providers delete_provider_samples; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER delete_provider_samples AFTER DELETE ON public.providers FOR EACH ROW EXECUTE FUNCTION public.delete_provider_samples();
+
+
+--
+-- Name: workers delete_worker_telemetry; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER delete_worker_telemetry AFTER DELETE ON public.workers FOR EACH ROW EXECUTE FUNCTION public.delete_worker_telemetry();
+
+
+--
 -- Name: admin_sessions admin_sessions_identity_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4997,22 +5073,6 @@ ALTER TABLE ONLY public.provider_allowance_reset_requests
 
 
 --
--- Name: provider_allowance_samples provider_allowance_samples_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.provider_allowance_samples
-    ADD CONSTRAINT provider_allowance_samples_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id) ON DELETE CASCADE;
-
-
---
--- Name: provider_allowance_samples_v2 provider_allowance_samples_v2_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.provider_allowance_samples_v2
-    ADD CONSTRAINT provider_allowance_samples_v2_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id) ON DELETE CASCADE;
-
-
---
 -- Name: provider_allowance_suspensions provider_allowance_suspensions_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5149,6 +5209,14 @@ ALTER TABLE ONLY public.turn_nodes
 
 
 --
+-- Name: turn_nodes turn_nodes_prev_checkpoint_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.turn_nodes
+    ADD CONSTRAINT turn_nodes_prev_checkpoint_fk FOREIGN KEY (prev_checkpoint_pk, scope_id, kind) REFERENCES public.turn_nodes(node_pk, scope_id, kind) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
 -- Name: turn_nodes turn_nodes_scope_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5266,22 +5334,6 @@ ALTER TABLE ONLY public.worker_replica_routes
 
 ALTER TABLE ONLY public.worker_replica_routes
     ADD CONSTRAINT worker_replica_routes_worker_id_fkey FOREIGN KEY (worker_id) REFERENCES public.workers(id) ON DELETE CASCADE;
-
-
---
--- Name: worker_telemetry_buckets worker_telemetry_buckets_worker_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.worker_telemetry_buckets
-    ADD CONSTRAINT worker_telemetry_buckets_worker_id_fkey FOREIGN KEY (worker_id) REFERENCES public.workers(id) ON DELETE CASCADE;
-
-
---
--- Name: worker_telemetry_gpu_buckets worker_telemetry_gpu_buckets_worker_id_bucket_start_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.worker_telemetry_gpu_buckets
-    ADD CONSTRAINT worker_telemetry_gpu_buckets_worker_id_bucket_start_fkey FOREIGN KEY (worker_id, bucket_start) REFERENCES public.worker_telemetry_buckets(worker_id, bucket_start) ON DELETE CASCADE;
 
 
 --

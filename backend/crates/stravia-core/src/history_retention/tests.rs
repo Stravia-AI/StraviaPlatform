@@ -2062,8 +2062,16 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
         "inference_run_observations",
         "observation_events",
         "observation_events WHERE item_ordinal IS NOT NULL",
-        "observation_event_contents",
-        "observation_event_contents WHERE tool_id IS NOT NULL",
+        match fx.db {
+            Db::Sqlite(_) => "observation_event_contents",
+            Db::Postgres(_) => "observation_events WHERE cardinality(content_ids) > 0",
+        },
+        match fx.db {
+            Db::Sqlite(_) => "observation_event_contents WHERE tool_id IS NOT NULL",
+            Db::Postgres(_) => {
+                "observation_events WHERE cardinality(array_remove(tool_ids, NULL)) > 0"
+            }
+        },
     ] {
         assert!(
             fx.count(table).await > 0,
@@ -2088,7 +2096,6 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
         "inference_run_observations",
         "rejected_request_observations",
         "observation_events",
-        "observation_event_contents",
         "contents",
         "content_scopes",
     ]
@@ -2099,6 +2106,7 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
     // PG 18 将载荷、保留状态和回收标记折叠进主表；清空主表同时覆盖这些状态。
     if matches!(fx.db, Db::Sqlite(_)) {
         tables.extend([
+            "observation_event_contents".into(),
             "turn_node_contents".into(),
             "turn_node_payloads".into(),
             "turn_node_retention".into(),

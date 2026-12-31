@@ -107,7 +107,7 @@ mod postgres_bind {
 
     pub(super) fn bind_digests(query: &mut Query, digests: &[ContentDigest]) {
         query
-            .push(" AND gc_candidate_at IS NULL AND digest=ANY(")
+            .push(" AND digest=ANY(")
             .push_bind(digests.iter().map(|d| d.as_slice()).collect::<Vec<_>>())
             .push("::bytea[])");
     }
@@ -244,13 +244,13 @@ macro_rules! backend {
                 let positions = DigestPositions::new(contents);
                 let mut digests: Vec<ContentDigest> = positions.digests().collect();
                 digests.sort_unstable();
-                lookup_sorted(connection, scope, &digests, lock, &positions, &mut ids).await?;
+                lookup_sorted::<PG>(connection, scope, &digests, lock, &positions, &mut ids).await?;
                 Ok(ids)
             }
 
             pub use super::$gc::*;
 
-            async fn lookup_sorted(
+            async fn lookup_sorted<const INLINE_GC: bool>(
                 connection: &mut $conn,
                 scope: LookupScope<'_>,
                 digests: &[ContentDigest],
@@ -271,6 +271,9 @@ macro_rules! backend {
                                 .push_bind(principal)
                                 .push(")");
                         }
+                    }
+                    if INLINE_GC {
+                        query.push(" AND gc_candidate_at IS NULL");
                     }
                     bind_digests(&mut query, chunk);
                     // 并发提交按固定摘要顺序取锁。
@@ -294,7 +297,7 @@ macro_rules! backend {
                 principal: &str,
                 contents: &mut [Content],
             ) -> anyhow::Result<Vec<i64>> {
-                intern_scoped(connection, LookupScope::Principal(principal), contents).await
+                intern_scoped::<PG>(connection, LookupScope::Principal(principal), contents).await
             }
 
             /// 事务内权威查找加缺失行插入。调用方已锁定 scope；按输入位置返回 ID。
@@ -304,7 +307,16 @@ macro_rules! backend {
                 scope_id: i64,
                 contents: &mut [Content],
             ) -> anyhow::Result<Vec<i64>> {
-                intern_scoped(connection, LookupScope::Id(scope_id), contents).await
+                intern_scoped::<PG>(connection, LookupScope::Id(scope_id), contents).await
+            }
+
+            /// 仅供冻结的 v1 0037→0038 离线转换。该表的回收标记在独立 content_gc 中。
+            pub async fn intern_upgrade_v1(
+                connection: &mut $conn,
+                scope_id: i64,
+                contents: &mut [Content],
+            ) -> anyhow::Result<Vec<i64>> {
+                intern_scoped::<false>(connection, LookupScope::Id(scope_id), contents).await
             }
 
             // 已有 scope 和第一批正文只走一次往返。先锁 scope 再锁正文；不能给
@@ -325,7 +337,7 @@ macro_rules! backend {
                 } else {
                     query.push("WITH locked_scope AS (SELECT id FROM content_scopes WHERE principal = ");
                     query.push_bind(principal).push($key_share);
-                    query.push("), hits AS (SELECT id, digest FROM contents WHERE scope_id = (SELECT id FROM locked_scope)");
+                    query.push("), hits AS (SELECT id, digest FROM contents WHERE scope_id = (SELECT id FROM locked_scope) AND gc_candidate_at IS NULL");
                     bind_digests(&mut query, digests);
                     query.push(" ORDER BY digest").push($key_share);
                     query.push(") SELECT s.id, h.id, h.digest FROM locked_scope s LEFT JOIN hits h ON true");
@@ -341,7 +353,7 @@ macro_rules! backend {
                 Ok(scope)
             }
 
-            async fn intern_scoped(
+            async fn intern_scoped<const INLINE_GC: bool>(
                 connection: &mut $conn,
                 scope: LookupScope<'_>,
                 contents: &mut [Content],
@@ -376,7 +388,7 @@ macro_rules! backend {
                     }
                 };
                 let scope = LookupScope::Id(scope_id);
-                lookup_sorted(connection, scope, remaining, true, &positions, &mut ids).await?;
+                lookup_sorted::<INLINE_GC>(connection, scope, remaining, true, &positions, &mut ids).await?;
                 for (content, id) in contents.iter_mut().zip(&ids) {
                     if id.is_some() {
                         content.release();
@@ -405,7 +417,7 @@ macro_rules! backend {
                             "INSERT INTO contents (scope_id, digest, format, raw_len, body) ",
                         );
                         bind_contents(&mut query, scope_id, chunk, contents);
-                        query.push(if PG {
+                        query.push(if INLINE_GC {
                             " ON CONFLICT (scope_id, digest) DO UPDATE SET gc_candidate_at=NULL, gc_mark_xid=NULL \
                               WHERE contents.gc_candidate_at IS NOT NULL AND contents.storage_kind=0 RETURNING id, digest"
                         } else {
@@ -426,7 +438,7 @@ macro_rules! backend {
                     // 新语句快照下按同一顺序加锁；若已被删除，下一轮重新插入。
                     digests.clear();
                     digests.extend(unique.iter().map(|&index| contents[index].digest));
-                    lookup_sorted(connection, scope, &digests, true, &positions, &mut ids).await?;
+                    lookup_sorted::<INLINE_GC>(connection, scope, &digests, true, &positions, &mut ids).await?;
                     unique.retain(|&index| ids[index].is_none());
                     if unique.is_empty() {
                         break;

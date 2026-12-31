@@ -95,12 +95,21 @@ impl PreparedAdmission {
 }
 
 impl AdmissionFacts {
+    #[cfg(test)]
     pub(super) fn prepare(self, run_id: &str) -> PreparedAdmission {
+        self.prepare_with_prefix(run_id, None)
+    }
+
+    pub(super) fn prepare_with_prefix(
+        self,
+        run_id: &str,
+        prefix: Option<&stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
+    ) -> PreparedAdmission {
         let items = &self.client_request.items;
         let received_input = Window::capture_received_input(items);
         let input_overflow = received_input.is_none() && !items.is_empty();
         let (canonical_fingerprint, fingerprint_gap) =
-            request_fingerprint(&self.client_request, run_id);
+            request_fingerprint(&self.client_request, run_id, prefix);
         PreparedAdmission {
             has_new_user: self.has_new_user,
             has_matching_pending_tool_result: self.has_matching_pending_tool_result,
@@ -1153,8 +1162,16 @@ impl<E: AttributionEvidence> RunAttribution<E> {
 /// significant, including history beyond the diagnostic tail window. A request
 /// that cannot serialize falls back to a unique value so it never merges.
 /// Process-local only; never persisted or serialized.
-fn request_fingerprint(request: &AiRequest, run_id: &str) -> (String, bool) {
-    match canonical::retry_request_hash(request) {
+fn request_fingerprint(
+    request: &Arc<AiRequest>,
+    run_id: &str,
+    prefix: Option<&stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
+) -> (String, bool) {
+    let digest = match prefix.filter(|view| view.matches_request(request)) {
+        Some(view) => view.retry_request_hash(),
+        None => canonical::retry_request_hash(request),
+    };
+    match digest {
         Ok(hash) => (canonical::hash_hex(&hash), false),
         Err(_) => (format!("unavailable:{run_id}"), true),
     }

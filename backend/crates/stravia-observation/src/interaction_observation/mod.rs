@@ -1196,7 +1196,16 @@ impl IngressObserver {
     }
     /// One admission carries everything Run Attribution needs; there is no
     /// separate input-registration call to get out of order.
-    pub fn admit(mut self, start: RunStart, facts: AdmissionFacts) -> RunObserver {
+    pub fn admit(self, start: RunStart, facts: AdmissionFacts) -> RunObserver {
+        self.admit_with_prefix(start, facts, None)
+    }
+
+    pub fn admit_with_prefix(
+        mut self,
+        start: RunStart,
+        facts: AdmissionFacts,
+        prefix: Option<&stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
+    ) -> RunObserver {
         let occurred_at = writer::now();
         let ingress = self.start.take();
         if let Some(trace) = &self.trace {
@@ -1311,7 +1320,7 @@ impl IngressObserver {
             );
         }
         let admitted = if let Some(admission) = admission {
-            let facts = facts.prepare(&start.id);
+            let facts = facts.prepare_with_prefix(&start.id, prefix);
             !admission
                 .send(WriterCommand::Admit(Box::new(writer::AdmitPayload {
                     start,

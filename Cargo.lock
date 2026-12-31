@@ -7988,7 +7988,6 @@ version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
- "blake3",
  "chrono",
  "hex",
  "serde",

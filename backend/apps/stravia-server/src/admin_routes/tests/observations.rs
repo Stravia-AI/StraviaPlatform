@@ -360,11 +360,25 @@ async fn observation_contents_enforce_owner_before_cache_validation() -> anyhow:
         None,
     );
     assert_eq!(
-        get_contents(&restricted, &token, &scope, &other.input_content_ids, None)
-            .await?
-            .0,
+        get_contents(
+            &restricted,
+            &token,
+            &scope[1..],
+            &other.input_content_ids,
+            None
+        )
+        .await?
+        .0,
         200
     );
+    for requested in [&other.input_content_ids[..], &[i64::MAX][..]] {
+        assert_eq!(
+            get_contents(&restricted, &token, &scope, requested, None)
+                .await?
+                .0,
+            403
+        );
+    }
     assert_eq!(
         get_contents(&restricted, &token, &scope, &ids, etag.as_deref())
             .await?

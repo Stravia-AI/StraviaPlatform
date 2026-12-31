@@ -111,30 +111,50 @@ const RESPONSE_PAYLOAD_VERSION: u32 = 6;
 /// payload shape unchanged.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct FrozenItem(Arc<AiItem>);
+pub(super) struct FrozenItem(Arc<FrozenData>);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+struct FrozenData {
+    item: AiItem,
+    // 每个不可变分配只记一条边；重排、分叉或改写不能沿用另一条前缀。
+    #[serde(skip)]
+    edge: std::sync::OnceLock<HistoryEdge>,
+}
+
+#[derive(Clone, Debug)]
+struct HistoryEdge {
+    previous: [u8; 32],
+    result: ([u8; 32], usize),
+}
 
 impl std::borrow::Borrow<AiItem> for FrozenItem {
     fn borrow(&self) -> &AiItem {
-        self.0.as_ref()
+        &self.0.item
     }
 }
 
 impl FrozenItem {
     pub(super) fn new(item: AiItem) -> Self {
-        Self(Arc::new(item))
+        Self(Arc::new(FrozenData {
+            item,
+            edge: Default::default(),
+        }))
     }
 
     /// Copy-on-write access for projections that must rewrite one item.
     pub(super) fn make_mut(&mut self) -> &mut AiItem {
-        Arc::make_mut(&mut self.0)
+        let data = Arc::make_mut(&mut self.0);
+        data.edge.take();
+        &mut data.item
     }
 
     pub(super) fn into_owned(self) -> AiItem {
-        Arc::try_unwrap(self.0).unwrap_or_else(|item| (*item).clone())
+        Arc::unwrap_or_clone(self.0).item
     }
 
     fn allocation(&self) -> *const AiItem {
-        Arc::as_ptr(&self.0)
+        &self.0.item
     }
 
     #[cfg(test)]
@@ -147,13 +167,13 @@ impl Deref for FrozenItem {
     type Target = AiItem;
 
     fn deref(&self) -> &AiItem {
-        &self.0
+        &self.0.item
     }
 }
 
 impl AsRef<AiItem> for FrozenItem {
     fn as_ref(&self) -> &AiItem {
-        &self.0
+        &self.0.item
     }
 }
 
@@ -172,6 +192,13 @@ impl crate::model_turn::support::ChatReasoningItem for FrozenItem {
 /// Borrowed view over owned or shared history items.
 pub(crate) trait HistoryItem {
     fn history_item(&self) -> &AiItem;
+
+    fn append_history(&self, previous: &[u8; 32]) -> ([u8; 32], usize) {
+        stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash_with_count(
+            previous,
+            self.history_item(),
+        )
+    }
 }
 
 impl HistoryItem for AiItem {
@@ -181,6 +208,18 @@ impl HistoryItem for AiItem {
 }
 
 impl HistoryItem for FrozenItem {
+    fn append_history(&self, previous: &[u8; 32]) -> ([u8; 32], usize) {
+        let edge = self.0.edge.get_or_init(|| HistoryEdge {
+            previous: *previous,
+            result: self.history_item().append_history(previous),
+        });
+        if &edge.previous == previous {
+            edge.result
+        } else {
+            self.history_item().append_history(previous)
+        }
+    }
+
     fn history_item(&self) -> &AiItem {
         self
     }
@@ -218,11 +257,7 @@ fn history_context_hash_from_prefix<I: HistoryItem>(
             )
         });
     for item in &items[start..] {
-        let (next, units) =
-            stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash_with_count(
-                &digest,
-                item.history_item(),
-            );
+        let (next, units) = item.append_history(&digest);
         digest = next;
         count += units;
     }
@@ -279,29 +314,8 @@ pub struct GenerationChain {
     soft_lineage: soft_lineage::SoftLineageIndex,
 }
 
-/// 发现阶段对不可变 `admission_input` 算出的 canonical 前缀摘要，包装
-/// `CanonicalPrefixView` 以复用 `history_controls_hash` 与快照绑定校验，避免
-/// `admit_user_prompt` 及后续路由再次从第 0 条重算整段历史与 controls 指纹。
-#[derive(Clone)]
-pub(super) struct DiscoveryHashCache {
-    pub(super) prefix_view: stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
-    pub(super) hashed_items: usize,
-    pub(super) tail_hash: [u8; 32],
-    pub(super) tail_units: usize,
-    pub(super) prefixes: Vec<(i64, [u8; 32])>,
-}
-
-impl DiscoveryHashCache {
-    #[inline]
-    pub(super) fn matches_request(&self, request: &Arc<AiRequest>) -> bool {
-        self.prefix_view.matches_request(request)
-    }
-
-    #[inline]
-    pub(super) fn controls_hash(&self) -> [u8; 32] {
-        self.prefix_view.history_controls_hash()
-    }
-}
+/// 发现、准入和路由共享同一不可变快照，不再另存一份逐条摘要。
+pub(super) type DiscoveryHashCache = stravia_runtime_contract::protocol::ir::CanonicalPrefixView;
 
 /// 准入阶段对不可变 `admission_input` 全量 `items` 算出的 canonical 摘要，供
 /// `observe_provider_response`、`stage` 和 `project_client_commit` 复核后直接续接。
@@ -323,7 +337,6 @@ pub(crate) struct GenerationChainWrite {
     request_delta: Arc<AiRequest>,
     admission_input: Arc<AiRequest>,
     prefix_view: Option<stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
-    discovery_hash_cache: Option<DiscoveryHashCache>,
     admission_hash_cache: Option<AdmissionHashCache>,
     prompt_admission: Option<crate::storage::PromptAdmission>,
     admitted_history_epoch: Option<i64>,
@@ -360,7 +373,6 @@ impl Clone for GenerationChainWrite {
             request_delta: Arc::clone(&self.request_delta),
             admission_input: Arc::clone(&self.admission_input),
             prefix_view: self.prefix_view.clone(),
-            discovery_hash_cache: self.discovery_hash_cache.clone(),
             admission_hash_cache: self.admission_hash_cache,
             prompt_admission: self.prompt_admission.clone(),
             admitted_history_epoch: self.admitted_history_epoch,
@@ -1282,10 +1294,7 @@ impl GenerationChain {
             crate::router::stamp_previous_response_id(Arc::make_mut(&mut request), parent_id);
         }
 
-        let discovery_hash_cache = workspace.clone_hash_cache_for(&admission_input);
-        let prefix_view = discovery_hash_cache
-            .as_ref()
-            .map(|cache| cache.prefix_view.clone());
+        let prefix_view = workspace.clone_hash_cache_for(&admission_input);
 
         Ok(GenerationChainWrite {
             chain: self.clone(),
@@ -1295,7 +1304,6 @@ impl GenerationChain {
             request_delta,
             admission_input,
             prefix_view,
-            discovery_hash_cache,
             admission_hash_cache: None,
             prompt_admission: None,
             admitted_history_epoch: None,
@@ -1779,7 +1787,8 @@ struct ClientHistoryState {
 
 /// Namespace generation stamped on stored reusable prefixes. Bumping the
 /// version makes every older index stale at startup rebuild.
-const GENERATION_PREFIX_NAMESPACE: &str = "stravia-generation-history-v6:";
+// v6 已在 0018 使用，记录的是 SHA-256 消息上下文。v7 必须从载荷重建 BLAKE3。
+const GENERATION_PREFIX_NAMESPACE: &str = "stravia-generation-history-v7:";
 
 impl ClientHistoryState {
     fn heap_bytes(&self) -> usize {

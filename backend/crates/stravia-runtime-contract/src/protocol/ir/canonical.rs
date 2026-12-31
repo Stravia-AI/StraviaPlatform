@@ -854,8 +854,13 @@ pub fn history_request_controls_hash(request: &AiRequest) -> [u8; 32] {
 }
 
 fn request_controls_hash(request: &AiRequest, cache: bool) -> [u8; 32] {
-    with_serialized_json(&RequestControls { request, cache }, blake3_digest)
-        .expect("request controls must serialize as JSON")
+    // 存量节点只保存客户端控制摘要，不保存完整控制参数；重建历史时无法重算。
+    // 历史控制身份固定为原 SHA-256，独立于可从消息重建的 BLAKE3 上下文。
+    with_serialized_json(
+        &RequestControls { request, cache },
+        if cache { blake3_digest } else { hash_bytes },
+    )
+    .expect("request controls must serialize as JSON")
 }
 
 struct RequestControls<'a> {

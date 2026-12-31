@@ -339,6 +339,23 @@ async fn cross_midnight(pool: &DbPool, midnight: DateTime<Utc>) -> Result<Run> {
             debug_enabled: false,
         })
         .await?;
+    let error = tx
+        .append(
+            Source::Rejection(&rejection),
+            Event {
+                occurred_at: end,
+                kind: "rejected",
+                attrs: None,
+                item: None,
+                contents: &[Content { id: 1, tool: None }],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "rejection events cannot reference contents"
+    );
     tx.append(
         Source::Rejection(&rejection),
         Event {

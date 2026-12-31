@@ -437,45 +437,34 @@ async fn observation_contents(
         Ok(ids) => ids,
         Err(error) => return observation_query_error(error.into()),
     };
+    // 对请求范围鉴权，不能让正文存在性或条件请求影响授权结果。
+    if let Err(error) = stravia_admin::validate_content_interactions(&interactions) {
+        return observation_query_error(error.into());
+    }
+    if let Some(access) = access.0 {
+        for id in &interactions {
+            if !super::cli::allows_resource(
+                &access.user,
+                access.authorizer.as_ref(),
+                AdminAction::Read,
+                &AdminResourceRef {
+                    kind: "observation",
+                    id: Some(id),
+                    project_id: scope.project_id.as_deref(),
+                },
+            )
+            .await
+            {
+                return super::cli::failure(CliError::Forbidden);
+            }
+        }
+    }
     match gateway
         .admin()
         .observation_contents(&ids, &interactions, scope.project_id.as_deref())
         .await
     {
         Ok(batch) => {
-            // 共享正文只需存在一个已授权引用。整个批次先授权，条件请求也不能绕过。
-            if let Some(access) = access.0 {
-                let mut decisions = std::collections::HashMap::new();
-                for content in &batch.contents {
-                    let mut allowed = false;
-                    for id in batch.owners.get(&content.content_id).into_iter().flatten() {
-                        allowed = match decisions.get(id) {
-                            Some(grant) => *grant,
-                            None => {
-                                let grant = super::cli::allows_resource(
-                                    &access.user,
-                                    access.authorizer.as_ref(),
-                                    AdminAction::Read,
-                                    &AdminResourceRef {
-                                        kind: "observation",
-                                        id: Some(id),
-                                        project_id: scope.project_id.as_deref(),
-                                    },
-                                )
-                                .await;
-                                decisions.insert(id, grant);
-                                grant
-                            }
-                        };
-                        if allowed {
-                            break;
-                        }
-                    }
-                    if !allowed {
-                        return super::cli::failure(CliError::Forbidden);
-                    }
-                }
-            }
             // HTTP 响应边界改变时递增版本；使沿用旧版本（obs-v4）的客户端缓存失效并重取。
             let etag = format!("\"obs-v5-{}\"", batch.etag);
             let mut response = if super::request_matches_etag(&request_headers, &etag) {

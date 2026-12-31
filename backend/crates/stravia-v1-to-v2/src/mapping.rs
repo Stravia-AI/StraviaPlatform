@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 
 // 0014 的全局候选投影没有独立 v1 来源，待两种导入路径写完后统一构建。
 // 0015 两张派生表由日叶触发器维护，不加入 SAME，也不另行插入。
-pub const CE_TARGET_VERSION: i64 = 19;
+pub const CE_TARGET_VERSION: i64 = 21;
 
 pub const PROJECTION_BATCH: usize = 16;
 
@@ -265,6 +265,8 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         ("model_changes", "search_text") => "coalesce(c.search,'')",
         ("turn_nodes", "content_ids") => "coalesce(refs.content_ids,'{}'::bigint[])",
         // 与 0016 一致：只有根是自包含的，不能按深度截断 v1 的增量 payload。
+        // v1 只有完整载荷，不存在增量检查点的段间引用。
+        ("turn_nodes", "prev_checkpoint_pk") => "NULL::bigint",
         ("turn_nodes", "is_checkpoint") => "s.parent_pk IS NULL",
         ("turn_nodes", "prefix_fingerprint") => "stravia_prefix_bytes(s.prefix_fingerprint)",
         ("turn_nodes", "prefix_controls_fingerprint") => {

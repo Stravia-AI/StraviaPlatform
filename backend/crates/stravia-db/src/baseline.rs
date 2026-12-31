@@ -44,13 +44,7 @@ const ATOMIC_LEDGER: &str = "-- CE_ATOMIC_LEDGER";
 #[allow(dead_code)]
 mod storage_codec;
 
-pub fn blake3_slices(chunks: &[&[u8]]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    for chunk in chunks {
-        hasher.update(chunk);
-    }
-    *hasher.finalize().as_bytes()
-}
+use stravia_runtime_contract::protocol::ir::canonical::blake3_slices;
 
 const CONTENT_DOMAIN: &[u8] = b"stravia.content.v1\0";
 pub fn content_digest(format: u8, raw: &[u8]) -> [u8; 32] {
@@ -255,6 +249,20 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         version: 19,
         description: "0019_blake3_digests_and_hot_params",
         sql: BLAKE3_SQL,
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 20,
+        description: "0020_incremental_turn_checkpoints",
+        sql: include_str!("../../../migrations/postgres-v2/0020_incremental_turn_checkpoints.sql"),
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 21,
+        description: "0021_monthly_detach_and_rollups_part",
+        sql: include_str!(
+            "../../../migrations/postgres-v2/0021_monthly_detach_and_rollups_part.sql"
+        ),
         sha256: "",
     },
 ];
@@ -704,6 +712,10 @@ mod tests {
             SELECT 'turn-'||i,1,'response',1,'',now(),ARRAY[1::bigint],repeat('ab',32),repeat('cd',32),repeat('ef',32) FROM generate_series(1,2) i;
             INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload) VALUES
             (3,'retry',now(),'{\"_retry_at\":\"2035-01-01T00:00:00Z\",\"_tries\":2}'),(3,'dead',now(),'{\"_dead\":true}');
+            INSERT INTO usage_rollups_15m(scope,identity,label,bucket_start,last_used_at,request_count,cost_custom_nanos)
+            VALUES ('api_key','before','Before','2021-01-31 23:45Z','2021-01-31 23:50Z',7,9007199254740993);
+            INSERT INTO model_rollups_15m(filter_scope,filter_id,model_kind,provider_id,model_key,label,bucket_start,request_count)
+            VALUES ('api_key','before','model','provider','model','Before','2021-02-01 00:00Z',7);
             CREATE FUNCTION interrupt_0019() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$;
             CREATE TRIGGER interrupt BEFORE INSERT ON _stravia_migrations FOR EACH ROW WHEN (NEW.version=19) EXECUTE FUNCTION interrupt_0019()")
             .execute(db).await?;
@@ -717,7 +729,10 @@ mod tests {
         eprintln!("0019 1027 rows, 18 MiB raw: {:?}", started.elapsed());
         assert!(!apply_ce_baseline(&pool).await?.applied_now);
         let digest = content_digest(0, &raw);
-        assert!(sqlx::query_scalar::<_,bool>("SELECT (SELECT count(*) FROM contents WHERE digest=$1)=2
+        assert!(sqlx::query_scalar::<_,bool>("SELECT (SELECT max(version) FROM _stravia_migrations)=21
+            AND (SELECT count(*)=1 AND sum(request_count)=7 AND sum(cost_custom_nanos)=9007199254740993 AND bool_and(tableoid='usage_rollups_15m_p202101'::regclass) FROM usage_rollups_15m)
+            AND (SELECT count(*)=1 AND sum(request_count)=7 AND bool_and(tableoid='model_rollups_15m_p202102'::regclass) FROM model_rollups_15m)
+            AND (SELECT count(*) FROM contents WHERE digest=$1)=2
             AND (SELECT count(*) FROM turn_nodes n JOIN contents c ON c.scope_id=n.scope_id AND c.id=n.content_ids[1]
             WHERE c.digest=$1 AND c.legacy_digest=$2 AND n.prefix_fingerprint=decode(repeat('ab',32),'hex') AND n.prefix_controls_fingerprint=decode(repeat('cd',32),'hex') AND n.prefix_context_fingerprint=decode(repeat('ef',32),'hex'))=2
             AND (SELECT dead FROM stats_rollup_outbox WHERE source_id='dead')
@@ -924,7 +939,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(counts().await.unwrap(), (19, 0, leaves - 8));
+        assert_eq!(counts().await.unwrap(), (21, 0, leaves - 8));
     }
 
     #[cfg(feature = "test-harness")]
@@ -969,7 +984,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(state().await.unwrap(), (19, 0, leaves - 9));
+        assert_eq!(state().await.unwrap(), (21, 0, leaves - 9));
         assert!(pool.check_ce_migrations_applied().await.unwrap());
     }
 
@@ -1044,7 +1059,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=19)
+                .eq(1..=21)
         );
     }
 

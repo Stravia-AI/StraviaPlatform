@@ -5,7 +5,8 @@ ALTER TABLE provider_allowance_samples_v2 DROP CONSTRAINT provider_allowance_sam
 ALTER TABLE worker_telemetry_buckets DROP CONSTRAINT worker_telemetry_buckets_worker_id_fkey;
 ALTER TABLE worker_telemetry_gpu_buckets DROP CONSTRAINT worker_telemetry_gpu_buckets_worker_id_bucket_start_fkey;
 
-CREATE FUNCTION delete_provider_samples() RETURNS trigger LANGUAGE plpgsql AS $$
+-- v1 导入失败回滚只清理本次创建的表；与 0015/0019 一样允许原库重建函数。
+CREATE OR REPLACE FUNCTION delete_provider_samples() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     DELETE FROM provider_allowance_samples WHERE provider_id = OLD.id;
     DELETE FROM provider_allowance_samples_v2 WHERE provider_id = OLD.id;
@@ -14,7 +15,7 @@ END $$;
 CREATE TRIGGER delete_provider_samples AFTER DELETE ON providers
     FOR EACH ROW EXECUTE FUNCTION delete_provider_samples();
 
-CREATE FUNCTION delete_worker_telemetry() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION delete_worker_telemetry() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     -- 同月 GPU 叶子由复合外键级联。
     DELETE FROM worker_telemetry_buckets WHERE worker_id = OLD.id;
@@ -102,7 +103,7 @@ CREATE INDEX idx_model_rollups_15m_window ON model_rollups_15m (filter_scope, mo
 
 -- 旧微秒行（NULL）按原时刻计数，自然过期；新桶只存秒内偏移，精确裁剪 (t-60s,t] 两端。
 ALTER TABLE rpm_window_counters ADD COLUMN offsets_us integer[];
-CREATE FUNCTION rpm_window_hits(s smallint, subject text, as_of timestamptz)
+CREATE OR REPLACE FUNCTION rpm_window_hits(s smallint, subject text, as_of timestamptz)
 RETURNS TABLE (started timestamptz, hits integer, offsets_us integer[])
 LANGUAGE sql STABLE AS $$
     SELECT window_start, coalesce(cardinality(active), request_count), active

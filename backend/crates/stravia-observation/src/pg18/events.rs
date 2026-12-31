@@ -106,7 +106,13 @@ impl ObservationTx {
                 Some(&r.id),
                 None,
             ),
-            Source::Rejection(r) => (r.day, None, None, Some(&r.id)),
+            Source::Rejection(r) => {
+                anyhow::ensure!(
+                    event.contents.is_empty(),
+                    "rejection events cannot reference contents"
+                );
+                (r.day, None, None, Some(&r.id))
+            }
         };
         let item = event.item.as_ref();
         let tools = event.contents.iter().any(|c| c.tool.is_some());

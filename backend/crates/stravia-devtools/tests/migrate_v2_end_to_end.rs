@@ -212,6 +212,14 @@ async fn roundtrip(pg: bool, source: &str) -> Result<()> {
     command("migrate-v2", pg, source, &url, None)?;
     command("verify-v2", pg, source, &url, None)?;
     let pool = PgPool::connect(&url).await?;
+    let migrated: bool = sqlx::query_scalar("SELECT
+        (SELECT max(version)=21 FROM _stravia_migrations)
+        AND (SELECT prev_checkpoint_pk IS NULL FROM turn_nodes WHERE node_pk=31)
+        AND (SELECT octet_length(digest)=32 AND digest<>legacy_digest AND encode(legacy_digest,'hex')='4891f7ef07d4eebbf571a6ac0a12f07be2e983317254cb14355e0388ab278ee1' FROM contents WHERE id=101)
+        AND (SELECT count(*)=2 FROM pg_partitioned_table WHERE partrelid IN ('usage_rollups_15m'::regclass,'model_rollups_15m'::regclass))
+        AND NOT EXISTS (SELECT dead,retry_at FROM stats_rollup_outbox)")
+        .fetch_one(&pool).await?;
+    assert!(migrated);
     let ok:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM pg_partitioned_table WHERE partdefid<>0) AND (SELECT owner_user_id='u' AND cost_custom_nanos=9007199254740993 FROM usage_rollups_15m WHERE scope='api_key') AND (SELECT guarded_allowance_keys=ARRAY['q'] AND vendor_recovery_kinds=ARRAY['models'] FROM providers WHERE id='p') AND NOT EXISTS(SELECT FROM provider_allowance_samples_v2) AND (SELECT count(*)=1 FROM provider_allowance_samples) AND (SELECT partition_day='2024-01-31' FROM observation_events WHERE sequence=77) AND nextval(pg_get_serial_sequence('observation_events','sequence'))=79").fetch_one(&pool).await?;
     assert!(ok);
     let indexed:bool=sqlx::query_scalar("SELECT segment_count=1 AND merged_tokens='abc def'::tsvector AND (SELECT tokens='abc:1 def:2'::tsvector FROM history_search_segments WHERE id=1) FROM history_search_interactions WHERE interaction_id='i'").fetch_one(&pool).await?;
