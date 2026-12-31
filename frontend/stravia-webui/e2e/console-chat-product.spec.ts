@@ -234,11 +234,26 @@ test('real gateway accepts original images and persisted reasoning replay under 
       .locator('input[type=file]')
       .setInputFiles({ name: 'real-screenshot.png', mimeType: 'image/png', buffer: imageBytes })
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill('First real question')
-    const firstResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/v1/responses')
+    // 客户端读到终态就会取消 SSE；在读取前分流，避免 Chromium 丢弃已取消请求的响应体。
+    const firstResponse = await page.evaluateHandle(() => {
+      const original = window.fetch.bind(window)
+      const { promise, resolve } = Promise.withResolvers<Response>()
+      window.fetch = async (...args) => {
+        const response = await original(...args)
+        if (new URL(response.url).pathname === '/v1/responses') {
+          window.fetch = original
+          resolve(response.clone())
+        }
+        return response
+      }
+      return { promise }
+    })
     await page.getByRole('button', { name: 'Send', exact: true }).click()
-    const received = await firstResponse
-    const firstWire = await received.text()
-    expect(received.status(), received.status() === 200 ? undefined : firstWire).toBe(200)
+    const { status, firstWire } = await firstResponse.evaluate(async ({ promise }) => {
+      const response = await promise
+      return { status: response.status, firstWire: await response.text() }
+    })
+    expect(status, status === 200 ? undefined : firstWire).toBe(200)
     await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('First real gateway answer')
     await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Input: 12 tokens')
     await expect(page.getByRole('article', { name: 'Assistant response' })).not.toContainText(
