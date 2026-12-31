@@ -380,6 +380,81 @@ mod tests {
     use stravia_runtime_contract::protocol::ir::content::ContentFormat;
 
     #[tokio::test]
+    #[ignore = "dev microbenchmark"]
+    async fn wire_writer_dev_benchmark_media_only() {
+        bench_wire_writer(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "dev microbenchmark"]
+    async fn wire_writer_dev_benchmark_text_refs() {
+        bench_wire_writer(true).await;
+    }
+
+    async fn bench_wire_writer(registered: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = FlightRecorderEngine::new(dir.path().to_path_buf(), 7).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let trace = engine.create_trace(
+            TraceOwner::InferenceRun {
+                interaction_id: None,
+                run_id: "bench".into(),
+            },
+            "bench".into(),
+            RedactionMode::Standard,
+            now,
+        );
+        use std::fmt::Write;
+        let text = "x".repeat(960);
+        let mut raw = String::from(r#"{"model":"bench","messages":["#);
+        for i in 0..999 {
+            let answer = if matches!(i, 989 | 998) { &text } else { "ok" };
+            write!(raw, concat!(
+                r#"{{"role":"user","content":"s1000-00 turn {0}"}},"#,
+                r#"{{"role":"assistant","tool_calls":[{{"id":"call_{0}","type":"function","function":{{"name":"lookup","arguments":"{{}}"}}}}]}},"#,
+                r#"{{"role":"tool","tool_call_id":"call_{0}","content":"s1000-00 lookup {0}"}},"#,
+                r#"{{"role":"assistant","content":"{1}"}},"#,
+            ), i, answer).unwrap();
+        }
+        raw.push_str(r#"{"role":"user","content":"S-full"}]}"#);
+        let raw = Bytes::from(raw);
+        trace.flush().await.unwrap();
+        if registered {
+            let digest = crate::content_store::content_digest(ContentFormat::Text, text.as_bytes());
+            trace.register_content_digests([digest], 0);
+        }
+        let start = std::time::Instant::now();
+        for sequence in 1..=128 {
+            let event = OperationWireEvent {
+                model_turn_id: None,
+                attempt_id: None,
+                direction: "client_to_platform".into(),
+                transport: "http".into(),
+                protocol: "openai_compatible".into(),
+                message_type: "request_body".into(),
+                status_code: None,
+                url: None,
+                headers: WireHeaders::Pairs(vec![("authorization".into(), vec![0; 32])]),
+                payload_encoding: "json",
+                payload: WirePayload::Bytes(raw.clone()),
+            };
+            assert!(trace.record_at(event.into_raw(sequence, now, None, None), now));
+        }
+        let hot = start.elapsed();
+        trace.flush().await.unwrap();
+        eprintln!(
+            "{} B × 128 registered={registered} hot={hot:?} flushed={:?}",
+            raw.len(),
+            start.elapsed()
+        );
+        assert_eq!(
+            engine.content_refs_of(trace.trace_id()).await.len(),
+            usize::from(registered)
+        );
+        assert_eq!(trace.finish().await.status, "complete");
+    }
+
+    #[tokio::test]
     async fn rolling_bucket_rotates_and_expires_after_one_hour_while_pinned_survives() {
         let dir = tempfile::tempdir().unwrap();
         let engine = FlightRecorderEngine::new(dir.path().to_path_buf(), 7).unwrap();
