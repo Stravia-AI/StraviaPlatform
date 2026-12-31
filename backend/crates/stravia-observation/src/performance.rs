@@ -303,8 +303,6 @@ impl Timeline {
                 let mut retired = old.clone();
                 retired.items = 0;
                 retired.logical_bytes = 0;
-                retired.observed_at_unix_ms = None;
-                retired.observation_age_ms = None;
                 sample.resources.push(retired);
             }
         }
@@ -467,7 +465,6 @@ pub fn timeline_snapshot() -> Value {
             "sql_query_id_scope":"SHA-256 of unnormalized SQL template; no SQL text or bind values",
             "sql_source_scope":"unavailable; no automatic mapping from query fingerprint to application source",
             "pool_waiting_scope":"instrumented acquisitions; driver-internal waits excluded",
-            "remote_cache_scope":"last received successful command snapshot; response order and remote TTL are not live gauges",
         }
     });
     // json! 的泛型表达式会通过 to_value(&events) 重建 DOM；这里直接转移所有权。
@@ -550,13 +547,7 @@ fn sample_events(sample: ResourceSample) -> Vec<Value> {
         events.push(event);
     }
     for point in sample.resources {
-        let mut args = json!({"items":point.items,"logical_bytes":point.logical_bytes});
-        if let Some(at) = point.observed_at_unix_ms {
-            args["observed_at_unix_ms"] = json!(at);
-        }
-        if let Some(age) = point.observation_age_ms {
-            args["observation_age_ms"] = json!(age);
-        }
+        let args = json!({"items":point.items,"logical_bytes":point.logical_bytes});
         let mut event = json!({"name":format!("{}.{}",point.resource,point.domain),
                 "cat":"stravia.resources","ph":"C","pid":1,"tid":0,"ts":ts});
         event["args"] = args;

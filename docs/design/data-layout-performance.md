@@ -32,10 +32,10 @@ Server 的数据库连接只归应用可写的 `server.toml`；默认在所选�
 
 ```toml
 [cache]
-capacity_mb = 16
+capacity_mb = 64
 ```
 
-`cache.capacity_mb` 是共享逻辑预算，省略 `[cache]` 时使用 Gateway 默认值 64 MiB；保留空 `[cache]` 时默认 16 MiB。升级前请移除该节中的旧连接设置，未知字段会阻止启动。首次设置保存数据库连接时保留已有 `[cache]`。
+`cache.capacity_mb` 是共享逻辑预算。省略 `[cache]` 或保留空节时，默认值均为 64 MiB。升级前请移除该节中的旧连接设置，未知字段会阻止启动。首次设置保存数据库连接时保留已有 `[cache]`。
 预算不等于进程 RSS 或磁盘配额：对象仍可被活跃调用方持有，目录与容器也占实际空间。
 
 | 缓存内容 | 约束 |

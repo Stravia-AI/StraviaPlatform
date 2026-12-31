@@ -70,10 +70,14 @@ pub struct GatewayCacheConfig {
     pub capacity_bytes: usize,
 }
 
+impl GatewayCacheConfig {
+    pub const DEFAULT_CAPACITY_MB: u32 = 64;
+}
+
 impl Default for GatewayCacheConfig {
     fn default() -> Self {
         Self {
-            capacity_bytes: 64 * 1024 * 1024,
+            capacity_bytes: Self::DEFAULT_CAPACITY_MB as usize * 1024 * 1024,
         }
     }
 }

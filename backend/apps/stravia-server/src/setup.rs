@@ -97,7 +97,7 @@ impl PreparedServerApp {
         }
     }
 
-    /// 宿主先排空 HTTP 请求，再等待业务任务、观测写入和缓存命名空间清理。
+    /// 宿主先排空 HTTP 请求，再等待业务任务和观测写入完成。
     pub async fn shutdown(self) {
         if let Some(gateway) = self.shutdown.lock().await.take() {
             gateway.shutdown().await;
@@ -439,6 +439,15 @@ fn read_server_config(path: &Path) -> anyhow::Result<Option<ServerFileConfig>> {
         Err(error) => return Err(error).context("read server configuration"),
     };
     let config: ServerFileConfig = toml::from_str(&source).map_err(|_| {
+        // TOML 解析错误可能包含连接串。只按键名选择固定提示，不回显输入。
+        if let Ok(table) = toml::from_str::<toml::Table>(&source)
+            && let Some(cache) = table.get("cache").and_then(toml::Value::as_table)
+            && cache.keys().any(|key| key != "capacity_mb")
+        {
+            return anyhow::anyhow!(
+                "server configuration is invalid: [cache] only accepts capacity_mb; remove obsolete external cache settings before restarting"
+            );
+        }
         anyhow::anyhow!(
             "server configuration is invalid; legacy SQLite path configurations require stravia-tools migrate-data"
         )
@@ -715,7 +724,6 @@ async fn complete_setup(
         Ok(config) => config,
         Err(_) => return auth_error(StatusCode::BAD_REQUEST, "invalid_database_config"),
     };
-    // 缓存连接失败不能发生在创建管理员、撤销 setup 授权之后。
     if let Err(error) = Gateway::check_postgres_storage(&gateway_config.storage.postgres).await {
         tracing::warn!(error = %redacted_database_error(&error), "database preflight failed");
         return auth_error(StatusCode::BAD_REQUEST, "database_unavailable");
@@ -987,7 +995,7 @@ fn default_min_connections() -> u32 {
 }
 
 fn default_cache_capacity_mb() -> u32 {
-    16
+    GatewayCacheConfig::DEFAULT_CAPACITY_MB
 }
 
 async fn setup_not_found() -> StatusCode {
@@ -1689,11 +1697,37 @@ mod tests {
     fn cache_rejects_unknown_fields_without_exposing_values() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("server.toml");
-        std::fs::write(&path, "[cache]\nunknown = 'private-value'\n")?;
+        let user = "cache-user";
+        let password = "cache-secret";
+        let host = "cache.invalid";
+        std::fs::write(
+            &path,
+            format!("[cache]\nredis_url = \"redis://{user}:{password}@{host}:6379/0\"\n"),
+        )?;
         let Err(error) = read_server_config(&path) else {
             anyhow::bail!("unknown cache field accepted");
         };
-        assert!(!format!("{error:#}").contains("private-value"));
+        let message = format!("{error:#}");
+        assert!(message.contains("[cache]"));
+        assert!(message.contains("capacity_mb"));
+        for value in [user, password, host] {
+            assert!(!message.contains(value));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_cache_section_uses_gateway_default_budget() -> anyhow::Result<()> {
+        let file: ServerFileConfig = toml::from_str("[cache]\n")?;
+        let cache = file
+            .cache
+            .context("missing cache section")?
+            .gateway_cache()?;
+        assert_eq!(
+            cache.capacity_bytes,
+            GatewayCacheConfig::default().capacity_bytes
+        );
+        assert_eq!(cache.capacity_bytes, 64 * 1024 * 1024);
         Ok(())
     }
 
