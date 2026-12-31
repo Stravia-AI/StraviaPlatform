@@ -226,11 +226,11 @@ fn push_prefix_inputs(sql: &mut sqlx::QueryBuilder<sqlx::Postgres>, pairs: &[(St
         .iter()
         .map(|(hash, n)| (hash.as_str(), i64::from(*n)))
         .unzip();
-    sql.push("unnest(")
+    sql.push("(SELECT stravia_prefix_bytes(h),n FROM unnest(")
         .push_bind(hashes)
         .push("::text[],")
         .push_bind(lengths)
-        .push("::bigint[])");
+        .push("::bigint[]) AS input(h,n))");
 }
 
 fn postgres_prefix_pairs(pairs: &[(String, u32)]) -> sqlx::QueryBuilder<sqlx::Postgres> {
@@ -263,9 +263,9 @@ fn push_postgres_prefix_scan(
         PrefixLookup::Projection(query) => {
             sql.push(" AND n.prefix_projection_version=")
                 .push_bind(i64::from(query.version))
-                .push(" AND n.prefix_controls_fingerprint=")
+                .push(" AND n.prefix_controls_fingerprint=stravia_prefix_bytes(")
                 .push_bind(&query.controls_fingerprint)
-                .push(" AND n.prefix_context_fingerprint=u.hash");
+                .push(") AND n.prefix_context_fingerprint=u.hash");
         }
         PrefixLookup::Exact(query) => {
             sql.push(" AND n.prefix_fingerprint=u.hash");
@@ -276,9 +276,9 @@ fn push_postgres_prefix_scan(
             {
                 sql.push(" AND (n.prefix_projection_version IS NULL OR n.prefix_projection_version<>")
                     .push_bind(i64::from(proof.version))
-                    .push(" OR n.prefix_controls_fingerprint IS NULL OR n.prefix_context_fingerprint IS NULL OR (n.prefix_controls_fingerprint=")
+                    .push(" OR n.prefix_controls_fingerprint IS NULL OR n.prefix_context_fingerprint IS NULL OR (n.prefix_controls_fingerprint=stravia_prefix_bytes(")
                     .push_bind(&proof.controls_fingerprint)
-                    .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (SELECT * FROM ");
+                    .push(") AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (SELECT * FROM ");
                 if proof.context_fingerprints == query.fingerprints {
                     sql.push("pairs");
                 } else {
@@ -420,7 +420,7 @@ macro_rules! insert_node {
 const INSERT_NODE_POSTGRES: &str = "INSERT INTO turn_nodes(id,scope_id,kind,parent_pk,payload_version,created_at,\
     prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,\
     prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,payload,gc_candidate_at,content_ids,is_checkpoint) \
-    VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,to_timestamp($15::bigint/1000.0),$16,$17) \
+    VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint/1000.0),$7,stravia_prefix_bytes($8),$9,to_timestamp($10::bigint/1000.0),$11,stravia_prefix_bytes($12),stravia_prefix_bytes($13),$14,to_timestamp($15::bigint/1000.0),$16,$17) \
     ON CONFLICT(id) DO NOTHING RETURNING node_pk";
 
 macro_rules! live_node {
@@ -431,6 +431,15 @@ macro_rules! live_node {
         "NOT n.deleting"
     };
 }
+macro_rules! prefix_fn {
+    (sqlite) => {
+        ""
+    };
+    (postgres) => {
+        "stravia_prefix_bytes"
+    };
+}
+
 macro_rules! completed_at {
     (sqlite) => {
         "n.prefix_completed_at"
@@ -1063,7 +1072,7 @@ struct PrefixUpdateRow {
 }
 
 macro_rules! prefix_rebuild_io {
-    ($payload:literal, $refs:literal, $fetch:ident, $clear:ident, $update:ident, $db:ty, $conn:ty) => {
+    ($payload:literal, $refs:literal, $fetch:ident, $clear:ident, $update:ident, $backend:ident, $db:ty, $conn:ty) => {
         async fn $fetch(
             connection: &mut $conn,
             nodes: &[PrefixRebuildNode],
@@ -1184,14 +1193,14 @@ macro_rules! prefix_rebuild_io {
                         .push_bind(item.context_fingerprint.as_deref());
                 });
                 query.push(
-                    ") UPDATE turn_nodes SET \
+                    concat!(") UPDATE turn_nodes SET \
                      prefix_namespace=v.ns,\
-                     prefix_fingerprint=v.fp,\
+                     prefix_fingerprint=",prefix_fn!($backend),"(v.fp),\
                      prefix_item_count=v.cnt,\
                      prefix_projection_version=v.pv,\
-                     prefix_controls_fingerprint=v.cf,\
-                     prefix_context_fingerprint=v.xf \
-                     FROM v WHERE turn_nodes.node_pk=v.pk",
+                     prefix_controls_fingerprint=",prefix_fn!($backend),"(v.cf),\
+                     prefix_context_fingerprint=",prefix_fn!($backend),"(v.xf) \
+                     FROM v WHERE turn_nodes.node_pk=v.pk"),
                 );
                 if let Some(stale) = stale_guard {
                     query
@@ -1214,6 +1223,7 @@ prefix_rebuild_io!(
     fetch_rebuild_batch_sqlite,
     clear_prefixes_batch_sqlite,
     update_prefixes_batch_sqlite,
+    sqlite,
     sqlx::Sqlite,
     sqlx::SqliteConnection<'_>
 );
@@ -1223,6 +1233,7 @@ prefix_rebuild_io!(
     fetch_rebuild_batch_postgres,
     clear_prefixes_batch_postgres,
     update_prefixes_batch_postgres,
+    postgres,
     sqlx::Postgres,
     sqlx::PgConnection<'_>
 );
@@ -1986,7 +1997,7 @@ impl TurnChainStore for SqlTurnChainStore {
                     .push(" AND (prefix_fingerprint,prefix_item_count) IN (").push($values);
                 for (index, (fingerprint, count)) in query.fingerprints.iter().enumerate() {
                     if index > 0 { builder.push(","); }
-                    builder.push("(").push_bind(fingerprint).push(",").push_bind(i64::from(*count)).push(")");
+                    builder.push(concat!("(",prefix_fn!($backend),"(")).push_bind(fingerprint).push("),").push_bind(i64::from(*count)).push(")");
                 }
                 builder.push(")");
                 if let Some(proof) = query.projection.as_ref().filter(|proof| proof.version == REUSABLE_PREFIX_PROJECTION_VERSION) {
@@ -1994,14 +2005,14 @@ impl TurnChainStore for SqlTurnChainStore {
                     builder.push(" AND (prefix_projection_version IS NULL OR prefix_projection_version<>")
                         .push_bind(i64::from(REUSABLE_PREFIX_PROJECTION_VERSION))
                         .push(" OR prefix_controls_fingerprint IS NULL OR prefix_context_fingerprint IS NULL OR (prefix_controls_fingerprint=")
-                        .push_bind(&proof.controls_fingerprint);
+                        .push(prefix_fn!($backend)).push("(").push_bind(&proof.controls_fingerprint).push(")");
                     if proof.context_fingerprints.is_empty() {
                         builder.push(" AND 1=0");
                     } else {
                         builder.push(" AND (prefix_context_fingerprint,prefix_item_count) IN (").push($values);
                         for (index, (fingerprint, count)) in proof.context_fingerprints.iter().enumerate() {
                             if index > 0 { builder.push(","); }
-                            builder.push("(").push_bind(fingerprint).push(",").push_bind(i64::from(*count)).push(")");
+                            builder.push(concat!("(",prefix_fn!($backend),"(")).push_bind(fingerprint).push("),").push_bind(i64::from(*count)).push(")");
                         }
                         builder.push(")");
                     }
@@ -2061,7 +2072,7 @@ impl TurnChainStore for SqlTurnChainStore {
                     .push(" AND n.prefix_projection_version=")
                     .push_bind(i64::from(projection.version))
                     .push(" AND n.prefix_controls_fingerprint=")
-                    .push_bind(&projection.controls_fingerprint)
+                    .push(prefix_fn!($backend)).push("(").push_bind(&projection.controls_fingerprint).push(")")
                     // SQLite 无法从行值 IN 推导非空条件，需显式满足投影部分索引的谓词。
                     .push(" AND n.prefix_context_fingerprint IS NOT NULL")
                     .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (")
@@ -2073,9 +2084,9 @@ impl TurnChainStore for SqlTurnChainStore {
                         builder.push(",");
                     }
                     builder
-                        .push("(")
+                        .push(concat!("(",prefix_fn!($backend),"("))
                         .push_bind(fingerprint)
-                        .push(",")
+                        .push("),")
                         .push_bind(i64::from(*count))
                         .push(")");
                 }
@@ -2125,7 +2136,7 @@ impl TurnChainStore for SqlTurnChainStore {
                      JOIN turn_nodes n ON n.parent_pk=p.node_pk AND n.scope_id=p.scope_id AND n.kind=p.kind \
                      WHERE p.id=$1 AND p.kind=$2 \
                        AND p.scope_id=(SELECT id FROM content_scopes WHERE principal=$3) \
-                       AND n.prefix_controls_fingerprint=$4 \
+                       AND n.prefix_controls_fingerprint=",prefix_fn!($backend),"($4) \
                        AND ",live_node!($backend)," \
                      ORDER BY n.prefix_item_count DESC,n.node_pk DESC LIMIT $5"))
                     .bind(parent.as_str())

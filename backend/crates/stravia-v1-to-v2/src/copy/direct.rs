@@ -34,6 +34,7 @@ fn joins(table: &str) -> &'static str {
 fn expression(table: &str, col: &str, source: &[String]) -> Result<String> {
     Ok(match (table, col) {
         ("instance_window_counts", "shard_id") => "0",
+        ("contents", "legacy_digest") => "s.digest AS legacy_digest",
         ("contents", "gc_candidate_at") => {
             "CASE WHEN s.id IN (SELECT content_id FROM content_gc) THEN 1 END"
         }
@@ -75,6 +76,7 @@ impl Encoder<'_> {
         let id = fp.rows as i64 + 1;
         buf.extend(i16::try_from(self.cols.len())?.to_be_bytes());
         let mut generated = None;
+        let mut legacy_digest = None;
         for (i, (name, ty)) in self.cols.iter().enumerate() {
             let is_null = row.try_get_raw(i)?.is_null();
             // 与 fingerprint 的 SELECT 保持原列序；摘要只比较跨事务稳定的状态。
@@ -90,6 +92,21 @@ impl Encoder<'_> {
             }
             let dirty = |kind| preflight::row(self.table, name, kind, id);
             match ty.as_str() {
+                "bytea" if self.table == "contents" && name == "digest" => {
+                    let old: &[u8] = row.try_get(i)?;
+                    let digest = stravia_db::baseline::upgrade_content_digest(
+                        row.try_get("format")?,
+                        row.try_get("raw_len")?,
+                        row.try_get("body")?,
+                        old,
+                    )
+                    .map_err(|_| dirty("invalid_content"))?;
+                    legacy_digest = (old != digest).then_some(old);
+                    field(buf, Some(&digest))?;
+                }
+                "bytea" if self.table == "contents" && name == "legacy_digest" => {
+                    field(buf, legacy_digest)?
+                }
                 "bytea" => field(buf, Some(row.try_get::<&[u8], _>(i)?))?,
                 "text" => field(
                     buf,

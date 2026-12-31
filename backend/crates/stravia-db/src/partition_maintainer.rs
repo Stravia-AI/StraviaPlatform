@@ -82,7 +82,13 @@ pub const CE_DAILY_PARTITION_SPECS: &[PartitionSpec] = &[
         Some(30),
         "",
     ),
-    PartitionSpec::daily("observation_events", "partition_day", 7, Some(30), ""),
+    PartitionSpec::daily(
+        "observation_events",
+        "partition_day",
+        7,
+        Some(30),
+        "fillfactor=95, autovacuum_vacuum_insert_scale_factor=0.05",
+    ),
     PartitionSpec::daily(
         "observation_ephemeral_refs",
         "partition_day",
@@ -775,7 +781,7 @@ impl PartitionMaintainer {
         // 与 StatsRollupWorker 的 CLAIM 一致；死信独立保留，不永久阻止观测分区回收。
         let pending: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM stats_rollup_outbox
-            WHERE NOT (payload ? '_dead') AND bucket_start >= ($1::date::timestamp AT TIME ZONE 'UTC')
+            WHERE NOT dead AND bucket_start >= ($1::date::timestamp AT TIME ZONE 'UTC')
               AND bucket_start < (($1::date + 1)::timestamp AT TIME ZONE 'UTC'))",
         )
         .bind(day)

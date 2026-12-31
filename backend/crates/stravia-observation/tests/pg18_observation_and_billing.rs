@@ -214,7 +214,7 @@ async fn pg18_observation_and_billing() -> Result<()> {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM billing_entries")
             .fetch_one(pool.primary())
             .await?,
-        324 + 9
+        1092 + 9
     );
     db.cleanup().await?;
     Ok(())
@@ -541,7 +541,8 @@ async fn concurrent_writes(pool: &DbPool, run: &Run, now: DateTime<Utc>) -> Resu
 async fn batches(pool: &DbPool, now: DateTime<Utc>) -> Result<()> {
     let b = AttemptUsageBatcher::start(pool.clone());
     let mut receipts = Vec::new();
-    for i in 65..321 {
+    // 四批真实计费事件；独立 ID 段避免占用 billing_edges 的 400..=408。
+    for i in 2000..3024 {
         receipts.push(b.enqueue(usage(now, i)).await?);
     }
     for receipt in receipts {
@@ -554,13 +555,13 @@ async fn batches(pool: &DbPool, now: DateTime<Utc>) -> Result<()> {
     .await?;
     assert_eq!(largest, 256);
     let before = tokio::time::Instant::now();
-    timeout(Duration::from_secs(5), b.enqueue(usage(now, 321)).await?)
+    timeout(Duration::from_secs(5), b.enqueue(usage(now, 1089)).await?)
         .await??
         .unwrap();
     assert!(before.elapsed() >= Duration::from_millis(100));
-    let last = b.enqueue(usage(now, 322)).await?;
+    let last = b.enqueue(usage(now, 1090)).await?;
     let stats = b.shutdown().await?;
-    assert_eq!((stats.inserted, stats.failed), (258, 0));
+    assert_eq!((stats.inserted, stats.failed), (1026, 0));
     last.await?.unwrap();
     Ok(())
 }
@@ -713,12 +714,13 @@ async fn rollups(pool: &DbPool, now: DateTime<Utc>) -> Result<()> {
         tokio::try_join!(a.fold_once(), b.fold_once())
     })
     .await??;
-    assert_eq!(x + y, 322);
+    assert_eq!(x + y, 1090);
     assert!(x > 0 && y > 0);
+    assert!(x <= 1024 && y <= 1024);
     blocker.rollback().await?;
     assert_eq!(a.fold_once().await?, 1);
     assert_eq!(b.fold_once().await?, 0);
-    let expected = 323 * 7;
+    let expected = 1091 * 7;
     let ledger:Vec<i64>=sqlx::query_scalar("SELECT sum(spent_custom_nanos)::bigint FROM spend_ledgers GROUP BY owner_kind ORDER BY owner_kind").fetch_all(pool.primary()).await?;
     assert_eq!(ledger, [expected; 3]);
     let charged: i64 =
@@ -728,21 +730,21 @@ async fn rollups(pool: &DbPool, now: DateTime<Utc>) -> Result<()> {
     assert_eq!(charged, expected);
     let bucket = DateTime::from_timestamp_secs(now.timestamp().div_euclid(900) * 900).unwrap();
     let totals:(i64,i64,i64)=sqlx::query_as("SELECT sum(billing_custom_nanos)::bigint,sum(upstream_request_count)::bigint,sum(total_tokens)::bigint FROM usage_rollups_15m WHERE bucket_start=$1 AND owner_user_id='operator'").bind(bucket).fetch_one(pool.primary()).await?;
-    assert_eq!(totals, (expected, 323, 323 * 8));
+    assert_eq!(totals, (expected, 1091, 1091 * 8));
     for (scope, identity) in [("global", ""), ("provider", "provider")] {
         let marginal:(i64,i64,i64,i64,bool)=sqlx::query_as("SELECT billing_custom_nanos,upstream_request_count,total_tokens,payg_cost_unknown_count,owner_user_id IS NULL FROM usage_rollups_15m WHERE scope=$1 AND identity=$2 AND bucket_start=$3").bind(scope).bind(identity).bind(bucket).fetch_one(pool.primary()).await?;
-        assert_eq!(marginal, (expected, 323, 323 * 8, 323, true));
+        assert_eq!(marginal, (expected, 1091, 1091 * 8, 1091, true));
     }
     // DDL 中模型表只有请求数与 token，不把金额伪装成 token。
     let model:(i64,i64)=sqlx::query_as("SELECT sum(request_count)::bigint,sum(input_tokens_sum+output_tokens_sum)::bigint FROM model_rollups_15m WHERE bucket_start=$1 AND filter_scope IN ('provider','worker') AND model_kind='upstream'").bind(bucket).fetch_one(pool.primary()).await?;
     assert_eq!(model, (totals.1, totals.2));
     sqlx::query("INSERT INTO stats_rollup_outbox (source_kind,source_id,bucket_start,payload) VALUES(3,'bad',now(),'{\"input_tokens\":\"bad\"}')").execute(pool.primary()).await?;
-    assert_eq!(settle(pool, &[usage(now, 323)]).await?, 1);
+    assert_eq!(settle(pool, &[usage(now, 1091)]).await?, 1);
     let (shutdown, rx) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(async move { b.run(rx).await });
     shutdown.send(true)?;
     timeout(Duration::from_secs(5), worker).await???;
-    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT upstream_request_count FROM usage_rollups_15m WHERE scope='global' AND identity='' ").fetch_one(pool.primary()).await?,324);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT upstream_request_count FROM usage_rollups_15m WHERE scope='global' AND identity='' ").fetch_one(pool.primary()).await?,1092);
     assert_eq!(a.fold_once().await?, 0);
     let code: String = sqlx::query_scalar(
         "SELECT payload->>'_sqlstate' FROM stats_rollup_outbox WHERE source_id='bad'",
@@ -752,14 +754,12 @@ async fn rollups(pool: &DbPool, now: DateTime<Utc>) -> Result<()> {
     assert_eq!(code, "22P02");
     // 在测试库中推进重试期限，不依赖墙钟等待；死信保留原始数据并停止自动消费。
     for _ in 1..5 {
-        sqlx::query(
-            "UPDATE stats_rollup_outbox SET payload=payload-'_retry_at' WHERE source_id='bad'",
-        )
-        .execute(pool.primary())
-        .await?;
+        sqlx::query("UPDATE stats_rollup_outbox SET retry_at=NULL WHERE source_id='bad'")
+            .execute(pool.primary())
+            .await?;
         assert_eq!(a.fold_once().await?, 1);
     }
-    let dead: bool = sqlx::query_scalar("SELECT payload @> '{\"_dead\":true,\"_tries\":5,\"input_tokens\":\"bad\"}' FROM stats_rollup_outbox WHERE source_id='bad'").fetch_one(pool.primary()).await?;
+    let dead: bool = sqlx::query_scalar("SELECT dead AND retry_at IS NOT NULL AND payload @> '{\"_tries\":5,\"input_tokens\":\"bad\"}' FROM stats_rollup_outbox WHERE source_id='bad'").fetch_one(pool.primary()).await?;
     assert!(dead);
     Ok(())
 }

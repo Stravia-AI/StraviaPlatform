@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 
 // 0014 的全局候选投影没有独立 v1 来源，待两种导入路径写完后统一构建。
 // 0015 两张派生表由日叶触发器维护，不加入 SAME，也不另行插入。
-pub const CE_TARGET_VERSION: i64 = 18;
+pub const CE_TARGET_VERSION: i64 = 19;
 
 pub const PROJECTION_BATCH: usize = 16;
 
@@ -247,6 +247,7 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
             "CASE WHEN s.sequence::bigint<=p.last_event_sequence::bigint THEN '3'::xid8 ELSE pg_current_xact_id() END"
         }
         // 不用 SELECT 列中的 IN：集合超过 work_mem 后 SubPlan 会逐行重扫。
+        ("contents", "legacy_digest") => "s.legacy_digest",
         ("contents", "gc_candidate_at") => "CASE WHEN gc.content_id IS NOT NULL THEN now() END",
         ("turn_nodes", "gc_candidate_at") => "CASE WHEN gc.node_pk IS NOT NULL THEN now() END",
         ("native_compactions", "gc_candidate_at") => {
@@ -265,6 +266,13 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         ("turn_nodes", "content_ids") => "coalesce(refs.content_ids,'{}'::bigint[])",
         // 与 0016 一致：只有根是自包含的，不能按深度截断 v1 的增量 payload。
         ("turn_nodes", "is_checkpoint") => "s.parent_pk IS NULL",
+        ("turn_nodes", "prefix_fingerprint") => "stravia_prefix_bytes(s.prefix_fingerprint)",
+        ("turn_nodes", "prefix_controls_fingerprint") => {
+            "stravia_prefix_bytes(s.prefix_controls_fingerprint)"
+        }
+        ("turn_nodes", "prefix_context_fingerprint") => {
+            "stravia_prefix_bytes(s.prefix_context_fingerprint)"
+        }
         ("turn_nodes", "payload") => "p.payload::bytea",
         ("turn_nodes", "deleting") => "coalesce(r.deleting::boolean,false)",
         ("turn_nodes", "atomic_checkpoint_principal") => "a.principal",

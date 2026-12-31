@@ -117,7 +117,7 @@ impl Pg18DomainStore {
                 prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,
                 prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,
                 atomic_checkpoint_principal,atomic_checkpoint_id,gc_candidate_at)
-             VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp(),$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+             VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp(),$7,stravia_prefix_bytes($8),$9,$10,$11,stravia_prefix_bytes($12),stravia_prefix_bytes($13),$14,$15,$16)
              ON CONFLICT(id) DO UPDATE SET gc_candidate_at=CASE WHEN n.gc_candidate_at IS NOT NULL
                 THEN greatest(n.gc_candidate_at,excluded.gc_candidate_at) END
              WHERE NOT n.deleting AND (n.scope_id,n.kind,n.parent_pk,n.payload_version,n.payload,n.prefix_namespace,
@@ -159,7 +159,7 @@ impl Pg18DomainStore {
         items: i64,
     ) -> sqlx::Result<Vec<String>> {
         sqlx::query_scalar("SELECT n.id FROM turn_nodes n JOIN content_scopes s ON n.scope_id=s.id
-            WHERE s.principal=$1 AND n.kind=$2 AND n.prefix_namespace=$3 AND n.prefix_fingerprint=$4
+            WHERE s.principal=$1 AND n.kind=$2 AND n.prefix_namespace=$3 AND n.prefix_fingerprint=stravia_prefix_bytes($4)
             AND n.prefix_item_count=$5 AND NOT n.deleting ORDER BY n.prefix_completed_at DESC,n.id DESC")
             .bind(scope.canonical_storage_key()).bind(kind).bind(namespace).bind(fingerprint).bind(items).fetch_all(self.pool.primary()).await
     }

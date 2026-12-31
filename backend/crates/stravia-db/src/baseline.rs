@@ -35,7 +35,112 @@ const TURN_ARRAYS_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0016_turn_content_arrays_and_xid_gc.sql");
 const OBS_ARRAYS_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0018_fold_obs_event_contents.sql");
+const BLAKE3_SQL: &str =
+    include_str!("../../../migrations/postgres-v2/0019_blake3_digests_and_hot_params.sql");
 const ATOMIC_LEDGER: &str = "-- CE_ATOMIC_LEDGER";
+
+// 直接复用持久帧实现，避免 db -> observation -> db 的 crate 循环。
+#[path = "../../stravia-observation/src/storage_codec.rs"]
+#[allow(dead_code)]
+mod storage_codec;
+
+pub fn blake3_slices(chunks: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+const CONTENT_DOMAIN: &[u8] = b"stravia.content.v1\0";
+pub fn content_digest(format: u8, raw: &[u8]) -> [u8; 32] {
+    blake3_slices(&[CONTENT_DOMAIN, &[format], raw])
+}
+
+/// 仅在升级边界接受旧摘要。v1 桥接程序可能刚完成旧库的正文归一化。
+pub fn upgrade_content_digest(
+    format: i64,
+    len: i64,
+    body: &[u8],
+    old: &[u8],
+) -> anyhow::Result<[u8; 32]> {
+    anyhow::ensure!(matches!(format, 0 | 1), "invalid content format");
+    let raw = storage_codec::decode(body)?;
+    anyhow::ensure!(usize::try_from(len)? == raw.len(), "invalid content length");
+    let digest = content_digest(format as u8, &raw);
+    if digest != old {
+        let sha = Sha256::new()
+            .chain_update(CONTENT_DOMAIN)
+            .chain_update([format as u8])
+            .chain_update(&raw)
+            .finalize();
+        anyhow::ensure!(sha.as_slice() == old, "invalid legacy content digest");
+    }
+    Ok(digest)
+}
+
+/// 在调用方事务内生成一对一映射。有效旧行已按 (scope, format, raw) 去重，
+/// 不改任何 ID；意外冲突由唯一约束中止整次升级，绝不猜测或合并不同正文。
+pub async fn stage_content_digests(
+    conn: &mut PgConnection,
+    v1: bool,
+    check: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if v1 {
+        sqlx::raw_sql("CREATE UNIQUE INDEX ON _stravia_v1_contents ((id::bigint)); CREATE TEMP VIEW stravia_source_0019 AS SELECT id::bigint, format::bigint, raw_len::bigint, body::bytea, digest::bytea FROM _stravia_v1_contents").execute(&mut *conn).await?;
+    } else {
+        sqlx::raw_sql("LOCK TABLE contents IN SHARE ROW EXCLUSIVE MODE; CREATE TEMP VIEW stravia_source_0019 AS SELECT id,format::bigint,raw_len,body,digest FROM contents").execute(&mut *conn).await?;
+    }
+    sqlx::query("CREATE TEMP TABLE stravia_digest_0019(id bigint PRIMARY KEY, digest bytea NOT NULL) ON COMMIT DROP").execute(&mut *conn).await?;
+    let mut last = None;
+    let mut processed = 0usize;
+    loop {
+        check()?;
+        // 只探查薄元数据，首个超预算单元独占一批；不把整张表的 TOAST 拉进内存。
+        let rows: Vec<(i64,i64,i64,Option<Vec<u8>>,Vec<u8>)> = sqlx::query_as(
+            "WITH batch AS MATERIALIZED (SELECT id,raw_len FROM pg_temp.stravia_source_0019
+             WHERE id >= coalesce($1, '-9223372036854775808'::bigint) ORDER BY id LIMIT 512),
+             sizes AS (SELECT id,sum(raw_len) OVER (ORDER BY id) AS bytes,row_number() OVER (ORDER BY id) AS n FROM batch)
+             SELECT c.id,c.format,c.raw_len,c.body,c.digest FROM sizes JOIN pg_temp.stravia_source_0019 c USING(id)
+             WHERE n=1 OR bytes<=8388608 ORDER BY c.id")
+            .bind(last).fetch_all(&mut *conn).await?;
+        if rows.is_empty() {
+            break;
+        }
+        let (ids, hashes) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut ids = Vec::with_capacity(rows.len());
+            let mut hashes = Vec::with_capacity(rows.len());
+            for (id, format, len, body, old) in rows {
+                let body = body.ok_or_else(|| {
+                    anyhow::anyhow!("external content {id} requires materialization before upgrade")
+                })?;
+                let hash = upgrade_content_digest(format, len, &body, &old)
+                    .map_err(|error| anyhow::anyhow!("content {id}: {error}"))?;
+                ids.push(id);
+                hashes.push(hash.to_vec());
+            }
+            Ok((ids, hashes))
+        })
+        .await??;
+        sqlx::query("INSERT INTO pg_temp.stravia_digest_0019 SELECT * FROM unnest($1::bigint[],$2::bytea[])").bind(&ids).bind(hashes).execute(&mut *conn).await?;
+        processed += ids.len();
+        tracing::info!(processed, "Staged shared content digests (uncommitted)");
+        last = ids.last().and_then(|id| id.checked_add(1));
+        if last.is_none() {
+            break;
+        }
+    }
+    sqlx::query("DROP VIEW pg_temp.stravia_source_0019")
+        .execute(&mut *conn)
+        .await?;
+    if v1 {
+        sqlx::query("ALTER TABLE _stravia_v1_contents ADD COLUMN legacy_digest bytea")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE _stravia_v1_contents c SET legacy_digest=NULLIF(c.digest::bytea,m.digest), digest=m.digest::text FROM pg_temp.stravia_digest_0019 m WHERE c.id::bigint=m.id").execute(conn).await?;
+    }
+    Ok(())
+}
 
 pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
     SchemaMigration {
@@ -144,6 +249,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         version: 18,
         description: "0018_fold_obs_event_contents",
         sql: OBS_ARRAYS_SQL,
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 19,
+        description: "0019_blake3_digests_and_hot_params",
+        sql: BLAKE3_SQL,
         sha256: "",
     },
 ];
@@ -413,6 +524,20 @@ async fn run_migrations_on_locked_conn(
                 &format!("search_text {schema}.gin_trgm_ops"),
             ));
         }
+        if ledger_table == CE_MIGRATION_LEDGER_TABLE && migration.sql == BLAKE3_SQL {
+            tracing::info!("Preparing shared content digests and table storage settings");
+            if !maintenance_locked {
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(crate::PARTITION_MAINTAINER_ADVISORY_LOCK_KEY)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+            }
+            stage_content_digests(&mut tx, false, || Ok(()))
+                .await
+                .map_err(|err| DbError::Other(format!("0019 content migration: {err}")))?;
+            tracing::info!("Applying 0019 table and index changes");
+        }
         sqlx::raw_sql(sqlx::AssertSqlSafe(ddl.as_ref()))
             .execute(&mut *tx)
             .await
@@ -536,6 +661,74 @@ mod tests {
     #[cfg(feature = "test-harness")]
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL 18"]
+    async fn upgrade_0019_rehashes_once_and_survives_disconnect() -> anyhow::Result<()> {
+        let cluster = crate::test_harness::LocalPg18Cluster::start()?;
+        let mut admin = PgConnection::connect(cluster.admin_url()).await?;
+        sqlx::raw_sql(
+            "CREATE SCHEMA private_ce; ALTER DATABASE postgres SET search_path=private_ce",
+        )
+        .execute(&mut admin)
+        .await?;
+        let pool = DbPool::connect(crate::PgPoolConfig::server(cluster.admin_url())).await?;
+        apply_migrations_under_lock(
+            &pool,
+            CE_MIGRATION_LEDGER_TABLE,
+            CE_MIGRATION_ADVISORY_LOCK_KEY,
+            &CE_MIGRATIONS[..18],
+            Some(&ce_baseline_sha256()),
+        )
+        .await?;
+        let db = pool.primary();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT current_schema()::text")
+                .fetch_one(db)
+                .await?,
+            "private_ce"
+        );
+        let raw = vec![b'a'; 9 * 1024 * 1024];
+        let encoded = storage_codec::encode(std::borrow::Cow::Borrowed(&raw))?;
+        let old = Sha256::new()
+            .chain_update(CONTENT_DOMAIN)
+            .chain_update([0])
+            .chain_update(&raw)
+            .finalize();
+        sqlx::query("INSERT INTO content_scopes(principal) VALUES ('one'),('two')")
+            .execute(db)
+            .await?;
+        sqlx::query("INSERT INTO contents(scope_id,digest,format,raw_len,body) SELECT id,$1,0,$2,$3 FROM content_scopes")
+            .bind(old.as_slice()).bind(raw.len() as i64).bind(encoded).execute(db).await?;
+        sqlx::query("INSERT INTO contents(scope_id,digest,format,raw_len,body)
+            SELECT 1,sha256($1::bytea || int4send(i)),0,4,int4send(i)||decode('0000000000040000000000000001','hex') FROM generate_series(1,1025) i")
+            .bind([CONTENT_DOMAIN,&[0]].concat()).execute(db).await?;
+        sqlx::raw_sql("INSERT INTO turn_nodes(id,scope_id,kind,payload_version,payload,created_at,content_ids,prefix_fingerprint,prefix_controls_fingerprint,prefix_context_fingerprint)
+            SELECT 'turn-'||i,1,'response',1,'',now(),ARRAY[1::bigint],repeat('ab',32),repeat('cd',32),repeat('ef',32) FROM generate_series(1,2) i;
+            INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload) VALUES
+            (3,'retry',now(),'{\"_retry_at\":\"2035-01-01T00:00:00Z\",\"_tries\":2}'),(3,'dead',now(),'{\"_dead\":true}');
+            CREATE FUNCTION interrupt_0019() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$;
+            CREATE TRIGGER interrupt BEFORE INSERT ON _stravia_migrations FOR EACH ROW WHEN (NEW.version=19) EXECUTE FUNCTION interrupt_0019()")
+            .execute(db).await?;
+        assert!(apply_ce_baseline(&pool).await.is_err());
+        assert!(sqlx::query_scalar::<_,bool>("SELECT (SELECT max(version) FROM _stravia_migrations)=18 AND (SELECT digest=$1 FROM contents WHERE id=1) AND (SELECT prefix_fingerprint=repeat('ab',32) FROM turn_nodes LIMIT 1)").bind(old.as_slice()).fetch_one(db).await?);
+        sqlx::query("DROP TRIGGER interrupt ON _stravia_migrations")
+            .execute(db)
+            .await?;
+        let started = Instant::now();
+        apply_ce_baseline(&pool).await?;
+        eprintln!("0019 1027 rows, 18 MiB raw: {:?}", started.elapsed());
+        assert!(!apply_ce_baseline(&pool).await?.applied_now);
+        let digest = content_digest(0, &raw);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT (SELECT count(*) FROM contents WHERE digest=$1)=2
+            AND (SELECT count(*) FROM turn_nodes n JOIN contents c ON c.scope_id=n.scope_id AND c.id=n.content_ids[1]
+            WHERE c.digest=$1 AND c.legacy_digest=$2 AND n.prefix_fingerprint=decode(repeat('ab',32),'hex') AND n.prefix_controls_fingerprint=decode(repeat('cd',32),'hex') AND n.prefix_context_fingerprint=decode(repeat('ef',32),'hex'))=2
+            AND (SELECT dead FROM stats_rollup_outbox WHERE source_id='dead')
+            AND (SELECT NOT dead AND retry_at='2035-01-01T00:00:00Z' AND payload=' {\"_tries\":2}'::jsonb FROM stats_rollup_outbox WHERE source_id='retry')").bind(digest.as_slice()).bind(old.as_slice()).fetch_one(db).await?);
+        assert_eq!(sqlx::query("INSERT INTO contents(scope_id,digest,format,raw_len,body) SELECT scope_id,digest,format,raw_len,body FROM contents ON CONFLICT(scope_id,digest) DO NOTHING").execute(db).await?.rows_affected(),0);
+        Ok(())
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL 18"]
     async fn upgrade_0018_preserves_event_xids_across_batches_and_restart()
     -> Result<(), Box<dyn std::error::Error>> {
         let cluster = crate::test_harness::LocalPg18Cluster::start()?;
@@ -552,6 +745,8 @@ mod tests {
         sqlx::raw_sql(include_str!("../tests/obs_array_upgrade.sql"))
             .execute(db)
             .await?;
+        // 0018 夹具中的占位字节不是有效帧，补上 0019 要校验的真实旧正文。
+        sqlx::query("UPDATE contents SET digest=sha256($1::bytea || body),body=body || decode('0000000000010000000000000001','hex')").bind([CONTENT_DOMAIN, &[0]].concat()).execute(db).await?;
         sqlx::query("ALTER TABLE _stravia_migrations ADD CONSTRAINT stop_fold CHECK(version<18)")
             .execute(db)
             .await?;
@@ -729,7 +924,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(counts().await.unwrap(), (18, 0, leaves - 8));
+        assert_eq!(counts().await.unwrap(), (19, 0, leaves - 8));
     }
 
     #[cfg(feature = "test-harness")]
@@ -774,7 +969,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(state().await.unwrap(), (18, 0, leaves - 9));
+        assert_eq!(state().await.unwrap(), (19, 0, leaves - 9));
         assert!(pool.check_ce_migrations_applied().await.unwrap());
     }
 
@@ -849,7 +1044,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=18)
+                .eq(1..=19)
         );
     }
 

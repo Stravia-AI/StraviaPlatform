@@ -1,5 +1,5 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0018
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0019
 -- (backend/migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
@@ -99,6 +99,18 @@ CREATE FUNCTION public.ensure_observation_projection(parent regclass, child regc
             RAISE EXCEPTION 'invalid projection trigger on %', child;
         END IF;
     END $$;
+
+
+--
+-- Name: stravia_prefix_bytes(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stravia_prefix_bytes(value text) RETURNS bytea
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+    AS $$
+    SELECT CASE WHEN length(value)=64 AND translate(value,'0123456789abcdefABCDEF','')=''
+        THEN decode(value,'hex') ELSE sha256(convert_to(value,'UTF8')) END
+$$;
 
 
 --
@@ -450,12 +462,15 @@ CREATE TABLE public.contents (
     gc_candidate_at timestamp with time zone,
     created_xid xid8 DEFAULT pg_current_xact_id() NOT NULL,
     gc_mark_xid xid8,
+    legacy_digest bytea,
     CONSTRAINT contents_check CHECK ((((storage_kind = 0) AND (body IS NOT NULL) AND (external_key IS NULL)) OR ((storage_kind = 1) AND (body IS NULL) AND (external_key IS NOT NULL) AND (length(btrim(external_key)) > 0)))),
     CONSTRAINT contents_digest_check CHECK ((octet_length(digest) = 32)),
     CONSTRAINT contents_format_check CHECK ((format = ANY (ARRAY[0, 1]))),
+    CONSTRAINT contents_legacy_digest_check CHECK ((octet_length(legacy_digest) = 32)),
     CONSTRAINT contents_raw_len_check CHECK ((raw_len >= 0)),
     CONSTRAINT contents_storage_kind_check CHECK ((storage_kind = ANY (ARRAY[0, 1])))
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='500', autovacuum_vacuum_cost_limit='1000');
 ALTER TABLE ONLY public.contents ALTER COLUMN body SET STORAGE EXTERNAL;
 
 
@@ -537,7 +552,8 @@ CREATE TABLE public.history_marker_contents (
     ordinal bigint NOT NULL,
     content_id bigint NOT NULL,
     CONSTRAINT history_marker_contents_ordinal_check CHECK ((ordinal >= 0))
-);
+)
+WITH (autovacuum_vacuum_scale_factor='0.05', autovacuum_vacuum_threshold='200');
 
 
 --
@@ -1138,7 +1154,8 @@ CREATE TABLE public.prompt_admissions (
     CONSTRAINT prompt_admissions_history_count_check CHECK ((history_count >= 0)),
     CONSTRAINT prompt_admissions_ordinal_check CHECK ((ordinal >= 0)),
     CONSTRAINT prompt_admissions_user_turn_index_check CHECK (((user_turn_index IS NULL) OR (user_turn_index >= 0)))
-);
+)
+WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='500');
 
 
 --
@@ -1178,7 +1195,8 @@ CREATE TABLE public.provider_allowance_latest (
     lease_owner text,
     lease_until timestamp with time zone,
     CONSTRAINT provider_allowance_latest_check CHECK (((lease_owner IS NULL) = (lease_until IS NULL)))
-);
+)
+WITH (fillfactor='70', autovacuum_vacuum_scale_factor='0.01', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -1674,9 +1692,12 @@ CREATE TABLE public.stats_rollup_outbox (
     bucket_start timestamp with time zone NOT NULL,
     payload jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    dead boolean DEFAULT false NOT NULL,
+    retry_at timestamp with time zone,
     CONSTRAINT stats_rollup_outbox_payload_check CHECK ((jsonb_typeof(payload) = 'object'::text)),
     CONSTRAINT stats_rollup_outbox_source_kind_check CHECK ((source_kind = ANY (ARRAY[1, 2, 3, 4])))
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.01', autovacuum_vacuum_threshold='50', autovacuum_vacuum_cost_limit='1000');
 
 
 --
@@ -1780,7 +1801,8 @@ CREATE TABLE public.turn_node_compactions (
 CREATE TABLE public.turn_node_markers (
     node_pk bigint NOT NULL,
     reference text NOT NULL
-);
+)
+WITH (autovacuum_vacuum_scale_factor='0.05', autovacuum_vacuum_threshold='200');
 
 
 --
@@ -1809,12 +1831,12 @@ CREATE TABLE public.turn_nodes (
     gc_candidate_at timestamp with time zone,
     created_at timestamp with time zone NOT NULL,
     prefix_namespace text,
-    prefix_fingerprint text,
+    prefix_fingerprint bytea,
     prefix_item_count bigint,
     prefix_completed_at timestamp with time zone,
     prefix_projection_version bigint,
-    prefix_controls_fingerprint text,
-    prefix_context_fingerprint text,
+    prefix_controls_fingerprint bytea,
+    prefix_context_fingerprint bytea,
     atomic_checkpoint_principal text,
     atomic_checkpoint_id text,
     content_ids bigint[] DEFAULT '{}'::bigint[] NOT NULL,
@@ -1822,8 +1844,12 @@ CREATE TABLE public.turn_nodes (
     is_checkpoint boolean DEFAULT false NOT NULL,
     CONSTRAINT turn_nodes_check CHECK (((atomic_checkpoint_principal IS NULL) = (atomic_checkpoint_id IS NULL))),
     CONSTRAINT turn_nodes_kind_check CHECK ((kind = ANY (ARRAY['response'::text, 'agent'::text, 'web_search'::text]))),
-    CONSTRAINT turn_nodes_payload_version_check CHECK ((payload_version > 0))
-);
+    CONSTRAINT turn_nodes_payload_version_check CHECK ((payload_version > 0)),
+    CONSTRAINT turn_nodes_prefix_context_fingerprint_check CHECK ((octet_length(prefix_context_fingerprint) = 32)),
+    CONSTRAINT turn_nodes_prefix_controls_fingerprint_check CHECK ((octet_length(prefix_controls_fingerprint) = 32)),
+    CONSTRAINT turn_nodes_prefix_fingerprint_check CHECK ((octet_length(prefix_fingerprint) = 32))
+)
+WITH (fillfactor='90', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='500');
 ALTER TABLE ONLY public.turn_nodes ALTER COLUMN payload SET STORAGE EXTERNAL;
 
 
@@ -1959,7 +1985,8 @@ CREATE TABLE public.vendor_atomic_cells (
     revision bigint NOT NULL,
     payload bytea,
     journal_head text
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -1975,7 +2002,8 @@ CREATE TABLE public.vendor_atomic_checkpoint_cells (
     revision bigint NOT NULL,
     payload bytea,
     journal_head text
-);
+)
+WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -1991,7 +2019,8 @@ CREATE TABLE public.vendor_atomic_checkpoints (
     boundary_head text,
     model_turn_cursor text,
     fork_count bigint DEFAULT 0 NOT NULL
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -2052,7 +2081,8 @@ CREATE TABLE public.vendor_atomic_lineages (
     boundary_head text,
     model_turn_cursor text,
     branched boolean DEFAULT false NOT NULL
-);
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -3654,10 +3684,10 @@ CREATE UNIQUE INDEX idx_cli_grants_refresh ON public.cli_grants USING btree (ref
 
 
 --
--- Name: idx_contents_gc_candidate; Type: INDEX; Schema: public; Owner: -
+-- Name: idx_contents_legacy_digest; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_contents_gc_candidate ON public.contents USING btree (gc_candidate_at, id) WHERE (gc_candidate_at IS NOT NULL);
+CREATE INDEX idx_contents_legacy_digest ON public.contents USING btree (legacy_digest) WHERE (legacy_digest IS NOT NULL);
 
 
 --
@@ -4319,6 +4349,13 @@ CREATE INDEX idx_spend_ledgers_next_reset ON public.spend_ledgers USING btree (n
 
 
 --
+-- Name: idx_stats_rollup_outbox_live; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_stats_rollup_outbox_live ON public.stats_rollup_outbox USING btree (id) WHERE (NOT dead);
+
+
+--
 -- Name: idx_target_attempts_analytics; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4393,13 +4430,6 @@ CREATE INDEX idx_turn_node_redaction_mappings_reference ON public.turn_node_reda
 --
 
 CREATE INDEX idx_turn_nodes_atomic_checkpoint ON public.turn_nodes USING btree (atomic_checkpoint_principal, atomic_checkpoint_id) WHERE (atomic_checkpoint_id IS NOT NULL);
-
-
---
--- Name: idx_turn_nodes_created_at; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_turn_nodes_created_at ON public.turn_nodes USING btree (created_at, node_pk);
 
 
 --
@@ -4512,6 +4542,13 @@ CREATE INDEX idx_vendor_atomic_checkpoint_cells_journal_head ON public.vendor_at
 --
 
 CREATE INDEX idx_vendor_atomic_checkpoint_cells_provider ON public.vendor_atomic_checkpoint_cells USING btree (provider_id, vendor_id);
+
+
+--
+-- Name: idx_vendor_atomic_checkpoints_admission; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_vendor_atomic_checkpoints_admission ON public.vendor_atomic_checkpoints USING btree (principal, admission_id);
 
 
 --
