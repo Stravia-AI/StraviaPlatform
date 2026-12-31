@@ -9,6 +9,7 @@ import RpmForm from './rpm-form.svelte'
 
 let {
   providerId,
+  emptyLimit,
   modelId,
   modelName,
   compact = false,
@@ -16,6 +17,7 @@ let {
   limit,
 }: {
   providerId: string
+  emptyLimit: string
   modelId: string
   modelName: string
   compact?: boolean
@@ -30,7 +32,7 @@ const summary = $derived(
       ? m.common_unavailable()
       : limit
         ? m.rpm_value({ limit })
-        : m.api_key_editor_unlimited(),
+        : emptyLimit,
 )
 let open = $state(false)
 let saving = $state(false)
@@ -73,6 +75,7 @@ let saving = $state(false)
     {#if open}
       <RpmForm
         {providerId}
+        {emptyLimit}
         {modelId}
         {query}
         onSavingChange={(value: boolean) => (saving = value)}

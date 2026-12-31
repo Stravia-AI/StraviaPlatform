@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { indexRpmLimits, setRpmLimit } from '../src/lib/rpm'
 import { ProviderModelEditingController, setModelLimit } from '../src/lib/provider-model-editing'
 import { buildProviderModelChanges, emptyPriceForm } from '../src/lib/components/price-form'
 import { buildProviderModelMetadataJson } from '../src/lib/components/provider-model-form'
@@ -8,6 +9,23 @@ import type {
   ProviderModelEditingOperation,
 } from '../src/lib/provider-model-editing'
 import type { PreparedProviderModel, ProviderModelDetail } from '../src/lib/types'
+
+test('RPM edits isolate providers and worker engines sharing a model', () => {
+  const provider = { provider_id: 'p', model: 'm', rpm_limit: 8, worker_id: null }
+  const worker = { provider_id: '', worker_id: 'p', worker_engine_id: 'a', model: 'm', rpm_limit: 9 }
+  const other = { ...worker, worker_engine_id: 'b', rpm_limit: 10 }
+  const all = [provider, worker, other, { ...provider, provider_id: 'q' }, { ...provider, model: 'n' }]
+  expect(indexRpmLimits(all, { provider_id: 'p' }).get('m')).toBe(8)
+  expect(indexRpmLimits(all, { provider_id: '' }).size).toBe(0)
+  for (const item of [provider, worker, other]) {
+    expect(indexRpmLimits(all, item).get('m')).toBe(item.rpm_limit)
+    const changed = setRpmLimit(all, item, 17)
+    expect(changed).toEqual(all.map((row) => (row === item ? { ...item, rpm_limit: 17 } : row)))
+    const cleared = setRpmLimit(changed, item, null)
+    expect(cleared).toEqual(all.filter((row) => row !== item))
+    expect(setRpmLimit(cleared, item, 12)).toEqual([...cleared, { ...item, rpm_limit: 12 }])
+  }
+})
 
 function detail(id = 'A', revision = 1): ProviderModelDetail {
   return {

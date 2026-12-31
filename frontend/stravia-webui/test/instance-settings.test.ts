@@ -48,6 +48,43 @@ test('settings require a complete typed snapshot with the requested key and no c
     },
   })
 })
+test('RPM snapshots validate destination identity and keep every destination on queue edits', async () => {
+  const provider = { provider_id: 'p', model: 'm', rpm_limit: 1 }
+  const worker = { ...provider, provider_id: '', worker_id: 'w', worker_engine_id: 'a', rpm_limit: 2147483647 }
+  const value = {
+    preferred_wait_ms: 0,
+    total_wait_ms: 5,
+    queue_capacity: 1,
+    destinations: [provider, worker, { ...worker, worker_engine_id: 'b', rpm_limit: null }],
+  }
+  const setting = { key: 'rpm_admission', value }
+  for (const invalid of [
+    { ...worker, worker_id: null },
+    { ...worker, worker_engine_id: 1 },
+    { ...worker, worker_id: ' w' },
+    { ...worker, provider_id: 'p' },
+    { ...provider, worker_engine_id: 'a' },
+    ...[0, -1, 1.5, 2147483648].map((rpm_limit) => ({ ...provider, rpm_limit })),
+  ]) {
+    respond(() =>
+      Response.json({ data: { revision: 2, setting: { ...setting, value: { ...value, destinations: [invalid] } } } }),
+    )
+    await rejects(admin.settings.rpm())
+  }
+  respond(() => Response.json({ data: { revision: 2, setting } }))
+  const snapshot = await admin.settings.rpm()
+  expect(snapshot).toEqual({ revision: 2, ...value })
+  const updated = { ...setting, value: { ...value, queue_capacity: 4 } }
+  let submitted: unknown
+  respond((init) => {
+    if (typeof init?.body !== 'string') throw new TypeError('Expected JSON')
+    submitted = JSON.parse(init.body)
+    return Response.json({ data: { revision: 3, setting: updated } })
+  })
+  expect(await admin.settings.saveRpm({ ...snapshot, queue_capacity: 4 })).toEqual({ revision: 3, ...updated.value })
+  expect(submitted).toEqual({ revision: 2, setting: updated })
+})
+
 test('hidden queries do not send a settings operation', async () => {
   let sent = 0
   respond(() => {

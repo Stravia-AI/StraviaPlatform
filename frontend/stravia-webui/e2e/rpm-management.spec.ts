@@ -246,7 +246,14 @@ test('real management persists root and destination RPM limits and queue setting
   await goto(catalogUrl)
   await expect(rpmTrigger).toHaveAccessibleName('RPM limit for rpm-upstream: Unlimited')
   await rpmTrigger.click()
-  await rpmDialog.getByLabel('Requests per minute', { exact: true }).fill('30')
+  await expect(
+    rpmDialog.getByText('All requests to this upstream model count toward the same limit, including retries.'),
+  ).toBeVisible()
+  const limitInput = rpmDialog.getByLabel('Requests per minute', { exact: true })
+  await limitInput.fill('0')
+  await expect(limitInput).toHaveAttribute('aria-invalid', 'true')
+  await expect(limitInput).toHaveAccessibleDescription(/Enter a positive whole number or leave blank\./)
+  await limitInput.fill('30')
   await saveDestination()
   expect(await readDestination()).toEqual({ provider_id: provider.id, model: 'rpm-upstream', rpm_limit: 30 })
   await expect(rpmTrigger).toHaveAccessibleName('RPM limit for rpm-upstream: 30 RPM')
@@ -370,7 +377,7 @@ test('real management persists root and destination RPM limits and queue setting
   await expect(queue).toContainText('16')
   await queue.getByRole('button', { name: '编辑', exact: true }).click()
   const zhQueueSheet = page.locator('[data-slot="sheet-content"]')
-  await expect(zhQueueSheet.getByRole('heading', { name: '限速排队与等待（RPM）' })).toBeVisible()
+  await expect(zhQueueSheet.getByRole('heading', { name: '限速排队（RPM）' })).toBeVisible()
   await zhQueueSheet.locator('#rpm-queue-capacity').fill('24')
   const [zhQueueResponse] = await Promise.all([
     page.waitForResponse(

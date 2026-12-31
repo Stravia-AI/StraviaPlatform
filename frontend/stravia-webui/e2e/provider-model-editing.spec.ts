@@ -72,6 +72,7 @@ async function setup(page: Page, inventoryExtras: Record<string, unknown> = {}):
   const provider = {
     id: providerId,
     name: 'Editing Provider',
+    rpm_limit: 90,
     vendor: 'openai',
     protocol: 'openai-compatible',
     base_url: 'https://fixture.invalid/v1',
@@ -532,17 +533,29 @@ const nameField = (page: Page) => page.locator('#provider-model-name')
 test('detail footer saves an RPM-only change once without rewriting the model specification', async ({ page }) => {
   const fixture = await setup(page)
   const rpmWrites: unknown[] = []
+  const worker = { provider_id: '', worker_id: providerId, worker_engine_id: 'one', model: 'model-a', rpm_limit: 30 }
+  const workers = [worker, { ...worker, worker_engine_id: 'two', rpm_limit: 40 }]
   await page.route('**/api/v1/settings/rpm_admission', async (route) => {
     if (route.request().method() === 'PUT') {
       rpmWrites.push(route.request().postDataJSON().setting.value)
       await route.fulfill({ json: { data: settingResponse(route) } })
-    } else await route.fulfill({ json: { data: settingResponse(route) } })
+    } else {
+      const stored = { preferred_wait_ms: 0, total_wait_ms: 0, queue_capacity: 1, destinations: workers }
+      await route.fulfill({ json: { data: settingResponse(route, stored) } })
+    }
   })
+  await page.reload()
+  await expect(page.getByText('Provider limit: 90 RPM')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'RPM limit for model-a: No separate limit' })).toBeVisible()
   await openModel(page, 'Alpha Model')
-  await page.getByRole('spinbutton', { name: 'Requests per minute', exact: true }).fill('12')
+  const rpm = page.getByRole('spinbutton', { name: 'Requests per minute', exact: true })
+  await expect(rpm).toHaveAttribute('placeholder', 'No separate limit')
+  await rpm.fill('12')
   await page.getByRole('button', { name: 'Save model', exact: true }).click()
   await expect.poll(() => rpmWrites.length).toBe(1)
-  expect(rpmWrites[0]).toMatchObject({ destinations: [{ provider_id: providerId, model: 'model-a', rpm_limit: 12 }] })
+  expect(rpmWrites[0]).toMatchObject({
+    destinations: [...workers, { provider_id: providerId, model: 'model-a', rpm_limit: 12 }],
+  })
   expect(fixture.writes).toEqual([])
 })
 

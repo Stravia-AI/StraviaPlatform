@@ -905,6 +905,40 @@ test('editing a Provider blocks saving unrecognized mid-conversation settings on
   await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
 })
 
+test('connection edits clear an existing provider RPM limit only on explicit save', async ({ page }) => {
+  let provider = { ...credentialProvider, rpm_limit: 30 as number | null }
+  const writes: unknown[] = []
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
+  await page.route('**/api/v1/providers/credential-provider', (route) => {
+    const request = route.request()
+    if (request.method() === 'PATCH') {
+      const body = request.postDataJSON()
+      writes.push(body)
+      if ('rpm_limit' in body) provider = { ...provider, rpm_limit: body.rpm_limit }
+    }
+    return route.fulfill({ json: { data: provider } })
+  })
+  await page.goto('/providers/credential-provider?view=connection')
+  const rpm = page.getByRole('spinbutton', { name: 'Requests per minute', exact: true })
+  const save = page.getByRole('button', { name: 'Save connection', exact: true })
+  await expect(rpm).toHaveValue('30')
+  await rpm.fill('2.5')
+  await expect(rpm).toHaveAccessibleDescription(/Enter a positive whole number or leave blank\./)
+  await expect(save).toBeDisabled()
+  await rpm.fill('')
+  expect(writes).toEqual([])
+  await save.click()
+  await expect.poll(() => writes.length).toBe(1)
+  expect(writes[0]).toHaveProperty('rpm_limit', null)
+  await expect(save).toBeEnabled()
+  await expect(rpm).toHaveValue('')
+  await rpm.fill('12')
+  await save.click()
+  await expect.poll(() => writes.length).toBe(2)
+  expect(writes[1]).toHaveProperty('rpm_limit', 12)
+  await expect(rpm).toHaveValue('12')
+})
+
 test('editing a Provider keeps saved credentials write-only', async ({ page }) => {
   let updateBody: Record<string, unknown> | undefined
   await page.route('**/api/v1/providers**', async (route) => {
@@ -955,6 +989,7 @@ test('editing a Provider keeps saved credentials write-only', async ({ page }) =
   expect(updateBody).not.toHaveProperty('vendor')
   expect(updateBody).not.toHaveProperty('channel')
   expect(updateBody).toMatchObject({ vendor_options: {} })
+  expect(updateBody).not.toHaveProperty('rpm_limit')
   expect(updateBody).not.toHaveProperty('vendor_options.mid_conversation_system')
   expect(updateBody).not.toHaveProperty('options')
 })
@@ -1289,6 +1324,7 @@ for (const mode of [
       id: 'original',
       name: 'Original',
       vendor: oauth ? 'openai-codex' : 'custom',
+      rpm_limit: 90,
       channel: oauth ? 'codex' : 'default',
       protocol: oauth ? 'open-responses' : 'openai-compatible',
       base_url: 'https://fixture.invalid/v1',
@@ -1303,7 +1339,7 @@ for (const mode of [
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     }
-    const copy = { ...source, id: 'connected', name: 'Renamed', vendor_options: {} }
+    const copy = { ...source, id: 'connected', name: 'Renamed', rpm_limit: 15, vendor_options: {} }
     const providers: Array<typeof source | typeof copy> = [source]
     if (!oauth) {
       await page.route('**/api/v1/vendors', (route) =>
@@ -1410,6 +1446,11 @@ for (const mode of [
     await page.getByLabel('Add this copy to the same models').check()
     await page.getByRole('alertdialog').getByRole('button', { name: 'Next' }).click()
     await expect(page.getByLabel('Connection name')).toHaveValue('Original_Copy')
+    const rpmLimit = page.getByRole('spinbutton', { name: 'Requests per minute', exact: true })
+    await expect(rpmLimit).toHaveValue('')
+    await expect(rpmLimit).toHaveAccessibleDescription(
+      'The copy and the original provider have separate request counts and limits.',
+    )
     if (!oauth) await expect(page.getByLabel('Mid-conversation instructions')).toContainText('Native roles')
     await page.keyboard.press('Escape')
     await expect(page.getByLabel('Connection name')).toHaveCount(0)
@@ -1417,6 +1458,10 @@ for (const mode of [
     await page.getByRole('button', { name: /^OpenAI Compatible / }).click()
     await expect(page.getByLabel('Connection name')).toHaveValue('OpenAI Compatible')
     await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue('')
+    await expect(rpmLimit).toHaveValue('')
+    await expect(rpmLimit).toHaveAccessibleDescription(
+      'All models from this provider share this limit. Leave blank for no limit.',
+    )
     await expect(page.getByLabel('Mid-conversation instructions')).toHaveCount(0)
     await expect(page.getByRole('combobox', { name: 'Proxy' })).toContainText('Use system proxy')
     await page.keyboard.press('Escape')
@@ -1454,6 +1499,10 @@ for (const mode of [
       expect(writes).toEqual([connectPath])
     }
     await page.getByLabel('Connection name').fill('Renamed')
+    await rpmLimit.pressSequentially('-')
+    await expect(rpmLimit).toHaveAttribute('aria-invalid', 'true')
+    await expect(connect).toBeDisabled()
+    await rpmLimit.fill('15')
     await connect.click()
     if (mode === 'binding-failure' || mode === 'unchecked-failure') {
       await expect(page.getByText(/This upstream model was not found/)).toBeVisible()
@@ -1486,6 +1535,7 @@ for (const mode of [
     expect(providers).toEqual([source, copy])
     const input = {
       name: 'Renamed',
+      rpm_limit: 15,
       vendor_options: oauth ? {} : { mid_conversation_system: 'native' },
       proxy_mode: 'none',
       source: {

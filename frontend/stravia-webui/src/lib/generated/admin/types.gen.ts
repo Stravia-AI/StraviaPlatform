@@ -1891,6 +1891,7 @@ export type ManagedProvider = {
     preset_key?: string | null;
     protocol: string;
     proxy_mode: string;
+    rpm_limit?: number | null;
     static_models?: string | null;
     updated_at: string;
     vendor?: string | null;
@@ -2346,6 +2347,7 @@ export type NewProvider = {
     credential?: ConnectionCredential;
     name?: string | null;
     proxy_mode?: string;
+    rpm_limit?: number | null;
     source: ConnectionSource;
     vendor_options?: {
         [key: string]: unknown;
@@ -2746,6 +2748,7 @@ export type OffsetPageManagedProvider = {
         preset_key?: string | null;
         protocol: string;
         proxy_mode: string;
+        rpm_limit?: number | null;
         static_models?: string | null;
         updated_at: string;
         vendor?: string | null;
@@ -3795,6 +3798,7 @@ export type ProviderPatch = {
     preset_key?: string | null;
     protocol?: string | null;
     proxy_mode?: string | null;
+    rpm_limit?: number | null;
     static_models?: string | null;
     vendor?: string | null;
     vendor_options?: {

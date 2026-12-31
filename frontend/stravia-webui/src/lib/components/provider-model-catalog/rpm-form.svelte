@@ -4,15 +4,17 @@ import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { createRpmWriter, type createRpmQuery } from '#lib/rpm.js'
-import { cn, inputValue } from '#lib/utils.js'
+import { createRpmWriter, indexRpmLimits, setRpmLimit, type createRpmQuery } from '#lib/rpm.js'
+import { parseRpmLimit } from '#lib/rpm-limit.js'
+import RpmLimitField from '#lib/components/rpm-limit-field.svelte'
+import { cn } from '#lib/utils.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
-import { Input } from '#lib/components/ui/input/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 let {
   providerId,
+  emptyLimit,
   modelId,
   query,
   onSubmitDetail,
@@ -22,6 +24,7 @@ let {
   onDirtyChange,
 }: {
   providerId: string
+  emptyLimit: string
   modelId: string
   // 嵌入模型详情时由页面底部的「保存模型」统一提交，不再渲染自己的按钮、内边距和分隔线。
   query: ReturnType<typeof createRpmQuery>
@@ -32,12 +35,17 @@ let {
   onDirtyChange?: (dirty: boolean) => void
 } = $props()
 
-const id = $props.id()
 const write = createRpmWriter()
 let original: typeof query.data
 const embedded = $derived(Boolean(onSubmitDetail))
 let form: HTMLFormElement
-let draft = $state({ providerId: '', modelId: '', limit: '', baseline: '', initialized: false })
+let draft = $state<{
+  providerId: string
+  modelId: string
+  limit: string | null
+  baseline: string
+  initialized: boolean
+}>({ providerId: '', modelId: '', limit: '', baseline: '', initialized: false })
 let saving = $state(false)
 let error = $state('')
 const ready = $derived(draft.initialized && draft.providerId === providerId && draft.modelId === modelId)
@@ -54,9 +62,9 @@ $effect(() => {
     }
     // 缓存刷新只同步未编辑表单，不能覆盖用户正在输入的草稿。
     if (data && draft.limit === draft.baseline) {
-      const destination = data.destinations.find((item) => item.provider_id === provider && item.model === model)
+      const limit = indexRpmLimits(data.destinations, { provider_id: provider }).get(model)
       original = data
-      draft.limit = destination?.rpm_limit ? String(destination.rpm_limit) : ''
+      draft.limit = String(limit ?? '')
       draft.baseline = draft.limit
       draft.initialized = true
     }
@@ -69,19 +77,17 @@ export async function save(): Promise<void> {
   const provider = providerId
   const model = modelId
   const submitted = draft
-  const rpmLimit = submitted.limit !== '' ? Number(submitted.limit) : null
+  const rpmLimit = parseRpmLimit(submitted.limit)
+  if (rpmLimit === undefined) return
   saving = true
   onSavingChange?.(true)
   error = ''
   try {
-    const destinations = original.destinations.filter(
-      (item) => !(item.provider_id === provider && item.model === model),
-    )
-    if (rpmLimit !== null) destinations.push({ provider_id: provider, model, rpm_limit: rpmLimit })
+    const destinations = setRpmLimit(original.destinations, { provider_id: provider, model }, rpmLimit)
     const saved = await write({ ...original, destinations })
     if (draft === submitted) {
       original = saved
-      draft.baseline = draft.limit
+      draft.baseline = draft.limit ?? ''
       onDirtyChange?.(false)
     }
     toast.success(m.rpm_saved())
@@ -105,25 +111,16 @@ export async function save(): Promise<void> {
   }}>
   <fieldset disabled={saving || !ready} class={cn('flex min-w-0 flex-col gap-4', !embedded && 'p-4')}>
     <Field.Group>
-      <Field.Field size="number" data-invalid={!!error}>
-        <Field.Label for={`${id}-limit`}>{m.rpm_requests_per_minute()}</Field.Label>
-        <Input
-          id={`${id}-limit`}
-          type="number"
-          min="1"
-          step="1"
-          placeholder={ready ? m.api_key_editor_unlimited() : undefined}
-          value={ready ? draft.limit : ''}
-          aria-describedby={error ? `${id}-help ${id}-error` : `${id}-help`}
-          aria-invalid={!!error}
-          oninput={(event: Event) => {
-            draft.limit = inputValue(event)
-            error = ''
-            onDirtyChange?.(draft.limit !== draft.baseline)
-          }} />
-        <Field.Description id={`${id}-help`}>{m.rpm_limit_help()}</Field.Description>
-        {#if error}<Field.Error id={`${id}-error`}>{error}</Field.Error>{/if}
-      </Field.Field>
+      <RpmLimitField
+        help={m.rpm_limit_help()}
+        placeholder={query.error ? m.common_unavailable() : ready ? emptyLimit : ''}
+        value={ready ? draft.limit : ''}
+        {error}
+        onChange={(value: string | null) => {
+          draft.limit = value
+          error = ''
+          onDirtyChange?.(draft.limit !== draft.baseline)
+        }} />
     </Field.Group>
   </fieldset>
   {#if query.error}

@@ -79,6 +79,7 @@ describe('provider options', () => {
       name: 'Account',
       protocol: 'openai',
       proxy_mode: 'none',
+      rpm_limit: 99,
       is_enabled: true,
       created_at: '',
       updated_at: '',
@@ -90,11 +91,13 @@ describe('provider options', () => {
       name: 'Account_Copy2',
       protocol: 'openai',
       proxyMode: 'none',
+      rpmLimit: '',
       baseUrl: '',
       values: { stream: false },
     })
     expect(draft.sourceId).toBe(source.id)
     expect(draft.copyTargets).toBe(false)
+    expect(providerCopyDraft(source, option, [source], true).fields.rpmLimit).toBe('')
   })
 
   test('search matches the real provider id, directory id, and source plugin', () => {

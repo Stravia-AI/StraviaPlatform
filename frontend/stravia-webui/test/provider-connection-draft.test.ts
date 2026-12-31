@@ -104,6 +104,7 @@ const existingProvider: Provider = {
   protocol: 'openai',
   base_url: 'https://existing.example.com',
   proxy_mode: 'none',
+  rpm_limit: 45,
   vendor_options: { region: 'us' },
   configured_credential_fields: ['api_key'],
   is_enabled: true,
@@ -146,6 +147,7 @@ function createController(
       baseUrl: ' https://raw.example.com ',
       protocol: '',
       proxyMode: 'none',
+      rpmLimit: init.edit ? '45' : '',
       values: { api_key: 'sk-test', region: 'us' },
       ...init.fields,
     },
@@ -204,11 +206,45 @@ function createController(
 }
 
 describe('provider connection draft', () => {
+  test('RPM is optional, positive int32 and independent of preview and authorization', async () => {
+    for (const rpmLimit of [null, '0', '-1', '1.2', 'NaN', '2147483648']) {
+      const { controller, calls } = createController({ fields: { rpmLimit } })
+      expect(await controller.submit()).toBe('ignored')
+      expect(calls.writes).toEqual([])
+    }
+    for (const oauth of [false, true]) {
+      const { controller, calls } = createController({ oauth })
+      if (oauth) controller.oauthStateChanged('session', true)
+      controller.fields.rpmLimit = '2147483647'
+      expect(await controller.submit()).toBe('saved')
+      expect(calls.writes[0].rpmLimit).toBe(2147483647)
+      expect(calls.writes[0].sessionId).toBe(oauth ? 'session' : undefined)
+      expect(calls.previews[0]).not.toHaveProperty('rpm_limit')
+      expect(calls.cancels).toBe(0)
+    }
+  })
+
+  test('RPM edits omit unchanged values, clear explicitly and restore verified values', async () => {
+    for (const [rpmLimit, expected] of [
+      ['45', undefined],
+      ['', null],
+      ['9', 9],
+    ] as const) {
+      const { controller, calls } = createController({ edit: true, fields: { rpmLimit } })
+      expect(await controller.submit()).toBe('saved')
+      if (expected === undefined) expect(calls.writes[0]).not.toHaveProperty('rpmLimit')
+      else expect(calls.writes[0].rpmLimit).toBe(expected)
+      expect(controller.fields.rpmLimit).toBe('45')
+      controller.applyVerifiedProvider({ ...savedProvider, rpm_limit: null })
+      expect(controller.fields.rpmLimit).toBe('')
+    }
+  })
+
   test('discard clears the shared draft and blocks submitting the previous selection', async () => {
     const { controller, calls } = createController({ fields: { protocol: 'openai' } })
     const fields = controller.fields
     controller.resetConnection()
-    expect(fields).toEqual({ name: '', baseUrl: '', protocol: '', proxyMode: 'system', values: {} })
+    expect(fields).toEqual({ name: '', baseUrl: '', protocol: '', proxyMode: 'system', rpmLimit: '', values: {} })
     expect(await controller.submit()).toBe('ignored')
     expect(calls.previews).toEqual([])
     expect(calls.writes).toEqual([])

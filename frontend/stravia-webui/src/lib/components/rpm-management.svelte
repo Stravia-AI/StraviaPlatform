@@ -85,6 +85,7 @@ async function save(): Promise<void> {
 <FormSheet
   bind:open
   title={m.rpm_wait_title()}
+  description={m.rpm_instance_help()}
   draft={() => draft}
   submitLabel={m.rpm_save()}
   {saving}
@@ -97,6 +98,7 @@ async function save(): Promise<void> {
       </Field.FieldLabel>
       <Input
         id="rpm-preferred-wait"
+        required
         type="number"
         min="0"
         step="1"
@@ -107,7 +109,14 @@ async function save(): Promise<void> {
       <Field.FieldLabel for="rpm-total-wait" hint={m.rpm_default_value({ value: 30000 })}>
         {m.rpm_total_wait()}
       </Field.FieldLabel>
-      <Input id="rpm-total-wait" type="number" min="0" step="1" bind:value={draft.total_wait_ms} disabled={saving} />
+      <Input
+        id="rpm-total-wait"
+        type="number"
+        min={draft.preferred_wait_ms ?? 0}
+        required
+        step="1"
+        bind:value={draft.total_wait_ms}
+        disabled={saving} />
     </Field.Field>
     <Field.Field size="number">
       <Field.FieldLabel for="rpm-queue-capacity" hint={m.rpm_default_value({ value: 128 })}>
@@ -115,6 +124,7 @@ async function save(): Promise<void> {
       </Field.FieldLabel>
       <Input
         id="rpm-queue-capacity"
+        required
         type="number"
         min="1"
         step="1"

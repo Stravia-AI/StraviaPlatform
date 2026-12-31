@@ -60,7 +60,7 @@ export function providerCopyDraft(
   const baseUrl = url && !url.username && !url.password && !url.search && !url.hash ? source.base_url : ''
   return {
     option,
-    fields: { name, baseUrl, protocol: source.protocol, proxyMode: source.proxy_mode, values },
+    fields: { name, baseUrl, protocol: source.protocol, proxyMode: source.proxy_mode, rpmLimit: '', values },
     sourceId: source.id,
     copyTargets: appendTargets,
   }
