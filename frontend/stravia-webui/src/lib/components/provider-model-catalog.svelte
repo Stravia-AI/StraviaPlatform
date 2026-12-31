@@ -339,7 +339,7 @@ const providerModelColumns = $derived(
         width: 'fill',
         exportable: false,
       },
-      size: 170,
+      size: 130,
     }),
     providerModelColumnHelper.accessor((model) => (model.available ? 'available' : 'unavailable'), {
       id: 'availability',

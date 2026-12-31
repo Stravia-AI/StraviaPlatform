@@ -218,9 +218,12 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
       </Button>
     {/snippet}
   </Popover.Trigger>
+  <!-- 异步详情加载前浮层较矮。至少给出上下两侧可用空间的均值，让碰撞检测能在加载后翻到更宽裕的一侧。 -->
   <Popover.Content
     align="start"
-    class="flex max-h-[min(80vh,40rem)] w-80 max-w-[calc(100vw-2rem)] flex-col p-0"
+    collisionPadding={8}
+    class="flex w-80 max-w-[calc(100vw-2rem)] flex-col p-0"
+    style="max-height: min(80vh, 40rem, max(calc(50dvh - var(--bits-popover-anchor-height) / 2 - 1rem), var(--bits-popover-content-available-height)))"
     role="dialog">
     <!-- 字段名已由表单标签给出；标题只交代正在编辑哪个模型，避免「字段 · ID」与标签重复。 -->
     <Popover.Header class="border-b border-border/60 px-4 py-3">
