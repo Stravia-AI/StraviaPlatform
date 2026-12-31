@@ -1,5 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { localeState } from '#lib/localization.svelte.js'
+import TimezoneSelect from '@dawnroof/ui/components/timezone-select'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { tick } from 'svelte'
@@ -24,6 +26,12 @@ function addPeak(): void {
   value = peakFormPrefill()
   onTouch?.()
   void tick().then(() => document.getElementById(`${idPrefix}-peak-timezone`)?.focus())
+}
+
+function selectTimezone(peak: PeakForm, timezone: string): void {
+  if (peak.timezone === timezone) return
+  peak.timezone = timezone
+  onTouch?.()
 }
 
 function removePeak(): void {
@@ -83,15 +91,36 @@ function weekdayLabel(day: number): string {
 
   {#if value}
     {@const peak = value}
-    <div class="grid gap-4 grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))]">
+    <div class="grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))]">
       <Field.Field orientation="vertical">
         <Field.Label for={`${idPrefix}-peak-timezone`}>{m.pricing_peak_timezone()}</Field.Label>
-        <Input
+        <TimezoneSelect
           id={`${idPrefix}-peak-timezone`}
-          class="font-technical"
-          bind:value={peak.timezone}
-          oninput={() => onTouch?.()}
-          placeholder="Asia/Shanghai"
+          bind:value={() => peak.timezone, (timezone) => selectTimezone(peak, timezone)}
+          defaultToBrowser={false}
+          aria-invalid={!peak.timezone.trim()}
+          locale={localeState.current}
+          labels={{
+            placeholder: m.pricing_peak_timezone_placeholder(),
+            search: m.pricing_peak_timezone_search(),
+            clear: m.pricing_peak_timezone_clear(),
+            empty: m.pricing_peak_timezone_empty(),
+            currentGroup: m.pricing_peak_timezone_detected(),
+            currentBadge: m.pricing_peak_timezone_current(),
+            groups: {
+              Africa: m.pricing_peak_timezone_africa(),
+              America: m.pricing_peak_timezone_america(),
+              Antarctica: m.pricing_peak_timezone_antarctica(),
+              Arctic: m.pricing_peak_timezone_arctic(),
+              Asia: m.pricing_peak_timezone_asia(),
+              Atlantic: m.pricing_peak_timezone_atlantic(),
+              Australia: m.pricing_peak_timezone_australia(),
+              Etc: m.pricing_peak_timezone_etc(),
+              Europe: m.pricing_peak_timezone_europe(),
+              Indian: m.pricing_peak_timezone_indian(),
+              Pacific: m.pricing_peak_timezone_pacific(),
+            },
+          }}
           {disabled} />
       </Field.Field>
       <Field.Field orientation="vertical">

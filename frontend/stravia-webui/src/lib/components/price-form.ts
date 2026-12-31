@@ -1,3 +1,4 @@
+import { detectBrowserTimeZone } from '@dawnroof/ui/utils/timezone'
 import { validOutputLimit } from '#lib/provider-model-editing.js'
 import * as m from '#lib/paraglide/messages.js'
 import type {
@@ -207,7 +208,7 @@ export function priceFormFromCost(cost: ProviderModelCost | null | undefined): P
 /** DeepSeek-style weekday peak defaults, matching the Core editor contract. */
 export function peakFormPrefill(): PeakForm {
   return {
-    timezone: 'Asia/Shanghai',
+    timezone: detectBrowserTimeZone(),
     weekdays: [1, 2, 3, 4, 5],
     ranges: [
       { start: '09:00', end: '12:00' },

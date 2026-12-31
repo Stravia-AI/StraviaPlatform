@@ -381,6 +381,54 @@ for (const surface of ['detail', 'cell'] as const) {
   })
 }
 
+const peakTimezone = (page: Page) => page.locator('[data-price-editor] button[id$="-peak-timezone"]')
+
+test('new peak pricing defaults to the browser timezone and accepts only listed options', async ({ page }) => {
+  const fixture = await setup(page)
+  fixture.details['model-a'].metadata.cost = { input: '1' }
+  await openModel(page, 'Alpha Model')
+  await page.getByRole('button', { name: 'Add peak pricing' }).click()
+  const timezone = peakTimezone(page)
+  const browserZone = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
+  await expect(timezone).toHaveText(browserZone)
+  await timezone.click()
+  const search = page.getByPlaceholder('Search timezones')
+  await expect(search).toBeFocused()
+  await search.fill('asia')
+  const shanghai = page.getByRole('option', { name: /Asia\/Shanghai/ })
+  await expect(shanghai).toBeVisible()
+  await expect(page.getByRole('option', { name: /Europe\/London/ })).toHaveCount(0)
+  await expect(page.getByRole('option', { name: 'asia', exact: true })).toHaveCount(0)
+  await search.press('Escape')
+  await expect(search).toBeHidden()
+  await expect(timezone).toHaveText(browserZone)
+  await timezone.click()
+  await search.fill('UTC+8')
+  await expect(shanghai).toBeVisible()
+  await expect(page.getByRole('option', { name: /UTC\+08:45/ })).toHaveCount(0)
+  await shanghai.click()
+  await expect(timezone).toHaveText('Asia/Shanghai')
+})
+
+test('opening peak pricing stays clean and saving a multiplier preserves the timezone alias', async ({ page }) => {
+  const fixture = await setup(page)
+  fixture.details['model-a'].metadata.cost = {
+    input: '1',
+    peak: { timezone: 'Asia/Calcutta', weekdays: [1], ranges: [{ start: '09:00', end: '10:00' }], multiplier: '1' },
+  }
+  await openModel(page, 'Alpha Model')
+  await expect(peakTimezone(page)).toHaveText('Asia/Calcutta')
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(nameField(page)).toBeHidden()
+  await expect(discardDialog(page)).toHaveCount(0)
+  await openModel(page, 'Alpha Model')
+  await page.locator('input[id$="-peak-multiplier"]').fill('2')
+  await page.getByRole('button', { name: 'Save model', exact: true }).click()
+  await expect
+    .poll(() => fixture.writes)
+    .toMatchObject([{ changes: { 'cost.peak': { timezone: 'Asia/Calcutta', multiplier: '2' } } }])
+})
+
 test('rejected peak pricing retains the model draft and clears the error when discarded', async ({ page }) => {
   const fixture = await setup(page)
   await page.route('**/api/v1/settings/rpm_admission', (route) =>
@@ -402,14 +450,17 @@ test('rejected peak pricing retains the model draft and clears the error when di
   }
   await openModel(page, 'Alpha Model')
   await nameField(page).fill('Retained pricing draft')
-  const timezone = page.locator('[data-price-editor] input[id$="-peak-timezone"]')
-  await timezone.fill('Invalid/Timezone')
+  const timezone = peakTimezone(page)
+  await timezone.click()
+  await page.getByPlaceholder('Search timezones').fill('New York')
+  await page.getByRole('option', { name: /America\/New_York/ }).click()
   await page.getByRole('button', { name: 'Save model', exact: true }).click()
 
   const alert = page.getByRole('alert').filter({ hasText: 'Cannot save' })
   await expect(alert).toContainText('Unknown peak pricing timezone')
   await expect(nameField(page)).toHaveValue('Retained pricing draft')
-  await expect(timezone).toHaveValue('Invalid/Timezone')
+  await expect(timezone).toHaveText('America/New_York')
+  expect(fixture.writes[0].changes).toMatchObject({ 'cost.peak': { timezone: 'America/New_York' } })
   await expect(page.getByRole('button', { name: 'Save model', exact: true })).toBeEnabled()
   expect(fixture.writes).toHaveLength(1)
 
