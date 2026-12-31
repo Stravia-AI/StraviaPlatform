@@ -361,6 +361,7 @@ fn provider_record(name: &str) -> crate::db::models::CreateProviderRecord {
         adapter_credentials: "{}".into(),
         vendor_options: "{}".into(),
         auth_mode: "apikey".into(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     }
 }

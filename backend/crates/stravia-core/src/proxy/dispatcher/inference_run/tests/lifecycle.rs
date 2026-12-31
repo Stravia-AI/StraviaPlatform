@@ -1400,6 +1400,7 @@ async fn catalog_provider_without_dedicated_vendor_adapter_reaches_upstream() {
                 value: "test-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

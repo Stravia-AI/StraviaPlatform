@@ -134,6 +134,7 @@ pub(super) fn devin_oauth_provider(name: &str) -> CreateProvider {
         },
         credential: ProviderCredentialInput::None,
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     }
 }

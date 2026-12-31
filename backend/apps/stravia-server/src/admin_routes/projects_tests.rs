@@ -2212,6 +2212,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
             adapter_credentials: r#"{"apiKey":"sk-upstream-test"}"#.into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

@@ -51,6 +51,7 @@ fn discovered_provider(catalog: &FakeCatalog) -> CreateProvider {
         },
         credential: ProviderCredentialInput::None,
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".to_string(),
     }
 }

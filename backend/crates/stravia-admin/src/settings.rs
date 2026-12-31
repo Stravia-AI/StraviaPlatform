@@ -294,7 +294,7 @@ impl AdminService {
             let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
             let config = stravia_core::rpm::RpmConfig::from_setting(Some(value))?;
             save(&serde_json::to_string(&config)?).await?;
-            self.gw.rpm_admission.configure(config);
+            self.gw.rpm_admission.apply_capacity_config(config);
             stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
                 .await
                 .context(PublishError::Committed)?;
@@ -465,6 +465,7 @@ mod tests {
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "us-1".into(),
             })
             .await?;

@@ -57,6 +57,7 @@ async fn command_code_discovery_returns_subscription_models_with_native_efforts(
                 values: BTreeMap::from([("apiKey".into(), json!("local-command-key"))]),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;

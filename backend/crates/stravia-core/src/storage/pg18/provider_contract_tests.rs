@@ -100,9 +100,37 @@ async fn create_provider(store: &dyn ProviderStore, name: &str) -> anyhow::Resul
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
+}
+
+#[tokio::test]
+async fn provider_rpm_patch_and_orphan_cleanup() -> anyhow::Result<()> {
+    let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let storage = Pg18DomainStore::new(isolated.pool().clone());
+    let result=async {
+        let store=storage.providers();
+        let provider=create_provider(store,"limited").await?;
+        let id=&provider.id;
+        assert_eq!(provider.rpm_limit,None);
+        let patch=|rpm_limit| UpdateProvider{rpm_limit,..Default::default()};
+        assert!(store.update(id,patch(Some(Some(0)))).await.is_err());
+        store.update(id,patch(Some(Some(20)))).await?;
+        assert_eq!(store.update(id,patch(None)).await?.rpm_limit,Some(20));
+        assert_eq!(store.update(id,patch(Some(None))).await?.rpm_limit,None);
+        let settings=storage.settings();
+        let key=crate::rpm::SETTINGS_KEY;
+        settings.set(key,&serde_json::json!({"destinations":[{"provider_id":id,"model":"a","rpm_limit":20},{"provider_id":"other","model":"b","rpm_limit":1000}]}).to_string()).await?;
+        store.delete(id).await?;
+        let config=crate::rpm::RpmConfig::from_setting(settings.get(key).await?.as_deref())?;
+        assert_eq!(config.destinations.len(),1);
+        assert_eq!(config.destinations[0].provider_id,"other");
+        Ok(())
+    }.await;
+    isolated.cleanup().await?;
+    result
 }
 
 #[tokio::test]

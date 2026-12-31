@@ -87,6 +87,7 @@ async fn configure_opencode(gateway: &Gateway, url: String) -> anyhow::Result<(S
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;

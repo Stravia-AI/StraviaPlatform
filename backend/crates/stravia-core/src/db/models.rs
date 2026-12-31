@@ -44,6 +44,9 @@ pub struct Provider {
     pub auth_mode: String,
     #[serde(default = "crate::outbound_proxy::default_proxy_mode")]
     pub proxy_mode: String,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub rpm_limit: Option<i32>,
     /// Latest effective Provider cost basis; read-only runtime projection.
     #[serde(default)]
     #[sqlx(skip)]
@@ -841,6 +844,7 @@ pub struct ApiKeyWithBindings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateProvider {
+    pub rpm_limit: Option<i32>,
     #[serde(default)]
     pub name: Option<String>,
     pub source: ProviderSourceInput,
@@ -906,6 +910,7 @@ fn deserialize_empty_credential<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Debug, Clone)]
 pub struct CreateProviderRecord {
+    pub rpm_limit: Option<i32>,
     pub name: String,
     pub vendor: Option<String>,
     pub protocol: String,
@@ -924,6 +929,12 @@ pub struct CreateProviderRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateProvider {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub rpm_limit: Option<Option<i32>>,
     pub name: Option<String>,
     pub vendor: Option<String>,
     pub protocol: Option<String>,
@@ -2353,6 +2364,7 @@ impl CreateProviderRecord {
             adapter_credentials: self.adapter_credentials,
             vendor_options: self.vendor_options,
             auth_mode: self.auth_mode,
+            rpm_limit: self.rpm_limit,
             proxy_mode: self.proxy_mode,
             cost_basis: crate::pricing::CostBasis::Usage,
             last_test_success: None,

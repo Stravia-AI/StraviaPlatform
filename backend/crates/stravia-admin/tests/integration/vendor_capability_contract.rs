@@ -547,6 +547,7 @@ async fn create_provider(
             adapter_credentials: r#"{"apiKey":"fixture-secret-not-production"}"#.into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await
@@ -3169,6 +3170,7 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
                 )]),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -3453,6 +3455,7 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -3580,6 +3583,7 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
                 value: "unaffected-base-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;

@@ -668,6 +668,7 @@ async fn gateway_with_protocol_url(
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -933,6 +934,7 @@ async fn first_token_timeout_fixture(
                 value: "test-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -1257,6 +1259,7 @@ async fn protected_reasoning_rejection_is_terminal_for_anthropic() {
                 value: "test-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -1367,6 +1370,7 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -1932,6 +1936,94 @@ mod rpm_admission {
             let turn = gateway.model_turn.execute(input).await?;
             Ok(turn.output.collect().await)
         })
+    }
+
+    #[tokio::test]
+    async fn account_suspension_between_selection_and_send_blocks_dispatch() -> anyhow::Result<()> {
+        use crate::db::models::{AllowanceSuspensionState, ProviderCredentialVersion};
+        let fixture = fixture(true).await;
+        let rpm = &fixture.gateway.rpm_admission;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *rpm.validation_gate.lock() = Some((entered.clone(), release.clone()));
+        let pending = spawn_root(
+            &fixture,
+            Default::default(),
+            CancellationToken::new(),
+            stravia_runtime_contract::Deadline::never(),
+        );
+        entered.notified().await;
+        let store = fixture.gateway.storage.providers();
+        let id = &fixture.providers[0];
+        let provider = store.get(id).await?.expect("fixture provider");
+        let keys = vec!["daily".to_owned()];
+        store.replace_guarded_allowance_keys(id, &keys).await?;
+        let now = chrono::Utc::now();
+        let suspension = AllowanceSuspensionState {
+            suspended: true,
+            suspended_at: Some(now.to_rfc3339()),
+            triggered_keys: keys.clone(),
+            earliest_reset_at: None,
+            evidence_completed_at: now.timestamp_micros(),
+        };
+        assert!(
+            store
+                .write_allowance_suspension(
+                    id,
+                    ProviderCredentialVersion {
+                        provider_revision: provider.revision,
+                        oauth_status_version: None
+                    },
+                    &suspension,
+                    &keys
+                )
+                .await?
+        );
+        fixture
+            .gateway
+            .notify_allowance_suspension_changed(id, None);
+        release.notify_one();
+        assert!(pending.await?.is_err());
+        assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fingerprint_hold_published_during_send_revalidation_prevents_send() {
+        let fixture = fixture(false).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let rpm = &fixture.gateway.rpm_admission;
+        *rpm.validation_gate.lock() = Some((entered.clone(), release.clone()));
+        let pending = spawn_root(
+            &fixture,
+            Default::default(),
+            CancellationToken::new(),
+            stravia_runtime_contract::Deadline::never(),
+        );
+        entered.notified().await;
+        rpm.policy.model_routing_holds.store(Arc::new(
+            fixture
+                .providers
+                .iter()
+                .map(|id| {
+                    (
+                        (id.clone(), "upstream-model".to_owned()),
+                        crate::gateway::ModelRoutingHoldInfo {
+                            kind: crate::gateway::ModelRoutingHoldKind::Temporary,
+                            reason: "held".into(),
+                            retry_at_unix_ms: None,
+                        },
+                    )
+                })
+                .collect(),
+        ));
+        rpm.targets_changed();
+        release.notify_one();
+        assert!(pending.await.unwrap().is_err());
+        for calls in &fixture.calls {
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
@@ -2664,7 +2756,7 @@ mod rpm_admission {
     }
 
     #[tokio::test]
-    async fn destination_window_is_shared_across_routes_and_rolls_at_exact_sixty_seconds() {
+    async fn destination_gcra_is_shared_across_routes_and_refills_at_exact_intervals() {
         let fixture = fixture(true).await;
         configure(
             &fixture,
@@ -2684,14 +2776,15 @@ mod rpm_admission {
         execute(&fixture.gateway, &fixture.key, "rpm-b")
             .await
             .unwrap();
-        tokio::time::advance(Duration::from_millis(39_999)).await;
+        // 两个请求在 t=0、20s 提交；2 RPM 每 30 秒恢复一个发送机会。
+        tokio::time::advance(Duration::from_millis(9_999)).await;
         exhausted(execute(&fixture.gateway, &fixture.key, "rpm-a").await);
         assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 2);
         tokio::time::advance(Duration::from_millis(1)).await;
         execute(&fixture.gateway, &fixture.key, "rpm-b")
             .await
             .unwrap();
-        tokio::time::advance(Duration::from_millis(19_999)).await;
+        tokio::time::advance(Duration::from_millis(29_999)).await;
         exhausted(execute(&fixture.gateway, &fixture.key, "rpm-a").await);
         assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 3);
         tokio::time::advance(Duration::from_millis(1)).await;
@@ -2710,7 +2803,8 @@ mod rpm_admission {
             RpmConfig {
                 preferred_wait_ms: 0,
                 total_wait_ms: 0,
-                destinations: vec![destination(&fixture.providers[0], 3)],
+                // 30 RPM 的突发容量是 3；仍须在并发竞争中准确放行 3 个。
+                destinations: vec![destination(&fixture.providers[0], 30)],
                 ..Default::default()
             },
         )
@@ -2824,6 +2918,7 @@ async fn execute_tools_without_model_capability_declarations() {
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -3092,6 +3187,7 @@ async fn add_captured_thinking_provider(gateway: &Gateway, base_url: String) -> 
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

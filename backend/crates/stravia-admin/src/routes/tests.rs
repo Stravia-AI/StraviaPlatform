@@ -53,6 +53,7 @@ fn route_provider_input(name: &str, protocol: &str) -> CreateProvider {
         },
         credential: ProviderCredentialInput::None,
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     }
 }
@@ -139,6 +140,7 @@ async fn remote_compaction_requires_every_configured_target() -> anyhow::Result<
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await?;
@@ -972,6 +974,7 @@ async fn copy_provider_targets_requires_distinct_compatible_connections() -> any
                 adapter_credentials: "{}".into(),
                 vendor_options: "{}".into(),
                 auth_mode: source.auth_mode.clone(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await?;
@@ -2328,6 +2331,7 @@ async fn batch_bind_accumulates_targets_and_shared_settings_without_partial_writ
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -3284,6 +3288,7 @@ async fn create_effort_route(
                 value: "route-fixture-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -3460,6 +3465,7 @@ async fn gemini_accepts_generated_effort_maps() -> anyhow::Result<()> {
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -3623,6 +3629,7 @@ async fn regenerate_updates_derived_supported_levels() -> anyhow::Result<()> {
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -3740,6 +3747,7 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
                     },
                     credential: ProviderCredentialInput::None,
                     vendor_options: Default::default(),
+                    rpm_limit: None,
                     proxy_mode: "none".into(),
                 })
                 .await
@@ -4081,6 +4089,7 @@ async fn target_groups_are_scoped_by_provider_type_and_model_id() -> anyhow::Res
                     },
                     credential: ProviderCredentialInput::None,
                     vendor_options: Default::default(),
+                    rpm_limit: None,
                     proxy_mode: "none".into(),
                 })
                 .await
@@ -5025,6 +5034,7 @@ async fn legacy_non_inference_thinking_map_does_not_block_bind_unbind_or_copy() 
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -5183,6 +5193,7 @@ async fn bind_route_respects_explicit_purpose_for_multi_purpose_models() -> anyh
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

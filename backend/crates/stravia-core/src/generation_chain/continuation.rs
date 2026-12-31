@@ -14,6 +14,7 @@ pub(crate) enum GenerationParentTarget {
 pub(crate) struct ParentContinuationProof {
     principal: Principal,
     parent_id: Option<String>,
+    root_id: Option<String>,
     target: Option<String>,
     expires_at: Option<std::time::Instant>,
     upstream_response_id: Option<String>,
@@ -25,11 +26,21 @@ impl GenerationParentTarget {
         Self::Resolved(Arc::new(ParentContinuationProof {
             principal: principal.clone(),
             parent_id: None,
+            root_id: None,
             target: None,
             expires_at: None,
             upstream_response_id: None,
             state: None,
         }))
+    }
+
+    pub(crate) fn affinity_root(&self, principal: &Principal, parent_id: &str) -> Option<&str> {
+        match self {
+            Self::Resolved(proof) if proof.matches(principal, parent_id) => {
+                proof.root_id.as_deref()
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn preferred_target(
@@ -53,6 +64,7 @@ impl GenerationParentTarget {
         Self::Resolved(Arc::new(ParentContinuationProof {
             principal: principal.clone(),
             parent_id: Some(parent_id.to_owned()),
+            root_id: None,
             target: Some(target.to_owned()),
             expires_at: Some(expires_at),
             upstream_response_id: None,
@@ -88,6 +100,7 @@ impl GenerationChainWrite {
         GenerationParentTarget::Resolved(Arc::new(ParentContinuationProof {
             principal: self.principal.clone(),
             parent_id: self.parent.parent_id.clone(),
+            root_id: self.parent.root_id.clone(),
             target: self
                 .parent
                 .parent_state
@@ -247,6 +260,7 @@ mod tests {
         GenerationParentTarget::Resolved(Arc::new(ParentContinuationProof {
             principal: principal.clone(),
             parent_id: Some("parent".into()),
+            root_id: Some("root".into()),
             target: Some("provider:model".into()),
             expires_at: Some(expires_at),
             upstream_response_id: Some("upstream".into()),

@@ -874,9 +874,10 @@ impl AdminService {
         source: &str,
         request_id: uuid::Uuid,
         copy_targets: bool,
-        input: CreateProvider,
+        mut input: CreateProvider,
         session_id: Option<&str>,
     ) -> anyhow::Result<(Provider, bool)> {
+        input.rpm_limit = None;
         use sha2::{Digest, Sha256};
         anyhow::ensure!(
             request_id.get_version_num() == 4,
@@ -1161,6 +1162,8 @@ impl AdminService {
             // 发布属于托管任务，调用方断连也必须刷新本实例。失败只返回发布状态，不回滚连接。
             let result = match result {
                 Ok(provider) => {
+                    gw.rpm_admission
+                        .apply_provider_limit(&provider.id, provider.rpm_limit);
                     let published = !targets
                         || super::routes::RouteModule::new(&gw)
                             .publish_bindings()
@@ -1186,12 +1189,17 @@ impl AdminService {
         allow_oauth: bool,
     ) -> anyhow::Result<(CreateProviderRecord, stravia_vendor_sdk::ProviderDescriptor)> {
         let CreateProvider {
+            rpm_limit,
             name,
             source,
             credential,
             vendor_options,
             proxy_mode,
         } = input;
+        anyhow::ensure!(
+            rpm_limit.is_none_or(|n| n > 0),
+            "rpm_limit must be positive or null"
+        );
         let proxy_selection = stravia_core::outbound_proxy::ProxySelection::parse(&proxy_mode)?;
         if let Some(proxy_id) = proxy_selection.proxy_id() {
             let proxies = stravia_core::outbound_proxy::OutboundProxySettings::load(
@@ -1339,6 +1347,7 @@ impl AdminService {
                         adapter_credentials,
                         vendor_options: serde_json::to_string(&vendor_options)?,
                         auth_mode,
+                        rpm_limit,
                         proxy_mode,
                     },
                     descriptor,
@@ -1465,6 +1474,7 @@ impl AdminService {
                         api_key,
                         adapter_credentials,
                         vendor_options: serde_json::to_string(&vendor_options)?,
+                        rpm_limit,
                         auth_mode: if oauth_requested { "oauth" } else { "apikey" }.to_string(),
                         proxy_mode,
                     },
@@ -1513,6 +1523,10 @@ impl AdminService {
         input: UpdateProvider,
         purpose: UpdatePurpose,
     ) -> anyhow::Result<Provider> {
+        anyhow::ensure!(
+            input.rpm_limit.flatten().is_none_or(|n| n > 0),
+            "rpm_limit must be positive or null"
+        );
         let current = self.get_provider(id).await?;
         let vendor = current
             .vendor
@@ -1686,6 +1700,7 @@ impl AdminService {
                     adapter_credentials: Some(credentials),
                     vendor_options: Some(options),
                     auth_mode: Some(auth_mode),
+                    rpm_limit: input.rpm_limit,
                     proxy_mode: Some({
                         let mode = input.proxy_mode.unwrap_or(current.proxy_mode);
                         let selection = stravia_core::outbound_proxy::ProxySelection::parse(&mode)?;
@@ -1707,6 +1722,9 @@ impl AdminService {
                 },
             )
             .await?;
+        self.gw
+            .rpm_admission
+            .apply_provider_limit(id, provider.rpm_limit);
         if !provider.is_enabled || old_scope != crate::provider_allowance::sample_scope(&provider) {
             self.provider_allowance_state().forget_recovery(id).await;
         }
@@ -1817,7 +1835,20 @@ impl AdminService {
             permit.ensure_current()?;
         }
 
-        self.gw.storage.providers().delete(id).await?;
+        {
+            let _write = stravia_core::rpm::CONFIG_WRITE.lock().await;
+            self.gw.storage.providers().delete(id).await?;
+            self.gw.rpm_admission.apply_provider_limit(id, None);
+            let setting = self
+                .gw
+                .storage
+                .settings()
+                .get(stravia_core::rpm::SETTINGS_KEY)
+                .await?;
+            self.gw.rpm_admission.apply_capacity_config(
+                stravia_core::rpm::RpmConfig::from_setting(setting.as_deref())?,
+            );
+        }
         self.gw.notify_allowance_suspension_changed(id, None);
         self.provider_allowance_state().forget_recovery(id).await;
         self.provider_allowance_state().notify_changed();

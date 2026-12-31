@@ -173,6 +173,7 @@ async fn protected_responses_router_with_base_url(
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

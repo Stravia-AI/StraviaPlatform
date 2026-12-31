@@ -35,6 +35,8 @@ pub enum ConnectionCredential {
 #[derive(Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewProvider {
+    #[schema(minimum = 1)]
+    rpm_limit: Option<i32>,
     name: Option<String>,
     source: ConnectionSource,
     #[schema(nullable = false)]
@@ -48,6 +50,8 @@ pub struct NewProvider {
 #[derive(Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderPatch {
+    #[schema(minimum = 1)]
+    rpm_limit: Option<i32>,
     name: Option<String>,
     vendor: Option<String>,
     protocol: Option<String>,
@@ -108,6 +112,8 @@ pub struct CompletionInput {
 
 #[derive(Serialize, ToSchema)]
 pub struct ManagedProvider {
+    #[schema(minimum = 1)]
+    rpm_limit: Option<i32>,
     id: String,
     name: String,
     vendor: Option<String>,

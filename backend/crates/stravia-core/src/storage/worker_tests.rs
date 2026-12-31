@@ -301,6 +301,7 @@ async fn verify_polymorphic_route_roundtrip(
         adapter_credentials: "{}".into(),
         vendor_options: "{}".into(),
         auth_mode: crate::db::models::default_provider_auth_mode(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     };
     let provider = storage.providers().create(cloud("Roundtrip Cloud")).await?;

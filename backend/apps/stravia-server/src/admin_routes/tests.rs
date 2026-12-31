@@ -94,6 +94,7 @@ async fn model_allowance_provider(gateway: &Gateway, name: &str) -> anyhow::Resu
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "none".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

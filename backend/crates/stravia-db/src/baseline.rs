@@ -265,6 +265,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         ),
         sha256: "",
     },
+    SchemaMigration {
+        version: 22,
+        description: "0022_provider_rpm",
+        sql: include_str!("../../../migrations/postgres-v2/0022_provider_rpm.sql"),
+        sha256: "",
+    },
 ];
 
 /// 社区版迁移账本表名。
@@ -729,7 +735,7 @@ mod tests {
         eprintln!("0019 1027 rows, 18 MiB raw: {:?}", started.elapsed());
         assert!(!apply_ce_baseline(&pool).await?.applied_now);
         let digest = content_digest(0, &raw);
-        assert!(sqlx::query_scalar::<_,bool>("SELECT (SELECT max(version) FROM _stravia_migrations)=21
+        assert!(sqlx::query_scalar::<_,bool>("SELECT (SELECT max(version) FROM _stravia_migrations)=22
             AND (SELECT count(*)=1 AND sum(request_count)=7 AND sum(cost_custom_nanos)=9007199254740993 AND bool_and(tableoid='usage_rollups_15m_p202101'::regclass) FROM usage_rollups_15m)
             AND (SELECT count(*)=1 AND sum(request_count)=7 AND bool_and(tableoid='model_rollups_15m_p202102'::regclass) FROM model_rollups_15m)
             AND (SELECT count(*) FROM contents WHERE digest=$1)=2
@@ -939,7 +945,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(counts().await.unwrap(), (21, 0, leaves - 8));
+        assert_eq!(counts().await.unwrap(), (22, 0, leaves - 8));
     }
 
     #[cfg(feature = "test-harness")]
@@ -984,7 +990,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(state().await.unwrap(), (21, 0, leaves - 9));
+        assert_eq!(state().await.unwrap(), (22, 0, leaves - 9));
         assert!(pool.check_ce_migrations_applied().await.unwrap());
     }
 
@@ -1059,7 +1065,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=21)
+                .eq(1..=22)
         );
     }
 

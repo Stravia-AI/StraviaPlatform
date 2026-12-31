@@ -28,6 +28,7 @@ async fn copying_targets_does_not_replace_oauth_binding() -> anyhow::Result<()> 
         },
         credential: ProviderCredentialInput::None,
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     };
     let err = gw
@@ -95,6 +96,7 @@ fn oauth_provider_record() -> CreateProviderRecord {
         adapter_credentials: "{}".to_string(),
         vendor_options: "{}".into(),
         auth_mode: "oauth".to_string(),
+        rpm_limit: None,
         proxy_mode: "none".to_string(),
     }
 }

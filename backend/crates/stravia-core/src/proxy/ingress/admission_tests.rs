@@ -238,6 +238,7 @@ async fn search_full_window_preserves_root_rpm() {
                 value: stravia_worker::crypto::new_uuid_v7(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

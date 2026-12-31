@@ -210,6 +210,7 @@ mod tests {
                     value: "test-key".into(),
                 },
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await

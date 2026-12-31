@@ -387,6 +387,7 @@ async fn provider_account_hold_routes_expose_hold_and_support_manual_reset() -> 
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

@@ -111,15 +111,11 @@ const ROUTE_SCHEDULING_SQL: &str =
                  THEN GREATEST(input_tokens - COALESCE(cache_read_tokens, 0), 0) END)::BIGINT AS uncached_input_tokens_1h,
         COUNT(*)::BIGINT AS attempts_1h,
         (COUNT(*) FILTER (WHERE status = 'completed'))::BIGINT AS successes_1h,
-        CASE WHEN COUNT(*) FILTER (WHERE status = 'completed') > 0
-                   AND COUNT(*) FILTER (WHERE status = 'completed' AND output_tokens IS NULL) = 0
-             THEN (SUM(output_tokens) FILTER (WHERE status = 'completed'))::BIGINT END AS successful_output_tokens_1h,
-        CASE WHEN COUNT(*) FILTER (WHERE status = 'completed') > 0
-                   AND COUNT(*) FILTER (WHERE status = 'completed' AND duration_ms IS NULL) = 0
-             THEN (SUM(duration_ms) FILTER (WHERE status = 'completed'))::BIGINT END AS successful_upstream_ms_1h,
-        CASE WHEN COUNT(*) FILTER (WHERE status = 'completed') > 0
-                   AND COUNT(*) FILTER (WHERE status = 'completed' AND COALESCE(first_token_ms, duration_ms) IS NULL) = 0
-             THEN (SUM(COALESCE(first_token_ms, duration_ms)) FILTER (WHERE status = 'completed'))::BIGINT END AS successful_first_token_ms_1h,
+        (SUM(output_tokens) FILTER (WHERE status = 'completed' AND output_tokens >= 0))::BIGINT AS successful_output_tokens_1h,
+        (COUNT(duration_ms) FILTER (WHERE status = 'completed' AND duration_ms > 0))::BIGINT AS duration_samples,
+        (SUM(duration_ms) FILTER (WHERE status = 'completed' AND duration_ms > 0))::BIGINT AS successful_upstream_ms_1h,
+        (COUNT(*) FILTER (WHERE status = 'completed' AND COALESCE(first_token_ms, duration_ms) > 0))::BIGINT AS first_token_samples,
+        (SUM(COALESCE(first_token_ms, duration_ms)) FILTER (WHERE status = 'completed' AND COALESCE(first_token_ms, duration_ms) > 0))::BIGINT AS successful_first_token_ms_1h,
         (SUM(audio_duration_ms) FILTER (WHERE status = 'completed'))::BIGINT AS successful_audio_duration_ms_1h,
         NULL::DOUBLE PRECISION AS cost_input,
         NULL::DOUBLE PRECISION AS cost_output,
@@ -136,6 +132,27 @@ const ROUTE_SCHEDULING_SQL: &str =
              GROUP BY backend_kind, provider_id, worker_id, engine_id, upstream_model";
 
 // Display buckets start at the selected boundary and retain the final partial bucket.
+#[tokio::test]
+async fn route_scheduling_ignores_missing_metric_samples() -> anyhow::Result<()> {
+    use sqlx::Row;
+    let isolated = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let result=async {
+        let mut tx=isolated.pool().primary().begin().await?;
+        sqlx::raw_sql("CREATE TEMP TABLE target_attempt_observations ON COMMIT DROP AS SELECT * FROM public.target_attempt_observations WITH NO DATA;
+        INSERT INTO target_attempt_observations(partition_day,backend_kind,provider_id,upstream_model,status,started_at,output_tokens,duration_ms,first_token_ms)
+        VALUES (current_date,'provider','p','m','completed',now(),30,1000,250), (current_date,'provider','p','m','completed',now(),NULL,NULL,NULL)").execute(&mut *tx).await?;
+        let days: Vec<chrono::NaiveDate>=sqlx::query_scalar("SELECT current_date").fetch_all(&mut *tx).await?;
+        let row=sqlx::query(ROUTE_SCHEDULING_SQL).bind(days).persistent(false).fetch_one(&mut *tx).await?;
+        for (column,value) in [("successes_1h",2i64),("successful_output_tokens_1h",30),("successful_upstream_ms_1h",1000),("successful_first_token_ms_1h",250),("duration_samples",1),("first_token_samples",1)]{
+            assert_eq!(row.try_get::<i64,_>(column)?,value);
+        }
+        tx.rollback().await?;
+        Ok(())
+    }.await;
+    isolated.cleanup().await?;
+    result
+}
+
 fn display_bucket_ms(start: i64, end: i64, requested: i64) -> i64 {
     let span = i128::from(end) - i128::from(start);
     let minimum = ((span + 511) / 512).max(i128::from(requested));

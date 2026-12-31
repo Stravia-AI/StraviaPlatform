@@ -934,6 +934,7 @@ async fn oauth_provider_input(gw: &Gateway) -> anyhow::Result<CreateProvider> {
         },
         credential: ProviderCredentialInput::None,
         vendor_options: serde_json::Map::new(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     })
 }

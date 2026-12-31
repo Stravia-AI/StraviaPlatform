@@ -1726,6 +1726,7 @@ mod tests {
                 adapter_credentials: "{}".into(),
                 vendor_options: "{}".into(),
                 auth_mode: "apikey".into(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await
@@ -2045,6 +2046,7 @@ mod tests {
                 adapter_credentials: "{}".into(),
                 vendor_options: "{}".into(),
                 auth_mode: "apikey".into(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await

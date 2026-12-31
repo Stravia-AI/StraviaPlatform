@@ -868,6 +868,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                     adapter_credentials,
                     vendor_options,
                     auth_mode: input.provider.auth_mode,
+                    rpm_limit: None,
                     proxy_mode: if input.provider.use_proxy {
                         "default".into()
                     } else {

@@ -767,7 +767,7 @@ impl RouteModule<'_> {
                     .store_model_cache(stravia_core::router::RouteCache::from_models(
                         active_routes,
                     ));
-                self.gw.route_policy_state.clear_pricing();
+                self.gw.rpm_admission.clear_pricing();
                 ProviderModelDetail::from_record(
                     *model,
                     provider_supports_web_search(self.gw, &provider),
@@ -809,7 +809,7 @@ impl RouteModule<'_> {
             .delete_manual(provider_id, &model_id)
             .await?
         {
-            self.gw.route_policy_state.clear_pricing();
+            self.gw.rpm_admission.clear_pricing();
             self.gw
                 .notify_allowance_suspension_changed(provider_id, Some(&model_id));
             Ok(())
@@ -1209,7 +1209,7 @@ impl RouteModule<'_> {
                 }
             })?;
         if reconciled {
-            self.gw.route_policy_state.clear_pricing();
+            self.gw.rpm_admission.clear_pricing();
             self.gw
                 .reload_model_cache()
                 .await
@@ -1815,7 +1815,7 @@ fn apply_provider_model_mutation(
         ProviderModelMutation::Applied(model) => {
             // The write committed: drop this Gateway's cached prices before
             // returning so the next selection sees the new values.
-            gw.route_policy_state.clear_pricing();
+            gw.rpm_admission.clear_pricing();
             let mut detail = ProviderModelDetail::from_record(
                 *model,
                 provider_supports_web_search(gw, provider),

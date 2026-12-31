@@ -93,6 +93,7 @@ async fn seed_openai_provider(gw: &Gateway, name: &str) -> anyhow::Result<String
             adapter_credentials: r#"{"apiKey":"sk-test"}"#.into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

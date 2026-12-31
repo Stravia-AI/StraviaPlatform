@@ -171,6 +171,7 @@ async fn provider_route_and_key(
             source,
             credential,
             vendor_options,
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;

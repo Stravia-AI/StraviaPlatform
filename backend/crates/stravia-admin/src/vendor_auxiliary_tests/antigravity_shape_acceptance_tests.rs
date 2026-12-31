@@ -156,6 +156,7 @@ async fn antigravity_retirement_preserves_personal_connections_and_shared_routes
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "oauth".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -2159,14 +2160,14 @@ async fn assert_antigravity_vendor_invalid_request_routing(
     assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
     assert_eq!(
         gateway
-            .route_policy_state
+            .rpm_admission
             .target_status(&stravia_core::router::target_key(&ag1.id, ag_model))
             .state,
         stravia_core::router::TargetRuntimeState::Available
     );
     assert_eq!(
         gateway
-            .route_policy_state
+            .rpm_admission
             .target_status(&stravia_core::router::target_key(&ag2.id, ag_model))
             .state,
         stravia_core::router::TargetRuntimeState::Available
@@ -2193,7 +2194,7 @@ async fn assert_antigravity_vendor_invalid_request_routing(
     assert_eq!(ag_hits.load(Ordering::SeqCst), 3);
     assert_eq!(
         gateway
-            .route_policy_state
+            .rpm_admission
             .target_status(&stravia_core::router::target_key(&ag1.id, ag_model))
             .state,
         stravia_core::router::TargetRuntimeState::Available
@@ -2920,6 +2921,7 @@ async fn ultra_gateway(
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options,
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             },
         )
@@ -3572,6 +3574,7 @@ async fn antigravity_google_ai_ultra_real_wasm_allowance_queries_per_user_quota(
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             },
         )

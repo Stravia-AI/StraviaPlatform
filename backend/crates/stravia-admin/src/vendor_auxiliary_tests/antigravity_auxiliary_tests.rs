@@ -871,6 +871,7 @@ async fn google_ai_ultra_sync_enriches_modalities_efforts_limits_and_cost_from_g
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             },
         )

@@ -194,6 +194,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
             })
             .to_string(),
             auth_mode: "oauth".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

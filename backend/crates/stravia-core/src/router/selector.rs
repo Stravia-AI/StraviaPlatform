@@ -62,7 +62,7 @@ impl SelectedTarget {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum AttemptFailureDisposition {
+pub enum FailureAction {
     RetrySame { delay: Duration },
     TryNextTarget,
     Stop,
@@ -97,8 +97,11 @@ pub struct TargetSchedulingSnapshot {
     pub(super) cache_write_tokens_1h: Option<i64>,
     pub(super) attempts_1h: i64,
     pub(super) successes_1h: i64,
-    pub(super) successful_output_tokens_1h: Option<i64>,
     pub(super) successful_upstream_ms_1h: Option<i64>,
+    #[sqlx(default)]
+    pub(super) duration_samples: Option<i64>,
+    #[sqlx(default)]
+    pub(super) first_token_samples: Option<i64>,
     pub(super) successful_first_token_ms_1h: Option<i64>,
     pub(super) successful_audio_duration_ms_1h: Option<i64>,
     pub(super) cost_input: Option<f64>,
@@ -147,6 +150,46 @@ pub struct RouteSchedulingSnapshot {
 }
 
 impl RouteSchedulingSnapshot {
+    pub(crate) async fn availability_view(
+        storage: &crate::storage::DynStorage,
+        state: &RoutePolicyState,
+        pg18: Option<Arc<RoutingAvailabilityIndex>>,
+    ) -> anyhow::Result<Self> {
+        let mut snapshot = Self {
+            pg18,
+            model_routing_holds: state.model_routing_holds.load_full(),
+            ..Self::default()
+        };
+        if snapshot.pg18.is_none() {
+            let providers = storage.providers();
+            (
+                snapshot.credential_invalid_providers,
+                snapshot.allowance_suspended_providers,
+                snapshot.account_held_providers,
+                snapshot.model_allowance_suspensions,
+            ) = tokio::try_join!(
+                providers.credential_invalid_provider_ids(),
+                providers.allowance_suspended_provider_ids(),
+                providers.account_held_provider_ids(),
+                providers.model_allowance_suspensions()
+            )?;
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) fn permits_model(&self, key: &str, provider: &str, model: &str, now: i64) -> bool {
+        let state = self.provider_eligibility(provider);
+        state.enabled
+            && !state.credential_invalid
+            && !state.suspended
+            && !state.account_held
+            && !self.model_routing_hold(key, provider, model)
+            && !self.model_allowance_suspended(key, provider, model, now)
+            && self
+                .pg18
+                .as_ref()
+                .is_none_or(|index| index.model(provider, model).is_some_and(|m| m.enabled))
+    }
     pub(super) fn provider_eligibility(&self, id: &str) -> ProviderEligibility {
         if let Some(index) = &self.pg18 {
             // 投影完整，未命中代表已删除，不回源，也不为每个请求复制多组 ID。
@@ -342,6 +385,9 @@ struct TargetRuntime {
     /// equals the entry's own `epoch`, so it doubles as probe identity.
     probe_epoch: Option<u64>,
     load: TargetLoad,
+    latency: Option<PeakEwma>,
+    recovered: Option<Instant>,
+    paused: bool,
     /// `(reservation_id, capacity_version)` tuples at which concurrent Platform
     /// requests reserved a Worker slot before the next `CapacityUpdate` invalidated that snapshot.
     worker_reservations: VecDeque<(u64, u64)>,
@@ -354,7 +400,7 @@ struct TargetLoad {
     last_selected: u64,
 }
 
-pub struct RouteAttemptReservation {
+pub struct AttemptLease {
     state: RoutePolicyState,
     context: RouteAttemptContext,
     target_key: String,
@@ -434,6 +480,9 @@ impl RoutePolicyStateInner {
             .map(|runtime| runtime.worker_reservations.clone())
             .unwrap_or_default();
         let next = TargetRuntime {
+            latency: current.and_then(|r| r.latency),
+            paused: current.is_some_and(|r| r.paused),
+            recovered: current.and_then(|r| r.recovered),
             consecutive_failures,
             retry_after_until: match retry_after {
                 Some(RetryAfterPolicy::Wait(delay)) => current
@@ -652,7 +701,7 @@ impl RoutePolicyState {
     /// recorded generation still owns it, releases the in-flight input
     /// reservation, and stores conversation affinity. A success carrying a
     /// stale `epoch` can never clear a newer cooldown or an in-flight probe.
-    pub async fn record_success(
+    pub async fn finish_success(
         &self,
         context: &RouteAttemptContext,
         target_key: &str,
@@ -665,6 +714,9 @@ impl RoutePolicyState {
                 && runtime.epoch == epoch
             {
                 cleared_gate = runtime.cooldown_until > 0 || runtime.probe_epoch.is_some();
+                if cleared_gate {
+                    runtime.recovered = Some(Instant::now());
+                }
                 runtime.consecutive_failures = 0;
                 runtime.cooldown_until = 0;
                 runtime.probe_epoch = None;
@@ -760,8 +812,8 @@ impl RoutePolicyState {
         target_key: String,
         epoch: u64,
         probe: bool,
-    ) -> RouteAttemptReservation {
-        RouteAttemptReservation {
+    ) -> AttemptLease {
+        AttemptLease {
             state: self.clone(),
             context,
             target_key,
@@ -821,6 +873,19 @@ impl RoutePolicyState {
     /// Drop every cached price: a local admin write committed or a config
     /// epoch change was observed. Bumping the generation keeps loads that started
     /// before this call from reinserting stale entries.
+    pub(crate) fn record_first_token(&self, key: &str, epoch: u64, ms: i64) {
+        let mut state = self.inner.lock();
+        if let Some(runtime) = state.targets.get_mut(key)
+            && runtime.epoch == epoch
+        {
+            runtime.latency = Some(PeakEwma::sample(
+                runtime.latency,
+                ms.max(1) as f64,
+                Instant::now(),
+            ));
+        }
+    }
+
     pub fn clear_pricing(&self) {
         let mut inner = self.inner.lock();
         inner.pricing_generation = inner.pricing_generation.wrapping_add(1);
@@ -828,13 +893,13 @@ impl RoutePolicyState {
     }
 }
 
-impl RouteAttemptReservation {
+impl AttemptLease {
     pub fn complete(mut self) {
         self.active = false;
     }
 }
 
-impl Drop for RouteAttemptReservation {
+impl Drop for AttemptLease {
     fn drop(&mut self) {
         if self.active {
             self.state
@@ -848,6 +913,9 @@ struct RouteCandidate {
     key: String,
     traffic: f64,
     latency: Option<f64>,
+    amber: bool,
+    hrw: Option<f64>,
+    recovery: f64,
     worker_state: Option<WorkerTargetSchedulingState>,
 }
 
@@ -952,7 +1020,7 @@ impl RouteAttemptPolicy {
             .collect::<HashMap<_, _>>();
         let mut priority_groups = BTreeMap::<Reverse<i32>, Vec<&TargetConfig>>::new();
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
-        let inner = state.inner.lock();
+        let mut inner = state.inner.lock();
         for target in targets {
             if !target.enabled {
                 continue;
@@ -965,25 +1033,22 @@ impl RouteAttemptPolicy {
                 } => {
                     // 已禁用、凭据失效、额度守护暂停或账号挂起的 Provider 不参与调度——
                     // 均为持久化资格状态，不进入瞬态冷却探活。
-                    let state = snapshot.provider_eligibility(provider_id.as_str());
-                    if context.purpose.is_text_retrieval()
-                        || !state.enabled
-                        || state.credential_invalid
-                        || state.suspended
-                        || state.account_held
-                        || snapshot.model_routing_hold(
-                            &key,
-                            provider_id.as_str(),
-                            model_id.as_str(),
-                        )
-                        || snapshot.model_allowance_suspended(
-                            &key,
-                            provider_id.as_str(),
-                            model_id.as_str(),
-                            now_unix_ms,
-                        )
-                    {
+                    if context.purpose.is_text_retrieval() {
                         continue;
+                    }
+                    if !snapshot.permits_model(
+                        &key,
+                        provider_id.as_str(),
+                        model_id.as_str(),
+                        now_unix_ms,
+                    ) {
+                        inner.targets.entry(key).or_default().paused = true;
+                        continue;
+                    }
+                    if let Some(runtime) = inner.targets.get_mut(&key)
+                        && std::mem::take(&mut runtime.paused)
+                    {
+                        runtime.recovered = Some(Instant::now());
                     }
                 }
                 TargetDestination::WorkerEngine { .. } => {
@@ -1028,6 +1093,9 @@ impl RouteAttemptPolicy {
                     .then(|| snapshot.worker_targets.get(&key).cloned())
                     .flatten();
                 RouteCandidate {
+                    amber: false,
+                    hrw: None,
+                    recovery: 1.0,
                     target: to_selected(
                         target,
                         target_snapshot.and_then(|item| item.pricing.clone()),
@@ -1137,6 +1205,77 @@ impl RouteAttemptPolicy {
 
     pub fn is_empty(&self) -> bool {
         self.ordered.is_empty()
+    }
+
+    pub(super) fn prepare_capacity(
+        &mut self,
+        rpm: &crate::rpm::RouteScheduler,
+        now: Instant,
+        prefix: Option<&CanonicalPrefixView>,
+        root_id: Option<&str>,
+    ) {
+        // 只复制恢复时间；绝不在健康锁内进入 RPM 锁（发包顺序为 RPM → 健康）。
+        let (recovered, seq) = {
+            let inner = self.state.inner.lock();
+            (
+                self.ordered
+                    .iter()
+                    .map(|c| inner.targets.get(&c.key).and_then(|r| r.recovered))
+                    .collect::<Vec<_>>(),
+                inner.selection_sequence,
+            )
+        };
+        let mut anchor = None;
+        for (item, since) in self.ordered.iter_mut().zip(recovered) {
+            let (amber, weight) = rpm.capacity(&item.target, now, since);
+            item.amber = amber;
+            item.recovery = since.map_or(1.0, |t| {
+                crate::rpm::gcra::ramp(now.saturating_duration_since(t))
+            });
+            item.hrw = weight.map(|weight| {
+                let seed = anchor.get_or_insert_with(|| {
+                    use sha2::{Digest, Sha256};
+                    let mut h = Sha256::new();
+                    h.update(self.context.principal.as_bytes());
+                    h.update([0]);
+                    match self.context.conversation.as_ref() {
+                        Some(ConversationIdentity::PromptCacheKey(k)) => h.update(k.as_bytes()),
+                        Some(ConversationIdentity::GenerationParent(_)) if root_id.is_some() => {
+                            h.update(root_id.unwrap_or_default().as_bytes())
+                        }
+                        _ => {
+                            if let Some(first) =
+                                prefix.and_then(|p| p.item_hashes().get(p.leading_control_items()))
+                            {
+                                h.update(first)
+                            } else {
+                                h.update(seq.to_be_bytes())
+                            }
+                        }
+                    }
+                    <[u8; 32]>::from(h.finalize())
+                });
+                rendezvous(seed, &item.key, weight)
+            });
+        }
+    }
+
+    pub(super) fn worth_waiting(&self, wait: Duration, preferred_left: Duration) -> bool {
+        // 同一根请求中的隐藏轮次是既有粘滞预算，非跨请求缓存亲和。
+        if self.preferred_source == Some("last_selected") {
+            return true;
+        }
+        let units = self
+            .context
+            .cache_affinity_match
+            .as_ref()
+            .map_or(0, |m| m.matched_prefix_units as u64);
+        // 无实测 prefill 时用 2k tokens/s、每匹配单元 4 tokens 作保守估算。外层另扣根请求剩余 preferred 预算。
+        let tokens = self
+            .context
+            .estimated_uncached_input_tokens
+            .saturating_add(units.saturating_mul(4));
+        wait <= Duration::from_millis((tokens.saturating_mul(3) / 5).max(250)).min(preferred_left)
     }
 
     pub(crate) fn inspect_worker_dispatch(
@@ -1289,13 +1428,22 @@ impl RouteAttemptPolicy {
             .filter(|item| effective_worker_available_slots(item, &inner).is_none_or(|s| s > 0))
             .map(|item| item.target.priority)
             .max()?;
+        let explore = inner.selection_sequence % 64 == 63;
+        let latency_of = |item: &RouteCandidate| {
+            inner
+                .targets
+                .get(&item.key)
+                .and_then(|r| r.latency)
+                .map(|l| l.ms)
+                .or(item.latency)
+        };
         let latency = self.strategy == RouteSelectionStrategy::LatencyPreference
             && self
                 .ordered
                 .iter()
                 .filter(|item| {
                     item.target.priority == priority
-                        && item.latency.is_some()
+                        && latency_of(item).is_some()
                         && effective_worker_available_slots(item, &inner).is_none_or(|s| s > 0)
                 })
                 .take(2)
@@ -1323,14 +1471,22 @@ impl RouteAttemptPolicy {
                 let left_warm = left.worker_state.as_ref().is_some_and(|w| w.warm_loaded);
                 let right_warm = right.worker_state.as_ref().is_some_and(|w| w.warm_loaded);
                 affinity
+                    .then_with(|| left.amber.cmp(&right.amber))
                     .then_with(|| right.target.priority.cmp(&left.target.priority))
                     .then_with(|| {
                         if latency {
-                            right
-                                .latency
-                                .partial_cmp(&left.latency)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                            if explore {
+                                return left_load.last_selected.cmp(&right_load.last_selected);
+                            }
+                            let cost = |item: &RouteCandidate, load: TargetLoad| {
+                                latency_of(item).unwrap_or(f64::INFINITY)
+                                    * (1.0 + load.attempts as f64)
+                            };
+                            cost(left, left_load).total_cmp(&cost(right, right_load))
                         } else {
+                            if let (Some(l), Some(r)) = (left.hrw, right.hrw) {
+                                return l.total_cmp(&r);
+                            }
                             left_load.attempts.cmp(&right_load.attempts).then_with(|| {
                                 let left_tokens = if self.context.purpose == RoutePurpose::Inference
                                 {
@@ -1344,8 +1500,10 @@ impl RouteAttemptPolicy {
                                     } else {
                                         0.0
                                     };
-                                (left.traffic + left_tokens)
-                                    .partial_cmp(&(right.traffic + right_tokens))
+                                ((1.0 + left.traffic + left_tokens) / left.recovery)
+                                    .partial_cmp(
+                                        &((1.0 + right.traffic + right_tokens) / right.recovery),
+                                    )
                                     .unwrap_or(std::cmp::Ordering::Equal)
                             })
                         }
@@ -1354,6 +1512,26 @@ impl RouteAttemptPolicy {
                     .then_with(|| left_load.last_selected.cmp(&right_load.last_selected))
             })
             .map(|(index, _)| index)?;
+        let chosen = &self.ordered[index];
+        let reason = if preferred == Some(chosen.key.as_str()) {
+            "affiliated_hit"
+        } else if preferred.is_some() {
+            "affiliated_migrate"
+        } else if !chosen.amber
+            && self
+                .ordered
+                .iter()
+                .any(|c| c.amber && c.target.priority >= chosen.target.priority)
+        {
+            "fresh_overflow"
+        } else if latency && explore {
+            "latency_explore"
+        } else if latency {
+            "latency_preference"
+        } else {
+            "traffic"
+        };
+        tracing::trace!(reason, "route scheduler choice");
         let RouteCandidate {
             target,
             key,
@@ -1462,7 +1640,7 @@ impl RouteAttemptPolicy {
 
     /// Epoch of the target generation currently selected by this policy.
     /// Callers pass it to `RoutePolicyState::record_success` and
-    /// `RouteAttemptReservation` so stale in-flight attempts cannot rewrite
+    /// `AttemptLease` so stale in-flight attempts cannot rewrite
     /// newer state.
     pub fn current_epoch(&self) -> u64 {
         self.current_epoch
@@ -1473,11 +1651,11 @@ impl RouteAttemptPolicy {
         self.current_probe || self.current_exception
     }
 
-    pub fn record_failure(
+    pub fn finish_failure(
         &mut self,
         target: &SelectedTarget,
         failure: AttemptFailureSignal,
-    ) -> AttemptFailureDisposition {
+    ) -> FailureAction {
         self.record_failure_at(target, failure, self.state.now_ms(), rand::random())
     }
 
@@ -1487,7 +1665,7 @@ impl RouteAttemptPolicy {
         failure: AttemptFailureSignal,
         now_ms: u64,
         jitter_sample: f64,
-    ) -> AttemptFailureDisposition {
+    ) -> FailureAction {
         let AttemptFailureSignal {
             kind,
             client_output_committed,
@@ -1498,7 +1676,7 @@ impl RouteAttemptPolicy {
             AiErrorKind::ContextLengthExceeded | AiErrorKind::ContentFiltered
         ) {
             self.skip_current();
-            return AttemptFailureDisposition::Stop;
+            return FailureAction::Stop;
         }
         let retry_after = retry_after_policy(target, retry_after);
         let retry_after_wait = match retry_after {
@@ -1520,7 +1698,7 @@ impl RouteAttemptPolicy {
         // 调用方只传入上游失败；除已提交输出和请求级错误外，任何上游错误都换 Target。
         if client_output_committed {
             self.skip_current();
-            return AttemptFailureDisposition::Stop;
+            return FailureAction::Stop;
         }
         if !self.current_probe
             && !self.current_exception
@@ -1535,10 +1713,10 @@ impl RouteAttemptPolicy {
                 .saturating_mul(1_u64 << (failures - 1).min(5))
                 .min(60_000);
             let delay = retry_after_wait.unwrap_or_else(|| jitter(base_ms, jitter_sample));
-            return AttemptFailureDisposition::RetrySame { delay };
+            return FailureAction::RetrySame { delay };
         }
         self.skip_current();
-        AttemptFailureDisposition::TryNextTarget
+        FailureAction::TryNextTarget
     }
 
     /// 4-category Worker execution error classification per ADR-0070:
@@ -1551,17 +1729,17 @@ impl RouteAttemptPolicy {
         target: &SelectedTarget,
         error: &TaskError,
         client_output_committed: bool,
-    ) -> AttemptFailureDisposition {
+    ) -> FailureAction {
         match error.effective_category() {
             TaskErrorCategory::CapacityOrState => {
                 self.skip_current();
-                AttemptFailureDisposition::TryNextTarget
+                FailureAction::TryNextTarget
             }
             TaskErrorCategory::CallerInvalidInput | TaskErrorCategory::AuthorizationOrCancelled => {
                 self.skip_current();
-                AttemptFailureDisposition::Stop
+                FailureAction::Stop
             }
-            TaskErrorCategory::ExecutionFailure => self.record_failure(
+            TaskErrorCategory::ExecutionFailure => self.finish_failure(
                 target,
                 AttemptFailureSignal {
                     kind: AiErrorKind::ServerError,
@@ -1682,49 +1860,49 @@ fn traffic_score(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PeakEwma {
+    ms: f64,
+    at: Instant,
+}
+impl PeakEwma {
+    fn sample(prev: Option<Self>, sample: f64, at: Instant) -> Self {
+        let ms = prev.map_or(sample, |old| {
+            let decay = (-at.saturating_duration_since(old.at).as_secs_f64() / 10.0).exp();
+            sample + (old.ms - sample).max(0.0) * decay
+        });
+        Self { ms, at }
+    }
+}
+
+fn rendezvous(anchor: &[u8; 32], key: &str, weight: f64) -> f64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(anchor)
+        .chain_update(key.as_bytes())
+        .finalize();
+    let u = u64::from_be_bytes(digest[..8].try_into().expect("digest prefix"));
+    -(((u >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)).ln() / weight
+}
+
 fn latency_score(purpose: RoutePurpose, snapshot: &TargetSchedulingSnapshot) -> Option<f64> {
     if snapshot.successes_1h < 20 || snapshot.attempts_1h == 0 {
         return None;
     }
-    let success_rate = snapshot.successes_1h as f64 / snapshot.attempts_1h as f64;
-    match purpose {
-        RoutePurpose::Inference => {
-            let (Some(successful_output_tokens), Some(successful_upstream_ms)) = (
-                snapshot.successful_output_tokens_1h,
-                snapshot.successful_upstream_ms_1h,
-            ) else {
-                return None;
-            };
-            if successful_upstream_ms <= 0 {
-                return None;
-            }
-            let output_tokens_per_second =
-                successful_output_tokens as f64 / (successful_upstream_ms as f64 / 1_000.0);
-            Some(success_rate * output_tokens_per_second)
-        }
-        RoutePurpose::AudioSpeech => {
-            let total_ms = snapshot
-                .successful_first_token_ms_1h
-                .or(snapshot.successful_upstream_ms_1h)?;
-            if total_ms <= 0 {
-                return None;
-            }
-            let avg_secs = (total_ms as f64 / snapshot.successes_1h as f64) / 1_000.0;
-            Some(success_rate / avg_secs)
-        }
-        RoutePurpose::ImageGeneration
-        | RoutePurpose::Embedding
-        | RoutePurpose::Rerank
-        | RoutePurpose::AudioTranscription
-        | RoutePurpose::WebSearch => {
-            let total_ms = snapshot.successful_upstream_ms_1h?;
-            if total_ms <= 0 {
-                return None;
-            }
-            let avg_secs = (total_ms as f64 / snapshot.successes_1h as f64) / 1_000.0;
-            Some(success_rate / avg_secs)
-        }
-    }
+    let (total, n) =
+        if purpose == RoutePurpose::Inference && snapshot.successful_first_token_ms_1h.is_some() {
+            (
+                snapshot.successful_first_token_ms_1h?,
+                snapshot.first_token_samples,
+            )
+        } else {
+            (
+                snapshot.successful_upstream_ms_1h?,
+                snapshot.duration_samples,
+            )
+        };
+    let n = n.unwrap_or(snapshot.successes_1h);
+    (total > 0 && n > 0).then_some(total as f64 / n as f64)
 }
 
 fn transient_failure(kind: &AiErrorKind) -> bool {
@@ -1933,6 +2111,93 @@ mod tests {
             .map(|(provider, _)| provider.into())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn mixed_capacity_overflows_to_green_but_preserves_affinity() {
+        let rpm = crate::rpm::RouteScheduler::default();
+        rpm.apply_provider_limit("small", Some(20));
+        rpm.apply_provider_limit("large", Some(1000));
+        let targets = [target("small", 10), target("large", 0)];
+        let make = |ctx| {
+            let mut p = RouteAttemptPolicy::new(
+                "traffic_equalization",
+                &targets,
+                ctx,
+                &Default::default(),
+                Default::default(),
+            );
+            p.prepare_capacity(&rpm, Instant::now(), None, None);
+            p
+        };
+        assert_eq!(
+            next_provider(&mut make(context(0))).as_deref(),
+            Some("small")
+        );
+        rpm.try_record_worker_send_if_limited(&targets[0].destination)
+            .unwrap();
+        assert_eq!(
+            next_provider(&mut make(context(0))).as_deref(),
+            Some("large")
+        );
+        let mut ctx = context(0);
+        ctx.cache_affinity_target = Some("small:model".into());
+        let mut hot = make(ctx);
+        assert_eq!(next_provider(&mut hot).as_deref(), Some("small"));
+        assert!(!hot.worth_waiting(Duration::from_secs(3), Duration::from_secs(5)));
+        assert!(hot.worth_waiting(Duration::from_millis(60), Duration::from_secs(5)));
+        rpm.try_record_worker_send_if_limited(&targets[0].destination)
+            .unwrap();
+        assert_eq!(
+            rpm.is_target_rpm_blocked(&to_selected(&targets[0], None), Instant::now()),
+            Some(Instant::now() + Duration::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn hrw_tracks_mixed_capacity_and_peak_ewma_decays() {
+        let small = (0u64..10000)
+            .filter(|i| {
+                let mut seed = [0; 32];
+                seed[..8].copy_from_slice(&i.to_be_bytes());
+                rendezvous(&seed, "small", 20.0) < rendezvous(&seed, "large", 1000.0)
+            })
+            .count();
+        assert!((140..260).contains(&small), "{small}");
+        let now = Instant::now();
+        let normal = PeakEwma::sample(None, 100., now);
+        let peak = PeakEwma::sample(Some(normal), 2000., now);
+        assert_eq!(peak.ms, 2000.);
+        assert!(PeakEwma::sample(Some(peak), 100., now + Duration::from_secs(60)).ms < 110.);
+    }
+
+    #[test]
+    fn latency_spreads_concurrency_and_explores_after_slow_peak() {
+        let state = RoutePolicyState::default();
+        let targets = [target("a", 0), target("b", 0)];
+        let make = || {
+            RouteAttemptPolicy::new(
+                "latency_preference",
+                &targets,
+                context(0),
+                &Default::default(),
+                state.clone(),
+            )
+        };
+        {
+            let mut policy = make();
+            assert_eq!(next_provider(&mut policy).as_deref(), Some("a"));
+            assert_eq!(next_provider(&mut policy).as_deref(), Some("b"));
+        }
+        state.record_first_token("a:model", 0, 100);
+        state.record_first_token("b:model", 0, 150);
+        let mut first = make();
+        assert_eq!(next_provider(&mut first).as_deref(), Some("a"));
+        assert_eq!(next_provider(&mut make()).as_deref(), Some("b"));
+        drop(first);
+        state.record_first_token("a:model", 0, 2000);
+        assert_eq!(next_provider(&mut make()).as_deref(), Some("b"));
+        assert!((0..64).any(|_| next_provider(&mut make()).as_deref() == Some("a")));
+    }
+
     #[test]
     fn route_scheduling_prepared_uncached_requests_spread_despite_history() {
         let state = RoutePolicyState::default();
@@ -2027,7 +2292,7 @@ mod tests {
                 let epoch = policy.current_epoch();
                 policy.accept_current();
                 state
-                    .record_success(&request, &selected_target_key(&target), epoch)
+                    .finish_success(&request, &selected_target_key(&target), epoch)
                     .await;
             }
         }
@@ -2234,7 +2499,7 @@ mod tests {
         let mut first_context = context(0);
         first_context.conversation = Some(identity.clone());
         state
-            .record_success(&first_context, "conversation:model", 0)
+            .finish_success(&first_context, "conversation:model", 0)
             .await;
 
         let mut next_context = context(1);
@@ -2271,7 +2536,7 @@ mod tests {
         recorded_context.conversation =
             Some(ConversationIdentity::GenerationParent("parent-a".into()));
         state
-            .record_success(&recorded_context, "affinity:model", 0)
+            .finish_success(&recorded_context, "affinity:model", 0)
             .await;
 
         for (principal, route_id, identity) in [
@@ -2317,7 +2582,7 @@ mod tests {
         let identity = ConversationIdentity::GenerationParent("parent-ttl".into());
         let mut ctx = context(0);
         ctx.conversation = Some(identity.clone());
-        state.record_success(&ctx, "affinity:model", 0).await;
+        state.finish_success(&ctx, "affinity:model", 0).await;
 
         assert_eq!(
             state
@@ -2351,7 +2616,7 @@ mod tests {
                 "parent-{i}"
             )));
             state
-                .record_success(&entry_ctx, &format!("target-{i}:model"), 0)
+                .finish_success(&entry_ctx, &format!("target-{i}:model"), 0)
                 .await;
         }
         assert_eq!(
@@ -2371,7 +2636,7 @@ mod tests {
         let mut ctx = context(0);
         ctx.conversation = Some(identity.clone());
 
-        writer.record_success(&ctx, "affinity:model", 0).await;
+        writer.finish_success(&ctx, "affinity:model", 0).await;
 
         assert_eq!(
             reader
@@ -2541,16 +2806,16 @@ mod tests {
                     target_key: "slow:model".into(),
                     attempts_1h: 20,
                     successes_1h: 20,
-                    successful_output_tokens_1h: Some(2_000),
-                    successful_upstream_ms_1h: Some(20_000),
+                    successful_first_token_ms_1h: Some(20_000),
+                    successful_upstream_ms_1h: Some(10_000),
                     ..Default::default()
                 },
                 TargetSchedulingSnapshot {
                     target_key: "fast:model".into(),
                     attempts_1h: 25,
                     successes_1h: 20,
-                    successful_output_tokens_1h: Some(4_000),
-                    successful_upstream_ms_1h: Some(10_000),
+                    successful_first_token_ms_1h: Some(10_000),
+                    successful_upstream_ms_1h: Some(20_000),
                     ..Default::default()
                 },
             ],
@@ -2572,7 +2837,7 @@ mod tests {
                     input_tokens_1h: Some(100),
                     attempts_1h: 20,
                     successes_1h: 20,
-                    successful_output_tokens_1h: Some(2_000),
+                    successful_first_token_ms_1h: Some(500),
                     successful_upstream_ms_1h: Some(1_000),
                     ..Default::default()
                 },
@@ -2580,7 +2845,7 @@ mod tests {
                     target_key: "cold:model".into(),
                     attempts_1h: 19,
                     successes_1h: 19,
-                    successful_output_tokens_1h: Some(19_000),
+                    successful_first_token_ms_1h: Some(900),
                     successful_upstream_ms_1h: Some(1_000),
                     ..Default::default()
                 },
@@ -2619,7 +2884,7 @@ mod tests {
                 10,
                 1.0,
             ),
-            AttemptFailureDisposition::RetrySame {
+            FailureAction::RetrySame {
                 delay: Duration::from_millis(3_150)
             }
         );
@@ -2634,7 +2899,7 @@ mod tests {
                 1_000,
                 1.0,
             ),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert_eq!(next_provider(&mut policy).as_deref(), Some("fallback"));
 
@@ -2684,7 +2949,7 @@ mod tests {
                 10,
                 0.5,
             ),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert_eq!(next_provider(&mut policy).as_deref(), Some("backup"));
 
@@ -2723,7 +2988,7 @@ mod tests {
                     0,
                     1.0,
                 ),
-                AttemptFailureDisposition::RetrySame {
+                FailureAction::RetrySame {
                     delay: Duration::from_millis(delay_ms),
                 }
             );
@@ -2739,7 +3004,7 @@ mod tests {
                 0,
                 1.0,
             ),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
     }
 
@@ -2761,7 +3026,7 @@ mod tests {
             for delay_ms in expected_ms {
                 assert_eq!(
                     policy.record_failure_at(&flaky, failure(AiErrorKind::ServerError), 0, sample,),
-                    AttemptFailureDisposition::RetrySame {
+                    FailureAction::RetrySame {
                         delay: Duration::from_millis(delay_ms),
                     },
                     "jitter sample {sample}",
@@ -2793,7 +3058,7 @@ mod tests {
                 0,
                 0.0,
             ),
-            AttemptFailureDisposition::RetrySame {
+            FailureAction::RetrySame {
                 delay: Duration::from_secs(9)
             }
         );
@@ -2808,7 +3073,7 @@ mod tests {
                 0,
                 0.0,
             ),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
     }
 
@@ -2906,9 +3171,9 @@ mod tests {
                             0.0,
                         ),
                         if cooling {
-                            AttemptFailureDisposition::TryNextTarget
+                            FailureAction::TryNextTarget
                         } else {
-                            AttemptFailureDisposition::RetrySame {
+                            FailureAction::RetrySame {
                                 delay: Duration::from_millis(wait_ms),
                             }
                         },
@@ -2967,7 +3232,7 @@ mod tests {
                 0,
                 0.0,
             ),
-            AttemptFailureDisposition::Stop
+            FailureAction::Stop
         );
         for kind in [
             AiErrorKind::ContextLengthExceeded,
@@ -2984,7 +3249,7 @@ mod tests {
                     0,
                     0.0,
                 ),
-                AttemptFailureDisposition::Stop
+                FailureAction::Stop
             );
         }
     }
@@ -3013,7 +3278,7 @@ mod tests {
                     0,
                     0.0,
                 ),
-                AttemptFailureDisposition::TryNextTarget,
+                FailureAction::TryNextTarget,
                 "{kind}"
             );
             assert_eq!(
@@ -3057,7 +3322,7 @@ mod tests {
                         attempt * 1_000,
                         0.0,
                     ),
-                    AttemptFailureDisposition::TryNextTarget,
+                    FailureAction::TryNextTarget,
                     "{kind} #{attempt}"
                 );
                 assert_eq!(next_provider(&mut policy).as_deref(), Some("fallback"));
@@ -3108,12 +3373,12 @@ mod tests {
             for _ in 0..DEFAULT_TARGET_RETRY_BUDGET {
                 assert!(matches!(
                     policy.record_failure_at(&selected, failure(kind.clone()), 0, 0.0),
-                    AttemptFailureDisposition::RetrySame { .. }
+                    FailureAction::RetrySame { .. }
                 ));
             }
             assert_eq!(
                 policy.record_failure_at(&selected, failure(kind), 0, 0.0),
-                AttemptFailureDisposition::TryNextTarget
+                FailureAction::TryNextTarget
             );
             assert_eq!(
                 state.target_status("flaky:model").state,
@@ -3146,12 +3411,12 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(
                 request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
-                AttemptFailureDisposition::RetrySame { .. }
+                FailureAction::RetrySame { .. }
             ));
         }
         assert_eq!(
             request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert_eq!(
             next_provider(&mut policy_at(&state, &targets, 0)).as_deref(),
@@ -3169,7 +3434,7 @@ mod tests {
         let selected = first.next_healthy().expect("target");
         assert!(matches!(
             first.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
-            AttemptFailureDisposition::RetrySame { .. }
+            FailureAction::RetrySame { .. }
         ));
         drop(first);
 
@@ -3179,7 +3444,7 @@ mod tests {
             Some("recovering")
         );
         state
-            .record_success(
+            .finish_success(
                 successful.context(),
                 "recovering:model",
                 successful.current_epoch(),
@@ -3192,7 +3457,7 @@ mod tests {
         assert_eq!(selected.provider_id().unwrap().as_str(), "recovering");
         assert!(matches!(
             request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
-            AttemptFailureDisposition::RetrySame { .. }
+            FailureAction::RetrySame { .. }
         ));
         drop(request);
         // 取消另一个已选中但尚未完成的请求，不应抹去上一次失败。
@@ -3203,7 +3468,7 @@ mod tests {
         let selected = last.next_healthy().expect("last available attempt");
         assert_eq!(
             last.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert_eq!(
             next_provider(&mut policy_at(&state, &targets, 0)).as_deref(),
@@ -3249,7 +3514,7 @@ mod tests {
         assert_eq!(next_provider(&mut request).as_deref(), Some("recovering"));
         assert!(matches!(
             request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
-            AttemptFailureDisposition::RetrySame { .. }
+            FailureAction::RetrySame { .. }
         ));
         assert!(!state.try_record_recovery_failure("recovering:model", 0, 2, 120_000));
         assert_eq!(
@@ -3258,7 +3523,7 @@ mod tests {
         );
         assert_eq!(
             request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert_eq!(
             next_provider(&mut policy_at(&state, &targets, 0)).as_deref(),
@@ -3276,7 +3541,7 @@ mod tests {
         let selected = opener.next_healthy().expect("initial target");
         assert_eq!(
             opener.record_failure_at(&selected, failure(AiErrorKind::QuotaExceeded), 10_000, 0.0),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         (state, targets)
     }
@@ -3293,7 +3558,7 @@ mod tests {
         assert_eq!(selected.provider_id().unwrap().as_str(), "recovering");
         assert_eq!(
             probe.record_failure_at(&selected, failure(AiErrorKind::Timeout), 11_000, 0.0),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert_eq!(
             state.target_status_at("recovering:model", 11_000),
@@ -3316,7 +3581,7 @@ mod tests {
                 12_000,
                 0.0
             ),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert_eq!(
             next_provider(&mut policy_at(&state, &targets, 12_999)).as_deref(),
@@ -3368,7 +3633,7 @@ mod tests {
         let mut probe = policy_at(&state, &targets, 11_000);
         assert_eq!(next_provider(&mut probe).as_deref(), Some("recovering"));
         state
-            .record_success(probe.context(), "recovering:model", probe.current_epoch())
+            .finish_success(probe.context(), "recovering:model", probe.current_epoch())
             .await;
         probe.accept_current();
         assert_eq!(
@@ -3406,7 +3671,7 @@ mod tests {
             Some("recovering")
         );
         state
-            .record_success(&old_context, "recovering:model", old_epoch)
+            .finish_success(&old_context, "recovering:model", old_epoch)
             .await;
         state.record_failure("recovering:model", old_epoch, 0, 1_000);
         assert_eq!(
@@ -3441,15 +3706,15 @@ mod tests {
         let selected = opener.next_healthy().expect("concurrent request");
         assert!(matches!(
             old.record_failure_at(&old_target, failure(AiErrorKind::Timeout), 10_000, 0.0),
-            AttemptFailureDisposition::RetrySame { .. }
+            FailureAction::RetrySame { .. }
         ));
         assert_eq!(
             opener.record_failure_at(&selected, failure(AiErrorKind::QuotaExceeded), 10_000, 0.0),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert!(old.retry_current());
         state
-            .record_success(old.context(), "recovering:model", original_epoch)
+            .finish_success(old.context(), "recovering:model", original_epoch)
             .await;
         assert_eq!(
             state.target_status_at("recovering:model", 10_001).state,
@@ -3458,10 +3723,10 @@ mod tests {
         let exception_epoch = old.current_epoch();
         assert_eq!(
             old.record_failure_at(&old_target, failure(AiErrorKind::Timeout), 10_001, 0.0),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         state
-            .record_success(old.context(), "recovering:model", exception_epoch)
+            .finish_success(old.context(), "recovering:model", exception_epoch)
             .await;
         assert_eq!(
             state.target_status_at("recovering:model", 10_002).state,
@@ -3481,7 +3746,7 @@ mod tests {
         let selected = opener.next_healthy().expect("target");
         assert_eq!(
             opener.record_failure_at(&selected, failure(AiErrorKind::Timeout), 10_000, 0.0),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert_eq!(
             state.target_status("recovering:model").state,
@@ -3551,7 +3816,7 @@ mod tests {
                 0,
                 0.0,
             ),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         drop(opener);
 
@@ -3920,8 +4185,7 @@ mod tests {
             k_slow
         );
 
-        // 2. >= 20 samples on AudioSpeech ranks by success_rate / avg_ttfb_secs (ignoring slower E2E):
-        //    w_fast: 1.0 / 0.1s = 10.0; w_slow: 1.0 / 0.5s = 2.0 (even though w_slow has lower E2E).
+        // AudioSpeech 与其他独立能力统一以完整请求耗时排序。
         let tts_snapshot = RouteSchedulingSnapshot {
             targets: vec![
                 TargetSchedulingSnapshot {
@@ -3955,8 +4219,8 @@ mod tests {
             RoutePolicyState::default(),
         );
         assert_eq!(
-            selected_target_key(&tts_policy.next_healthy().expect("fast TTFB target")),
-            k_fast
+            selected_target_key(&tts_policy.next_healthy().expect("fast E2E target")),
+            k_slow
         );
 
         // 3. >= 20 samples on AudioTranscription ranks by success_rate / avg_e2e_secs (E2E):
@@ -4004,7 +4268,7 @@ mod tests {
                     &TaskError::new(TaskErrorCode::ExecutionFailed, "failed"),
                     false
                 ),
-                AttemptFailureDisposition::TryNextTarget
+                FailureAction::TryNextTarget
             );
             assert_eq!(
                 state.target_status_at(&key, 39_999).cooldown_remaining_ms,
@@ -4059,7 +4323,7 @@ mod tests {
                     &TaskError::new(code, "busy/draining"),
                     false,
                 ),
-                AttemptFailureDisposition::TryNextTarget
+                FailureAction::TryNextTarget
             );
             assert_eq!(
                 state.target_status(&k_primary).state,
@@ -4093,7 +4357,7 @@ mod tests {
                     &TaskError::new(code, "non-hardware stop"),
                     false,
                 ),
-                AttemptFailureDisposition::Stop
+                FailureAction::Stop
             );
             assert_eq!(
                 state.target_status(&k_primary).state,
@@ -4116,7 +4380,7 @@ mod tests {
                 &TaskError::new(TaskErrorCode::EngineCrashed, "segfault"),
                 false,
             ),
-            AttemptFailureDisposition::RetrySame { .. }
+            FailureAction::RetrySame { .. }
         ));
         assert_eq!(
             state.target_status(&k_primary).state,
@@ -4128,7 +4392,7 @@ mod tests {
                 &TaskError::new(TaskErrorCode::Oom, "cuda oom"),
                 false,
             ),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         assert_eq!(
             state.target_status_at(&k_primary, 3_000),
@@ -4154,7 +4418,7 @@ mod tests {
                 &TaskError::new(TaskErrorCode::ExecutionFailed, "stream abort"),
                 true,
             ),
-            AttemptFailureDisposition::Stop
+            FailureAction::Stop
         );
     }
 

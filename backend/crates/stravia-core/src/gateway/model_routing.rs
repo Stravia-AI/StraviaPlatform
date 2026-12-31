@@ -24,15 +24,18 @@ pub trait AllowanceSuspensionObserver: Send + Sync {
 impl Gateway {
     pub fn refresh_model_routing_holds(&self) {
         if let Some(source) = self.model_routing_hold_provider.get() {
-            self.route_policy_state
+            self.rpm_admission
+                .policy
                 .model_routing_holds
                 .store(Arc::new(source.active_holds()));
+            self.rpm_admission.targets_changed();
         }
     }
     pub fn model_routing_holds(&self) -> Arc<ModelRoutingHolds> {
-        self.route_policy_state.model_routing_holds.load_full()
+        self.rpm_admission.policy.model_routing_holds.load_full()
     }
     pub fn notify_allowance_suspension_changed(&self, provider_id: &str, model_id: Option<&str>) {
+        self.rpm_admission.targets_changed();
         if let Some(observer) = self.allowance_suspension_observer.get() {
             observer.on_changed(provider_id, model_id)
         }

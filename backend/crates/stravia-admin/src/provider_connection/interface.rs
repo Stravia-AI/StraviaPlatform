@@ -312,6 +312,7 @@ mod tests {
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Map::new(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             }))
             .await?;
@@ -357,6 +358,7 @@ mod tests {
                         value: "test-key".into(),
                     },
                     vendor_options: Map::new(),
+                    rpm_limit: None,
                     proxy_mode: "none".into(),
                 },
                 authorization_id: None,
@@ -390,6 +392,7 @@ mod tests {
                     value: "test-key".into(),
                 },
                 vendor_options: Map::new(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             }))
             .await?;
@@ -473,6 +476,7 @@ mod tests {
                     values: BTreeMap::from([("unknown".into(), json!("secret"))]),
                 },
                 vendor_options: Map::new(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             }))
             .await
@@ -494,6 +498,7 @@ mod tests {
                     values: BTreeMap::from([("apiKey".into(), json!("first"))]),
                 },
                 vendor_options: Map::new(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             }))
             .await?;
@@ -554,6 +559,7 @@ mod tests {
                     value: "sk-fixture".into(),
                 },
                 vendor_options: Map::new(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             }))
             .await?;
@@ -615,6 +621,7 @@ mod tests {
                     value: "sk-oai".into(),
                 },
                 vendor_options: Map::new(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             }))
             .await?;
@@ -686,6 +693,7 @@ mod tests {
                 value: "test-key".into(),
             },
             vendor_options: Map::new(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         };
 
@@ -722,6 +730,7 @@ mod tests {
                     value: "test-key".into(),
                 },
                 vendor_options: Map::new(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             }))
             .await?;
@@ -761,6 +770,7 @@ mod tests {
                     value: "test-key".into(),
                 },
                 vendor_options: Map::new(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             }))
             .await?;
@@ -824,6 +834,7 @@ mod tests {
                 value: "test-key".into(),
             },
             vendor_options: Map::new(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         };
         let primary = admin.create_provider(save("Primary Connection")).await?;

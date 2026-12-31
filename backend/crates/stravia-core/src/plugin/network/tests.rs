@@ -320,11 +320,11 @@ async fn regex_policy_reauthorizes_http_redirect_before_sending() {
 
 #[tokio::test]
 async fn optional_followup_get_respects_rpm_without_failing_the_primary_send() {
-    use crate::rpm::{DestinationKey, RpmConfig, SendAdmission, TargetAdmission};
+    use crate::rpm::{DestinationKey, RouteScheduler, RpmConfig, SendAdmission};
     use stravia_runtime_contract::Deadline;
 
-    let admission = TargetAdmission::default();
-    admission.configure(RpmConfig::from_setting(Some(
+    let admission = RouteScheduler::default();
+    admission.apply_capacity_config(RpmConfig::from_setting(Some(
         r#"{"preferred_wait_ms":0,"total_wait_ms":0,"destinations":[{"provider_id":"p","model":"m","rpm_limit":1}]}"#,
     )).unwrap());
     let send = SendAdmission {

@@ -2115,6 +2115,7 @@ mod responses_option_continuation {
                     value: "test-key".into(),
                 },
                 vendor_options,
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await

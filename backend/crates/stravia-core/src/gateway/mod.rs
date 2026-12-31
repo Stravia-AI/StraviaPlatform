@@ -130,12 +130,11 @@ pub struct Gateway {
     pub(crate) instance_window: Arc<crate::instance_window::Window>,
     pub principal_admission: Arc<admission::PrincipalAdmission>,
     pub project_admission: Arc<admission::ProjectAdmission>,
-    pub rpm_admission: crate::rpm::TargetAdmission,
+    pub rpm_admission: crate::rpm::RouteScheduler,
     pub model_cache: Arc<ArcSwap<router::RouteCache>>,
     /// 串行化 `model_cache` 写替换，防止并发重载或恢复写回以旧快照覆盖新快照；读路径完全无锁。
     model_cache_write: Arc<tokio::sync::Mutex<()>>,
     pub(crate) cache_affinity: router::cache_affinity::RouteAffinityStore,
-    pub route_policy_state: router::RoutePolicyState,
     /// Current custom-currency snapshot; replaced after a committed admin write.
     pub custom_currency: Arc<ArcSwapOption<crate::pricing::CustomCurrency>>,
     pub observation: interaction_observation::InteractionObservation,
@@ -227,7 +226,6 @@ impl Gateway {
             model_cache: Arc::clone(&self.model_cache),
             model_cache_write: Arc::clone(&self.model_cache_write),
             cache_affinity: self.cache_affinity.clone(),
-            route_policy_state: self.route_policy_state.clone(),
             custom_currency: Arc::clone(&self.custom_currency),
             observation: self.observation.clone(),
             retention: self.retention.clone(),

@@ -280,6 +280,7 @@ async fn connection(
                 )]),
             },
             vendor_options: options,
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;

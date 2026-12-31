@@ -1386,6 +1386,7 @@ async fn unknown_and_forced_native_image_generation_never_use_platform_substitut
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

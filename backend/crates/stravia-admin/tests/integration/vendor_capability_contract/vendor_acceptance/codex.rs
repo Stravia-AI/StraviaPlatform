@@ -44,6 +44,7 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "oauth".into(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -725,6 +726,7 @@ async fn manually_installed_codex_component_continues_client_tool_results_on_one
             "websocket_url":format!("{}/responses", upstream.url.replacen("http://", "ws://", 1))
         }).to_string(),
         auth_mode: "oauth".into(),
+        rpm_limit: None,
         proxy_mode: "none".to_string(),
     }).await?;
     harness

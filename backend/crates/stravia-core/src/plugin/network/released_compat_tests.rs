@@ -112,6 +112,7 @@ async fn released_component_uses_real_native_http_and_websocket() -> anyhow::Res
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

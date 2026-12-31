@@ -602,6 +602,7 @@ async fn main() -> anyhow::Result<()> {
                 value: "dummy".to_string(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

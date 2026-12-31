@@ -315,6 +315,7 @@ mod tests {
                     value: "provider-secret".into(),
                 },
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await
@@ -654,6 +655,7 @@ mod tests {
                     value: "provider-secret".into(),
                 },
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await
@@ -1019,6 +1021,7 @@ mod tests {
                     value: "provider-secret".into(),
                 },
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await
@@ -1315,6 +1318,7 @@ mod tests {
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await

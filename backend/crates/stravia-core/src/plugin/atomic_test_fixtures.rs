@@ -16,6 +16,7 @@ pub(super) fn provider(name: &str, vendor: &str) -> CreateProviderRecord {
         adapter_credentials: "{}".into(),
         vendor_options: "{}".into(),
         auth_mode: "apikey".into(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     }
 }

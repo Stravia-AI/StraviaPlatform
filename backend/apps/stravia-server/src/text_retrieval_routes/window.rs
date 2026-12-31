@@ -540,7 +540,8 @@ async fn competing_reservations(config: GatewayConfig, reduce: bool) -> anyhow::
     let (mut worker, key) = competing_targets(&app).await?;
     let previous = i64::from(reduce);
     if reduce {
-        app.rpm(&worker, "dense", 3).await?;
+        // 30 RPM 的初始突发容量为 3，允许一笔已发送和两笔并发预留。
+        app.rpm(&worker, "dense", 30).await?;
         let (sent, served) =
             tokio::join!(app.send_text(EMBED, &key).send(), serve_one(&mut worker));
         served?;
@@ -549,10 +550,14 @@ async fn competing_reservations(config: GatewayConfig, reduce: bool) -> anyhow::
     assert_eq!(app.window().await?["total"], previous);
     let pool = app.gateway.postgres_pool().unwrap();
     let mut lock = pool.begin_write().await?;
-    let blocker: i32 =
-        sqlx::query_scalar("SELECT pg_backend_pid() FROM instance_window_clock FOR UPDATE")
-            .fetch_one(&mut *lock)
-            .await?;
+    let blocker: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM instance_window_shard_state ORDER BY shard_id FOR UPDATE",
+    )
+    .fetch_all(&mut *lock)
+    .await?
+    .into_iter()
+    .next()
+    .expect("window initialized by admin read");
     let first = tokio::spawn(app.send_text(EMBED, &key).send());
     let second = tokio::spawn(app.send_text(EMBED, &key).send());
     // 不同目的地也能同时走到实例锁，不应被全局 RPM 锁串行化。
@@ -1181,16 +1186,15 @@ pub(super) async fn on_postgres<F>(run: impl FnOnce(GatewayConfig) -> F) -> anyh
 where
     F: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
-    let db = stravia_core::test_support::IsolatedPostgresSchema::connect_latest(
+    let db = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(
         &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
-        "text_window",
-        2,
+        &[],
     )
     .await?;
     let mut config = GatewayConfig::default();
     config.storage.backend = stravia_core::config::StorageBackendKind::Postgres;
-    config.storage.postgres.url = Some(db.isolated_url()?);
+    config.storage.postgres.url = Some(db.database_url().to_owned());
     let result = tokio::spawn(run(config)).await;
-    db.close().await?;
+    db.cleanup().await?;
     result?
 }

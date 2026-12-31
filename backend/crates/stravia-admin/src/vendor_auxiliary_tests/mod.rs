@@ -367,6 +367,7 @@ async fn create_vendor_provider(
             },
             credential,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -517,6 +518,7 @@ async fn synthetic_oauth_connection(
         },
         credential: ProviderCredentialInput::None,
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     };
     let provider = if let Some(source) = source {
@@ -751,6 +753,7 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
                 vendor_options: BTreeMap::from([("workspace".into(), json!("schedule-workspace"))])
                     .into_iter()
                     .collect(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             },
         )
@@ -1067,6 +1070,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             },
         )
@@ -1118,6 +1122,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             },
         )
@@ -1166,6 +1171,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             },
         )
@@ -1211,6 +1217,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             },
         )

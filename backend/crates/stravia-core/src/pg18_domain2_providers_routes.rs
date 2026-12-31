@@ -36,6 +36,7 @@ fn input(name: &str) -> CreateProviderRecord {
         adapter_credentials: json!({"enabled":true}).to_string(),
         vendor_options: json!({"nested":[1,2]}).to_string(),
         auth_mode: "apikey".into(),
+        rpm_limit: None,
         proxy_mode: "system".into(),
     }
 }

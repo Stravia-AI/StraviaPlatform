@@ -17,7 +17,7 @@ use crate::model_turn::{CanonicalEvent, ModelTurnError};
 use crate::plugin::{
     VendorCallContext, VendorEvent, VendorExecution, VendorPublicationFence, VendorRequest,
 };
-use crate::router::{RouteAttemptReservation, SelectedTarget, selected_target_key};
+use crate::router::{AttemptLease, SelectedTarget, selected_target_key};
 use stravia_runtime_contract::Deadline;
 use stravia_runtime_contract::protocol::ir::{AiStreamDelta, request::MediaRoutingMode};
 use stravia_vendor_runtime::{RuntimeError, RuntimeEvent};
@@ -42,7 +42,7 @@ pub(super) struct OutputLifecycle<'a> {
     committed: bool,
     streamed: bool,
     last_publication: Option<VendorPublicationFence>,
-    reservation: Option<RouteAttemptReservation>,
+    reservation: Option<AttemptLease>,
 }
 
 impl<'a> OutputLifecycle<'a> {
@@ -147,7 +147,16 @@ impl<'a> OutputLifecycle<'a> {
         )
         .await;
         match result {
-            Ok(()) => Some(timing),
+            Ok(()) => {
+                if first_commit {
+                    self.policy.state.record_first_token(
+                        &selected_target_key(self.target),
+                        self.policy.epoch,
+                        timing,
+                    );
+                }
+                Some(timing)
+            }
             Err(error) => {
                 attempt.finish("interrupted", None, Some(error.code.clone()), None, None);
                 if first_commit && let Some(ready) = self.ready.take() {
@@ -737,7 +746,13 @@ impl Operation<'_, '_> {
             self.send_delta(delta, &publication).await?;
             if first_commit && index == 0 {
                 self.attempt.record_first_token();
-                *self.first_token_ms = Some(self.attempt.elapsed_ms());
+                let ms = self.attempt.elapsed_ms();
+                self.lifecycle.policy.state.record_first_token(
+                    &selected_target_key(self.lifecycle.target),
+                    self.lifecycle.policy.epoch,
+                    ms,
+                );
+                *self.first_token_ms = Some(ms);
                 self.lifecycle.committed = true;
                 if let Some(ready) = self.lifecycle.ready.take() {
                     let _ = ready.send(Ok(VendorDriverReady {

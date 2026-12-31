@@ -222,6 +222,7 @@ pub(super) async fn setup_web_search_gateway_with(
                 value: "test-deepseek-search-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -377,6 +378,7 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
                 value: "test-anthropic-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

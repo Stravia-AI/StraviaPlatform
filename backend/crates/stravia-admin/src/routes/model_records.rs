@@ -322,7 +322,7 @@ impl RouteModule<'_> {
         let mut statuses = Vec::with_capacity(route.targets.len());
         for target in route.targets {
             let key = stravia_core::router::persisted_target_key(&target);
-            let status = self.gw.route_policy_state.target_status(&key);
+            let status = self.gw.rpm_admission.target_status(&key);
             match target.destination {
                 stravia_core::db::identity::TargetDestination::Model {
                     provider_id,
@@ -549,7 +549,7 @@ impl RouteModule<'_> {
 
     pub(crate) async fn reload_cache(&self) -> anyhow::Result<()> {
         // Provider 删除会级联移除价格；路由重载失败也不能保留旧定价。
-        self.gw.route_policy_state.clear_pricing();
+        self.gw.rpm_admission.clear_pricing();
         let _write = self.gw.lock_model_cache_write().await;
         let fresh = stravia_core::router::RouteCache::load(self.gw.storage.routes()).await?;
         self.gw.store_model_cache(fresh);

@@ -347,6 +347,7 @@ mod tests {
                 adapter_credentials: "{}".into(),
                 vendor_options: "{}".into(),
                 auth_mode: auth_mode.into(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await

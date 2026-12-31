@@ -1262,6 +1262,7 @@ async fn codex_refresh_token_login_creates_and_binds_provider() -> anyhow::Resul
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             },
         )

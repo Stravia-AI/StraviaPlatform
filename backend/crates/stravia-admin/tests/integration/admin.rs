@@ -103,6 +103,7 @@ async fn catalog_provider_creation_resolves_runtime_fields_in_core() -> anyhow::
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -129,6 +130,7 @@ async fn catalog_provider_creation_resolves_runtime_fields_in_core() -> anyhow::
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await
@@ -207,6 +209,7 @@ async fn catalog_provider_creation_uses_declarative_cloud_configuration() -> any
                 values: azure_credentials,
             },
             vendor_options: azure_options.into_iter().collect(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -362,6 +365,7 @@ async fn catalog_provider_creation_uses_declarative_cloud_configuration() -> any
                 values: sap_credentials,
             },
             vendor_options: sap_options.into_iter().collect(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -1023,6 +1027,7 @@ async fn discovered_models_are_persisted_and_enriched_without_expanding_ids() ->
             adapter_credentials: r#"{"api_key":"sk-test"}"#.to_string(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".to_string(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -1090,6 +1095,7 @@ async fn custom_provider_sync_applies_unique_canonical_templates() -> anyhow::Re
             adapter_credentials: r#"{"apiKey":"sk-test"}"#.to_string(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".to_string(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -1163,6 +1169,7 @@ async fn custom_provider_resync_fills_bare_discovered_canonical_templates() -> a
             adapter_credentials: r#"{"apiKey":"sk-test"}"#.to_string(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".to_string(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -1284,6 +1291,7 @@ async fn upgraded_cloud_provider_can_be_edited_with_separated_fields() -> anyhow
             vendor_options:
                 r#"{"apiVersion":"2025-04-01-preview","resourceName":"legacy-resource"}"#.into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -1504,10 +1512,10 @@ async fn copy_provider_targets_adds_connected_provider_once() -> anyhow::Result<
 #[tokio::test]
 async fn copy_provider_does_not_append_targets_by_default() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
-    let original = gw
-        .admin()
-        .create_provider(api_key_provider_input("no-route-copy-provider"))
-        .await?;
+    let mut input = api_key_provider_input("no-route-copy-provider");
+    input.rpm_limit = Some(20);
+    let original = gw.admin().create_provider(input).await?;
+    assert_eq!(original.rpm_limit, Some(20));
     add_manual_provider_model(&gw, &original.id, "source-upstream-model").await?;
 
     gw.admin()
@@ -1535,15 +1543,13 @@ async fn copy_provider_does_not_append_targets_by_default() -> anyhow::Result<()
         })
         .await?;
 
-    gw.admin()
-        .connect_provider_copy(
-            &original.id,
-            uuid::Uuid::new_v4(),
-            false,
-            api_key_provider_input("another-provider"),
-            None,
-        )
+    let mut copy_input = api_key_provider_input("another-provider");
+    copy_input.rpm_limit = original.rpm_limit;
+    let (copy, _) = gw
+        .admin()
+        .connect_provider_copy(&original.id, uuid::Uuid::new_v4(), false, copy_input, None)
         .await?;
+    assert_eq!(copy.rpm_limit, None);
 
     let models = gw.admin().list_models().await?;
     assert_eq!(models.len(), 1);
@@ -1593,6 +1599,7 @@ async fn catalog_provider_uses_runtime_discovery_without_expanding_scope() -> an
             adapter_credentials: r#"{"api_key":"sk-test"}"#.to_string(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".to_string(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -1661,6 +1668,7 @@ async fn catalog_marker_on_a_live_channel_never_reaches_the_catalog() -> anyhow:
             adapter_credentials: r#"{"api_key":"sk-test"}"#.to_string(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".to_string(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -1706,6 +1714,7 @@ async fn catalog_marker_on_a_consuming_channel_still_propagates_catalog_failures
             adapter_credentials: r#"{"api_key":"sk-test"}"#.to_string(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".to_string(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -1772,6 +1781,7 @@ async fn inventory_runtime_fixture() -> anyhow::Result<(
             adapter_credentials: r#"{"apiKey":"synthetic-key"}"#.into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -2358,6 +2368,7 @@ fn api_key_provider_input(name: &str) -> CreateProvider {
             value: "sk-test".to_string(),
         },
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "system".to_string(),
     }
 }
@@ -2394,6 +2405,7 @@ async fn catalog_provider_input_for(
             value: "sk-test".to_string(),
         },
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".to_string(),
     })
 }
@@ -2452,6 +2464,7 @@ async fn saved_icon_provider(
             adapter_credentials: "{}".to_string(),
             vendor_options: "{}".to_string(),
             auth_mode: "apikey".to_string(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;

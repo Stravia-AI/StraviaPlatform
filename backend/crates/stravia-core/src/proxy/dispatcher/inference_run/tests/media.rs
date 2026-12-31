@@ -376,6 +376,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
                 value: "parent-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

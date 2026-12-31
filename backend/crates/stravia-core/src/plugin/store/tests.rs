@@ -39,6 +39,7 @@ async fn plugin_transaction_invalidates_runtime_configuration() -> anyhow::Resul
             adapter_credentials: "{}".into(),
             vendor_options: "{\"old\":true}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

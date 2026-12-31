@@ -887,6 +887,7 @@ async fn create_test_provider_with_model(
                 value: "test-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -1332,6 +1333,7 @@ async fn configure_route_with_protocol(
                     value: "test-key".into(),
                 },
                 vendor_options,
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await

@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use super::gcra::{Bucket as DestinationWindow, Rate};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use tokio::time::Instant;
 
 use super::RpmConfig;
 
+#[cfg(test)]
 const WINDOW: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
@@ -126,8 +128,9 @@ struct RootWait {
 #[cfg(test)]
 type ValidationGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
-#[derive(Clone, Default)]
-pub struct TargetAdmission {
+#[derive(Clone)]
+pub struct RouteScheduler {
+    pub(crate) policy: crate::router::RoutePolicyState,
     // 发送之间共享读侧；发布只与注册表的单次同步投递互斥，不等待数据库或节点响应。
     worker_publication: Arc<parking_lot::RwLock<()>>,
     inner: Arc<Mutex<State>>,
@@ -159,7 +162,7 @@ struct TextGate {
 }
 
 #[cfg(feature = "test-support")]
-impl TargetAdmission {
+impl RouteScheduler {
     /// 暂停本实例下一笔经过指定阶段的请求，释放或丢弃发送端后继续。
     pub fn pause_next_text_at(
         &self,
@@ -198,6 +201,7 @@ struct State {
     text_gate: Option<TextGate>,
     config: RpmConfig,
     limits: HashMap<DestinationKey, i32>,
+    providers: HashMap<String, (i32, DestinationWindow)>,
     windows: HashMap<DestinationKey, DestinationWindow>,
     waiting_roots: usize,
     version: u64,
@@ -232,37 +236,53 @@ impl WaitVersion {
     }
 }
 
-#[derive(Default)]
-struct DestinationWindow {
-    sent: VecDeque<Instant>,
-    // 选路看所有在途；提交前只和已确认资格及真实发送竞争，不能让多个旧预留互相否决。
-    pending: usize,
-    confirmed: usize,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BusyScope {
+    Provider,
+    Destination,
 }
 
-impl DestinationWindow {
-    fn blocked_until(&mut self, limit: i32, occupied: usize, now: Instant) -> Option<Instant> {
-        let limit = (limit as usize).saturating_sub(occupied);
-        if limit == 0 {
-            // 预留尚无发送时刻。取消会提前通知，提交后按真实时刻重查。
-            return Some(now + WINDOW);
-        }
-        while self
-            .sent
-            .front()
-            .is_some_and(|at| now.duration_since(*at) >= WINDOW)
-        {
-            self.sent.pop_front();
-        }
-        // 降低上限时可能需多个记录离窗，而非仅等待最早一条。
-        (self.sent.len() >= limit).then(|| self.sent[self.sent.len() - limit] + WINDOW)
+impl State {
+    fn provider(&self, key: &DestinationKey) -> Option<&(i32, DestinationWindow)> {
+        let DestinationKey::Provider { provider_id, .. } = key else {
+            return None;
+        };
+        self.providers.get(provider_id)
+    }
+
+    fn destination_limit(&self, key: &DestinationKey) -> Option<i32> {
+        self.limits.get(key).copied().or_else(|| {
+            // 仅设账号上限时，恢复中的模型独立慢启动，不拉长其他兄弟模型的间隔。
+            self.windows.get(key)?.recovered?;
+            Some(self.provider(key)?.0)
+        })
+    }
+
+    fn blocked(&self, key: &DestinationKey, now: Instant) -> Option<(Instant, BusyScope)> {
+        let provider = self
+            .provider(key)
+            .and_then(|(limit, b)| b.blocked_until(*limit, 0, now));
+        let dest = self.destination_limit(key).and_then(|limit| {
+            let b = self.windows.get(key)?;
+            b.blocked_until(limit, b.pending, now)
+        });
+        provider.max(dest).map(|at| {
+            (
+                at,
+                if provider.is_some() {
+                    BusyScope::Provider
+                } else {
+                    BusyScope::Destination
+                },
+            )
+        })
     }
 }
 
 /// 预留一次 Worker 发送资格，不持锁等待实例准入。未提交即丢弃会释放资格并唤醒等待者。
 #[must_use]
 pub(crate) struct WorkerReservation<'a> {
-    admission: &'a TargetAdmission,
+    admission: &'a RouteScheduler,
     key: Option<DestinationKey>,
     confirmed: bool,
 }
@@ -327,22 +347,22 @@ impl WorkerReservation<'_> {
     fn finish(&mut self, sent: bool) {
         let Some(key) = self.key.take() else { return };
         let mut state = self.admission.inner.lock();
-        let limited = state.limits.contains_key(&key);
+        let limit = state.limits.get(&key).copied();
         let window = state.windows.get_mut(&key).expect("reserved destination");
         window.pending -= 1;
         if self.confirmed {
             window.confirmed -= 1;
         }
-        if !limited {
-            if window.pending == 0 {
-                state.windows.remove(&key);
+        if let Some(limit) = limit {
+            if sent {
+                window.commit(limit, Instant::now());
+            } else {
+                state.version += 1;
+                drop(state);
+                self.admission.changed.notify_waiters();
             }
-        } else if sent {
-            window.sent.push_back(Instant::now());
-        } else {
-            state.version += 1;
-            drop(state);
-            self.admission.changed.notify_waiters();
+        } else if window.pending == 0 {
+            state.windows.remove(&key);
         }
     }
 }
@@ -355,7 +375,7 @@ impl Drop for WorkerReservation<'_> {
 
 #[derive(Clone, Debug)]
 pub(crate) enum AdmissionError {
-    Busy,
+    Busy(BusyScope),
     WorkerSlotBusy,
     WorkerQueueFull,
     Rejected(stravia_runtime_contract::model_turn::ModelTurnError),
@@ -370,8 +390,12 @@ impl AdmissionError {
         use stravia_runtime_contract::model_turn::ModelTurnError;
         match self {
             Self::Rejected(error) => error.clone(),
-            Self::Busy => ModelTurnError::new(
-                "target_rpm_busy",
+            Self::Busy(scope) => ModelTurnError::new(
+                if *scope == BusyScope::Provider {
+                    "provider_rpm_busy"
+                } else {
+                    "target_rpm_busy"
+                },
                 "Target RPM allowance changed before sending",
             ),
             Self::WorkerSlotBusy => ModelTurnError::new(
@@ -403,7 +427,7 @@ impl AdmissionError {
 }
 
 pub(crate) struct WorkerWaitSlotGuard {
-    admission: TargetAdmission,
+    admission: RouteScheduler,
 }
 
 impl Drop for WorkerWaitSlotGuard {
@@ -413,7 +437,36 @@ impl Drop for WorkerWaitSlotGuard {
     }
 }
 
-impl TargetAdmission {
+#[cfg(test)]
+impl Default for RouteScheduler {
+    fn default() -> Self {
+        Self::new(Default::default())
+    }
+}
+
+impl RouteScheduler {
+    pub(crate) fn new(policy: crate::router::RoutePolicyState) -> Self {
+        Self {
+            policy,
+            worker_publication: Default::default(),
+            inner: Default::default(),
+            changed: Default::default(),
+            published: Default::default(),
+            #[cfg(test)]
+            wait_started: Default::default(),
+            #[cfg(test)]
+            validation_gate: Default::default(),
+            #[cfg(test)]
+            capture_send: Default::default(),
+        }
+    }
+    pub fn target_status(&self, key: &str) -> crate::router::TargetRuntimeStatus {
+        self.policy.target_status(key)
+    }
+    pub fn clear_pricing(&self) {
+        self.policy.clear_pricing();
+    }
+
     pub(crate) fn changed_notify(&self) -> &Arc<tokio::sync::Notify> {
         &self.changed
     }
@@ -453,19 +506,9 @@ impl TargetAdmission {
         let key = DestinationKey::for_destination(destination);
         let mut state = self.inner.lock();
         if Self::next_at(&mut state, &key, Instant::now()).is_some() {
-            return Err(AdmissionError::Busy);
+            return Err(AdmissionError::Busy(BusyScope::Destination));
         }
-        if let Some(window) = state.windows.get_mut(&key) {
-            window.pending += 1;
-        } else {
-            state.windows.insert(
-                key.clone(),
-                DestinationWindow {
-                    pending: 1,
-                    ..Default::default()
-                },
-            );
-        }
+        state.windows.entry(key.clone()).or_default().pending += 1;
         Ok(WorkerReservation {
             admission: self,
             key: Some(key),
@@ -487,7 +530,7 @@ impl TargetAdmission {
     }
 
     /// 发布新配置，与 Worker 实际投递排序；单纯修改上限保留既有发送窗口。
-    pub fn configure(&self, config: RpmConfig) {
+    pub fn apply_capacity_config(&self, config: RpmConfig) {
         let mut limits = HashMap::new();
         for destination in &config.destinations {
             if let Some(limit) = destination.rpm_limit {
@@ -502,7 +545,7 @@ impl TargetAdmission {
                 return true;
             }
             // 在途资格随 guard 释放，不能在取消再启用限额时错扣另一请求的预留。
-            window.sent.clear();
+            window.reset();
             window.pending != 0
         });
         state.limits = limits;
@@ -511,6 +554,66 @@ impl TargetAdmission {
         drop(state);
         drop(publication);
         self.notify_publication();
+    }
+
+    pub(crate) fn apply_provider_limits(&self, providers: Vec<crate::db::models::Provider>) {
+        let mut state = self.inner.lock();
+        state.providers = providers
+            .into_iter()
+            .filter_map(|p| {
+                let rpm = p.rpm_limit?;
+                let bucket = state.providers.remove(&p.id).unwrap_or_default().1;
+                Some((p.id, (rpm, bucket)))
+            })
+            .collect();
+        state.publish();
+        drop(state);
+        self.notify_publication();
+    }
+
+    pub fn apply_provider_limit(&self, id: &str, limit: Option<i32>) {
+        let mut state = self.inner.lock();
+        if let Some(limit) = limit.filter(|n| *n > 0) {
+            state.providers.entry(id.into()).or_default().0 = limit;
+        } else {
+            state.providers.remove(id);
+        }
+        state.publish();
+        drop(state);
+        self.notify_publication();
+    }
+
+    pub(crate) fn capacity(
+        &self,
+        target: &crate::router::selector::SelectedTarget,
+        now: Instant,
+        recovered: Option<Instant>,
+    ) -> (bool, Option<f64>) {
+        let key = DestinationKey::for_target(target);
+        let mut state = self.inner.lock();
+        let mut pressure: f64 = 0.0;
+        let mut weight: Option<f64> = None;
+        let mut sample = |rate: Rate, p: f64| {
+            pressure = pressure.max(p);
+            let w = rate.rpm * (1.0 - p).max(0.01);
+            weight = Some(weight.map_or(w, |prev| prev.min(w)));
+        };
+        if let Some((limit, b)) = state.provider(&key) {
+            let rate = b.rate(*limit, now);
+            sample(rate, b.pressure(rate, now));
+        }
+        if let Some(limit) = state
+            .limits
+            .get(&key)
+            .copied()
+            .or_else(|| recovered.and_then(|_| state.provider(&key).map(|p| p.0)))
+        {
+            let b = state.windows.entry(key).or_default();
+            b.recovered = b.recovered.max(recovered);
+            let rate = b.rate(limit, now);
+            sample(rate, b.pressure(rate, now));
+        }
+        (pressure >= 0.8, weight)
     }
 
     pub fn targets_changed(&self) {
@@ -523,46 +626,63 @@ impl TargetAdmission {
         self.published.notify_waiters();
     }
 
-    pub(crate) fn preferred_rpm_wait_remaining(&self, root: &RootRequest, now: Instant) -> bool {
+    pub(crate) fn preferred_rpm_wait_remaining(
+        &self,
+        root: &RootRequest,
+        now: Instant,
+    ) -> Duration {
         let state = self.inner.lock();
         let wait = root.shared.wait.lock();
         let used = wait.preferred
             + wait
                 .preferred_started
                 .map_or(Duration::ZERO, |started| now - started);
-        !Duration::from_millis(state.config.preferred_wait_ms)
-            .saturating_sub(used)
-            .is_zero()
+        Duration::from_millis(state.config.preferred_wait_ms).saturating_sub(used)
     }
 
     fn next_at(state: &mut State, key: &DestinationKey, now: Instant) -> Option<Instant> {
-        let &limit = state.limits.get(key)?;
-        let window = state.windows.get_mut(key)?;
-        window.blocked_until(limit, window.pending, now)
+        state.blocked(key, now).map(|(at, _)| at)
     }
 
     pub(crate) fn version(&self) -> u64 {
         self.inner.lock().version
     }
 
+    #[cfg(test)]
     fn record_send(state: &mut State, key: &DestinationKey, now: Instant) -> Result<(), Instant> {
-        if let Some(at) = Self::next_at(state, key, now) {
-            return Err(at);
+        match Self::admit_send(state, key, now, SendPhase::FollowUp).unwrap() {
+            SendDecision::WaitUntil(at) => Err(at),
+            SendDecision::Admitted => Ok(()),
+            SendDecision::Recheck => unreachable!(),
         }
-        if state.limits.contains_key(key) {
-            if let Some(window) = state.windows.get_mut(key) {
-                window.sent.push_back(now);
-            } else {
-                state.windows.insert(
-                    key.clone(),
-                    DestinationWindow {
-                        sent: VecDeque::from([now]),
-                        ..Default::default()
-                    },
-                );
-            }
+    }
+
+    fn admit_send(
+        state: &mut State,
+        key: &DestinationKey,
+        now: Instant,
+        phase: SendPhase,
+    ) -> Result<SendDecision, AdmissionError> {
+        if let Some((at, scope)) = state.blocked(key, now) {
+            tracing::trace!(?scope, ?phase, "route scheduler busy");
+            return match phase {
+                SendPhase::Initial => Err(AdmissionError::Busy(scope)),
+                SendPhase::FollowUp => Ok(SendDecision::WaitUntil(at)),
+            };
         }
-        Ok(())
+        if let DestinationKey::Provider { provider_id, .. } = key
+            && let Some((limit, b)) = state.providers.get_mut(provider_id)
+        {
+            b.commit(*limit, now);
+        }
+        if let Some(limit) = state.destination_limit(key) {
+            state
+                .windows
+                .entry(key.clone())
+                .or_default()
+                .commit(limit, now);
+        }
+        Ok(SendDecision::Admitted)
     }
 
     /// 等待一次真正可能改变资格的事件或时间点；每次醒来重新竞争，不预扣额度。
@@ -668,7 +788,7 @@ impl TargetAdmission {
 }
 
 struct WaitGuard {
-    admission: TargetAdmission,
+    admission: RouteScheduler,
     root: RootRequest,
     preferred: bool,
     until: Instant,
@@ -697,16 +817,23 @@ impl Drop for WaitGuard {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SendPhase {
+    Initial,
+    FollowUp,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum SendDecision {
     Recheck,
     Admitted,
-    Blocked(Instant),
+    WaitUntil(Instant),
 }
 
 /// 宿主 transport 在每次真实发送前调用；重试和复用连接不能绕过目的地额度。
 #[derive(Clone)]
 pub(crate) struct SendAdmission {
-    pub(crate) admission: TargetAdmission,
+    pub(crate) admission: RouteScheduler,
     pub(crate) root: RootRequest,
     pub(crate) key: DestinationKey,
     pub(crate) cancellation: CancellationToken,
@@ -814,21 +941,18 @@ impl SendEligibility {
         if !provider.is_enabled || provider.credential_status == "invalid" {
             return Err(rejected());
         }
-        if self
-            .storage
-            .providers()
-            .account_held_provider_ids()
-            .await
-            .map_err(|error| {
-                AdmissionError::Rejected(ModelTurnError::new(
-                    "provider_unavailable",
-                    error.to_string(),
-                ))
-            })?
-            .contains(provider.id.as_str())
-        {
-            return Err(rejected());
-        }
+        let availability = crate::router::selector::RouteSchedulingSnapshot::availability_view(
+            &self.storage,
+            &self.health,
+            self.health.availability_snapshot(),
+        )
+        .await
+        .map_err(|error| {
+            AdmissionError::Rejected(ModelTurnError::new(
+                "provider_unavailable",
+                error.to_string(),
+            ))
+        })?;
         let model_id = self.target.model().ok_or_else(rejected)?.as_str();
         if provider.vendor.as_deref().map(str::trim) != Some(self.admitted_provider_id.as_str()) {
             return Err(rejected());
@@ -875,19 +999,8 @@ impl SendEligibility {
                     return Err(rejected());
                 }
             }
-            let suspensions = self
-                .storage
-                .providers()
-                .model_allowance_suspensions()
-                .await
-                .map_err(|error| {
-                    AdmissionError::Rejected(ModelTurnError::new(
-                        "provider_unavailable",
-                        error.to_string(),
-                    ))
-                })?;
-            if crate::router::selector::model_allowance_is_suspended(
-                &suspensions,
+            if !availability.permits_model(
+                &self.target_key,
                 &provider.id,
                 &model.model_id,
                 chrono::Utc::now().timestamp_millis(),
@@ -1034,12 +1147,7 @@ impl SendAdmission {
                     }
                     return Ok(());
                 }
-                SendDecision::Blocked(_)
-                    if !self.sent.load(std::sync::atomic::Ordering::Acquire) =>
-                {
-                    return Err(AdmissionError::Busy);
-                }
-                SendDecision::Blocked(next) => {
+                SendDecision::WaitUntil(next) => {
                     self.admission
                         .wait(
                             &self.root,
@@ -1094,7 +1202,7 @@ impl SendAdmission {
                         ),
                     )
                 } else {
-                    AdmissionError::Busy
+                    AdmissionError::Busy(BusyScope::Destination)
                 });
             }
             if eligibility.single_attempt && self.sent.load(std::sync::atomic::Ordering::Acquire) {
@@ -1108,13 +1216,16 @@ impl SendAdmission {
         }
         // 并发发送共用此临界区；上方已通过 `last_publication` 与 `Arc::ptr_eq` 复核路由快照，
         // 一次机会的占用与扣额原子完成。
-        match TargetAdmission::record_send(&mut state, &current_key, Instant::now()) {
-            Ok(()) => {
-                self.sent.store(true, std::sync::atomic::Ordering::Release);
-                Ok(SendDecision::Admitted)
-            }
-            Err(next) => Ok(SendDecision::Blocked(next)),
+        let phase = if self.sent.load(std::sync::atomic::Ordering::Acquire) {
+            SendPhase::FollowUp
+        } else {
+            SendPhase::Initial
+        };
+        let decision = RouteScheduler::admit_send(&mut state, &current_key, Instant::now(), phase)?;
+        if decision == SendDecision::Admitted {
+            self.sent.store(true, std::sync::atomic::Ordering::Release);
         }
+        Ok(decision)
     }
 }
 
@@ -1124,8 +1235,59 @@ mod tests {
     use crate::rpm::DestinationRpmLimit;
 
     #[test]
+    fn atomic_provider_and_destination_gcra_uses_later_deadline() {
+        let scheduler = RouteScheduler::default();
+        scheduler.apply_provider_limit("p", Some(20));
+        scheduler.apply_capacity_config(RpmConfig::from_setting(Some(r#"{"destinations":[{"provider_id":"p","model":"a","rpm_limit":1},{"provider_id":"p","model":"b","rpm_limit":1}]}"#)).unwrap());
+        let a = DestinationKey::for_provider("p", "a");
+        let b = DestinationKey::for_provider("p", "b");
+        let c = DestinationKey::for_provider("p", "c");
+        let now = Instant::now();
+        let mut state = scheduler.inner.lock();
+        RouteScheduler::record_send(&mut state, &a, now).unwrap();
+        assert_eq!(
+            RouteScheduler::record_send(&mut state, &a, now),
+            Err(now + WINDOW)
+        );
+        RouteScheduler::record_send(&mut state, &c, now).unwrap();
+        assert!(matches!(
+            RouteScheduler::admit_send(&mut state, &b, now, SendPhase::Initial),
+            Err(AdmissionError::Busy(BusyScope::Provider))
+        ));
+        assert_eq!(
+            RouteScheduler::admit_send(&mut state, &b, now, SendPhase::FollowUp).unwrap(),
+            SendDecision::WaitUntil(now + Duration::from_secs(3))
+        );
+        assert_eq!(
+            state.blocked(&a, now),
+            Some((now + WINDOW, BusyScope::Provider))
+        );
+        assert_eq!(
+            RouteScheduler::record_send(&mut state, &b, now),
+            Err(now + Duration::from_secs(3))
+        );
+        RouteScheduler::record_send(&mut state, &b, now + Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn reduction_600_to_60_preserves_tat() {
+        let scheduler = RouteScheduler::default();
+        let key = DestinationKey::for_provider("p", "m");
+        let now = Instant::now();
+        scheduler.apply_provider_limit("p", Some(600));
+        for _ in 0..60 {
+            RouteScheduler::record_send(&mut scheduler.inner.lock(), &key, now).unwrap();
+        }
+        scheduler.apply_provider_limit("p", Some(60));
+        assert_eq!(
+            scheduler.inner.lock().blocked(&key, now),
+            Some((now + Duration::from_secs(1), BusyScope::Provider))
+        );
+    }
+
+    #[test]
     fn limit_reduction_retains_each_destination_window() {
-        let admission = TargetAdmission::default();
+        let admission = RouteScheduler::default();
         let config = |limit| RpmConfig {
             destinations: ["a", "b"]
                 .into_iter()
@@ -1142,35 +1304,35 @@ mod tests {
         let a = DestinationKey::for_provider("a", "model");
         let b = DestinationKey::for_provider("b", "model");
         let now = Instant::now();
-        admission.configure(config(2));
+        admission.apply_capacity_config(config(2));
         {
             let mut state = admission.inner.lock();
-            TargetAdmission::record_send(&mut state, &a, now).unwrap();
-            TargetAdmission::record_send(&mut state, &b, now).unwrap();
-            TargetAdmission::record_send(&mut state, &a, now + Duration::from_secs(1)).unwrap();
+            RouteScheduler::record_send(&mut state, &a, now).unwrap();
+            RouteScheduler::record_send(&mut state, &b, now).unwrap();
+            RouteScheduler::record_send(&mut state, &a, now + Duration::from_secs(1)).unwrap();
         }
-        admission.configure(config(1));
+        admission.apply_capacity_config(config(1));
         {
             let mut state = admission.inner.lock();
             assert_eq!(
-                TargetAdmission::next_at(&mut state, &a, now + Duration::from_secs(1)),
-                Some(now + Duration::from_secs(1) + WINDOW)
-            );
-            assert_eq!(
-                TargetAdmission::next_at(&mut state, &b, now),
+                RouteScheduler::next_at(&mut state, &a, now + Duration::from_secs(1)),
                 Some(now + WINDOW)
             );
             assert_eq!(
-                TargetAdmission::record_send(&mut state, &a, now + WINDOW),
-                Err(now + Duration::from_secs(1) + WINDOW)
+                RouteScheduler::next_at(&mut state, &b, now),
+                Some(now + WINDOW / 2)
             );
-            TargetAdmission::record_send(&mut state, &b, now + WINDOW).unwrap();
+            assert_eq!(
+                RouteScheduler::record_send(&mut state, &a, now + WINDOW / 2),
+                Err(now + WINDOW)
+            );
+            RouteScheduler::record_send(&mut state, &b, now + WINDOW / 2).unwrap();
         }
     }
 
     #[tokio::test]
     async fn worker_reservation_survives_limit_changes_and_wakes_waiters_on_drop() {
-        let admission = TargetAdmission::default();
+        let admission = RouteScheduler::default();
         let worker = crate::db::identity::TargetDestination::worker(
             "worker-1".into(),
             "llama.cpp".into(),
@@ -1179,7 +1341,7 @@ mod tests {
         let mut config = RpmConfig::from_setting(Some(
             r#"{"destinations":[{"worker_id":"worker-1","worker_engine_id":"llama.cpp","model":"embed","rpm_limit":2}]}"#,
         )).unwrap();
-        admission.configure(config.clone());
+        admission.apply_capacity_config(config.clone());
         let first = admission.reserve_worker_send(&worker).unwrap();
         let second = admission.reserve_worker_send(&worker).unwrap();
         assert!(
@@ -1187,9 +1349,9 @@ mod tests {
                 .try_record_worker_send_if_limited(&worker)
                 .is_err()
         );
-        admission.configure(RpmConfig::default());
+        admission.apply_capacity_config(RpmConfig::default());
         config.destinations[0].rpm_limit = Some(1);
-        admission.configure(config);
+        admission.apply_capacity_config(config);
         drop(first);
         let next = admission
             .try_record_worker_send_if_limited(&worker)
@@ -1222,7 +1384,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_worker_submission_rechecks_before_the_next_poll() {
-        let admission = TargetAdmission::default();
+        let admission = RouteScheduler::default();
         let worker = crate::db::identity::TargetDestination::worker(
             "worker-1".into(),
             "llama.cpp".into(),
@@ -1231,7 +1393,7 @@ mod tests {
         let mut config = RpmConfig::from_setting(Some(
             r#"{"destinations":[{"worker_id":"worker-1","worker_engine_id":"llama.cpp","model":"embed","rpm_limit":2}]}"#,
         )).unwrap();
-        admission.configure(config.clone());
+        admission.apply_capacity_config(config.clone());
         admission
             .try_record_worker_send_if_limited(&worker)
             .unwrap();
@@ -1244,11 +1406,11 @@ mod tests {
         tokio::pin!(submitted);
         assert!(futures::poll!(&mut submitted).is_pending());
         config.destinations[0].rpm_limit = Some(1);
-        admission.configure(config.clone());
+        admission.apply_capacity_config(config.clone());
         resume.send(()).unwrap();
         assert!(submitted.await.is_none());
         config.destinations[0].rpm_limit = Some(2);
-        admission.configure(config);
+        admission.apply_capacity_config(config);
         admission
             .try_record_worker_send_if_limited(&worker)
             .unwrap();
@@ -1261,7 +1423,7 @@ mod tests {
 
     #[test]
     fn cancelled_confirmed_worker_releases_the_last_send() {
-        let admission = TargetAdmission::default();
+        let admission = RouteScheduler::default();
         let worker = crate::db::identity::TargetDestination::worker(
             "worker-1".into(),
             "llama.cpp".into(),
@@ -1269,7 +1431,7 @@ mod tests {
         );
         let mut winner = admission.reserve_worker_send(&worker).unwrap();
         let mut other = admission.reserve_worker_send(&worker).unwrap();
-        admission.configure(RpmConfig::from_setting(Some(
+        admission.apply_capacity_config(RpmConfig::from_setting(Some(
             r#"{"destinations":[{"worker_id":"worker-1","worker_engine_id":"llama.cpp","model":"embed","rpm_limit":1}]}"#,
         )).unwrap());
         assert!(winner.confirm());
@@ -1286,13 +1448,13 @@ mod tests {
 
     #[tokio::test]
     async fn worker_cancellation_does_not_interrupt_provider_wait() {
-        let admission = TargetAdmission::default();
+        let admission = RouteScheduler::default();
         let worker = crate::db::identity::TargetDestination::worker(
             "worker-1".into(),
             "llama.cpp".into(),
             "embed".into(),
         );
-        admission.configure(RpmConfig::from_setting(Some(
+        admission.apply_capacity_config(RpmConfig::from_setting(Some(
             r#"{"destinations":[{"worker_id":"worker-1","worker_engine_id":"llama.cpp","model":"embed","rpm_limit":1}]}"#,
         )).unwrap());
         let root = RootRequest::default();
@@ -1318,7 +1480,7 @@ mod tests {
 
     #[test]
     fn worker_destination_defaults_unlimited_and_supports_explicit_soft_limit() {
-        let admission = TargetAdmission::default();
+        let admission = RouteScheduler::default();
         let worker_dest = crate::db::identity::TargetDestination::worker(
             "worker-1".into(),
             "kokoro".into(),
@@ -1354,7 +1516,7 @@ mod tests {
             parsed.destinations[0].destination_key(),
             DestinationKey::for_worker("worker-1", "kokoro", "kokoro-82m")
         );
-        admission.configure(parsed);
+        admission.apply_capacity_config(parsed);
         assert!(
             admission
                 .try_record_worker_send_if_limited(&worker_dest)

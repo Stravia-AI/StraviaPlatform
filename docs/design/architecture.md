@@ -188,12 +188,12 @@ Target 保存启用状态、signed i32 Priority、First Token Timeout、Retry Bu
 1. **Target Continuation** 优先使用已证明的 Target，但不绕过目标健康、授权或发送门禁。Responses 判定见[续接契约](open-responses.md#target-continuation)。
 2. **Conversation Affinity** 偏好已建立会话对应的合格 Target。
 3. **Cache Affinity** 只在没有对话身份时参与。按 Principal、Route 和语义控制查有界记录，再匹配最长 canonical item Hash 前缀；仅匹配开头的 System 或 Developer 指令不算命中，同长度优先最近成功。从第二个模型轮次起才在成功后登记：输入中已有助手输出，之后又出现用户输入或工具结果。每次写入将同桶所有记录的有效期重置为 30 分钟，读取不续期；记录不存正文，可提前淘汰。
-4. **Priority lane** 按数值由高到低选组。同组内按下述 Route Scheduling 策略选择；不为了均衡负载抢占仍合格的亲和目标。
+4. **Priority lane** 新会话优先选择未到软水位的目标，再按数值由高到低选组。同组内按下述 Route Scheduling 策略选择；不为了均衡负载抢占仍合格的亲和目标。
 
 | 组内策略 | 决策 |
 | --- | --- |
-| Traffic Equalization | 先比较实时在途数，再比较近一小时加权 Token 流量与在途输入占位；仍相同则最久未选者优先 |
-| Latency Preference | 至少两个 Target 各有 20 个近期成功样本才比较近一小时成功率与输出 Token 速度；否则使用 Traffic Equalization |
+| Traffic Equalization | 有限额的候选之间用会话锚点与剩余容量加权的 Rendezvous Hash 选择；普通目标比较在途数、近一小时加权流量与在途输入，最后按最久未选打破平局 |
+| Latency Preference | 进程内 Peak-EWMA × (1 + 在途数)，慢样本立即抬高估计，快样本按 10 秒时间常数衰减；推理看首 Token，未流式输出或独立能力看端到端耗时。冷启动用近一小时至少 20 次成功的快照，按各指标有效样本取平均。可比较者不足两个时回退均衡；每 64 次选择留一次探索机会 |
 
 选择和预留在同一个状态锁中完成；成功、失败切换和取消释放预留。
 历史读取失败可使用最后可信快照并标记 stale；缺少可信历史时仍用实时负载，不让诊断故障阻断选路。
@@ -233,7 +233,11 @@ Proxy 推理（含 **Responses V2 Compact**）和独立联网搜索 共用该 Ke
 
 ### Destination RPM
 
-目的地限额按 `(provider_id, upstream model)` 跨 Route 计数；不同目的地没有共享池。
+`providers.rpm_limit` 按连接 ID 合计所有模型，正整数启用，`null` 解除，更新省略则不变。复制连接不会继承原限额。目的地限额按 `(provider_id, upstream model)` 或 `(worker, engine, model)` 跨 Route 计数。两层只在本进程计次，不是多副本共享配额。
+
+`RouteScheduler` 在同一把锁内验证两层连续 GCRA，均可发送才推进各自的理论到达时间 TAT；被阻塞时取两层可用时刻的较晚者。`T = ceil(60e9 / RPM)` 纳秒，突发数 `B = min(RPM, clamp(ceil(RPM/10), 2, 60))`，容差 `(B-1)T`。20 RPM 可连发两次，之后每 3 秒恢复一个；1000 RPM 最多突发 60 次，每 60 毫秒恢复一个。调整有限上限保留 TAT。这里约束持续速率，不保证任意 60 秒都不过量，入口 Root RPM 仍使用严格滑动窗口。
+
+债务达到容差的 80% 时优先把新会话分给其他目标，亲和会话仍可用余量。硬阻塞且有备选时，以预计未缓存输入和匹配前缀估算重算时间，等待上限取其 1.2 倍、下限 250 毫秒，再受剩余优先等待预算约束；同根隐藏轮次保留原有粘滞预算。恢复后 30 秒内速率从 20% 线性回升，虚拟负载按速率比例的倒数放大。
 每次真实模型 HTTP 请求或 WebSocket 逻辑请求发送前，宿主重新检查额度、当前资格、deadline 和取消。包括同 Target 重试、failover、隐藏轮次和获准的续接重发。
 本地准备、握手／连接复用、心跳与 chunk 不用独立额度；已发出的失败不退额度。
 

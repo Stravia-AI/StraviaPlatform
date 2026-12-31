@@ -38,7 +38,7 @@ fn normalize_provider_vendor(vendor: Option<&str>) -> Option<String> {
 }
 
 macro_rules! provider_projection {
-    ($suffix:literal) => {concat!("SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials::text, vendor_options::text, auth_mode, proxy_mode, last_test_success,
+    ($suffix:literal) => {concat!("SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials::text, vendor_options::text, auth_mode, proxy_mode, rpm_limit, last_test_success,
          to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, is_enabled, credential_status,
          to_char(credential_invalid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS credential_invalid_at, revision,
          to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at,
@@ -130,7 +130,7 @@ pub(super) async fn insert_provider(tx: &mut Connection, input: &Provider) -> an
         anyhow::bail!("unsupported provider auth_mode: {}", input.auth_mode);
     }
     sqlx::query(
-    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode, rpm_limit) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
             )
             .bind(&input.id)
             .bind(input.name.trim())
@@ -146,6 +146,7 @@ pub(super) async fn insert_provider(tx: &mut Connection, input: &Provider) -> an
             .bind(object(&input.vendor_options)?)
             .bind(&input.auth_mode)
             .bind(&input.proxy_mode)
+            .bind(input.rpm_limit)
             .execute(&mut *tx)
             .await.map_err(map_sqlx_error)?;
     Ok(())
@@ -310,7 +311,7 @@ impl ProviderStore for Pg18DomainStore {
         let is_enabled = input.is_enabled.unwrap_or(current.is_enabled);
 
         sqlx::query(
-    "UPDATE providers SET name=$1, vendor=$2, protocol=$3, base_url=$4, preset_key=$5, channel=$6, models_source=$7, static_models=$8, api_key=$9, adapter_credentials=$10, vendor_options=$11, auth_mode=$12, proxy_mode=$13, is_enabled=$14, updated_at=CURRENT_TIMESTAMP, revision=revision+1, credential_status = CASE WHEN $15 THEN 'ok' ELSE credential_status END, credential_invalid_at = CASE WHEN $16 THEN NULL ELSE credential_invalid_at END WHERE id=$17",
+    "UPDATE providers SET name=$1, vendor=$2, protocol=$3, base_url=$4, preset_key=$5, channel=$6, models_source=$7, static_models=$8, api_key=$9, adapter_credentials=$10, vendor_options=$11, auth_mode=$12, proxy_mode=$13, is_enabled=$14, rpm_limit=CASE WHEN $18 THEN $19 ELSE rpm_limit END, updated_at=CURRENT_TIMESTAMP, revision=revision+1, credential_status = CASE WHEN $15 THEN 'ok' ELSE credential_status END, credential_invalid_at = CASE WHEN $16 THEN NULL ELSE credential_invalid_at END WHERE id=$17",
             )
             .bind(name.trim())
             .bind(vendor)
@@ -329,6 +330,8 @@ impl ProviderStore for Pg18DomainStore {
             .bind(reset_credential_status)
             .bind(reset_credential_status)
             .bind(id)
+            .bind(input.rpm_limit.is_some())
+            .bind(input.rpm_limit.flatten())
             .execute(&mut *tx)
             .await.map_err(map_sqlx_error)?;
         if reset_credential_status {
@@ -385,6 +388,23 @@ impl ProviderStore for Pg18DomainStore {
             return Ok(());
         }
         super::routes::lock_bound_routes(&mut tx, id).await?;
+        let setting =
+            sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE name=$1 FOR UPDATE")
+                .bind(crate::rpm::SETTINGS_KEY)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+        let mut config = crate::rpm::RpmConfig::from_setting(setting.as_deref())?;
+        let before = config.destinations.len();
+        config.destinations.retain(|entry| entry.provider_id != id);
+        if before != config.destinations.len() {
+            sqlx::query("UPDATE settings SET value=$1, updated_at=CURRENT_TIMESTAMP WHERE name=$2")
+                .bind(serde_json::to_string(&config)?)
+                .bind(crate::rpm::SETTINGS_KEY)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+        }
 
         // 对齐 RouteConfig::orphaned_by_provider_removal。先删除受影响的孤立路由，
         // 由外键级联移除停用目标；Worker 的 provider_id 为 NULL。

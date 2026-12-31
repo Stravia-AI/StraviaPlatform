@@ -699,6 +699,9 @@ impl ProviderStore for MemoryStorage {
         if let Some(value) = input.auth_mode {
             provider.auth_mode = value;
         }
+        if let Some(value) = input.rpm_limit {
+            provider.rpm_limit = value;
+        }
         if let Some(value) = input.proxy_mode {
             provider.proxy_mode = value;
         }
@@ -2742,6 +2745,7 @@ mod tests {
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
             cost_basis: CostBasis::Usage,
             last_test_success: None,

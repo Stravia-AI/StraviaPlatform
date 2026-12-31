@@ -2905,6 +2905,7 @@ mod tests {
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
             cost_basis: stravia_core::pricing::CostBasis::Usage,
             last_test_success: None,

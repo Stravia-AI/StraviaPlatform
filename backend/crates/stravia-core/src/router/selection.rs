@@ -25,7 +25,7 @@ use crate::db::models::{RouteConfig, RoutePurpose, TargetConfig};
 use crate::interaction_observation::RunObserver;
 use crate::plugin::manager::VendorPlugins;
 use crate::rpm::runtime::WaitVersion;
-use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
+use crate::rpm::{AdmissionError, RootRequest, RouteScheduler};
 use crate::storage::DynStorage;
 use crate::storage::pg18::routing_availability::RoutingAvailabilityIndex;
 use stravia_worker::{
@@ -579,7 +579,7 @@ impl RouteSelector {
     pub(crate) async fn select_with_worker_queue(
         &self,
         routes: &arc_swap::ArcSwap<crate::router::RouteCache>,
-        rpm: &TargetAdmission,
+        rpm: &RouteScheduler,
         root: &RootRequest,
         principal: &Principal,
         route_id: &str,
@@ -593,183 +593,81 @@ impl RouteSelector {
         cancellation: &CancellationToken,
         deadline: &Deadline,
     ) -> Result<RouteAttemptPolicy, ModelTurnError> {
-        let mut queue_started: Option<Instant> = None;
-        let mut preferred_started: Option<Instant> = None;
-        let mut queue_guard: Option<crate::rpm::WorkerWaitSlotGuard> = None;
-        loop {
-            if cancellation.is_cancelled() {
-                return Err(ModelTurnError::new("cancelled", "Request cancelled"));
-            }
-            if deadline.is_exceeded() {
-                return Err(ModelTurnError::new(
-                    "deadline_exceeded",
-                    "Request deadline exceeded",
-                ));
-            }
-            let rpm_version = rpm.version();
-            let policy_version = self.policy_state.worker_release_version();
-            let mut cap_rx = self
-                .worker_runtime_view
-                .as_ref()
-                .map(|r| r.subscribe_capacity_changes());
-            let mut ev_rx = self
-                .worker_runtime_view
-                .as_ref()
-                .map(|r| r.subscribe_events());
-
-            let route = {
-                let guard = routes.load();
-                guard
-                    .get_by_id(route_id)
-                    .filter(|route| route.is_enabled)
-                    .cloned()
-            }
-            .ok_or_else(|| ModelTurnError::new("model_unavailable", "Route is unavailable"))?;
-
-            let mut policy = self
-                .select(
-                    principal,
-                    &route,
-                    prefix,
-                    media_plan,
-                    observer,
-                    estimated_input_tokens,
-                    &root.cooldown,
-                    parent_target,
-                )
-                .await
-                .map_err(SelectionError::into_model_error)?;
-            self.retain_non_excluded_vendors(&mut policy, excluded_vendors)
-                .await;
-            policy.retain_eligible(excluded);
-            if policy.is_empty() {
-                return Err(SelectionError::NoEligibleTarget.into_model_error());
-            }
-
-            let now = Instant::now();
-            let preferred_rpm_remaining = rpm.preferred_rpm_wait_remaining(root, now);
-            let dispatch = policy.inspect_worker_dispatch(
-                |target| rpm.is_target_rpm_blocked(target, now),
-                preferred_rpm_remaining,
-                &route.targets,
-                excluded,
-                rpm.default_worker_wait_ms(),
-            );
-
-            if let Some(pref_rpm_at) = dispatch.preferred_rpm_wait_at {
-                drop(queue_guard.take());
-                if let Some(observer) = observer {
-                    observer.commit_turn_start();
-                }
-                rpm.wait(
-                    root,
-                    pref_rpm_at,
-                    true,
-                    cancellation,
-                    deadline,
-                    WaitVersion::for_route(rpm_version, &route),
-                )
-                .await
-                .map_err(|error| error.model_error())?;
-                continue;
-            }
-
-            if dispatch.idle_count > 0 {
-                if let Some(pref_wait_ms) = dispatch.preferred_busy_wait_ms {
-                    let started = *preferred_started.get_or_insert(now);
-                    let budget = Duration::from_millis(pref_wait_ms);
-                    let elapsed = now.saturating_duration_since(started);
-                    if elapsed < budget {
-                        let until = started + budget;
-                        self.wait_worker_queue_cycle(
-                            rpm,
-                            observer,
-                            rpm_version,
-                            policy_version,
-                            &mut queue_guard,
-                            &mut cap_rx,
-                            &mut ev_rx,
-                            until,
-                            cancellation,
-                            deadline,
-                        )
-                        .await?;
-                        continue;
-                    }
-                }
-                policy.retain_dispatchable_targets(|target| {
-                    rpm.is_target_rpm_blocked(target, now).is_some()
-                });
-                if !policy.is_empty() {
-                    return Ok(policy);
-                }
-            }
-
-            if dispatch.any_busy_workers {
-                let budget_ms = dispatch
-                    .busy_wait_budget_ms
-                    .unwrap_or_else(|| rpm.default_worker_wait_ms());
-                let budget = Duration::from_millis(budget_ms);
-                let started = *queue_started.get_or_insert(now);
-                let elapsed = now.saturating_duration_since(started);
-                if elapsed >= budget {
-                    return Err(AdmissionError::WorkerSlotBusy.model_error());
-                }
-                let mut until = started + budget;
-                if let Some(rpm_at) = dispatch.earliest_rpm_at {
-                    until = until.min(rpm_at);
-                }
-                if let Some(cooldown_ms) = dispatch.earliest_cooldown_ms {
-                    until = until.min(now + Duration::from_millis(cooldown_ms));
-                }
-                self.wait_worker_queue_cycle(
-                    rpm,
-                    observer,
-                    rpm_version,
-                    policy_version,
-                    &mut queue_guard,
-                    &mut cap_rx,
-                    &mut ev_rx,
-                    until,
-                    cancellation,
-                    deadline,
-                )
-                .await?;
-                continue;
-            }
-
-            drop(queue_guard.take());
-            if let Some(rpm_at) = dispatch.earliest_rpm_at {
-                if let Some(observer) = observer {
-                    observer.commit_turn_start();
-                }
-                rpm.wait(
-                    root,
-                    rpm_at,
-                    false,
-                    cancellation,
-                    deadline,
-                    WaitVersion::for_route(rpm_version, &route),
-                )
-                .await
-                .map_err(|error| error.model_error())?;
-                continue;
-            }
-
-            return Err(SelectionError::NoEligibleTarget.into_model_error());
-        }
+        rpm.acquire_attempt(
+            routes,
+            self,
+            root,
+            principal,
+            route_id,
+            estimated_input_tokens,
+            ScheduleRequest::Inference {
+                prefix,
+                media_plan,
+                parent_target,
+            },
+            observer,
+            excluded,
+            excluded_vendors,
+            cancellation,
+            deadline,
+        )
+        .await
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select_independent_with_worker_queue(
         &self,
         routes: &arc_swap::ArcSwap<crate::router::RouteCache>,
-        rpm: &TargetAdmission,
+        rpm: &RouteScheduler,
         root: &RootRequest,
         principal: &Principal,
         route_id: &str,
         estimated_input_tokens: u64,
         requires_image: bool,
+        observer: Option<&RunObserver>,
+        excluded: &HashSet<String>,
+        excluded_vendors: &HashSet<String>,
+        cancellation: &CancellationToken,
+        deadline: &Deadline,
+    ) -> Result<RouteAttemptPolicy, ModelTurnError> {
+        rpm.acquire_attempt(
+            routes,
+            self,
+            root,
+            principal,
+            route_id,
+            estimated_input_tokens,
+            ScheduleRequest::Independent { requires_image },
+            observer,
+            excluded,
+            excluded_vendors,
+            cancellation,
+            deadline,
+        )
+        .await
+    }
+}
+
+enum ScheduleRequest<'a> {
+    Inference {
+        prefix: &'a CanonicalPrefixView,
+        media_plan: Option<&'a MediaRoutingPlan>,
+        parent_target: &'a crate::router::GenerationParentTarget,
+    },
+    Independent {
+        requires_image: bool,
+    },
+}
+impl RouteScheduler {
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_attempt(
+        &self,
+        routes: &arc_swap::ArcSwap<crate::router::RouteCache>,
+        selector: &RouteSelector,
+        root: &RootRequest,
+        principal: &Principal,
+        route_id: &str,
+        estimated_input_tokens: u64,
+        request: ScheduleRequest<'_>,
         observer: Option<&RunObserver>,
         excluded: &HashSet<String>,
         excluded_vendors: &HashSet<String>,
@@ -789,13 +687,13 @@ impl RouteSelector {
                     "Request deadline exceeded",
                 ));
             }
-            let rpm_version = rpm.version();
-            let policy_version = self.policy_state.worker_release_version();
-            let mut cap_rx = self
+            let rpm_version = self.version();
+            let policy_version = selector.policy_state.worker_release_version();
+            let mut cap_rx = selector
                 .worker_runtime_view
                 .as_ref()
                 .map(|r| r.subscribe_capacity_changes());
-            let mut ev_rx = self
+            let mut ev_rx = selector
                 .worker_runtime_view
                 .as_ref()
                 .map(|r| r.subscribe_events());
@@ -809,18 +707,38 @@ impl RouteSelector {
             }
             .ok_or_else(|| ModelTurnError::new("model_unavailable", "Route is unavailable"))?;
 
-            let mut policy = self
-                .select_independent(
-                    principal,
-                    &route,
-                    estimated_input_tokens,
-                    requires_image,
-                    observer,
-                    &root.cooldown,
-                )
-                .await
-                .map_err(SelectionError::into_model_error)?;
-            self.retain_non_excluded_vendors(&mut policy, excluded_vendors)
+            let mut policy = match request {
+                ScheduleRequest::Inference {
+                    prefix,
+                    media_plan,
+                    parent_target,
+                } => selector
+                    .select(
+                        principal,
+                        &route,
+                        prefix,
+                        media_plan,
+                        observer,
+                        estimated_input_tokens,
+                        &root.cooldown,
+                        parent_target,
+                    )
+                    .await
+                    .map_err(SelectionError::into_model_error)?,
+                ScheduleRequest::Independent { requires_image } => selector
+                    .select_independent(
+                        principal,
+                        &route,
+                        estimated_input_tokens,
+                        requires_image,
+                        observer,
+                        &root.cooldown,
+                    )
+                    .await
+                    .map_err(SelectionError::into_model_error)?,
+            };
+            selector
+                .retain_non_excluded_vendors(&mut policy, excluded_vendors)
                 .await;
             policy.retain_eligible(excluded);
             if policy.is_empty() {
@@ -828,21 +746,44 @@ impl RouteSelector {
             }
 
             let now = Instant::now();
-            let preferred_rpm_remaining = rpm.preferred_rpm_wait_remaining(root, now);
+            let (prefix, root_id) = match request {
+                ScheduleRequest::Inference {
+                    prefix,
+                    parent_target,
+                    ..
+                } => {
+                    let root_id = match policy.context().conversation.as_ref() {
+                        Some(ConversationIdentity::GenerationParent(id)) => {
+                            parent_target.affinity_root(principal, id)
+                        }
+                        _ => None,
+                    };
+                    (Some(prefix), root_id)
+                }
+                ScheduleRequest::Independent { .. } => (None, None),
+            };
+            policy.prepare_capacity(self, now, prefix, root_id);
+            let preferred_rpm_remaining = self.preferred_rpm_wait_remaining(root, now);
             let dispatch = policy.inspect_worker_dispatch(
-                |target| rpm.is_target_rpm_blocked(target, now),
-                preferred_rpm_remaining,
+                |target| self.is_target_rpm_blocked(target, now),
+                !preferred_rpm_remaining.is_zero(),
                 &route.targets,
                 excluded,
-                rpm.default_worker_wait_ms(),
+                self.default_worker_wait_ms(),
             );
 
-            if let Some(pref_rpm_at) = dispatch.preferred_rpm_wait_at {
+            if let Some(pref_rpm_at) = dispatch.preferred_rpm_wait_at
+                && (dispatch.idle_count == 0
+                    || policy.worth_waiting(
+                        pref_rpm_at.saturating_duration_since(now),
+                        preferred_rpm_remaining,
+                    ))
+            {
                 drop(queue_guard.take());
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(
+                self.wait(
                     root,
                     pref_rpm_at,
                     true,
@@ -862,29 +803,30 @@ impl RouteSelector {
                     let elapsed = now.saturating_duration_since(started);
                     if elapsed < budget {
                         let until = started + budget;
-                        self.wait_worker_queue_cycle(
-                            rpm,
-                            observer,
-                            rpm_version,
-                            policy_version,
-                            &mut queue_guard,
-                            &mut cap_rx,
-                            &mut ev_rx,
-                            until,
-                            cancellation,
-                            deadline,
-                        )
-                        .await?;
+                        selector
+                            .wait_worker_queue_cycle(
+                                self,
+                                observer,
+                                rpm_version,
+                                policy_version,
+                                &mut queue_guard,
+                                &mut cap_rx,
+                                &mut ev_rx,
+                                until,
+                                cancellation,
+                                deadline,
+                            )
+                            .await?;
                         continue;
                     }
                 }
                 #[cfg(feature = "test-support")]
                 if route.purpose.is_some_and(RoutePurpose::is_text_retrieval) {
-                    rpm.pause_text_at(crate::rpm::runtime::TextAdmissionPoint::Recheck)
+                    self.pause_text_at(crate::rpm::runtime::TextAdmissionPoint::Recheck)
                         .await;
                 }
                 policy.retain_dispatchable_targets(|target| {
-                    rpm.is_target_rpm_blocked(target, now).is_some()
+                    self.is_target_rpm_blocked(target, now).is_some()
                 });
                 if !policy.is_empty() {
                     return Ok(policy);
@@ -899,7 +841,7 @@ impl RouteSelector {
             if dispatch.any_busy_workers {
                 let budget_ms = dispatch
                     .busy_wait_budget_ms
-                    .unwrap_or_else(|| rpm.default_worker_wait_ms());
+                    .unwrap_or_else(|| self.default_worker_wait_ms());
                 let budget = Duration::from_millis(budget_ms);
                 let started = *queue_started.get_or_insert(now);
                 let elapsed = now.saturating_duration_since(started);
@@ -913,19 +855,20 @@ impl RouteSelector {
                 if let Some(cooldown_ms) = dispatch.earliest_cooldown_ms {
                     until = until.min(now + Duration::from_millis(cooldown_ms));
                 }
-                self.wait_worker_queue_cycle(
-                    rpm,
-                    observer,
-                    rpm_version,
-                    policy_version,
-                    &mut queue_guard,
-                    &mut cap_rx,
-                    &mut ev_rx,
-                    until,
-                    cancellation,
-                    deadline,
-                )
-                .await?;
+                selector
+                    .wait_worker_queue_cycle(
+                        self,
+                        observer,
+                        rpm_version,
+                        policy_version,
+                        &mut queue_guard,
+                        &mut cap_rx,
+                        &mut ev_rx,
+                        until,
+                        cancellation,
+                        deadline,
+                    )
+                    .await?;
                 continue;
             }
 
@@ -934,7 +877,7 @@ impl RouteSelector {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(
+                self.wait(
                     root,
                     rpm_at,
                     false,
@@ -950,11 +893,12 @@ impl RouteSelector {
             return Err(SelectionError::NoEligibleTarget.into_model_error());
         }
     }
-
+}
+impl RouteSelector {
     #[allow(clippy::too_many_arguments)]
     async fn wait_worker_queue_cycle(
         &self,
-        rpm: &TargetAdmission,
+        rpm: &RouteScheduler,
         observer: Option<&RunObserver>,
         rpm_version: u64,
         policy_version: u64,
@@ -1459,26 +1403,10 @@ impl RouteSelector {
                 "using stale route scheduling snapshot"
             );
         }
-        let mut snapshot = RouteSchedulingSnapshot {
-            pg18,
-            model_routing_holds: self.policy_state.model_routing_holds.load_full(),
-            targets: usage.targets,
-            ..Default::default()
-        };
-        if snapshot.pg18.is_none() {
-            let providers = self.storage.providers();
-            (
-                snapshot.credential_invalid_providers,
-                snapshot.allowance_suspended_providers,
-                snapshot.account_held_providers,
-                snapshot.model_allowance_suspensions,
-            ) = tokio::try_join!(
-                providers.credential_invalid_provider_ids(),
-                providers.allowance_suspended_provider_ids(),
-                providers.account_held_provider_ids(),
-                providers.model_allowance_suspensions(),
-            )?;
-        }
+        let mut snapshot =
+            RouteSchedulingSnapshot::availability_view(&self.storage, &self.policy_state, pg18)
+                .await?;
+        snapshot.targets = usage.targets;
         let mut checked_providers = HashSet::new();
         for target in targets {
             let key = persisted_target_key(target);
@@ -1685,7 +1613,7 @@ mod tests {
     };
     use crate::router::continuation::ContinuationTarget;
     use crate::router::selector::{
-        AttemptFailureDisposition, AttemptFailureSignal, ConversationIdentity, RouteAttemptContext,
+        AttemptFailureSignal, ConversationIdentity, FailureAction, RouteAttemptContext,
         TargetSchedulingSnapshot,
     };
     use crate::storage::MemoryStorage;
@@ -2277,6 +2205,7 @@ mod tests {
                 adapter_credentials: "{}".into(),
                 vendor_options: "{}".into(),
                 auth_mode: "apikey".into(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await?;
@@ -2333,7 +2262,7 @@ mod tests {
         let failed = first.next_healthy().expect("cooling target selected first");
         assert_eq!(failed.provider_id().unwrap().as_str(), "cooling");
         assert_eq!(
-            first.record_failure(
+            first.finish_failure(
                 &failed,
                 AttemptFailureSignal {
                     kind: AiErrorKind::ServiceUnavailable,
@@ -2341,7 +2270,7 @@ mod tests {
                     retry_after: None,
                 },
             ),
-            AttemptFailureDisposition::TryNextTarget
+            FailureAction::TryNextTarget
         );
         drop(first);
 
@@ -2373,7 +2302,7 @@ mod tests {
         request.parameters.cache.key = Some("chat-a".into());
         fixture
             .policy_state
-            .record_success(
+            .finish_success(
                 &RouteAttemptContext {
                     cooldown: CooldownAttempts::default(),
                     principal: principal().continuation_key(),
@@ -3073,7 +3002,7 @@ mod tests {
         for _ in 0..2 {
             let failed = policy.next_healthy().expect("plan target");
             assert_eq!(
-                policy.record_failure(
+                policy.finish_failure(
                     &failed,
                     AttemptFailureSignal {
                         kind: AiErrorKind::Timeout,
@@ -3081,7 +3010,7 @@ mod tests {
                         retry_after: None,
                     },
                 ),
-                AttemptFailureDisposition::TryNextTarget
+                FailureAction::TryNextTarget
             );
         }
         drop(policy);
@@ -3408,6 +3337,7 @@ mod tests {
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await
@@ -3416,7 +3346,7 @@ mod tests {
             gateway.storage.clone(),
             RouteAffinityStore::default(),
             no_continuation(),
-            gateway.route_policy_state.clone(),
+            gateway.rpm_admission.policy.clone(),
             gateway.custom_currency.clone(),
         );
         let route = route(vec![target(&provider.id, 0)]);
@@ -4104,7 +4034,7 @@ mod tests {
         let cache = arc_swap::ArcSwap::from_pointee(crate::router::RouteCache::from_models(vec![
             route_tts,
         ]));
-        let rpm = TargetAdmission::default();
+        let rpm = RouteScheduler::default();
         let started = Instant::now();
         let mut policy = f
             .selector
@@ -4156,9 +4086,9 @@ mod tests {
         let cache = Arc::new(arc_swap::ArcSwap::from_pointee(
             crate::router::RouteCache::from_models(vec![route_tts]),
         ));
-        let rpm = TargetAdmission::default();
+        let rpm = RouteScheduler::default();
 
-        rpm.configure(crate::rpm::RpmConfig {
+        rpm.apply_capacity_config(crate::rpm::RpmConfig {
             queue_capacity: 1,
             ..Default::default()
         });
@@ -4277,7 +4207,7 @@ mod tests {
         let cache = Arc::new(arc_swap::ArcSwap::from_pointee(
             crate::router::RouteCache::from_models(vec![route_tts]),
         ));
-        let rpm = TargetAdmission::default();
+        let rpm = RouteScheduler::default();
 
         // Case A: preferred remains busy past 100ms -> falls back to backup after 100ms.
         let started = Instant::now();
@@ -4365,8 +4295,8 @@ mod tests {
             crate::router::RouteCache::from_models(vec![route_stt]),
         ));
 
-        let rpm = TargetAdmission::default();
-        rpm.configure(crate::rpm::RpmConfig {
+        let rpm = RouteScheduler::default();
+        rpm.apply_capacity_config(crate::rpm::RpmConfig {
             queue_capacity: 1,
             total_wait_ms: 500,
             preferred_wait_ms: 100,
@@ -4595,6 +4525,7 @@ mod tests {
                     },
                     credential: ProviderCredentialInput::None,
                     vendor_options: Default::default(),
+                    rpm_limit: None,
                     proxy_mode: "none".into(),
                 })
                 .await
@@ -4621,7 +4552,7 @@ mod tests {
             gateway.storage.clone(),
             RouteAffinityStore::default(),
             no_continuation(),
-            gateway.route_policy_state.clone(),
+            gateway.rpm_admission.policy.clone(),
             gateway.custom_currency.clone(),
         );
         let owner = principal();
@@ -4645,7 +4576,8 @@ mod tests {
         ]);
 
         gateway
-            .route_policy_state
+            .rpm_admission
+            .policy
             .record_vendor_rejection(&owner, &mixed_route.id, &bad_req, "openai")
             .await;
 
@@ -4729,6 +4661,7 @@ mod tests {
                 adapter_credentials: "{}".into(),
                 vendor_options: "{}".into(),
                 auth_mode: "apikey".into(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await
@@ -4748,6 +4681,7 @@ mod tests {
                 adapter_credentials: "{}".into(),
                 vendor_options: "{}".into(),
                 auth_mode: "apikey".into(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await

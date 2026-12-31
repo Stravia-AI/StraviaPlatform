@@ -132,6 +132,7 @@ async fn provider_endpoints_keep_unavailable_profiles_visible_without_echoing_se
             adapter_credentials: r#"{"apiKey":"available-secret"}"#.into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -151,6 +152,7 @@ async fn provider_endpoints_keep_unavailable_profiles_visible_without_echoing_se
             adapter_credentials: r#"{"privateToken":"unavailable-secret"}"#.into(),
             vendor_options: r#"{"workspace":"retained"}"#.into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -228,6 +230,7 @@ async fn provider_list_reports_model_inventory_with_the_effective_availability_r
         adapter_credentials: "{}".into(),
         vendor_options: "{}".into(),
         auth_mode: "apikey".into(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     };
     let stocked = gateway
@@ -344,6 +347,7 @@ async fn provider_list_reports_supported_route_purposes_by_available_models_and_
         adapter_credentials: "{}".into(),
         vendor_options: "{}".into(),
         auth_mode: "apikey".into(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     };
     let inference_only = gateway
@@ -552,6 +556,7 @@ async fn prepare_provider_model_uses_the_post_template_contract() -> anyhow::Res
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -636,6 +641,7 @@ async fn provider_model_routes_support_slash_ids_and_exact_decimal_costs() -> an
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

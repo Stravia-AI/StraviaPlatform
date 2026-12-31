@@ -1,5 +1,5 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0021
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0022
 -- (backend/migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
@@ -1583,10 +1583,12 @@ CREATE TABLE public.providers (
     vendor_recovery_kinds text[] DEFAULT '{}'::text[] NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    rpm_limit integer,
     CONSTRAINT providers_adapter_credentials_check CHECK ((jsonb_typeof(adapter_credentials) = 'object'::text)),
     CONSTRAINT providers_auth_mode_check CHECK ((auth_mode = ANY (ARRAY['apikey'::text, 'oauth'::text]))),
     CONSTRAINT providers_credential_status_check CHECK ((credential_status = ANY (ARRAY['ok'::text, 'invalid'::text]))),
     CONSTRAINT providers_proxy_mode_check CHECK ((length(btrim(proxy_mode)) > 0)),
+    CONSTRAINT providers_rpm_limit_check CHECK (((rpm_limit IS NULL) OR (rpm_limit > 0))),
     CONSTRAINT providers_vendor_options_check CHECK ((jsonb_typeof(vendor_options) = 'object'::text)),
     CONSTRAINT providers_vendor_recovery_kinds_check CHECK ((vendor_recovery_kinds <@ ARRAY['options'::text, 'credentials'::text, 'models'::text]))
 )

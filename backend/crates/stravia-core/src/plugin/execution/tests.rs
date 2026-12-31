@@ -571,6 +571,7 @@ async fn emit_event_preserves_usage_limit_after_codex_lite_journal_and_redacts_r
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -1218,6 +1219,7 @@ async fn execute_prepared_vendor_once_strips_forged_provider_changed_and_preserv
             value: "test-key".into(),
         },
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     };
     let provider_a = gateway
@@ -1459,6 +1461,7 @@ async fn execute_prepared_vendor_once_a_b_a_rotates_trajectory_and_strips_forged
             value: "test-key".into(),
         },
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".into(),
     };
     // 同供应商跨账号（两个独立 custom provider 连接 A1 / A2）模拟 A1 -> A2 -> A1 切回。

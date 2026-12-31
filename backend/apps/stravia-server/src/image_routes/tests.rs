@@ -53,6 +53,7 @@ pub(crate) async fn seed_catalog_routes(gateway: &Gateway, base_url: &str) -> St
                 value: "upstream-secret".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

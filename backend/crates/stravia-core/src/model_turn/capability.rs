@@ -293,7 +293,7 @@ impl Gateway {
             self.storage.clone(),
             self.cache_affinity.clone(),
             self.generation_chains.continuation_lookup(),
-            self.route_policy_state.clone(),
+            self.rpm_admission.policy.clone(),
             self.custom_currency.clone(),
         )
         .with_worker_runtime_view(self.worker_control_plane.clone())
@@ -720,11 +720,15 @@ impl ProviderOperation for CapabilityOperation<'_> {
                 } else {
                     attempt.record_unreported_usage();
                 }
+                let elapsed_ms = attempt.elapsed_ms();
                 attempt.complete(None, None).await?;
                 let target_id = selected_target_key(target);
                 policy
                     .state()
-                    .record_success(policy.context(), &target_id, policy.current_epoch())
+                    .record_first_token(&target_id, policy.current_epoch(), elapsed_ms);
+                policy
+                    .state()
+                    .finish_success(policy.context(), &target_id, policy.current_epoch())
                     .await;
                 capability_observation.finish("completed");
                 let (provider_id, upstream_model) = target
@@ -744,7 +748,10 @@ impl ProviderOperation for CapabilityOperation<'_> {
                 if let Some(error) = failure.error.downcast_ref::<super::ModelTurnError>()
                     && matches!(
                         error.code.as_str(),
-                        "target_rpm_busy" | "target_ineligible" | "target_purpose_mismatch"
+                        "provider_rpm_busy"
+                            | "target_rpm_busy"
+                            | "target_ineligible"
+                            | "target_purpose_mismatch"
                     )
                 {
                     // 未发送的本地失败：来源固定为 platform，不能计入上游错误。
@@ -1173,7 +1180,7 @@ mod tests {
         let (_dir, gateway, _, key) =
             crate::model_turn::tests::gateway_with_captured_model("rejection", true).await;
         let principal = Principal::new(key.id);
-        let state = &gateway.route_policy_state;
+        let state = &gateway.rpm_admission.policy;
         let prefix = capability_prefix(&search("query")).unwrap();
         state
             .record_vendor_rejection(&principal, "route", &prefix, "custom")
@@ -1226,7 +1233,7 @@ mod tests {
         };
         let mut policy = select().await;
         let target = policy.next_healthy().unwrap();
-        gateway.route_policy_state.record_failure(
+        gateway.rpm_admission.policy.record_failure(
             &selected_target_key(&target),
             policy.current_epoch(),
             0,

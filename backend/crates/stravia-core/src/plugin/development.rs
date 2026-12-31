@@ -202,6 +202,7 @@ mod tests {
                     value: "local-fixture-key".into(),
                 },
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await?;

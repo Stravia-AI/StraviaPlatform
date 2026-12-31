@@ -17,10 +17,10 @@ pub use selection::worker_model_ready;
 #[cfg(any(test, feature = "test-support"))]
 pub use selector::target_key;
 pub use selector::{
-    AttemptFailureDisposition, ConversationIdentity, RouteAttemptContext, RouteAttemptPolicy,
-    RouteAttemptReservation, RoutePolicyState, RouteSchedulingSnapshot, SelectedTarget,
-    TargetRuntimeState, TargetRuntimeStatus, TargetSchedulingSnapshot, conversation_identity,
-    persisted_target_key, selected_target_key,
+    AttemptLease, ConversationIdentity, FailureAction, RouteAttemptContext, RouteAttemptPolicy,
+    RoutePolicyState, RouteSchedulingSnapshot, SelectedTarget, TargetRuntimeState,
+    TargetRuntimeStatus, TargetSchedulingSnapshot, conversation_identity, persisted_target_key,
+    selected_target_key,
 };
 
 use crate::db::models::RouteConfig;

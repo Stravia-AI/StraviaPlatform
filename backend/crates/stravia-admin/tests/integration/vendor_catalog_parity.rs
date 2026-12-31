@@ -204,6 +204,7 @@ fn create_catalog_provider(
         },
         credential: ProviderCredentialInput::None,
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".to_string(),
     }
 }
@@ -260,6 +261,7 @@ fn editor_provider(catalog: &FakeCatalog, vendor: &str) -> CreateProvider {
         },
         credential: ProviderCredentialInput::None,
         vendor_options: Default::default(),
+        rpm_limit: None,
         proxy_mode: "none".to_string(),
     }
 }
@@ -386,6 +388,7 @@ async fn unlinked_provider_recovers_catalog_metadata_without_overwriting_edits()
             adapter_credentials: "{}".to_owned(),
             vendor_options: "{}".to_owned(),
             auth_mode: "apikey".to_owned(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -500,6 +503,7 @@ async fn failed_catalog_enrichment_preserves_specs_lifecycle_and_restore_source(
             adapter_credentials: "{}".to_owned(),
             vendor_options: "{}".to_owned(),
             auth_mode: "apikey".to_owned(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -861,6 +865,7 @@ async fn catalog_entries_register_create_sync_retire_and_survive_restart() -> an
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".to_string(),
             })
             .await
@@ -929,6 +934,7 @@ async fn catalog_entries_register_create_sync_retire_and_survive_restart() -> an
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".to_string(),
             })
             .await
@@ -1205,6 +1211,7 @@ async fn legacy_preset_key_syncs_commandcode_channel_catalog_prices() -> anyhow:
             adapter_credentials: "{}".to_owned(),
             vendor_options: "{}".to_owned(),
             auth_mode: "apikey".to_owned(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -1287,6 +1294,7 @@ async fn discovered_channel_cost_wins_over_catalog_and_official_prices() -> anyh
             adapter_credentials: "{}".to_owned(),
             vendor_options: "{}".to_owned(),
             auth_mode: "apikey".to_owned(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;

@@ -200,6 +200,18 @@ mod tests {
             }
             assert_eq!(doc["info"]["title"], format!("Stravia {surface}"));
             if surface == "Admin" {
+                for name in ["NewProvider", "ProviderPatch", "ManagedProvider"] {
+                    let model = &doc["components"]["schemas"][name];
+                    let field = &model["properties"]["rpm_limit"];
+                    assert_eq!(field["minimum"], 1);
+                    assert_eq!(field["format"], "int32");
+                    assert_eq!(field["type"], serde_json::json!(["integer", "null"]));
+                    assert!(
+                        !model["required"]
+                            .as_array()
+                            .is_some_and(|keys| keys.iter().any(|key| key == "rpm_limit"))
+                    );
+                }
                 let operation = &mut doc["paths"]["/projects"]["get"];
                 assert_eq!(operation["operationId"], "project_list");
                 let responses = &mut operation["responses"];

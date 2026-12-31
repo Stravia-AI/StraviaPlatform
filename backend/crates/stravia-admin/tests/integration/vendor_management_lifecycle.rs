@@ -290,6 +290,7 @@ fn provider_input(vendor: &str, name: &str, base_url: &str) -> CreateProvider {
         },
         credential: ProviderCredentialInput::None,
         vendor_options: options().into_iter().collect(),
+        rpm_limit: None,
         proxy_mode: "none".to_string(),
     }
 }
@@ -636,6 +637,7 @@ async fn disabled_saved_provider_explicit_test_validates_and_persists_success_wi
                 value: "synthetic-validation-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -702,6 +704,7 @@ async fn saved_connection_check_reports_upstream_status_and_parse_failures() -> 
                 value: "synthetic-check-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -822,6 +825,7 @@ async fn draft_connection_check_uses_draft_base_url_and_keeps_saved_provider() -
                 value: "saved-secret".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -2119,6 +2123,7 @@ async fn allowance_guard_validation_rejects_model_keys_whitespace_and_unsupporte
             },
             credential: ProviderCredentialInput::None,
             vendor_options: serde_json::Map::new(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;

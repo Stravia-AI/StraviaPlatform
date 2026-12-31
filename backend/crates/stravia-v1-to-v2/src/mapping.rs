@@ -256,6 +256,7 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         ("history_markers" | "reversible_redaction_mappings", "gc_candidate_at") => {
             "CASE WHEN gc.reference IS NOT NULL THEN now() END"
         }
+        ("providers", "rpm_limit") => "NULL::integer",
         ("providers", "guarded_allowance_keys") => "coalesce(g.keys,'{}')",
         ("providers", "vendor_recovery_kinds") => "coalesce(r.keys,'{}')",
         ("models", "embedding_space_id") => "w.space_id",

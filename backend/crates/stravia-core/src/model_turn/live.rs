@@ -57,7 +57,7 @@ impl LiveModelTurnExecutor {
             gateway.storage.clone(),
             gateway.cache_affinity.clone(),
             continuation.clone(),
-            gateway.route_policy_state.clone(),
+            gateway.rpm_admission.policy.clone(),
             gateway.custom_currency.clone(),
         )
         .with_worker_runtime_view(gateway.worker_control_plane.clone());
@@ -1750,7 +1750,7 @@ struct AttemptRoutePolicy {
 impl AttemptRoutePolicy {
     async fn record_success(&self, target: &SelectedTarget) {
         self.state
-            .record_success(&self.context, &selected_target_key(target), self.epoch)
+            .finish_success(&self.context, &selected_target_key(target), self.epoch)
             .await;
     }
 
@@ -2819,7 +2819,7 @@ fn request_level_failure(failure: &AttemptFailure) -> bool {
 fn attempt_failure_retryable(failure: &AttemptFailure) -> bool {
     if matches!(
         failure.error.code.as_str(),
-        "target_rpm_busy" | "target_ineligible" | "target_purpose_mismatch"
+        "provider_rpm_busy" | "target_rpm_busy" | "target_ineligible" | "target_purpose_mismatch"
     ) {
         return true;
     }

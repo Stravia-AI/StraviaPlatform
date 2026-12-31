@@ -17,6 +17,7 @@ async fn add_test_inference_route(
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -188,6 +189,7 @@ async fn route_purpose_http_contract_rejects_invalid_and_mismatched_writes() -> 
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;
@@ -569,6 +571,7 @@ async fn route_bind_provider(gateway: &Gateway) -> anyhow::Result<Provider> {
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -815,6 +818,7 @@ async fn target_group_thinking_map_endpoints_update_shared_members_and_preserve_
                 },
                 credential: stravia_core::db::models::ProviderCredentialInput::None,
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await?;
@@ -999,6 +1003,7 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

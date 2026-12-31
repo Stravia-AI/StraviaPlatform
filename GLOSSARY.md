@@ -153,7 +153,7 @@ Stravia CLI 每次执行项目级操作时所针对的项目，依次取本次�
 - **避免混用**：并发数上限（Concurrency Limit）、连接数、TPM、RPD。
 
 ### 目的地限流（Destination RPM）
-按目的地身份（云端 `Provider + Model` 或自管节点 `Worker + Engine + Model`）在严格滑动 60 秒内可发出的请求数。跨 Route 共享同一目的地的计数，每次实际请求（含重试）各计一次；Worker 目标默认不设 RPM 上限，主要由物理能力槽位与显存预算约束。限流不改变目标的健康状态、失败计数或冷却状态。
+按目的地身份（云端 `Provider + Model` 或自管节点 `Worker + Engine + Model`）限制连续发送速率，允许有界突发；云端还可对同一 Provider 的所有模型合计设置 RPM 上限。跨 Route 共享同一目的地的计数，每次实际请求（含重试）各计一次；Worker 目标默认不设 RPM 上限，主要由物理能力槽位与显存预算约束。限流不改变目标的健康状态、失败计数或冷却状态。
 - **避免混用**：Target 健康状态、Route 限流、并发池。
 
 ### 出站代理列表与代理选择（Outbound Proxy List / Proxy Selection）
@@ -263,7 +263,7 @@ Stravia CLI 每次执行项目级操作时所针对的项目，依次取本次�
 - **目标优先级（Target Priority）**：有符号 32 位整数（默认 `0`，数值越大越优先），同数值的已启用目标组成同一优先级泳道。它不是列表顺序或权重。
 - **路由调度策略**：同一优先级泳道内选路的策略：
   - **流量均衡（Traffic Equalization，默认）**：先选在途请求数最少的，再选近一小时加权 token 流量最低的（均衡流量而非美元成本）。
-  - **延迟偏好（Latency Preference）**：综合上游近期输出速度与成功率择优。
+  - **延迟偏好（Latency Preference）**：按近期首 Token 延迟（非流式或独立能力按端到端耗时）与实时在途数择优。
 - **避免混用**：列表序号、成本均衡、简单轮询（round-robin）。
 
 ### 会话亲和与缓存亲和（Conversation Affinity / Cache Affinity）

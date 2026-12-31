@@ -10,7 +10,7 @@ use super::ModelTurnError;
 use crate::Gateway;
 use crate::db::models::RouteConfig;
 use crate::router::{
-    AttemptFailureDisposition, RouteAttemptPolicy, selected_target_key,
+    FailureAction, RouteAttemptPolicy, selected_target_key,
     selector::{AttemptFailureSignal, SelectedTarget},
     vendor_rejection::RejectionScope,
 };
@@ -128,7 +128,8 @@ impl ProviderRoute<'_> {
         if self.capability != Capability::Infer
             && let Some(RejectionScope::Vendors(rejected)) = self
                 .gateway
-                .route_policy_state
+                .rpm_admission
+                .policy
                 .request_rejection(self.principal, &self.route.id, self.prefix)
                 .await
         {
@@ -196,7 +197,7 @@ impl ProviderRoute<'_> {
                     Outcome::Failed(failure) => failure,
                 };
                 match failure.code.as_str() {
-                    "target_rpm_busy" => continue 'targets,
+                    "provider_rpm_busy" | "target_rpm_busy" => continue 'targets,
                     "target_ineligible"
                     | "target_purpose_mismatch"
                     | "native_image_generation_unsupported" => {
@@ -214,14 +215,12 @@ impl ProviderRoute<'_> {
                 }
                 let disposition = match &failure.action {
                     Action::Local { reroute: true } if !failure.terminal => {
-                        AttemptFailureDisposition::TryNextTarget
+                        FailureAction::TryNextTarget
                     }
                     // Deterministic decode failures can fail over, but are not a health signal.
-                    Action::Protocol if !failure.terminal => {
-                        AttemptFailureDisposition::TryNextTarget
-                    }
+                    Action::Protocol if !failure.terminal => FailureAction::TryNextTarget,
                     Action::Local { .. } | Action::Request | Action::Protocol => {
-                        AttemptFailureDisposition::Stop
+                        FailureAction::Stop
                     }
                     Action::Vendor => {
                         if failure.terminal {
@@ -230,7 +229,8 @@ impl ProviderRoute<'_> {
                         if let Some(vendor) = provider_vendor(self.gateway, provider.as_str()).await
                         {
                             self.gateway
-                                .route_policy_state
+                                .rpm_admission
+                                .policy
                                 .record_vendor_rejection(
                                     self.principal,
                                     &self.route.id,
@@ -240,7 +240,7 @@ impl ProviderRoute<'_> {
                                 .await;
                             vendors.insert(vendor);
                         }
-                        AttemptFailureDisposition::TryNextTarget
+                        FailureAction::TryNextTarget
                     }
                     Action::Upstream {
                         kind,
@@ -270,7 +270,7 @@ impl ProviderRoute<'_> {
                                 || !kind.is_retryable()
                                 || status.is_none_or(super::is_retryable_same_target_status))
                         {
-                            policy.record_failure(
+                            policy.finish_failure(
                                 &target,
                                 AttemptFailureSignal {
                                     kind: kind.clone(),
@@ -287,12 +287,12 @@ impl ProviderRoute<'_> {
                             if failure.terminal || kind.is_none() {
                                 return Err(operation.finish(Some(failure.error)));
                             }
-                            AttemptFailureDisposition::TryNextTarget
+                            FailureAction::TryNextTarget
                         }
                     }
                 };
                 match disposition {
-                    AttemptFailureDisposition::RetrySame { delay } => {
+                    FailureAction::RetrySame { delay } => {
                         // 不能缩短 Retry-After 后提前重发。
                         if matches!(
                             failure.action,
@@ -314,11 +314,11 @@ impl ProviderRoute<'_> {
                             _ = tokio::time::sleep(delay) => {}
                         }
                     }
-                    AttemptFailureDisposition::TryNextTarget => {
+                    FailureAction::TryNextTarget => {
                         last = Some(failure);
                         break;
                     }
-                    AttemptFailureDisposition::Stop => {
+                    FailureAction::Stop => {
                         return Err(operation.finish(Some(failure.error)));
                     }
                 }

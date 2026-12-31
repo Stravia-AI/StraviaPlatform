@@ -235,6 +235,7 @@ async fn supplemental_discovery_discards_legacy_flags_and_preserves_modalities()
                 value: "fixture-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -320,6 +321,7 @@ async fn discovery_declared_context_window_overrides_catalog_defaults() -> anyho
                 value: "fixture-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -574,6 +576,7 @@ async fn base_cline_pass_allowance_reads_usage_limits_and_reports_window_quotas(
                 value: "cline-pass-contract-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;
@@ -982,6 +985,7 @@ async fn explicit_model_sources_keep_vendor_auth_through_real_wasm() -> anyhow::
                 },
                 credential,
                 vendor_options: options,
+                rpm_limit: None,
                 proxy_mode: "none".to_string(),
             })
             .await?;
@@ -1087,6 +1091,7 @@ async fn vertex_curated_inventory_preserves_channel_model_ids_without_network() 
                     value: "local-contract-token".into(),
                 },
                 vendor_options: serde_json::Map::new(),
+                rpm_limit: None,
                 proxy_mode: "none".to_string(),
             })
             .await?;
@@ -1155,6 +1160,7 @@ async fn bedrock_and_watsonx_explicit_and_default_catalog_models_discover_throug
                     value: "local-contract-key".into(),
                 },
                 vendor_options: case.options.clone(),
+                rpm_limit: None,
                 proxy_mode: "none".to_string(),
             })
             .await?;
@@ -1197,6 +1203,7 @@ async fn bedrock_and_watsonx_explicit_and_default_catalog_models_discover_throug
                     value: "local-contract-key".into(),
                 },
                 vendor_options: case.options,
+                rpm_limit: None,
                 proxy_mode: "none".to_string(),
             })
             .await?;

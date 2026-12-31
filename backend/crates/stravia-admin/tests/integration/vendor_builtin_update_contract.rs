@@ -271,6 +271,7 @@ async fn connection(gateway: &Gateway, base_url: &str) -> anyhow::Result<Connect
                 )]),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".to_string(),
         })
         .await?;

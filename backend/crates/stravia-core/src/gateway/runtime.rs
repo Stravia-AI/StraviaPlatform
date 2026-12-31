@@ -222,7 +222,8 @@ impl Gateway {
             !self.shutdown_token().is_cancelled(),
             "Gateway is shutting down"
         );
-        self.route_policy_state
+        self.rpm_admission
+            .policy
             .attach_pg18_availability(projection.clone())
     }
 
@@ -454,8 +455,10 @@ impl Gateway {
         ));
         let rpm_setting = storage.settings().get(crate::rpm::SETTINGS_KEY).await?;
         let rpm_config = crate::rpm::RpmConfig::from_setting(rpm_setting.as_deref())?;
-        let rpm_admission = crate::rpm::TargetAdmission::default();
-        rpm_admission.configure(rpm_config);
+        let rpm_admission =
+            crate::rpm::RouteScheduler::new(router::RoutePolicyState::new(runtime_cache.clone()));
+        rpm_admission.apply_capacity_config(rpm_config);
+        rpm_admission.apply_provider_limits(storage.providers().list().await?);
         let provider_catalog = provider_catalog::ProviderCatalog::new(
             paths.catalog_root(),
             config.catalog_base_url.clone(),
@@ -673,8 +676,7 @@ impl Gateway {
         let fingerprints = Arc::new(crate::fingerprint::Runtime::new(
             paths.fingerprint_bank_dir(),
         ));
-        let route_policy_state = router::RoutePolicyState::new(runtime_cache.clone());
-        let cache_affinity = route_policy_state.affinity().clone();
+        let cache_affinity = rpm_admission.policy.affinity().clone();
         let mut gw = Self {
             config,
             storage,
@@ -702,7 +704,6 @@ impl Gateway {
             model_cache,
             model_cache_write: Arc::new(tokio::sync::Mutex::new(())),
             cache_affinity,
-            route_policy_state,
             custom_currency: Arc::new(ArcSwapOption::new(custom_currency.map(Arc::new))),
             observation,
             retention: retention.clone(),
@@ -1027,7 +1028,7 @@ impl Gateway {
                             // bump: drop the shared pricing cache as soon as a new
                             // epoch is seen, so a failed route reload cannot leave
                             // stale prices behind.
-                            gw_poll.route_policy_state.clear_pricing();
+                            gw_poll.rpm_admission.policy.clear_pricing();
                             let reload = gw_poll.reload_config_epoch().await;
                             if let Err(error) = reload {
                                 tracing::warn!("config epoch reload failed: {error}");
@@ -1398,7 +1399,9 @@ impl Gateway {
         self.apply_custom_currency(custom_currency);
         let _ = self.load_retention_window().await?;
         self.reload_model_cache().await?;
-        self.rpm_admission.configure(config);
+        self.rpm_admission
+            .apply_provider_limits(self.storage.providers().list().await?);
+        self.rpm_admission.apply_capacity_config(config);
         if let Some(keys) = self.storage.api_keys() {
             let listed = keys.list().await?;
             let mut active_ids = std::collections::HashSet::with_capacity(listed.len());
@@ -1809,7 +1812,7 @@ mod tests {
                 .with_pg18_availability()
                 .start()
                 .await?;
-            assert!(gw.route_policy_state.availability_snapshot().is_some());
+            assert!(gw.rpm_admission.policy.availability_snapshot().is_some());
             let previous = gw.model_cache.load_full();
             gw.storage
                 .settings()
@@ -1853,7 +1856,7 @@ mod tests {
             let gw = Gateway::new(config).await?;
             let projection = Arc::new(RoutingAvailability::attach(pool.clone(), &hub).await?);
             gw.attach_pg18_availability(projection.clone())?;
-            let policy = gw.route_policy_state.clone();
+            let policy = gw.rpm_admission.policy.clone();
             if graceful {
                 gw.shutdown().await;
             } else {

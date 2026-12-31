@@ -191,6 +191,7 @@ async fn external_search_binding_uses_public_route_name_and_respects_enabled_sta
             adapter_credentials: r#"{"apiKey":"fixture-key"}"#.into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

@@ -39,6 +39,7 @@ async fn kiro_route(gateway: &Gateway) -> anyhow::Result<String> {
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "oauth".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

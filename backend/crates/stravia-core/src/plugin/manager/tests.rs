@@ -392,6 +392,7 @@ async fn channel_retirement_checks_actual_upgrade_and_rejects_stale_previews() -
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "oauth".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
     };

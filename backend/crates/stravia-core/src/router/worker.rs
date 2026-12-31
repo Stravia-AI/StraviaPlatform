@@ -1,7 +1,7 @@
 //! Worker 的一次请求共用根预算。能力层仅验证模型、构造任务和决定输出提交点。
 use super::{
-    AttemptFailureDisposition, RouteAttemptPolicy, RouteSelector, SelectedTarget,
-    selected_target_key, worker_model_ready,
+    FailureAction, RouteAttemptPolicy, RouteSelector, SelectedTarget, selected_target_key,
+    worker_model_ready,
 };
 use crate::{
     Gateway,
@@ -42,13 +42,19 @@ pub(crate) struct WorkerAttempt {
     policy: RouteAttemptPolicy,
     selected: SelectedTarget,
     key: String,
+    started: tokio::time::Instant,
 }
 
 impl WorkerAttempt {
     pub(crate) async fn success(mut self) {
+        self.policy.state().record_first_token(
+            &self.key,
+            self.policy.current_epoch(),
+            self.started.elapsed().as_millis() as i64,
+        );
         self.policy
             .state()
-            .record_success(
+            .finish_success(
                 self.policy.context(),
                 &self.key,
                 self.policy.current_epoch(),
@@ -117,7 +123,7 @@ impl<'a, E> WorkerDispatch<'a, E> {
             gw.storage.clone(),
             gw.cache_affinity.clone(),
             gw.generation_chains.continuation_lookup(),
-            gw.route_policy_state.clone(),
+            gw.rpm_admission.policy.clone(),
             gw.custom_currency.clone(),
         )
         .with_worker_runtime_view(gw.worker_control_plane.clone());
@@ -280,11 +286,13 @@ impl<'a, E> WorkerDispatch<'a, E> {
                     continue;
                 }
                 WorkerAttempt {
+                    started: tokio::time::Instant::now(),
                     policy,
                     selected,
                     key,
                 }
             };
+            attempt.started = tokio::time::Instant::now();
             let Some((worker_name, model, cost)) =
                 self.load(&attempt.selected).await.map_err(|e| {
                     tracing::warn!(error=%e,"worker target lookup failed");
@@ -348,7 +356,7 @@ impl<'a, E> WorkerDispatch<'a, E> {
                         observation: WorkerObservation { worker_name, cost },
                     });
                 }
-                Err(crate::rpm::AdmissionError::Busy) => (),
+                Err(crate::rpm::AdmissionError::Busy(_)) => (),
                 Err(error) => {
                     self.last_failure = Some((self.map_error)(error.model_error()));
                     self.excluded.insert(attempt.key.clone());
@@ -405,11 +413,11 @@ impl<'a, E> WorkerDispatch<'a, E> {
             .policy
             .record_worker_failure(&attempt.selected, error, false)
         {
-            AttemptFailureDisposition::Stop => return Err(mapped),
-            AttemptFailureDisposition::TryNextTarget => {
+            FailureAction::Stop => return Err(mapped),
+            FailureAction::TryNextTarget => {
                 self.excluded.insert(attempt.key);
             }
-            AttemptFailureDisposition::RetrySame { delay } => {
+            FailureAction::RetrySame { delay } => {
                 wait_retry_backoff(delay, &self.cancellation, &self.deadline)
                     .await
                     .map_err(self.map_error)?;

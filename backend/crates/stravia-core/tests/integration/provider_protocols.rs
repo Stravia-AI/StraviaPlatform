@@ -30,6 +30,7 @@ fn provider_with_protocol(protocol: &str, base_url: &str) -> Provider {
         adapter_credentials: "{}".to_string(),
         vendor_options: "{}".to_string(),
         auth_mode: "apikey".to_string(),
+        rpm_limit: None,
         proxy_mode: "none".to_string(),
         cost_basis: stravia_core::pricing::CostBasis::Usage,
         last_test_success: None,

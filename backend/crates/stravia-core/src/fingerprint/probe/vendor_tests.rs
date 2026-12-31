@@ -139,6 +139,7 @@ async fn dedicated_vendors_use_isolated_conversations() -> anyhow::Result<()> {
                     "{}".into()
                 },
                 auth_mode: if oauth { "oauth" } else { "apikey" }.into(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await?;

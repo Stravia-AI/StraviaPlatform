@@ -109,6 +109,7 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
                 "mode".into(),
                 serde_json::json!("continuation"),
             )]),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

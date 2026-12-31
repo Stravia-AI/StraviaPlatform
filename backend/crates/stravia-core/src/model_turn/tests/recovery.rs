@@ -201,6 +201,7 @@ async fn failover_fixture(
                     value: "test-provider-key".into(),
                 },
                 vendor_options: Default::default(),
+                rpm_limit: None,
                 proxy_mode: "none".into(),
             })
             .await
@@ -287,6 +288,7 @@ async fn http_continuation_not_retained_by_zdr_replays_full_request_once() {
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -503,6 +505,7 @@ async fn clean_empty_stream_eof_caps_same_target_retries_and_fails_over() {
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await
@@ -522,6 +525,7 @@ async fn clean_empty_stream_eof_caps_same_target_retries_and_fails_over() {
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await

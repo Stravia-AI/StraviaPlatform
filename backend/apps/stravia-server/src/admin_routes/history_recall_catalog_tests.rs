@@ -594,6 +594,7 @@ async fn catalog_provider_receives_project_id_and_reflects_project_capabilities(
             adapter_credentials: r#"{"apiKey":"sk-test"}"#.into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
+            rpm_limit: None,
             proxy_mode: "none".into(),
         })
         .await?;

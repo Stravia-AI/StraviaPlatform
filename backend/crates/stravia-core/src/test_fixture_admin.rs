@@ -61,7 +61,7 @@ impl Gateway {
 
 impl TestFixtureAdmin<'_> {
     async fn reload_model_cache(&self) -> anyhow::Result<()> {
-        self.gw.route_policy_state.clear_pricing();
+        self.gw.rpm_admission.policy.clear_pricing();
         self.gw.reload_model_cache().await?;
         self.gw.rpm_admission.targets_changed();
         Ok(())
@@ -86,7 +86,7 @@ impl TestFixtureAdmin<'_> {
                 .settings()
                 .set(key, &serde_json::to_string(&config)?)
                 .await?;
-            self.gw.rpm_admission.configure(config);
+            self.gw.rpm_admission.apply_capacity_config(config);
             crate::storage::bump_config_epoch(self.gw.storage.settings()).await?;
             return Ok(());
         }
@@ -239,7 +239,8 @@ impl TestFixtureAdmin<'_> {
             ProviderCredentialInput::None => (String::new(), "{}".to_owned(), "apikey".to_owned()),
         };
         let vendor_options = serde_json::to_string(&input.vendor_options)?;
-        self.gw
+        let provider = self
+            .gw
             .storage
             .providers()
             .create(CreateProviderRecord {
@@ -255,9 +256,14 @@ impl TestFixtureAdmin<'_> {
                 adapter_credentials,
                 vendor_options,
                 auth_mode,
+                rpm_limit: input.rpm_limit,
                 proxy_mode: input.proxy_mode,
             })
-            .await
+            .await?;
+        self.gw
+            .rpm_admission
+            .apply_provider_limit(&provider.id, provider.rpm_limit);
+        Ok(provider)
     }
 
     pub(crate) async fn update_provider(
@@ -273,7 +279,11 @@ impl TestFixtureAdmin<'_> {
                 serde_json::Value::String(key.clone()),
             )]));
         }
-        self.gw.storage.providers().update(id, input).await
+        let provider = self.gw.storage.providers().update(id, input).await?;
+        self.gw
+            .rpm_admission
+            .apply_provider_limit(id, provider.rpm_limit);
+        Ok(provider)
     }
 
     // ── Provider Models ──
