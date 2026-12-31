@@ -24,15 +24,13 @@ import RoutePage from '@dawnroof/ui/components/route-page'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import CredentialMatchItem from '#lib/components/credential-match-item.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import TimeWindowControls from '#lib/components/time-window-controls.svelte'
+import TimeWindowPicker from '#lib/components/time-window-picker.svelte'
 import * as Accordion from '#lib/components/ui/accordion/index.js'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
-import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
-import DateTimePicker from '#lib/components/date-time-picker.svelte'
-import { localDateTime, localTimestamp } from '#lib/local-date-time.js'
+import type { StatsRangeValue } from '@dawnroof/ui/utils/stats-window'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import { renderSnippet, type SortingState } from '@tanstack/svelte-table'
 import ListFilterIcon from '@lucide/svelte/icons/list-filter'
@@ -59,13 +57,7 @@ import {
 } from '#lib/components/ui/data-table/index.js'
 
 import { credentialRulesQuery, ruleWrites, customCredentialRulesQuery } from '#lib/credential-protection-queries.js'
-import {
-  customHitWindow,
-  hitWindowBounds,
-  isValidHitRange,
-  shiftHitWindow,
-  type HitWindow,
-} from '#lib/credential-hit-window.js'
+import { customHitWindow, hitWindowBounds, isValidHitRange, type HitWindow } from '#lib/credential-hit-window.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
@@ -289,27 +281,18 @@ function handleRuleRowClick({ event, original }: DataTableRowPointerEvent<RuleRo
 }
 
 const windowPresets = $derived([
-  { value: String(6 * HOUR_MS), label: m.stats_last_6h() },
-  { value: String(24 * HOUR_MS), label: m.stats_last_24h() },
-  { value: String(72 * HOUR_MS), label: m.stats_last_3d() },
-  { value: String(168 * HOUR_MS), label: m.stats_last_7d() },
+  { durationMs: 6 * HOUR_MS, label: m.stats_last_6h() },
+  { durationMs: 24 * HOUR_MS, label: m.stats_last_24h() },
+  { durationMs: 72 * HOUR_MS, label: m.stats_last_3d() },
+  { durationMs: 168 * HOUR_MS, label: m.stats_last_7d() },
 ])
 // 默认 7 天与观察记录的默认保留期一致，打开页面就能看到全部保留的命中。
 let hitWindow = $state.raw<HitWindow>(storedView?.hitWindow ?? { live: true, custom: false, spanMs: 168 * HOUR_MS })
 let hitRecords = $state<{ reload: () => void }>()
 // 实时窗口的起点随时间推移，时间条每秒跟进一次；固定窗口不需要。
 let now = $state(Date.now())
-let rangeOpen = $state(false)
-let draftStart = $state('')
-let draftEnd = $state('')
 const hitBounds = $derived(hitWindowBounds(hitWindow, now))
-const windowPresetValue = $derived(hitWindow.custom ? '' : String(hitWindow.spanMs))
-const windowSelectedLabel = $derived(
-  windowPresets.find((preset) => preset.value === windowPresetValue)?.label ?? m.observation_custom_range(),
-)
-const draftStartMs = $derived(localTimestamp(draftStart, true))
-const draftEndMs = $derived(localTimestamp(draftEnd, true))
-const validDraftRange = $derived(isValidHitRange(draftStartMs, draftEndMs))
+const selectedWindow = $derived({ live: hitWindow.live, startMs: hitBounds.startAt, endMs: hitBounds.endAt })
 
 $effect(() => {
   if (tab !== 'records' || !hitWindow.live) return
@@ -318,16 +301,8 @@ $effect(() => {
   return () => clearInterval(timer)
 })
 
-function openRange(): void {
-  draftStart = localDateTime(hitBounds.startAt, true)
-  draftEnd = localDateTime(hitBounds.endAt, true)
-  rangeOpen = true
-}
-
-function applyRange(): void {
-  if (!validDraftRange) return
-  rangeOpen = false
-  hitWindow = customHitWindow(draftStartMs, draftEndMs)
+function changeRange({ live, startMs, endMs }: StatsRangeValue): void {
+  hitWindow = live ? { live, custom: false, spanMs: endMs - startMs } : customHitWindow(startMs, endMs)
 }
 
 function openRule(row: RuleRow): void {
@@ -584,22 +559,11 @@ function selectMatch(match: CredentialMatch): void {
         <Tabs.Trigger value="test"><ScanTextIcon />{m.credential_protection_test_tab()}</Tabs.Trigger>
       </Tabs.List>
       {#if tab === 'records'}
-        <TimeWindowControls
+        <TimeWindowPicker
           presets={windowPresets}
-          value={windowPresetValue}
-          selectedLabel={windowSelectedLabel}
-          startMs={hitBounds.startAt}
-          endMs={hitBounds.endAt}
-          live={hitWindow.live}
-          selectLabel={m.credential_protection_records_window_label()}
-          rangeLabel={m.observation_choose_range()}
-          olderLabel={m.observation_older_window()}
-          newerLabel={m.observation_newer_window()}
-          newerDisabled={hitWindow.live}
-          onpreset={(value: string) => (hitWindow = { live: true, custom: false, spanMs: Number(value) })}
-          onolder={() => (hitWindow = shiftHitWindow(hitWindow, -1, Date.now()))}
-          onnewer={() => (hitWindow = shiftHitWindow(hitWindow, 1, Date.now()))}
-          onrange={openRange}>
+          seconds
+          bind:range={() => selectedWindow, changeRange}
+          groupLabel={m.credential_protection_records_window_label()}>
           {#snippet trailing()}
             <Button
               variant="ghost"
@@ -609,7 +573,7 @@ function selectMatch(match: CredentialMatch): void {
               <RefreshCwIcon />
             </Button>
           {/snippet}
-        </TimeWindowControls>
+        </TimeWindowPicker>
       {:else if tab === 'rules'}
         <div class="toolbar-actions" data-slot="credential-rules-toolbar">
           {#if !rulesQuery.isError}
@@ -831,56 +795,6 @@ function selectMatch(match: CredentialMatch): void {
     </Tabs.Content>
   </Tabs.Root>
 </RoutePage>
-
-<Dialog.Root bind:open={rangeOpen}>
-  <Dialog.Content>
-    <Dialog.Header>
-      <div class="flex items-center gap-1.5">
-        <Dialog.Title>{m.observation_date_time_range()}</Dialog.Title>
-        <Field.Help hint={m.observation_range_local_time()} />
-      </div>
-      <Dialog.Description>{m.credential_protection_records_range_help()}</Dialog.Description>
-    </Dialog.Header>
-    <form
-      class="flex flex-col gap-4"
-      onsubmit={(event) => {
-        event.preventDefault()
-        applyRange()
-      }}>
-      <Field.FieldGroup>
-        <Field.Field data-invalid={!validDraftRange || undefined}>
-          <Field.FieldLabel for="credential-range-start">{m.observation_start_time()}</Field.FieldLabel>
-          <DateTimePicker
-            id="credential-range-start"
-            seconds
-            required
-            bind:value={draftStart}
-            aria-invalid={!validDraftRange}
-            aria-describedby={validDraftRange ? undefined : 'credential-range-help'} />
-        </Field.Field>
-        <Field.Field data-invalid={!validDraftRange || undefined}>
-          <Field.FieldLabel for="credential-range-end">{m.observation_end_time()}</Field.FieldLabel>
-          <DateTimePicker
-            id="credential-range-end"
-            seconds
-            required
-            bind:value={draftEnd}
-            aria-invalid={!validDraftRange}
-            aria-describedby={validDraftRange ? undefined : 'credential-range-help'} />
-        </Field.Field>
-      </Field.FieldGroup>
-      {#if !validDraftRange}
-        <p id="credential-range-help" class="text-sm text-destructive" role="alert">
-          {m.credential_protection_records_range_invalid()}
-        </p>
-      {/if}
-      <Dialog.Footer>
-        <Button variant="outline" onclick={() => (rangeOpen = false)}>{m.common_cancel()}</Button>
-        <Button type="submit" disabled={!validDraftRange}>{m.observation_apply_range()}</Button>
-      </Dialog.Footer>
-    </form>
-  </Dialog.Content>
-</Dialog.Root>
 
 <CustomRuleSheet
   bind:this={customSheet}

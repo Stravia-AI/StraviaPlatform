@@ -9,6 +9,7 @@ import { tick } from 'svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
+import DateTimePicker from './date-time-picker.svelte'
 import { Input } from '#lib/components/ui/input/index.js'
 import { isoWeekdays, peakFormPrefill, type PeakForm } from './price-form.js'
 
@@ -157,28 +158,39 @@ function weekdayLabel(day: number): string {
           <PlusIcon data-icon="inline-start" />{m.pricing_peak_add_range()}
         </Button>
       </div>
-      {#each peak.ranges as range, index (index)}
+      {#each peak.ranges as range, index (range)}
         <div class="flex flex-wrap items-end gap-3">
           <Field.Field orientation="vertical" class="min-w-32 flex-1">
             <Field.Label for={`${idPrefix}-peak-range-${index}-start`}>{m.pricing_peak_range_start()}</Field.Label>
-            <Input
+            <DateTimePicker
               id={`${idPrefix}-peak-range-${index}-start`}
-              class="font-technical"
-              inputmode="numeric"
-              placeholder="09:00"
-              bind:value={range.start}
-              oninput={() => onTouch?.()}
+              type="time"
+              required
+              bind:value={
+                () => range.start,
+                (time: string) => {
+                  range.start = time
+                  onTouch?.()
+                }
+              }
               {disabled} />
           </Field.Field>
           <Field.Field orientation="vertical" class="min-w-32 flex-1">
-            <Field.Label for={`${idPrefix}-peak-range-${index}-end`}>{m.pricing_peak_range_end()}</Field.Label>
-            <Input
+            <Field.Label for={`${idPrefix}-peak-range-${index}-end`}>
+              {m.pricing_peak_range_end()}{range.end === '24:00' ? ' (24:00)' : ''}
+            </Field.Label>
+            <!-- 终点为午夜时，选择器用 00:00 表示，定价规则用 24:00 表示当天结束。 -->
+            <DateTimePicker
               id={`${idPrefix}-peak-range-${index}-end`}
-              class="font-technical"
-              inputmode="numeric"
-              placeholder="12:00"
-              bind:value={range.end}
-              oninput={() => onTouch?.()}
+              type="time"
+              required
+              bind:value={
+                () => (range.end === '24:00' ? '00:00' : range.end),
+                (time: string) => {
+                  range.end = time === '00:00' ? '24:00' : time
+                  onTouch?.()
+                }
+              }
               {disabled} />
           </Field.Field>
           <Button

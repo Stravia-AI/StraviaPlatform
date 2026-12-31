@@ -1,3 +1,4 @@
+import { setEndpoint } from './time-window'
 import { emptyStats } from './stats-fixtures'
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
 
@@ -102,10 +103,10 @@ async function expectWindow(requests: URL[], window: Window) {
 }
 
 async function chooseRange(page: Page, start: string, end: string) {
-  await page.getByRole('button', { name: 'Date and time range', exact: true }).click()
+  await page.getByRole('button', { name: /^Date and time range:/ }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Start', { exact: true }).fill(start)
-  await dialog.getByLabel('End', { exact: true }).fill(end)
+  await setEndpoint(dialog, 'Start', start)
+  await setEndpoint(dialog, 'End', end)
   return dialog
 }
 
@@ -116,22 +117,22 @@ test('a fixed global window survives another tab choosing a different live prese
   const previous = { start: LIVE_END - 48 * HOUR, end: LIVE_END - 24 * HOUR }
   await page.getByRole('button', { name: 'Previous window' }).click()
   await expectWindow(first, previous)
-  const selection = page.getByRole('combobox', { name: 'Select time range' })
-  await expect(selection).toHaveText('Custom')
+  const selection = page.getByRole('group', { name: 'Select time range', exact: true }).locator('button[aria-expanded]')
+  await expect(selection).toHaveAccessibleName(/^Date and time range: Last 24h .* → 2026-/)
   const other = await context.newPage()
   const second = await fixture(other)
   await other.goto('/stats')
-  await other.getByRole('combobox', { name: 'Select time range' }).click()
-  await other.getByRole('option', { name: 'Last 6h', exact: true }).click()
+  await other.getByRole('group', { name: 'Select time range', exact: true }).locator('button[aria-expanded]').click()
+  await other.locator('[data-date-time-range-picker]').getByRole('button', { name: 'Last 6h', exact: true }).click()
   await expectWindow(second, { start: LIVE_END - 6 * HOUR, end: LIVE_END })
   await other.close()
   first.length = 0
   await page.reload()
   await expectWindow(first, previous)
-  await expect(selection).toHaveText('Custom')
-  await expect(page.getByRole('button', { name: 'Date and time range', exact: true })).not.toContainText('Live')
+  await expect(selection).toHaveAccessibleName(/^Date and time range: Last 24h .* → 2026-/)
+  await expect(page.getByRole('button', { name: /^Date and time range:/ })).not.toContainText('Live')
   await page.getByRole('button', { name: 'Return to live' }).click()
-  await expect(selection).toHaveText('Last 24h')
+  await expect(selection).toHaveAccessibleName(/^Date and time range: Last 24h .* → Live$/)
 })
 
 test('a bookmarked quiet project stays scoped while rankings load and after they return empty', async ({ page }) => {
@@ -204,8 +205,8 @@ test('project usage pins every query, preserves time and separates billing from 
   await expect(metrics).not.toContainText('$65')
   await expect(page.getByRole('heading', { name: 'Project usage' })).toHaveCount(0)
   await expect(page.getByText('API key breakdown incomplete for this period.')).toBeVisible()
-  await page.locator('[data-slot="select-trigger"]').click()
-  await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
+  await page.locator('[data-time-window-picker] button[aria-expanded]').click()
+  await page.locator('[data-date-time-range-picker]').getByRole('button', { name: 'Last 6h', exact: true }).click()
   await held.promise
   await expect(page).toHaveURL('/projects/alpha/stats?duration_ms=21600000')
   await page.getByRole('button', { name: 'Switch project: alpha' }).click()
@@ -220,7 +221,7 @@ test('project usage pins every query, preserves time and separates billing from 
   await late
   await expect(metrics).toContainText('$17')
   await expect(metrics).not.toContainText('$42')
-  await expect(page.locator('[data-slot="select-trigger"]')).toContainText('Last 6h')
+  await expect(page.locator('[data-time-window-picker] button[aria-expanded]')).toContainText('Last 6h')
   for (const url of requests) {
     const param = url.pathname.endsWith('/api-keys') ? 'project_id' : 'project_ids'
     expect(['alpha', 'beta']).toContain(url.searchParams.get(param))
@@ -244,18 +245,20 @@ test('project usage pins every query, preserves time and separates billing from 
 test.describe('statistics absolute time windows', () => {
   test.use({ timezoneId: 'UTC' })
 
-  test('the preset select keeps its chevron inside the control for the longest Chinese label', async ({ page }) => {
+  test('the time capsule fits the longest Chinese preset without clipping', async ({ page }) => {
     await page.clock.setFixedTime(NOW)
     await fixture(page)
     await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
     await page.goto('/stats')
-    const trigger = page.locator('[data-slot="select-trigger"]')
+    const trigger = page.locator('[data-time-window-picker] button[aria-expanded]')
     await expect(trigger).toContainText('最近 24 小时')
     expect(await trigger.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
-    expect(await trigger.locator('span').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
+    expect(
+      await trigger.locator(':scope > span').evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(0)
 
     await trigger.click()
-    await expect(page.getByRole('listbox').getByRole('option')).toHaveText([
+    await expect(page.locator('[data-date-time-range-picker] button[title][aria-pressed]')).toHaveText([
       '最近 6 小时',
       '最近 24 小时',
       '最近 3 天',
@@ -266,12 +269,16 @@ test.describe('statistics absolute time windows', () => {
       '最近一年',
     ])
     for (const label of ['最近半个月', '最近一个月', '最近一季度', '最近一年']) {
-      await expect(page.getByRole('option', { name: label, exact: true })).toBeVisible()
+      await expect(
+        page.locator('[data-date-time-range-picker]').getByRole('button', { name: label, exact: true }),
+      ).toBeVisible()
     }
-    await page.getByRole('option', { name: '最近半个月', exact: true }).click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: '最近半个月', exact: true }).click()
     await expect(trigger).toContainText('最近半个月')
     expect(await trigger.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
-    expect(await trigger.locator('span').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
+    expect(
+      await trigger.locator(':scope > span').evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(0)
   })
 
   test('selected views retain each preset with matching activity and trend buckets across the exact window', async ({
@@ -292,13 +299,13 @@ test.describe('statistics absolute time windows', () => {
     ] as const
     const activityWrapper = page.locator('[data-activity-start]')
     for (const [index, [label, hours, seriesBucket]] of presets.entries()) {
-      await page.locator('[data-slot="select-trigger"]').click()
+      await page.locator('[data-time-window-picker] button[aria-expanded]').click()
       if (index === 0) {
-        await expect(page.getByRole('listbox').getByRole('option')).toHaveText(
+        await expect(page.locator('[data-date-time-range-picker] button[title][aria-pressed]')).toHaveText(
           presets.map(([optionLabel]) => optionLabel),
         )
       }
-      await page.getByRole('option', { name: label, exact: true }).click()
+      await page.locator('[data-date-time-range-picker]').getByRole('button', { name: label, exact: true }).click()
       const window = { start: LIVE_END - hours * HOUR, end: LIVE_END }
       await expectWindow(requests, window)
       await expect(activityWrapper).toHaveAttribute('data-activity-start', String(window.start))
@@ -377,19 +384,18 @@ test.describe('statistics absolute time windows', () => {
       }
       // The retained calendar control shows the selected range without opening
       // a dialog whose close transition cannot finish while the clock is paused.
-      const visibleTime = (value: number) => {
-        const date = new Date(value)
-        return `${date.getUTCMonth() + 1}/${date.getUTCDate()}/${date.getUTCFullYear()} ${date.toISOString().slice(11, 19)}`
-      }
-      await expect(page.getByRole('button', { name: 'Date and time range', exact: true })).toContainText(
-        `${visibleTime(window.start)} — ${live ? 'Live' : visibleTime(window.end)}`,
+      const visibleTime = (value: number) => new Date(value).toISOString().slice(0, 16).replace('T', ' ')
+      await expect(page.getByRole('button', { name: /^Date and time range:/ })).toHaveAccessibleName(
+        `Date and time range: Last 24h ${visibleTime(window.start)} → ${live ? 'Live' : visibleTime(window.end)}`,
       )
       return generation
     }
     await selectWindow({ start: LIVE_END - 24 * HOUR, end: LIVE_END }, () => page.goto('/stats'), undefined, true)
-    await expect(page.getByRole('button', { name: 'Date and time range', exact: true })).toContainText('Live')
-    await expect(page.getByRole('button', { name: 'Previous window', exact: true })).toHaveText('Previous window')
-    await expect(page.getByRole('button', { name: 'Next window', exact: true })).toHaveText('Next window')
+    await expect(page.getByRole('button', { name: /^Date and time range:/ })).toContainText('Live')
+    await expect(page.getByRole('button', { name: 'Previous window', exact: true })).toHaveAccessibleName(
+      'Previous window',
+    )
+    await expect(page.getByRole('button', { name: 'Next window', exact: true })).toHaveAccessibleName('Next window')
     await expect(page.getByRole('button', { name: 'Next window', exact: true })).toBeDisabled()
     const previous = { start: LIVE_END - 48 * HOUR, end: LIVE_END - 24 * HOUR }
     await selectWindow(previous, () => page.getByRole('button', { name: 'Previous window', exact: true }).click())
@@ -427,15 +433,15 @@ test.describe('statistics absolute time windows', () => {
     const invalid = await chooseRange(page, '2026-10-01T00:01', '2026-10-04T00:15')
     const before = requests.length
     await expect(invalid.getByRole('button', { name: 'Apply range', exact: true })).toBeDisabled()
-    await expect(invalid.getByRole('alert')).toBeVisible()
+    await expect(invalid.locator('[role=status][data-error]')).toBeVisible()
     expect(requests).toHaveLength(before)
-    await invalid.getByLabel('Start', { exact: true }).fill('2026-10-04T00:15')
+    await setEndpoint(invalid, 'Start', '2026-10-04T00:15')
     await expect(invalid.getByRole('button', { name: 'Apply range', exact: true })).toBeDisabled()
-    await expect(invalid.getByRole('alert')).toBeVisible()
+    await expect(invalid.locator('[role=status][data-error]')).toBeVisible()
     expect(requests).toHaveLength(before)
-    await invalid.getByLabel('Start', { exact: true }).fill('2026-10-05T00:15')
+    await setEndpoint(invalid, 'Start', '2026-10-05T00:15')
     await expect(invalid.getByRole('button', { name: 'Apply range', exact: true })).toBeDisabled()
-    await expect(invalid.getByRole('alert')).toBeVisible()
+    await expect(invalid.locator('[role=status][data-error]')).toBeVisible()
     expect(requests).toHaveLength(before)
   })
 
@@ -650,11 +656,11 @@ test.describe('statistics absolute time windows', () => {
     })
     await page.goto('/stats')
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })).toContainText('12')
-    await page.locator('[data-slot="select-trigger"]').click()
-    await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
+    await page.locator('[data-time-window-picker] button[aria-expanded]').click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: 'Last 6h', exact: true }).click()
     await started
-    await page.locator('[data-slot="select-trigger"]').click()
-    await page.getByRole('option', { name: 'Last 3d', exact: true }).click()
+    await page.locator('[data-time-window-picker] button[aria-expanded]').click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: 'Last 3d', exact: true }).click()
     await expectWindow(requests, { start: LIVE_END - 72 * HOUR, end: LIVE_END })
     const response = page.waitForResponse(
       (r) =>
@@ -664,7 +670,7 @@ test.describe('statistics absolute time windows', () => {
     )
     release()
     await response
-    await expect(page.locator('[data-slot="select-trigger"]')).toContainText('Last 3d')
+    await expect(page.locator('[data-time-window-picker] button[aria-expanded]')).toContainText('Last 3d')
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })).toContainText('12')
     await expect(page.getByText('999', { exact: true })).toHaveCount(0)
   })
@@ -680,9 +686,9 @@ test.describe('statistics local time across DST', () => {
     const dialog = await chooseRange(page, '2026-03-07T23:45', '2026-03-09T00:00')
     await dialog.getByRole('button', { name: 'Apply range', exact: true }).click()
     await expectWindow(requests, { start: Date.UTC(2026, 2, 8, 4, 45), end: Date.UTC(2026, 2, 9, 4) })
-    await page.getByRole('button', { name: 'Date and time range', exact: true }).click()
-    await expect(page.getByRole('dialog').getByLabel('Start', { exact: true })).toHaveValue('2026-03-07 23:45')
-    await expect(page.getByRole('dialog').getByLabel('End', { exact: true })).toHaveValue('2026-03-09 00:00')
+    await page.getByRole('button', { name: /^Date and time range:/ }).click()
+    await expect(page.getByRole('dialog').getByRole('button', { name: 'Start 03-07 23:45', exact: true })).toBeVisible()
+    await expect(page.getByRole('dialog').getByRole('button', { name: 'End 03-09 00:00', exact: true })).toBeVisible()
   })
 
   for (const [name, start, end] of [
@@ -696,8 +702,16 @@ test.describe('statistics local time across DST', () => {
       await expect.poll(() => requests.length).toBeGreaterThanOrEqual(5)
       const dialog = await chooseRange(page, start, end)
       const before = requests.length
-      await expect(dialog.getByRole('button', { name: 'Apply range', exact: true })).toBeDisabled()
-      await expect(dialog.getByRole('alert')).toBeVisible()
+      const apply = dialog.getByRole('button', { name: 'Apply range', exact: true })
+      if (name === 'ambiguous fall-back time') {
+        // 范围选择器允许重复时刻；统计适配层在提交时拒绝。
+        await apply.click()
+        await expect(page.getByText(/Times skipped or repeated/)).toBeVisible()
+        await expect(page.getByRole('button', { name: /^Date and time range:/ })).toHaveAccessibleName(/→ Live$/)
+      } else {
+        await expect(apply).toBeDisabled()
+        await expect(dialog.locator('[role=status][data-error=invalid]')).toBeVisible()
+      }
       expect(requests).toHaveLength(before)
     })
   }
@@ -706,45 +720,34 @@ test.describe('statistics local time across DST', () => {
 test.describe('statistics range dialog validation', () => {
   test.use({ timezoneId: 'UTC' })
 
-  test('states the quarter-hour rule once and reports each problem next to its field', async ({ page }) => {
+  test('marks invalid minutes and reports each range problem once', async ({ page }) => {
     await page.clock.setFixedTime(NOW)
     const requests = await fixture(page)
     await page.goto('/stats')
     await expectWindow(requests, { start: LIVE_END - 24 * HOUR, end: LIVE_END })
-    await page.getByRole('button', { name: 'Date and time range', exact: true }).click()
+    await page.getByRole('button', { name: /^Date and time range:/ }).click()
     const dialog = page.getByRole('dialog')
-    await expect(dialog.getByText(/15-minute marks/)).toHaveCount(1)
-    await expect(dialog.getByRole('alert')).toHaveCount(0)
-
-    const start = dialog.getByLabel('Start', { exact: true })
-    const end = dialog.getByLabel('End', { exact: true })
+    const error = dialog.locator('[role=status][data-error]')
+    await expect(error).toHaveCount(0)
     const apply = dialog.getByRole('button', { name: 'Apply range', exact: true })
     const before = requests.length
-
-    await start.fill('2026-10-01T00:01')
-    const fields = dialog.locator('[data-slot="field"]')
-    const startError = fields.filter({ has: page.getByLabel('Start', { exact: true }) }).getByRole('alert')
-    const endError = fields.filter({ has: page.getByLabel('End', { exact: true }) }).getByRole('alert')
-    await expect(startError).toBeVisible()
-    await expect(endError).toHaveCount(0)
-    await expect(start).toHaveAttribute('aria-invalid', 'true')
+    await setEndpoint(dialog, 'Start', '2026-10-01T00:01')
+    await expect(error).toHaveCount(1)
+    await expect(error).toContainText(':00, :15, :30 or :45')
+    await expect(dialog.getByRole('spinbutton', { name: 'Minute' })).toHaveAttribute('aria-invalid', 'true')
     await expect(apply).toBeDisabled()
-
-    await start.fill('2026-10-04T00:15')
-    await end.fill('2026-10-04T00:15')
-    await expect(endError).toContainText('later than the start')
-    await expect(startError).toHaveCount(0)
-
-    await start.fill('2026-10-10T00:00')
-    await end.fill('2026-10-12T00:00')
-    await expect(endError).toContainText('current 15-minute interval')
+    await setEndpoint(dialog, 'Start', '2026-10-04T00:15')
+    await setEndpoint(dialog, 'End', '2026-10-04T00:15')
+    await expect(error).toContainText('later than the start')
+    await expect(apply).toBeDisabled()
+    await setEndpoint(dialog, 'Start', '2026-10-10T00:00')
+    await setEndpoint(dialog, 'End', '2026-10-12T00:00')
+    await expect(error).toContainText('current 15-minute interval')
     await expect(apply).toBeDisabled()
     expect(requests).toHaveLength(before)
-
-    await start.fill('2026-10-01T00:00')
-    await end.fill('2026-10-04T00:15')
-    await expect(dialog.getByRole('alert')).toHaveCount(0)
-    await expect(dialog.getByText(/15-minute marks/)).toHaveCount(1)
+    await setEndpoint(dialog, 'Start', '2026-10-01T00:00')
+    await setEndpoint(dialog, 'End', '2026-10-04T00:15')
+    await expect(error).toHaveCount(0)
     await expect(apply).toBeEnabled()
   })
 })

@@ -80,6 +80,11 @@ const ERROR_BATCH_SIZE = 30
 const EMPTY_LIVE_BLOCKS: LiveContentBlock[] = []
 export const OBSERVATION_REFRESH_WINDOW_MS = 100
 
+/** 实时窗口也可来自自定义秒级区间的「回到实时」。 */
+export function isObservationDuration(ms: number): boolean {
+  return Number.isSafeInteger(ms) && ms > 0 && ms <= OBSERVATION_MAX_WINDOW_MS && ms % 1000 === 0
+}
+
 /** Validate millisecond bounds. User commands stop at now; imported stats buckets can include the current interval. */
 export function isValidObservationRange(startMs: number, endMs: number, maxEndMs = Infinity): boolean {
   return (
@@ -463,10 +468,7 @@ export class ObservationWorkspaceController {
         this.#windowIndex = 0
       }
     } else {
-      if (
-        typeof state.durationMs === 'number' &&
-        OBSERVATION_PRESET_MINUTES.includes(Math.round(state.durationMs / 60_000))
-      ) {
+      if (typeof state.durationMs === 'number' && isObservationDuration(state.durationMs)) {
         this.#durationMs = state.durationMs
       }
       if (typeof state.windowIndex === 'number' && Number.isInteger(state.windowIndex) && state.windowIndex >= 0) {
@@ -630,9 +632,9 @@ export class ObservationWorkspaceController {
     this.#publish()
   }
 
-  async choosePreset(minutes: number): Promise<void> {
-    if (!OBSERVATION_PRESET_MINUTES.includes(minutes)) return
-    this.#durationMs = minutes * 60_000
+  async followWindow(durationMs: number): Promise<void> {
+    if (!isObservationDuration(durationMs)) return
+    this.#durationMs = durationMs
     this.#customRange = false
     this.#anchorAt = this.#now()
     this.#windowIndex = 0

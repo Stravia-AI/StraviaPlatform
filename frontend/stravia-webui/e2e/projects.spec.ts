@@ -979,8 +979,7 @@ test.describe('local project reset times', () => {
       ['Hour', '09'],
       ['Minute', '30'],
     ]) {
-      await page.getByRole('combobox', { name: unit, exact: true }).click()
-      await page.getByRole('option', { name: value, exact: true }).click()
+      await page.getByRole('spinbutton', { name: unit, exact: true }).fill(value)
     }
     await page.getByRole('button', { name: 'Confirm', exact: true }).click()
     await expect(sheet.getByLabel('Reset time')).toHaveValue('09:30')

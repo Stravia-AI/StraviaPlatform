@@ -286,10 +286,10 @@ test.describe('multi-tab state persistence', () => {
     await expect.poll(() => forestRequests.length).toBeGreaterThan(0)
 
     // Switch time window preset from default 10 minutes to 1 hour.
-    const timeRange = page.getByRole('combobox', { name: 'Time range' })
+    const timeRange = page.getByRole('group', { name: 'Time range', exact: true }).locator('button[aria-expanded]')
     await expect(timeRange).toContainText('10 minutes')
     await timeRange.click()
-    await page.getByRole('option', { name: '1 hour', exact: true }).click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: '1 hour', exact: true }).click()
     await expect(timeRange).toContainText('1 hour')
 
     // Open Filter sheet, clear min rounds slider to All (1), select Status = Completed, apply.
@@ -308,7 +308,9 @@ test.describe('multi-tab state persistence', () => {
     await expect.poll(() => forestRequests.length).toBeGreaterThan(0)
     expect(forestRequests[0].searchParams.get('status')).toBe('completed')
     expect(forestRequests[0].searchParams.get('min_runs')).toBeNull()
-    await expect(page.getByRole('combobox', { name: 'Time range' })).toContainText('1 hour')
+    await expect(
+      page.getByRole('group', { name: 'Time range', exact: true }).locator('button[aria-expanded]'),
+    ).toContainText('1 hour')
 
     // Navigate away via sidebar and return via sidebar: still remembered.
     await page.getByRole('link', { name: 'Providers', exact: true }).click()
@@ -318,7 +320,9 @@ test.describe('multi-tab state persistence', () => {
     await expect(page).toHaveURL(/\/logs$/)
     await expect.poll(() => forestRequests.length).toBeGreaterThan(0)
     expect(forestRequests[0].searchParams.get('status')).toBe('completed')
-    await expect(page.getByRole('combobox', { name: 'Time range' })).toContainText('1 hour')
+    await expect(
+      page.getByRole('group', { name: 'Time range', exact: true }).locator('button[aria-expanded]'),
+    ).toContainText('1 hour')
   })
 
   test('stats remembers time window and table sorting across reload', async ({ page }) => {
@@ -388,10 +392,12 @@ test.describe('multi-tab state persistence', () => {
     })
 
     await page.goto('/stats')
-    const timeRange = page.getByRole('combobox', { name: 'Select time range' })
+    const timeRange = page
+      .getByRole('group', { name: 'Select time range', exact: true })
+      .locator('button[aria-expanded]')
     await expect(timeRange).toContainText('Last 24h')
     await timeRange.click()
-    await page.getByRole('option', { name: 'Last 7d', exact: true }).click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: 'Last 7d', exact: true }).click()
     await expect(timeRange).toContainText('Last 7d')
 
     // Sort provider table by Requests column.
@@ -404,7 +410,9 @@ test.describe('multi-tab state persistence', () => {
 
     overviewRequests.length = 0
     await page.reload()
-    await expect(page.getByRole('combobox', { name: 'Select time range' })).toContainText('Last 7d')
+    await expect(
+      page.getByRole('group', { name: 'Select time range', exact: true }).locator('button[aria-expanded]'),
+    ).toContainText('Last 7d')
     await expect(
       page
         .getByRole('table')

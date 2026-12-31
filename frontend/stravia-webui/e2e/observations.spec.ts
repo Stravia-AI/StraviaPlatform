@@ -1,3 +1,4 @@
+import { setEndpoint } from './time-window'
 import { expect, test, type Locator, type Page, type Request, type Route } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
@@ -1013,7 +1014,7 @@ test.describe('Interaction Observation canvas', () => {
         const cinder = node(page, 'Cinder', '运行中')
         await expect(cinder).toContainText('Cinder client-visible answer')
         const range = page.getByRole('button', { name: '选择日期和时间范围' })
-        await expect(range).toContainText('2026/12/14 23:53:00 — 实时')
+        await expect(range).toHaveAccessibleName(/2026-12-14 23:53:00 → 实时$/)
         await page.evaluate(() => document.fonts.ready)
         const before = await cinder.boundingBox()
         if (dir) await page.screenshot({ path: dir + (mobile ? '/mobile-logs.png' : '/desktop-logs.png') })
@@ -1032,7 +1033,7 @@ test.describe('Interaction Observation canvas', () => {
         await panel.getByRole('button', { name: '关闭', exact: true }).click()
         await expect(panel).toBeHidden()
         await expect(cinder).toBeFocused()
-        await expect(range).toContainText('2026/12/14 23:53:00 — 实时')
+        await expect(range).toHaveAccessibleName(/2026-12-14 23:53:00 → 实时$/)
         // XYFlow can paint the restored viewport after focus has already returned.
         await expect.poll(() => cinder.boundingBox()).toEqual(before)
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(mobile ? 390 : 1440)
@@ -1068,7 +1069,10 @@ test.describe('Interaction Observation canvas', () => {
     if (dir) await page.screenshot({ path: dir + '/mobile-project-logs.png' })
 
     await page.setViewportSize({ width: 320, height: 658 })
-    const preset = (await main.getByRole('combobox', { name: '时间范围' }).boundingBox())!
+    const preset = (await main
+      .getByRole('group', { name: '时间范围', exact: true })
+      .locator('button[aria-expanded]')
+      .boundingBox())!
     const expand = (await main.getByRole('button', { name: '进入全屏' }).boundingBox())!
     expect(expand.y).toBeLessThan(preset.y + preset.height)
     await main.getByRole('button', { name: '较早' }).click()
@@ -1229,8 +1233,8 @@ test.describe('Interaction Observation canvas', () => {
       )
     }
     await page.goto('/logs')
-    await page.getByRole('combobox', { name: 'Time range', exact: true }).click()
-    await page.getByRole('option', { name: '24 hours', exact: true }).click()
+    await page.getByRole('group', { name: 'Time range', exact: true }).locator('button[aria-expanded]').click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: '24 hours', exact: true }).click()
     await expect(page.getByText('2 active', { exact: true })).toBeVisible()
     await expect(node(page, 'Cinder', 'running')).toBeInViewport()
     await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
@@ -1986,9 +1990,9 @@ test.describe('Interaction Observation canvas', () => {
     const fixture = await installObservationFixture(page)
     await page.goto('/logs')
     await expect(node(page, 'Cinder', 'running')).toBeVisible()
-    await page.getByRole('button', { name: 'Choose date and time range', exact: true }).click()
+    await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
     await page
-      .getByRole('dialog', { name: 'Date and time range', exact: true })
+      .getByRole('dialog', { name: /^Choose date and time range:/ })
       .getByRole('button', { name: 'Apply', exact: true })
       .click()
     await expect(node(page, 'Cinder', 'running')).toBeVisible()
@@ -2950,10 +2954,10 @@ test.describe('Interaction Observation canvas', () => {
     await expect(page.getByText('2 / 2', { exact: true })).toBeVisible()
 
     // An applied fixed range keeps its exact bounds and never absorbs newer failures.
-    await page.getByRole('button', { name: 'Choose date and time range', exact: true }).click()
-    const dialog = page.getByRole('dialog', { name: 'Date and time range', exact: true })
-    await dialog.getByLabel('Start time', { exact: true }).fill(localRangeValue(60_000))
-    await dialog.getByLabel('End time', { exact: true }).fill(localRangeValue(180_000))
+    await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
+    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    await setEndpoint(dialog, 'Start', localRangeValue(60_000))
+    await setEndpoint(dialog, 'End', localRangeValue(180_000))
     await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
     await expect(dialog).toBeHidden()
     await expect
@@ -3051,10 +3055,10 @@ test.describe('Interaction Observation canvas', () => {
     await page.clock.resume()
 
     // An applied fixed range keeps its exact bounds and never absorbs newer failures.
-    await page.getByRole('button', { name: 'Choose date and time range', exact: true }).click()
-    const dialog = page.getByRole('dialog', { name: 'Date and time range', exact: true })
-    await dialog.getByLabel('Start time', { exact: true }).fill(localRangeValue(60_000))
-    await dialog.getByLabel('End time', { exact: true }).fill(localRangeValue(180_000))
+    await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
+    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    await setEndpoint(dialog, 'Start', localRangeValue(60_000))
+    await setEndpoint(dialog, 'End', localRangeValue(180_000))
     await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
     await expect(dialog).toBeHidden()
     await expect
@@ -5651,7 +5655,7 @@ test.describe('Interaction Observation canvas', () => {
     const fixture = await installObservationFixture(page, false, false, false, undefined, startedAt, [root])
     await page.goto('/logs')
     await page.getByRole('button', { name: 'Load and show all chains' }).click()
-    const capsule = page.locator('.capsule').first()
+    const capsule = page.locator('.observation-canvas .capsule').first()
     await expect(capsule).toBeInViewport()
     await capsule.focus()
     const box = (await capsule.boundingBox())!
@@ -5691,7 +5695,7 @@ test.describe('Interaction Observation canvas', () => {
     const fixture = await installObservationFixture(page, false, false, false, undefined, startedAt, [root])
     await page.goto('/logs')
     await page.getByRole('button', { name: 'Load and show all chains' }).click()
-    await expect(page.locator('.capsule').first()).toContainText('T2–T11')
+    await expect(page.locator('.observation-canvas .capsule').first()).toContainText('T2–T11')
     fixture.emit({
       sequence: 11,
       occurred_at: startedAt + 298000,
@@ -6022,9 +6026,14 @@ test.describe('Interaction Observation canvas', () => {
     const inspector = page.getByRole('complementary', { name: 'Observation details' })
     await page.getByRole('button', { name: 'Enter fullscreen', exact: true }).click()
     await expect(inspector.getByRole('heading', { name: 'Atlas', exact: true, level: 2 })).toBeVisible()
-    await page.getByRole('button', { name: 'Choose date and time range', exact: true }).click()
-    const rangeDialog = page.getByRole('dialog', { name: 'Date and time range', exact: true })
-    await expect(rangeDialog.getByLabel('Start time', { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
+    const rangeDialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    await expect(rangeDialog.getByRole('button', { name: /^Start time/ })).toBeVisible()
+    await expect(rangeDialog.getByRole('slider')).toHaveCount(2)
+    await page.keyboard.press('Escape')
+    await expect(rangeDialog).toBeHidden()
+    await expect(page.getByRole('button', { name: 'Exit fullscreen', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
     await rangeDialog.getByRole('button', { name: 'Cancel', exact: true }).click()
     await page.getByRole('button', { name: 'Exit fullscreen', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Enter fullscreen', exact: true })).toBeVisible()
@@ -6054,7 +6063,9 @@ test.describe('Interaction Observation canvas', () => {
         return Number(params?.get('end_at')) - Number(params?.get('start_at'))
       })
       .toBe(600_000)
-    await expect(page.getByRole('combobox', { name: 'Time range', exact: true })).toHaveText('10 minutes')
+    await expect(
+      page.getByRole('group', { name: 'Time range', exact: true }).locator('button[aria-expanded]'),
+    ).toHaveAccessibleName(/^Choose date and time range: 10 minutes .* → Live$/)
     const presets = [
       ['5 minutes', 300_000],
       ['10 minutes', 600_000],
@@ -6065,8 +6076,8 @@ test.describe('Interaction Observation canvas', () => {
       ['24 hours', DAY],
     ] as const
     for (const [label, duration] of presets) {
-      await page.getByRole('combobox', { name: 'Time range', exact: true }).click()
-      await page.getByRole('option', { name: label, exact: true }).click()
+      await page.getByRole('group', { name: 'Time range', exact: true }).locator('button[aria-expanded]').click()
+      await page.locator('[data-date-time-range-picker]').getByRole('button', { name: label, exact: true }).click()
       await expect
         .poll(() => {
           const params = fixture.forestRequests.at(-1)?.searchParams
@@ -6080,17 +6091,17 @@ test.describe('Interaction Observation canvas', () => {
     await page.mouse.move(0, 0)
     await page.keyboard.press('Escape')
     await expect(page.getByRole('tooltip')).toBeHidden()
-    await page.getByRole('button', { name: 'Choose date and time range', exact: true }).click()
-    const dialog = page.getByRole('dialog', { name: 'Date and time range', exact: true })
+    await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
+    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
     const start = localRangeValue(-DAY)
     const end = localRangeValue(0)
-    await dialog.getByLabel('Start time', { exact: true }).fill(end)
-    await dialog.getByLabel('End time', { exact: true }).fill(localRangeValue(360_000))
+    await setEndpoint(dialog, 'Start', end)
+    await setEndpoint(dialog, 'End', localRangeValue(360_000))
     await expect(dialog.getByRole('button', { name: 'Apply', exact: true })).toBeDisabled()
-    await dialog.getByLabel('Start time', { exact: true }).fill(start)
-    await dialog.getByLabel('End time', { exact: true }).fill(localRangeValue(60_000))
+    await setEndpoint(dialog, 'Start', start)
+    await setEndpoint(dialog, 'End', localRangeValue(60_000))
     await expect(dialog.getByRole('button', { name: 'Apply', exact: true })).toBeDisabled()
-    await dialog.getByLabel('End time', { exact: true }).fill(end)
+    await setEndpoint(dialog, 'End', end)
     await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
     await expect(dialog).toBeHidden()
     const expected = await page.evaluate(
@@ -6118,9 +6129,9 @@ test.describe('Interaction Observation canvas', () => {
     // Playwright also matches ordinary buttons without aria-pressed for pressed: false.
     for (const command of [older, range, newer]) await expect(command).not.toHaveAttribute('aria-pressed')
     await range.press('Enter')
-    const dialog = page.getByRole('dialog', { name: 'Date and time range' })
-    await dialog.getByLabel('Start time', { exact: true }).fill(localRangeValue(0))
-    await dialog.getByLabel('End time', { exact: true }).fill(localRangeValue(240_000))
+    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    await setEndpoint(dialog, 'Start', localRangeValue(0))
+    await setEndpoint(dialog, 'End', localRangeValue(240_000))
     await dialog.getByRole('button', { name: 'Apply' }).click()
     const windowRequest = () => {
       const query = fixture.forestRequests.at(-1)?.searchParams
@@ -6128,7 +6139,7 @@ test.describe('Interaction Observation canvas', () => {
     }
     await expect.poll(windowRequest).toEqual(['default', startedAt, startedAt + 240_000])
     await expect(older).toBeEnabled()
-    await expect(newer).toBeDisabled()
+    await expect(newer).toBeEnabled()
     await older.press('Space')
     await expect.poll(windowRequest).toEqual(['default', startedAt - 240_000, startedAt])
     await newer.click()
@@ -6136,17 +6147,26 @@ test.describe('Interaction Observation canvas', () => {
     await expect(range).toBeInViewport({ ratio: 1 })
     await expect.poll(() => new URL(page.url()).searchParams.get('end_at')).toBe(String(startedAt + 240_000))
     await expect(older).toBeEnabled()
-    await expect(newer).toBeDisabled()
+    await expect(newer).toBeEnabled()
     for (const command of [older, range, newer]) await expect(command).not.toHaveAttribute('aria-pressed')
+
+    // W1 的较新命令在下一整段超过当前时间时回到实时，不发送未来时间。
+    await newer.click()
+    await expect(range).toHaveAccessibleName(/→ Live$/)
+    await expect(newer).toBeDisabled()
+    await expect.poll(() => windowRequest().slice(1)).toEqual([startedAt + 60_000, startedAt + 300_000])
   })
 
   test('live presets expire old roots while an applied custom range stays fixed', async ({ page }) => {
     const fixture = await installObservationFixture(page)
     await page.goto('/logs')
-    await page.getByRole('combobox', { name: 'Time range', exact: true }).click()
-    await page.getByRole('option', { name: '5 minutes', exact: true }).click()
+    await page.getByRole('group', { name: 'Time range', exact: true }).locator('button[aria-expanded]').click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: '5 minutes', exact: true }).click()
     await expect(node(page, 'Atlas', 'completed')).toBeVisible()
-    await expect(page.locator('.range-label')).toHaveCSS('font-variant-numeric', 'tabular-nums')
+    await expect(page.locator('[data-time-window-picker] button[aria-expanded]')).toHaveCSS(
+      'font-variant-numeric',
+      'tabular-nums',
+    )
     await expect(page.locator('.canvas-progress')).toHaveCSS('font-variant-numeric', 'tabular-nums')
     await expect(page.locator('.usage-grid').first()).toHaveCSS('font-variant-numeric', 'tabular-nums')
     const loaded = fixture.forestRequests.length
@@ -6160,8 +6180,8 @@ test.describe('Interaction Observation canvas', () => {
       })
       .toBe(300_000)
 
-    await page.getByRole('button', { name: 'Choose date and time range', exact: true }).click()
-    const dialog = page.getByRole('dialog', { name: 'Date and time range', exact: true })
+    await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
+    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
     await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
     await expect(dialog).toBeHidden()
     const fixed = fixture.forestRequests.at(-1)!.searchParams
@@ -6426,8 +6446,9 @@ test.describe('Interaction Observation canvas', () => {
         expect(box.x + box.width).toBeLessThanOrEqual(391)
         expect(box.y).toBeGreaterThanOrEqual(0)
         expect(box.y + box.height).toBeLessThanOrEqual(741)
-        // Tap the gutter beside the tooltip: the title may be covered and the top-left corner opens navigation.
-        await page.touchscreen.tap(box.x / 2, box.y + box.height / 2)
+        // 标题可能被提示框遮住，侧边轻触也可能触发翻页；点画布底部控件右侧的留白。
+        const viewport = page.viewportSize()!
+        await page.touchscreen.tap(viewport.width - 12, viewport.height - 12)
         await expect(tooltip).toBeHidden()
       }
       await card.getByRole('button', { name: 'User input', exact: true }).tap()
@@ -6902,7 +6923,7 @@ test.describe('Interaction Observation canvas', () => {
     expect(requests).toHaveLength(1)
 
     // 实时模式每 1 秒推进时钟时，不得重新请求或闪现骨架屏。
-    const rangeButton = page.getByRole('button', { name: 'Choose date and time range', exact: true })
+    const rangeButton = page.getByRole('button', { name: /^Choose date and time range:/ })
     const beforeRangeText = await rangeButton.textContent()
     for (let tick = 0; tick < 3; tick++) {
       await page.clock.runFor(1_000)

@@ -1,3 +1,4 @@
+import { setEndpoint } from './time-window'
 import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 
@@ -172,8 +173,8 @@ test('presets stay strictly inside the selected window, using bars for few bucke
     ['Last 7d', 168, HOUR, 'grid'],
     ['Last 90d', 2160, 8 * HOUR, 'grid'],
   ] as const) {
-    await page.locator('[data-slot="select-trigger"]').click()
-    await page.getByRole('option', { name: label, exact: true }).click()
+    await page.locator('[data-time-window-picker] button[aria-expanded]').click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: label, exact: true }).click()
     const { wrapper } = await expectCoverage(page, END - hours * HOUR, END, requests)
     await expect(wrapper).toHaveAttribute('data-activity-bucket', String(bucket))
     await expect(wrapper).toHaveAttribute('data-activity-mode', mode)
@@ -223,8 +224,8 @@ test('grid scopes strictly to the selected window, highlighting in-range peaks w
   await expect(openTooltip).toContainText('token usage unknown')
 
   // 切到 Last 6h 后，9h 前的 PEAK 不再出现（绝不越界向左补历史）。
-  await page.locator('[data-slot="select-trigger"]').click()
-  await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
+  await page.locator('[data-time-window-picker] button[aria-expanded]').click()
+  await page.locator('[data-date-time-range-picker]').getByRole('button', { name: 'Last 6h', exact: true }).click()
   const selectedStart = END - 6 * HOUR
   await expectCoverage(page, selectedStart, END, requests)
   await expect(peak).toHaveCount(0)
@@ -474,8 +475,11 @@ for (const scenario of [
     await page.setViewportSize({ width: 1600, height: 900 })
     const start = END - 6 * HOUR
     await page.goto(`/stats?start_at=${start}&end_at=${END}`)
-    await page.locator('[data-slot="select-trigger"]').click()
-    await page.getByRole('option', { name: scenario.preset, exact: true }).click()
+    await page.locator('[data-time-window-picker] button[aria-expanded]').click()
+    await page
+      .locator('[data-date-time-range-picker]')
+      .getByRole('button', { name: scenario.preset, exact: true })
+      .click()
 
     const activity = page.getByRole('region', { name: scenario.region, exact: true })
     const wrapper = activity.locator('[data-activity-mode="bar"]')
@@ -596,8 +600,8 @@ test('widening the viewport keeps the exact selected window and refines multi-da
 
   // 切回 1600px 并选择 Last 7d（1h 粒度 168 格），再拉宽到 2560px 时自动细化到 30m（336 格）且仍严守 7d 窗口。
   await page.setViewportSize({ width: 1600, height: 900 })
-  await page.locator('[data-slot="select-trigger"]').click()
-  await page.getByRole('option', { name: 'Last 7d', exact: true }).click()
+  await page.locator('[data-time-window-picker] button[aria-expanded]').click()
+  await page.locator('[data-date-time-range-picker]').getByRole('button', { name: 'Last 7d', exact: true }).click()
   await expectCoverage(page, END - 168 * HOUR, END, requests)
   await expect(wrapper).toHaveAttribute('data-activity-bucket', String(HOUR))
   expect(await cells.count()).toBe(168)
@@ -613,10 +617,10 @@ test('narrow screens coarsen a long custom range without truncating or horizonta
   const requests = await stubStats(page)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/stats')
-  await page.getByRole('button', { name: 'Date and time range', exact: true }).click()
+  await page.getByRole('button', { name: /^Date and time range:/ }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Start', { exact: true }).fill('2024-01-01T00:00')
-  await dialog.getByLabel('End', { exact: true }).fill('2026-01-01T00:00')
+  await setEndpoint(dialog, 'Start', '2024-01-01T00:00')
+  await setEndpoint(dialog, 'End', '2026-01-01T00:00')
   await dialog.getByRole('button', { name: 'Apply range', exact: true }).click()
   const { wrapper } = await expectCoverage(page, Date.UTC(2024, 0, 1), Date.UTC(2026, 0, 1), requests)
   expect(Number(await wrapper.getAttribute('data-activity-bucket'))).toBeGreaterThan(2 * 24 * HOUR)
@@ -1045,7 +1049,7 @@ test.describe('usage workspace layout', () => {
         await page.setViewportSize({ width, height: 844 })
         await page.goto('/stats')
         await expect(page.locator('html')).toHaveAttribute('lang', locale)
-        const range = page.locator('.range-picker')
+        const range = page.locator('[data-time-window-picker]')
         await expect(range).toBeVisible()
         const rangeBox = (await range.boundingBox())!
         expect(rangeBox.x).toBeGreaterThanOrEqual(0)

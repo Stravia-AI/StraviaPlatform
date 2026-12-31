@@ -310,8 +310,8 @@ for (const routePath of ['/stats']) {
       await route.fulfill({ json: { data } })
     })
     await page.goto(routePath)
-    await page.locator('[data-slot="select-trigger"]').click()
-    await page.getByRole('option', { name: 'Last 3d', exact: true }).click()
+    await page.locator('[data-time-window-picker] button[aria-expanded]').click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: 'Last 3d', exact: true }).click()
 
     const chart = page.getByLabel('Latency and speed chart', { exact: true })
     await expect(chart).toBeVisible()
@@ -414,7 +414,7 @@ test('Usage analytics preserves range choices and adaptive latency buckets', asy
     })
   })
   await page.goto('/stats')
-  const selector = page.locator('[data-slot="select-trigger"]')
+  const selector = page.locator('[data-time-window-picker] button[aria-expanded]')
   for (const [label, hours, expectedBucket] of [
     ['Last 6h', 6, '3600'],
     ['Last 24h', 24, '3600'],
@@ -422,7 +422,7 @@ test('Usage analytics preserves range choices and adaptive latency buckets', asy
     ['Last 7d', 168, '21600'],
   ] as const) {
     await selector.click()
-    await page.getByRole('option', { name: label, exact: true }).click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: label, exact: true }).click()
     await expect(selector).toContainText(label)
     const chart = page.getByLabel('Latency and speed chart', { exact: true })
     await expect(chart).toBeVisible()

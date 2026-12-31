@@ -2046,7 +2046,7 @@ describe('state capture and restore', () => {
       },
     })
     await first.controller.applyFilters({ providerFilter: 'p1', clientErrorTypeFilter: 'rejected' })
-    await first.controller.choosePreset(60)
+    await first.controller.followWindow(60 * 60_000)
     await first.controller.tabChanged('client-errors')
     const captured = first.controller.captureState()
 

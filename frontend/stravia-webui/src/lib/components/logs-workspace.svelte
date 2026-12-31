@@ -27,6 +27,8 @@ import {
   isValidObservationRange,
   OBSERVATION_MIN_RUN_STOPS,
   OBSERVATION_PRESET_MINUTES,
+  OBSERVATION_MAX_WINDOW_MS,
+  isObservationDuration,
   OBSERVATION_TABS,
   type ObservationTab,
   type ObservationWorkspacePersistedState,
@@ -49,16 +51,14 @@ import ObservationDetail from '#lib/components/observation-detail.svelte'
 import PageHeader from '@dawnroof/ui/components/page-header'
 import RoutePage from '@dawnroof/ui/components/route-page'
 import StatusIndicator from '@dawnroof/ui/components/status-indicator'
-import TimeWindowControls from '#lib/components/time-window-controls.svelte'
+import TimeWindowPicker from '#lib/components/time-window-picker.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import type { ClearHistoryResult } from '#lib/types/observation.js'
 import ClearHistoryDialog from '#lib/components/clear-history-dialog.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
-import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
-import * as Field from '#lib/components/ui/field/index.js'
-import DateTimePicker from '#lib/components/date-time-picker.svelte'
-import { localDateTime, localTimestamp } from '#lib/local-date-time.js'
+import { localDateTime } from '#lib/local-date-time.js'
+import type { StatsRangeValue } from '@dawnroof/ui/utils/stats-window'
 import * as Select from '#lib/components/ui/select/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 
@@ -68,9 +68,6 @@ let { projectId: routeProject }: { projectId?: string } = $props()
 const projectId = untrack(() => routeProject)
 const capabilities = createQuery(() => ({ ...capabilitiesQueryOptions(), enabled: !projectId }))
 const queryClient = useQueryClient()
-let rangeOpen = $state(false)
-let draftStart = $state('')
-let draftEnd = $state('')
 let workspaceEl = $state<HTMLElement>()
 let fullscreenButton = $state<HTMLButtonElement | null>(null)
 let fullscreen = $state(false)
@@ -97,7 +94,6 @@ const LOGS_STORAGE_KEY = 'stravia:logs:workspace-v1'
 const OBSERVATION_STATUS_FILTERS = ['all', 'running', 'waiting_client', 'completed', 'interrupted'] as const
 const CLIENT_ERROR_TYPE_FILTERS = ['all', 'failed', 'rejected'] as const
 const UPSTREAM_ERROR_OUTCOME_FILTERS = ['all', 'recovered', 'caused_failure', 'in_progress', 'interrupted'] as const
-const OBSERVATION_PRESET_DURATIONS_MS = OBSERVATION_PRESET_MINUTES.map((minutes) => minutes * 60_000)
 
 type ObservationStatusFilter = (typeof OBSERVATION_STATUS_FILTERS)[number]
 
@@ -162,7 +158,7 @@ function parseLogsViewState(value: unknown): LogsPersistedViewState | undefined 
       parsed.windowEnd = windowEnd
       parsed.durationMs = windowEnd - windowStart
     }
-  } else if (durationMs !== undefined && OBSERVATION_PRESET_DURATIONS_MS.includes(durationMs)) {
+  } else if (durationMs !== undefined && isObservationDuration(durationMs)) {
     parsed.customRange = false
     parsed.durationMs = durationMs
   }
@@ -368,13 +364,6 @@ function locateInteraction(id: string): void {
     return
   }
 }
-const draftStartMs = $derived(localTimestamp(draftStart, true))
-const draftEndMs = $derived(localTimestamp(draftEnd, true))
-const validDraftRange = $derived(isValidObservationRange(draftStartMs, draftEndMs, session.now))
-const newerDisabled = $derived(
-  ws.liveWindow || ws.loading || (ws.customRange && ws.windowEnd + ws.durationMs > session.now),
-)
-
 let globalErrorWindow = false
 onMount(() => {
   const params = page.url.searchParams
@@ -433,7 +422,7 @@ onMount(() => {
     const durationMs = Number(params.get('duration_ms'))
     if (explicitRange) {
       ws.restoreState({ customRange: true, windowStart: start, windowEnd: end })
-    } else if (OBSERVATION_PRESET_DURATIONS_MS.includes(durationMs)) {
+    } else if (isObservationDuration(durationMs)) {
       ws.restoreState({ customRange: false, durationMs, windowIndex: 0 })
     }
   }
@@ -557,23 +546,12 @@ function durationLabel(minutes: number): string {
 }
 
 const windowPresets = $derived(
-  OBSERVATION_PRESET_MINUTES.map((minutes) => ({ value: String(minutes), label: durationLabel(minutes) })),
+  OBSERVATION_PRESET_MINUTES.map((minutes) => ({ durationMs: minutes * 60_000, label: durationLabel(minutes) })),
 )
-const windowSelectedLabel = $derived(
-  ws.customRange ? m.observation_custom_range() : durationLabel(ws.durationMs / 60_000),
-)
-const windowPresetValue = $derived(ws.customRange ? '' : String(ws.durationMs / 60_000))
-
-function openRange(): void {
-  draftStart = localDateTime(ws.windowStart, true)
-  draftEnd = localDateTime(ws.windowEnd, true)
-  rangeOpen = true
-}
-
-async function applyRange(): Promise<void> {
-  if (!validDraftRange) return
-  rangeOpen = false
-  await ws.applyRange(draftStartMs, draftEndMs)
+const selectedWindow = $derived({ live: ws.liveWindow, startMs: ws.windowStart, endMs: ws.windowEnd })
+function changeRange({ live, startMs, endMs }: StatsRangeValue): void {
+  if (live) void ws.followWindow(endMs - startMs)
+  else void ws.applyRange(startMs, endMs)
 }
 
 async function toggleFullscreen(): Promise<void> {
@@ -610,7 +588,7 @@ async function refreshWindowAnchor(): Promise<void> {
   }} />
 <svelte:window
   onkeydown={(event: KeyboardEvent) => {
-    if (event.key === 'Escape' && fullscreen && !rangeOpen && !filterOpen && !event.defaultPrevented) {
+    if (event.key === 'Escape' && fullscreen && !filterOpen && !event.defaultPrevented) {
       void toggleFullscreen()
     }
   }} />
@@ -762,24 +740,15 @@ async function refreshWindowAnchor(): Promise<void> {
         {/if}
         {#if fullscreen && platformActive}{@render filterActions()}{/if}
       </div>
-      <TimeWindowControls
+      <TimeWindowPicker
         presets={windowPresets}
-        value={windowPresetValue}
-        selectedLabel={windowSelectedLabel}
-        startMs={ws.windowStart}
-        endMs={ws.windowEnd}
-        live={ws.liveWindow}
-        selectLabel={m.observation_time_window()}
-        rangeLabel={m.observation_choose_range()}
-        olderLabel={m.observation_older_window()}
-        newerLabel={m.observation_newer_window()}
-        olderDisabled={ws.loading}
-        {newerDisabled}
+        bind:range={() => selectedWindow, changeRange}
+        seconds
+        max={localDateTime(session.now, true)}
+        maxRangeMs={OBSERVATION_MAX_WINDOW_MS}
+        disabled={ws.loading}
+        groupLabel={m.observation_time_window()}
         portalTarget={fullscreen ? workspaceEl : undefined}
-        onpreset={(value: string) => void ws.choosePreset(Number(value))}
-        onolder={() => void ws.changeWindow(1)}
-        onnewer={() => void ws.changeWindow(-1)}
-        onrange={openRange}
         trailing={windowTrailing} />
     </div>
 
@@ -805,58 +774,6 @@ async function refreshWindowAnchor(): Promise<void> {
     </ObservationViewport>
   </section>
 </RoutePage>
-
-<Dialog.Root bind:open={rangeOpen}>
-  <Dialog.Content portalProps={{ to: fullscreen ? workspaceEl : undefined }}>
-    <Dialog.Header>
-      <div class="flex items-center gap-1.5">
-        <Dialog.Title>{m.observation_date_time_range()}</Dialog.Title>
-        <Field.Help hint={m.observation_range_local_time()} />
-      </div>
-      <Dialog.Description>{m.observation_range_help()}</Dialog.Description>
-    </Dialog.Header>
-    <form
-      class="flex flex-col gap-4"
-      onsubmit={(event) => {
-        event.preventDefault()
-        void applyRange()
-      }}>
-      <Field.FieldGroup>
-        <Field.Field data-invalid={!validDraftRange || undefined}>
-          <Field.FieldLabel for="observation-start">{m.observation_start_time()}</Field.FieldLabel>
-          <DateTimePicker
-            id="observation-start"
-            portalTarget={fullscreen ? workspaceEl : undefined}
-            seconds
-            required
-            bind:value={draftStart}
-            aria-invalid={!validDraftRange}
-            aria-describedby={validDraftRange ? undefined : 'observation-range-help'} />
-        </Field.Field>
-        <Field.Field data-invalid={!validDraftRange || undefined}>
-          <Field.FieldLabel for="observation-end">{m.observation_end_time()}</Field.FieldLabel>
-          <DateTimePicker
-            id="observation-end"
-            portalTarget={fullscreen ? workspaceEl : undefined}
-            seconds
-            required
-            bind:value={draftEnd}
-            aria-invalid={!validDraftRange}
-            aria-describedby={validDraftRange ? undefined : 'observation-range-help'} />
-        </Field.Field>
-      </Field.FieldGroup>
-      {#if !validDraftRange}
-        <p id="observation-range-help" class="text-sm text-destructive" role="alert">
-          {m.observation_range_invalid()}
-        </p>
-      {/if}
-      <Dialog.Footer>
-        <Button variant="outline" onclick={() => (rangeOpen = false)}>{m.common_cancel()}</Button>
-        <Button type="submit" disabled={!validDraftRange}>{m.observation_apply_range()}</Button>
-      </Dialog.Footer>
-    </form>
-  </Dialog.Content>
-</Dialog.Root>
 
 <ObservationFilters
   bind:this={filters}
@@ -947,9 +864,6 @@ async function refreshWindowAnchor(): Promise<void> {
   }
   .toolbar-tabs {
     align-self: flex-end;
-  }
-  .workspace-toolbar :global(.window-controls [data-slot='select-trigger']) {
-    width: 8rem;
   }
 }
 @container observation (48rem <= width < 66rem) {

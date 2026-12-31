@@ -458,6 +458,33 @@ test('opening peak pricing stays clean and saving a multiplier preserves the tim
     .toMatchObject([{ changes: { 'cost.peak': { timezone: 'Asia/Calcutta', multiplier: '2' } } }])
 })
 
+test('peak times use the configured timezone and preserve midnight as the end of day', async ({ page }) => {
+  const fixture = await setup(page)
+  fixture.details['model-a'].metadata.cost = {
+    input: '1',
+    peak: { timezone: 'Asia/Calcutta', weekdays: [1], ranges: [{ start: '09:00', end: '24:00' }], multiplier: '1' },
+  }
+  await openModel(page, 'Alpha Model')
+  const editor = page.locator('[data-peak-pricing-editor]')
+  const times = editor.getByRole('button', { name: 'Choose time' })
+  await expect(times).toHaveCount(2)
+  await expect(editor.locator('input[id$="-range-0-end"]:valid')).toHaveValue('00:00')
+  await editor.getByRole('button', { name: 'Add time range' }).click()
+  await expect(times).toHaveCount(4)
+  await editor.getByRole('button', { name: 'Remove range 2' }).click()
+  await expect(times).toHaveCount(2)
+  await times.first().click()
+  const picker = page.locator('[data-date-time-picker=time]')
+  await picker.getByRole('spinbutton', { name: 'Minute' }).fill('45')
+  await picker.getByRole('button', { name: 'Confirm' }).click()
+  await page.getByRole('button', { name: 'Save model', exact: true }).click()
+  await expect
+    .poll(() => fixture.writes)
+    .toMatchObject([
+      { changes: { 'cost.peak': { timezone: 'Asia/Calcutta', ranges: [{ start: '09:45', end: '24:00' }] } } },
+    ])
+})
+
 test('rejected peak pricing retains the model draft and clears the error when discarded', async ({ page }) => {
   const fixture = await setup(page)
   await page.route('**/api/v1/settings/rpm_admission', (route) =>

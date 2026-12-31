@@ -24,6 +24,7 @@ import type {
 } from '#lib/types/observation.js'
 
 export {
+  isObservationDuration,
   isValidObservationRange,
   OBSERVATION_DEFAULT_MIN_RUN_STOP,
   OBSERVATION_MAX_WINDOW_MS,
@@ -143,7 +144,7 @@ export class ObservationWorkspace {
   clearSensitive = (): void => this.#controller.clearSensitive()
   refreshAuthentication = (renewal: Promise<boolean>): Promise<void> => this.#controller.refreshAuthentication(renewal)
   advanceClock = (): void => this.#controller.advanceClock()
-  choosePreset = (minutes: number): Promise<void> => this.#controller.choosePreset(minutes)
+  followWindow = (durationMs: number): Promise<void> => this.#controller.followWindow(durationMs)
   applyRange = (startMs: number, endMs: number): Promise<void> => this.#controller.applyRange(startMs, endMs)
   changeWindow = (delta: number): Promise<void> => this.#controller.changeWindow(delta)
   refreshAnchor = (focusId?: string): Promise<void> => this.#controller.refreshAnchor(focusId)

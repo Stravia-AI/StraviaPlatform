@@ -175,8 +175,8 @@ async function openUsage(page: Page) {
   const requests = await stubStats(page)
   await page.setViewportSize({ width: 1600, height: 1000 })
   await page.goto('/stats')
-  await page.locator('[data-slot="select-trigger"]').click()
-  await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
+  await page.locator('[data-time-window-picker] button[aria-expanded]').click()
+  await page.locator('[data-date-time-range-picker]').getByRole('button', { name: 'Last 6h', exact: true }).click()
   await expect(metric(page, 'Input')).toContainText('588')
   await expect(tableRow(page, 'Providers', 'Alpha')).toBeVisible()
   return requests

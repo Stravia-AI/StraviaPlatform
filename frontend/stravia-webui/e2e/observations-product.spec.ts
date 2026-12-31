@@ -201,11 +201,12 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     await switchToBeta()
     await expect(page.getByRole('log')).toHaveCount(0)
     await expect(page.getByRole('tab', { name: 'Platform errors' })).toHaveCount(0)
-    await page.getByRole('combobox', { name: 'Time range' }).click()
-    await page.getByRole('option', { name: '30 minutes' }).click()
+    await page.getByRole('group', { name: 'Time range', exact: true }).locator('button[aria-expanded]').click()
+    await page.locator('[data-date-time-range-picker]').getByRole('button', { name: '30 minutes' }).click()
     await expect(page).toHaveURL((url) => url.searchParams.get('duration_ms') === '1800000')
     await page.getByRole('tab', { name: 'Client Errors', exact: true }).click()
-    await expect(page.getByText('Live', { exact: true })).toBeVisible()
+    await expect(page.getByRole('status').getByText('Live', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: /^Choose date and time range: 30 minutes .* → Live$/ })).toBeVisible()
     // 确认新项目的首次列表已完成，再验证 SSE 驱动的增量刷新。
     await expect(page.getByText('No client errors', { exact: true })).toBeVisible()
     const fail = async (key: string, model: string) => {
