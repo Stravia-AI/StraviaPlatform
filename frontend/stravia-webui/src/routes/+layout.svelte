@@ -11,7 +11,7 @@ import { ModeWatcher } from 'mode-watcher'
 import { useShellAppearance } from '#lib/shell-appearance.svelte.js'
 import { provideDraftNavigation } from '#lib/draft-guard.svelte.js'
 import { personalSettings } from '#lib/personal-settings.svelte.js'
-import { onMount, type Snippet } from 'svelte'
+import { untrack, type Snippet } from 'svelte'
 import '../app.css'
 import '#lib/components/shell.css'
 import AppShell from '#lib/components/app-shell.svelte'
@@ -79,7 +79,9 @@ afterNavigate(({ shallow, type }) => {
 
 let authReady = $state(false)
 const extensions = ensureBuildExtensionsRegistered()
-const matchedPublicRoute = $derived(extensions.matchPublicRoute(page.url.pathname))
+const matchedPublicRoute = $derived(
+  extensions.matchPublicRoute(page.url.pathname, undefined, page.route.id === '/[...path]'),
+)
 const isPublicExtensionRoute = $derived(matchedPublicRoute !== null)
 const isPublicAuthRoute = $derived(['/login', '/setup', '/cli/authorize'].includes(page.url.pathname))
 // The registry returns the same route object for parameter-only changes. Load once per matched route.
@@ -170,7 +172,12 @@ if (browser) {
   experimentalFeatures.restore()
 }
 
-onMount(() => {
+// 公开页不启动管理会话；通过站内导航离开公开页时再启动。
+$effect(() => {
+  if (!isPublicExtensionRoute) return untrack(startApplication)
+})
+
+function startApplication() {
   let disposed = false
   let applicationInitializationStarted = false
   let disconnectDesktopStartup: (() => void) | undefined
@@ -185,11 +192,9 @@ onMount(() => {
   }
 
   const initializeAuth = async (desktop: boolean) => {
-    if (extensions.matchPublicRoute(window.location.pathname)) {
-      return false
-    }
     try {
       const state = await restoreAuthentication(await getAuthState())
+      if (disposed) return false
       if (state.authenticated && state.mode === 'server') {
         queryClient.setQueryData(adminIdentityQuery.queryKey, { username: state.username })
       }
@@ -279,12 +284,6 @@ onMount(() => {
     }
   }
 
-  if (extensions.matchPublicRoute(window.location.pathname)) {
-    return () => {
-      disposed = true
-    }
-  }
-
   if (isTauri) void initializeDesktop()
   else {
     disconnectServerStartup = connectServerStartup(
@@ -301,10 +300,11 @@ onMount(() => {
 
   return () => {
     disposed = true
+    authReady = false
     disconnectDesktopStartup?.()
     disconnectServerStartup?.()
   }
-})
+}
 </script>
 
 <!-- beforeunload can still be cancelled by the user. Live chunks are already checkpointed locally. -->

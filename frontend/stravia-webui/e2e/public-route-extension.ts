@@ -12,6 +12,7 @@ export function registerBuildExtensions(registry: WebUiExtensionRegistry): void 
     publicRoutes: Object.entries(failures).map(([id, error]) => ({
       id,
       pattern: `/broken/${id}`,
+      matchPrefix: id === 'error',
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- 模拟外部模块以非 Error 值拒绝加载。
       load: () => Promise.reject(error),
     })),

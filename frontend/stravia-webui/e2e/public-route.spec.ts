@@ -12,7 +12,11 @@ test('public extension load failures show a page summary and only safe diagnosti
   try {
     await server.listen()
     const origin = server.resolvedUrls!.local[0]
-    await page.route('**/api/v1/**', (route) => route.abort())
+    const adminRequests: string[] = []
+    await page.route('**/api/v1/**', (route) => {
+      adminRequests.push(route.request().url())
+      return route.abort()
+    })
     await page.addInitScript(() => localStorage.setItem('stravia-locale', 'en-US'))
     for (const [kind, detail] of [
       ['error', 'Module unavailable'],
@@ -21,7 +25,7 @@ test('public extension load failures show a page summary and only safe diagnosti
       ['url', null],
     ] as const) {
       // 开发模式首次进入需加载未合并的消息模块，后续通过 Kit 在同页导航。
-      const url = new URL(`/broken/${kind}`, origin).href
+      const url = new URL(kind === 'error' ? '/broken/error/deep/link' : `/broken/${kind}`, origin).href
       if (kind === 'error') {
         await page.goto(url)
         await page.getByRole('alert').waitFor({ timeout: 60_000 })
@@ -41,6 +45,8 @@ test('public extension load failures show a page summary and only safe diagnosti
       await expect(page.locator('body')).not.toContainText(
         /Worker details could not be loaded|private response|private-query/,
       )
+      await expect(page.getByRole('navigation')).toHaveCount(0)
+      expect(adminRequests).toEqual([])
       const details = page.locator('details')
       if (detail) {
         await expect(details).toHaveJSProperty('open', false)

@@ -170,6 +170,11 @@ export interface ExtensionRoute<Props extends PublicRouteProps = ExtensionRouteP
   breadcrumbLabel?: () => string
 }
 
+export interface PublicExtensionRoute extends ExtensionRoute<PublicRouteProps> {
+  /** Match this static path and descendants on the catch-all page. Exact patterns take precedence. */
+  matchPrefix?: boolean
+}
+
 export interface MatchedExtensionRoute<Props extends PublicRouteProps = ExtensionRouteProps> {
   route: ExtensionRoute<Props>
   params: Record<string, string>
@@ -197,7 +202,7 @@ export interface WebUiExtensionModule {
   projectDetailTabs?: readonly ProjectDetailTabContribution[]
   routes?: readonly ExtensionRoute[]
   /** Standalone unauthenticated routes matched before admin auth redirect and AppShell. */
-  publicRoutes?: readonly ExtensionRoute<PublicRouteProps>[]
+  publicRoutes?: readonly PublicExtensionRoute[]
 }
 
 function sortByOrder<T extends { id: string; order?: number }>(items: T[]): T[] {
@@ -259,6 +264,11 @@ export class WebUiExtensionRegistry {
   register(module: WebUiExtensionModule): void {
     if (module.desktopFirstRunGate && this.desktopFirstRunGate && !this.#modules.get(module.id)?.desktopFirstRunGate) {
       throw new Error('A desktopFirstRunGate is already registered')
+    }
+    for (const route of module.publicRoutes ?? []) {
+      if (route.matchPrefix && !/^(?:\/[a-zA-Z0-9_-]+)+$/.test(route.pattern)) {
+        throw new Error(`Invalid public route prefix: ${route.id}`)
+      }
     }
     this.#modules.set(module.id, module)
   }
@@ -384,7 +394,10 @@ export class WebUiExtensionRegistry {
   matchPublicRoute(
     path: string,
     activeCapabilities?: readonly string[],
+    isFallbackPage = true,
   ): MatchedExtensionRoute<PublicRouteProps> | null {
+    const pathname = path.split(/[?#]/, 1)[0]
+    let prefix: PublicExtensionRoute | undefined
     const active = activeCapabilities !== undefined ? new Set(activeCapabilities) : null
     const candidates: Array<{
       route: ExtensionRoute<PublicRouteProps>
@@ -396,12 +409,22 @@ export class WebUiExtensionRegistry {
         if (active !== null && route.capability !== undefined && !matchesCapability(active, route.capability)) {
           continue
         }
+        if (route.matchPrefix) {
+          if (
+            isFallbackPage &&
+            (!prefix || route.pattern.length > prefix.pattern.length) &&
+            (pathname === route.pattern || pathname.startsWith(`${route.pattern}/`))
+          ) {
+            prefix = route
+          }
+          continue
+        }
         const matched = matchPattern(route.pattern, path)
         if (!matched) continue
         candidates.push({ route, params: matched.params, staticCount: matched.staticCount })
       }
     }
-    if (candidates.length === 0) return null
+    if (candidates.length === 0) return prefix ? { route: prefix, params: {} } : null
     candidates.sort((a, b) => b.staticCount - a.staticCount || a.route.id.localeCompare(b.route.id))
     const winner = candidates[0]
     return { route: winner.route, params: winner.params }
