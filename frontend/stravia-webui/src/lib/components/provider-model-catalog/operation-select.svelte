@@ -1,6 +1,5 @@
 <script lang="ts">
 import type { Snippet } from 'svelte'
-import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import { formatList } from '#lib/format.js'
 import { routePurposeLabels } from '#lib/logical-model.js'
 import * as m from '#lib/paraglide/messages.js'
@@ -8,7 +7,7 @@ import type { ProviderModelOperation, VendorCapability } from '#lib/types.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
-import * as Popover from '#lib/components/ui/popover/index.js'
+import * as Select from '#lib/components/ui/select/index.js'
 import { declarationOptions, selectedPurposes } from './operations.js'
 
 let {
@@ -39,6 +38,12 @@ const shortcuts = $derived(
     ] satisfies { label: string; operations: ProviderModelOperation[] }[]
   ).filter((preset) => preset.operations.every((op) => choices.some((choice) => choice.operation === op))),
 )
+
+function setValue(selected: string[]) {
+  // 保留已有顺序和当前通道不提供的已选用途，新增项追加到末尾。
+  const operations = new Set([...value, ...choices.map((option) => option.operation)])
+  onChange([...operations].filter((operation) => selected.includes(operation)))
+}
 </script>
 
 {#snippet checkboxes()}
@@ -78,31 +83,22 @@ const shortcuts = $derived(
       </Field.Label>
       {@render pinned?.()}
     </div>
-    <Popover.Root>
-      <Popover.Trigger>
-        {#snippet child({ props })}
-          <Button
-            {...props}
-            id={uid}
-            type="button"
-            variant="outline"
-            class="w-full min-w-0 justify-between font-normal"
-            {disabled}>
-            {#if summary}
-              <span class="truncate">{summary}</span>
-            {:else}
-              <span class="truncate text-muted-foreground">{m.route_purpose_placeholder()}</span>
-            {/if}
-            <ChevronDownIcon data-icon="inline-end" class="text-muted-foreground" />
-          </Button>
-        {/snippet}
-      </Popover.Trigger>
-      <Popover.Content
-        aria-label={m.provider_declaration_purposes()}
-        align="start"
-        class="w-(--bits-popover-anchor-width) min-w-56 max-w-[calc(100vw-2rem)] max-h-(--bits-popover-content-available-height) overflow-y-auto">
-        {@render checkboxes()}
-      </Popover.Content>
-    </Popover.Root>
+    <Select.Root type="multiple" {disabled} bind:value={() => value, setValue}>
+      <Select.Trigger id={uid} class="w-full min-w-0">
+        {#if summary}
+          <span class="truncate">{summary}</span>
+        {:else}
+          <span class="truncate text-muted-foreground">{m.route_purpose_placeholder()}</span>
+        {/if}
+      </Select.Trigger>
+      <Select.Content>
+        <Select.Group>
+          {#each choices as option (option.operation)}
+            {@const label = routePurposeLabels[option.purpose]()}
+            <Select.Item value={option.operation} {label}>{label}</Select.Item>
+          {/each}
+        </Select.Group>
+      </Select.Content>
+    </Select.Root>
   </Field.Field>
 {/if}
