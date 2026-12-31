@@ -184,7 +184,13 @@ const DIRECTIONS: [(&str, &str); 2] = [
 // serde remote 使用同一份字段定义，包含存储层直接 from_str/to_string 的路径。
 impl<'de> Deserialize<'de> for ProviderModelMetadata {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = Value::deserialize(deserializer)?;
+        let mut raw = Value::deserialize(deserializer)?;
+        // 旧快照可能将 operations 当作扩展键写入；与 SQL 投影一样只认数组。
+        if let Some(object) = raw.as_object_mut()
+            && object.get("operations").is_some_and(|v| !v.is_array())
+        {
+            object.remove("operations");
+        }
         let mut model = Self::deserialize(&raw).map_err(serde::de::Error::custom)?;
         if model.schema_version > 2 {
             return Err(serde::de::Error::custom(
@@ -374,7 +380,7 @@ impl ProviderModelMetadata {
             if let Some(modalities) = layer.remove("modalities").filter(|v| !v.is_null()) {
                 anyhow::ensure!(modalities.is_object(), "invalid Provider Model modalities");
                 for (direction, key) in DIRECTIONS {
-                    if let Some(value) = modalities.get(direction) {
+                    if let Some(value) = modalities.get(direction).filter(|v| !v.is_null()) {
                         ensure_json_object(&mut merged, "modalities")
                             .insert(direction.into(), value.clone());
                         provenance.insert(key.into(), source);

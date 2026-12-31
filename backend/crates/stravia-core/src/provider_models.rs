@@ -282,9 +282,11 @@ impl FromStr for ProviderModelSelectionPolicy {
 mod declaration;
 pub use declaration::{DeclarationSource, ModelOperation, eligible_route_purposes};
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, remote = "Self")]
 pub struct ProviderModelMetadata {
+    // 只有旧 JSON 缺版本号时才使用 0；新建的 Rust 对象默认使用 v2。
+    #[serde(default)]
     pub schema_version: u32,
     pub operations: Vec<ModelOperation>,
     pub features: Vec<String>,
@@ -310,6 +312,33 @@ pub struct ProviderModelMetadata {
         serialize_with = "serialize_metadata_extensions"
     )]
     pub extensions: BTreeMap<String, Value>,
+}
+
+impl Default for ProviderModelMetadata {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            operations: Vec::new(),
+            features: Vec::new(),
+            provenance: BTreeMap::new(),
+            id: None,
+            name: None,
+            description: None,
+            family: None,
+            open_weights: None,
+            reasoning_efforts: None,
+            knowledge: None,
+            release_date: None,
+            last_updated: None,
+            modalities: None,
+            limit: None,
+            cost: None,
+            status: None,
+            experimental: None,
+            provider: None,
+            extensions: BTreeMap::new(),
+        }
+    }
 }
 
 fn legacy_metadata_key(key: &str) -> bool {
@@ -1043,11 +1072,18 @@ pub fn count_provider_models(
                 .map(serde_json::from_str)
                 .transpose()
                 .context("decode Provider Model capabilities")?;
-            let operations = match group.operations {
-                Some(json) => {
-                    serde_json::from_str(&json).context("decode Provider Model operations")?
+            // SQL 将 v2 未声明投影为 []；只有旧行缺失或非数组时才回退。
+            let operations = match group
+                .operations
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()
+                .context("decode Provider Model operations")?
+            {
+                Some(value @ Value::Array(_)) => {
+                    serde_json::from_value(value).context("decode Provider Model operations")?
                 }
-                None => declaration::legacy_operations(
+                _ => declaration::legacy_operations(
                     output_modalities.as_deref().unwrap_or_default(),
                     capabilities.as_deref().unwrap_or_default(),
                 ),
@@ -1526,9 +1562,15 @@ pub fn apply_provider_model_changes(
         declaration::mark_user(&mut effective, key);
         match key.as_str() {
             "operations" => {
-                serde_json::from_value::<Vec<ModelOperation>>(value.clone())
+                let operations = serde_json::from_value::<Vec<ModelOperation>>(value.clone())
                     .context("invalid Provider Model operations")?;
-                effective.insert(key.clone(), value.clone());
+                let mut unique = Vec::new();
+                for operation in operations {
+                    if !unique.contains(&operation) {
+                        unique.push(operation);
+                    }
+                }
+                effective.insert(key.clone(), serde_json::to_value(unique)?);
             }
             "name" | "description" => {
                 if value.is_null() {
@@ -1979,6 +2021,21 @@ pub struct DeclaredModalities {
     pub output: Option<Vec<String>>,
 }
 
+impl ProviderModelMetadata {
+    pub fn declared_modalities(&self) -> Option<DeclaredModalities> {
+        self.modalities.as_ref().map(|m| {
+            let direction = |key: &str, values: &[String]| {
+                (self.schema_version < 2 || self.provenance.contains_key(key) || !values.is_empty())
+                    .then(|| values.to_vec())
+            };
+            DeclaredModalities {
+                input: direction("modalities.input", &m.input),
+                output: direction("modalities.output", &m.output),
+            }
+        })
+    }
+}
+
 impl ProviderModelSummary {
     pub fn from_record(record: &ProviderModelRecord, search_channel: bool) -> Self {
         Self {
@@ -1999,18 +2056,7 @@ impl ProviderModelSummary {
                 features: record.metadata.features.clone(),
                 reasoning_efforts: record.metadata.reasoning_efforts.clone(),
                 limit: record.metadata.registered_limit(),
-                modalities: record.metadata.modalities.as_ref().map(|m| {
-                    let direction = |key: &str, values: &[String]| {
-                        (record.metadata.schema_version < 2
-                            || record.metadata.provenance.contains_key(key)
-                            || !values.is_empty())
-                        .then(|| values.to_vec())
-                    };
-                    DeclaredModalities {
-                        input: direction("modalities.input", &m.input),
-                        output: direction("modalities.output", &m.output),
-                    }
-                }),
+                modalities: record.metadata.declared_modalities(),
             },
             revision: record.revision,
         }
@@ -2165,6 +2211,57 @@ mod tests {
         assert_eq!(model_id_match_key("Zhipu/GLM-4.6"), "glm-4.6");
         assert_eq!(model_id_match_key("  glm-4.6  "), "glm-4.6");
         assert_eq!(model_id_match_key(""), "");
+    }
+
+    #[test]
+    fn bare_and_default_are_undeclared_but_old_json_retains_search() -> anyhow::Result<()> {
+        use crate::db::models::RoutePurpose;
+        for metadata in [
+            ProviderModelMetadata::bare("x"),
+            ProviderModelMetadata::default(),
+        ] {
+            assert_eq!(metadata.schema_version, 2);
+            assert!(metadata.effective_operations().is_empty());
+            assert!(!metadata.supports_route_purpose(RoutePurpose::WebSearch));
+        }
+        let legacy: ProviderModelMetadata = serde_json::from_value(json!({}))?;
+        assert!(legacy.supports_route_purpose(RoutePurpose::WebSearch));
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_inherits_null_direction_but_respects_empty_array() -> anyhow::Result<()> {
+        let merged = ProviderModelMetadata::from_discovery(
+            "x",
+            Some(json!({"modalities":{"input":["text"],"output":["text"]}})),
+            json!({"modalities":{"input":null,"output":[]}}),
+        )?;
+        assert_eq!(
+            merged.to_value()?["modalities"],
+            json!({"input":["text"],"output":[]})
+        );
+        assert_eq!(
+            merged.provenance["modalities.input"],
+            super::DeclarationSource::Catalog
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn changes_keep_first_operation_order() -> anyhow::Result<()> {
+        let updated = super::apply_provider_model_changes(
+            &ProviderModelMetadata::bare("x"),
+            &[(
+                "operations".into(),
+                json!(["web_search", "infer", "web_search", "infer"]),
+            )]
+            .into(),
+        )?;
+        assert_eq!(
+            updated.to_value()?["operations"],
+            json!(["web_search", "infer"])
+        );
+        Ok(())
     }
 
     #[test]
