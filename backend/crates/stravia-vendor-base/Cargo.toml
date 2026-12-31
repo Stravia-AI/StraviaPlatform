@@ -18,7 +18,6 @@ stravia-vendor-sdk = { workspace = true }
 stravia-vendor-common = { workspace = true }
 stravia-protocol-contract = { workspace = true }
 anyhow = { workspace = true }
-jiter = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 semver = { workspace = true }

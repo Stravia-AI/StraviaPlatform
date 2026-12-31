@@ -24,6 +24,7 @@ mod bindings {
         with: {
             "stravia:net/types@1.1.0": crate::bindings::stravia::net::types,
             "stravia:net/http@1.1.0": crate::bindings::stravia::net::http,
+            "stravia:net/websocket@1.1.0": crate::bindings::stravia::net::websocket,
         },
         generate_all,
     });
@@ -51,6 +52,16 @@ pub enum EncodedBody {
     Json(Value),
 }
 
+impl EncodedBody {
+    pub fn into_json(self) -> Result<Value, CodecError> {
+        match self {
+            Self::Json(value) => Ok(value),
+            Self::Wire(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| CodecError::invalid(format!("invalid encoded request body: {e}"))),
+        }
+    }
+}
+
 impl<B> EncodedRequest<B> {
     pub fn map_body<T>(self, map: impl FnOnce(B) -> T) -> EncodedRequest<T> {
         EncodedRequest {
@@ -70,11 +81,7 @@ impl EncodedRequest<EncodedBody> {
             metadata,
             body,
         } = self;
-        let body = match body {
-            EncodedBody::Json(value) => value,
-            EncodedBody::Wire(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| CodecError::invalid(format!("invalid encoded request body: {e}")))?,
-        };
+        let body = body.into_json()?;
         Ok(EncodedRequest {
             path,
             headers,
@@ -344,11 +351,54 @@ impl EndpointCapabilitiesSpec {
 }
 
 pub(crate) use bindings::stravia::inference::http as inference_http;
+pub use inference_http::Continuation as ResponseContinuation;
 
 #[derive(Debug, Clone)]
 pub struct RequestHandle(pub(crate) u64);
 
 pub struct BodyHandle(pub(crate) u64);
+
+/// Bounded instructions only. Target capabilities and session metadata stay in the
+/// operation's provider snapshot, never in a second guest copy of the history.
+#[derive(Default, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EncodePatch {
+    pub mid_conversation_system: MidConversationSystem,
+    /// Replace the canonical session when the route has an explicit identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<stravia_protocol_contract::protocol::ir::SessionParameters>,
+    /// Merge route-resolved vendor settings before target legalization.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub egress: serde_json::Map<String, Value>,
+    /// Apply the provider snapshot's hard output limit, compatibility gates,
+    /// advertised sampling extensions and official-origin wire rules.
+    pub target_controls: bool,
+    pub project_agent_messages: bool,
+    /// Fill an absent prompt_cache_key only when store is explicitly false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unstored_prompt_cache_key: Option<String>,
+    pub compatible_thinking: bool,
+    pub anthropic_metadata: bool,
+    pub remove_sampling_params: bool,
+    pub remove_penalty_and_stop_params: bool,
+    pub reasoning_field: Option<ReasoningField>,
+    pub ensure_reasoning_field: bool,
+    pub imported_tool_history: bool,
+    /// Frame response.create without stream or background, retaining the
+    /// continuation id for the connection's tip check.
+    pub responses_websocket: bool,
+    pub include_input_gaps: bool,
+    /// Small top-level wire edits, applied before framing.
+    pub remove: Vec<String>,
+    pub set: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningField {
+    Reasoning,
+    ReasoningContent,
+}
 
 pub struct PreparedInference {
     pub path: String,
@@ -366,16 +416,13 @@ impl RequestHandle {
         self,
         model: &str,
         output_limit: Option<u32>,
-        capability: MidConversationSystem,
+        patch: &EncodePatch,
     ) -> Result<PreparedInference, PluginError> {
-        let options = json!({ "mid_conversation_system": capability });
-        let raw = inference_http::encode_from_handle(
-            self.0,
-            model,
-            output_limit,
-            options.to_string().as_bytes(),
-        )
-        .map_err(|err| map_err(err).into_request_plugin_error())?;
+        let options = serde_json::to_vec(patch).map_err(|_| {
+            CodecError::invalid("invalid inference patch").into_request_plugin_error()
+        })?;
+        let raw = inference_http::encode_from_handle(self.0, model, output_limit, &options)
+            .map_err(|err| map_err(err).into_request_plugin_error())?;
         Ok(PreparedInference {
             path: raw.path,
             headers: raw.headers,

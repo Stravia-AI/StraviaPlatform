@@ -325,15 +325,30 @@ impl StoreState {
         options: Option<&Value>,
         buffer: Vec<u8>,
     ) -> Result<wit_codec::EncodedRequest, wit_codec::CodecError> {
+        self.encode_wire_with(egress_protocol, request, options, buffer, |_| Ok(()))
+    }
+
+    /// Apply handle edits to the codec's owned JSON before its only serialization.
+    pub(super) fn encode_wire_with(
+        &self,
+        egress_protocol: &str,
+        request: AiRequest,
+        options: Option<&Value>,
+        buffer: Vec<u8>,
+        edit: impl FnOnce(
+            &mut stravia_vendor_sdk::codec::EncodedRequest,
+        ) -> Result<(), wit_codec::CodecError>,
+    ) -> Result<wit_codec::EncodedRequest, wit_codec::CodecError> {
         let _codec = STATS
             .as_ref()
             .map(|stats| Stats::time(&stats.hostcall_encode_codec_us));
-        let (encoded, diagnostics) =
+        let (mut encoded, diagnostics) =
             codec::encode_request_with_diagnostics(egress_protocol, request, options)
                 .map_err(to_wit_codec_error)?;
         if let Some(count) = diagnostics.mid_conv_system_downgraded_count {
             self.services.record_mid_conv_system_downgraded(count);
         }
+        edit(&mut encoded)?;
         let wire = to_wit_encoded_request(encoded, buffer)?;
         if let Some(stats) = STATS.as_ref() {
             stats

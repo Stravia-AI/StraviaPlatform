@@ -8401,7 +8401,6 @@ dependencies = [
  "aws-sigv4",
  "base64 0.23.1",
  "chrono",
- "jiter",
  "jsonwebtoken",
  "semver",
  "serde",
@@ -8504,6 +8503,7 @@ name = "stravia-vendor-common"
 version = "0.8.5"
 dependencies = [
  "base64 0.23.1",
+ "jiter",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -8675,6 +8675,7 @@ dependencies = [
  "sha2 0.11.3",
  "stravia-protocol-contract",
  "stravia-runtime-contract",
+ "stravia-vendor-common",
  "stravia-vendor-platform",
  "stravia-vendor-sdk",
  "stravia-vendor-test-support",

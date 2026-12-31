@@ -417,18 +417,40 @@ pub(crate) fn execute_responses_websocket(
     object.remove("stream");
     object.remove("background");
     object.insert("type".into(), Value::String("response.create".into()));
+    send_responses_websocket(
+        host,
+        request,
+        continuation_id.as_deref(),
+        continuation_requested,
+        preserve_upstream_errors,
+        classify_error,
+        |connection| {
+            connection.send(&stravia_vendor_sdk::net::WsMessage::Text(
+                serde_json::to_string(&body)
+                    .map_err(|_| invalid("Responses WebSocket request could not be encoded"))?,
+            ))
+        },
+    )
+}
+
+pub(crate) fn send_responses_websocket(
+    host: &GuestHost,
+    request: stravia_vendor_sdk::net::ConnectRequest,
+    continuation_id: Option<&str>,
+    continuation_requested: bool,
+    preserve_upstream_errors: bool,
+    classify_error: fn(&Value, bool) -> Option<PluginError>,
+    send: impl FnOnce(&stravia_vendor_sdk::net::WebSocket) -> Result<(), PluginError>,
+) -> Result<OperationOutput, PluginError> {
     let mut options = crate::net_options();
-    if let Some(id) = continuation_id.as_deref() {
+    if let Some(id) = continuation_id {
         options
             .continuation(id)
             .map_err(|error| invalid(error.to_string()))?;
     }
     let connection = host.ws_connect(request, &options)?;
     host.emit_started()?;
-    connection.send(&stravia_vendor_sdk::net::WsMessage::Text(
-        serde_json::to_string(&body)
-            .map_err(|_| invalid("Responses WebSocket request could not be encoded"))?,
-    ))?;
+    send(&connection)?;
     common::decode_inference_websocket_with_error_classifier(
         host,
         &OPEN_RESPONSES_2026_04_24.to_string(),

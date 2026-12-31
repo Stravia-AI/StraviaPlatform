@@ -1,8 +1,13 @@
 use std::collections::BTreeMap;
 use stravia_vendor_common::common;
 use stravia_vendor_common::connection_check as common_check;
-use stravia_vendor_common::gemini;
+use stravia_vendor_common::parameters::{
+    prepare_custom_reasoning_history, prepare_gemini_imported_tool_history,
+};
 use stravia_vendor_common::thinking;
+use stravia_vendor_sdk::codec::{
+    BodyHandle, EncodePatch, EncodedBody, ReasoningField, RequestHandle,
+};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,45 +47,14 @@ pub(crate) fn execute(
         OperationInput::InferHandle { provider, handle } if operation == Operation::Infer => {
             check_channel(vendor_id, channel, &provider)?;
             let protocol = protocol_for(vendor_id, &provider)?;
-            // 只有不读取历史、不改写 wire 的 custom Responses HTTP 能直接发送。
-            if vendor_id != "custom"
-                || protocol != OPEN_RESPONSES_PROTOCOL
-                || uses_websocket(vendor_id, &provider, &protocol, operation)
-                || stravia_vendor_common::origin::official_openai_origin(&provider.base_url)
-                || crate::parameters::model_control_removals(&provider) != (false, false)
-            {
-                return execute(
-                    vendor_id,
-                    host,
-                    operation,
-                    channel,
-                    OperationInput::Infer {
-                        provider,
-                        request: handle.read()?,
-                    },
-                );
-            }
-            let encoded = handle.encode_from_handle(
-                inference_model(&provider)?,
-                provider.hard_output_limit(),
-                crate::parameters::instruction_capability(
-                    &provider,
-                    OPEN_RESPONSES_2026_04_24,
-                    None,
-                ),
-            )?;
-            let (url, headers) = inference_target(
+            execute_inference(
                 vendor_id,
+                host,
                 &provider,
+                Inference::Handle(handle),
                 &protocol,
-                &encoded.path,
-                &encoded.headers,
-            )?;
-            host.emit_started()?;
-            let response = encoded
-                .body
-                .http_start("POST", &url, headers, &crate::net_options())?;
-            decode_responses(host, response, encoded.native_compaction)
+                operation,
+            )
         }
         OperationInput::Infer {
             provider,
@@ -95,7 +69,7 @@ pub(crate) fn execute(
                 vendor_id,
                 host,
                 &provider,
-                request,
+                Inference::Request(Box::new(request)),
                 &protocol,
                 Operation::Infer,
             )
@@ -150,24 +124,26 @@ pub(crate) fn execute(
     }
 }
 
-pub(crate) fn execute_inference(
+enum Inference {
+    Request(Box<AiRequest>),
+    Handle(RequestHandle),
+}
+
+enum Outbound {
+    Local(EncodedBody),
+    Handle(BodyHandle),
+}
+
+fn execute_inference(
     vendor_id: &str,
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: AiRequest,
+    request: Inference,
     protocol: &str,
     operation: Operation,
 ) -> Result<OperationOutput, PluginError> {
     let model = inference_model(provider)?;
-    request.model = model.to_owned();
-    if !matches!(protocol, COHERE_PROTOCOL | GATEWAY_PROTOCOL) {
-        thinking::apply(vendor_id, provider, protocol, &mut request)?;
-    }
     stravia_vendor_common::ensure_native_platform();
-    let preserve_upstream_errors = protocol == OPEN_RESPONSES_PROTOCOL
-        && stravia_protocol_contract::protocol::ir::compaction::native_compaction_requested(
-            &request,
-        );
     let reasoning_source = if provider.provider_id == "custom" && protocol == OPENAI_CHAT_PROTOCOL {
         selected_custom_reasoning_field(&provider.options)
     } else {
@@ -184,14 +160,51 @@ pub(crate) fn execute_inference(
     let reasoning_field = reasoning_source.unwrap_or("reasoning_content");
     let rewrite_reasoning = ensure_reasoning || reasoning_field != "reasoning_content";
     let keep_wire = !websocket && !rewrite_reasoning && protocol != GEMINI_PROTOCOL;
-    let encoded = crate::parameters::encode_deferred(provider, protocol, request, None, keep_wire)?;
-    let (url, headers) = inference_target(
-        vendor_id,
-        provider,
-        protocol,
-        &encoded.path,
-        &encoded.headers,
-    )?;
+    let (path, codec_headers, body, preserve_upstream_errors) = match request {
+        Inference::Handle(handle) => {
+            let endpoint = common::endpoint(protocol)?;
+            let patch = EncodePatch {
+                mid_conversation_system: crate::parameters::instruction_capability(
+                    provider, endpoint, None,
+                ),
+                target_controls: true,
+                compatible_thinking: true,
+                anthropic_metadata: true,
+                reasoning_field: (reasoning_field == "reasoning")
+                    .then_some(ReasoningField::Reasoning),
+                ensure_reasoning_field: ensure_reasoning,
+                imported_tool_history: protocol == GEMINI_PROTOCOL,
+                responses_websocket: websocket,
+                ..Default::default()
+            };
+            let encoded = handle.encode_from_handle(model, provider.hard_output_limit(), &patch)?;
+            (
+                encoded.path,
+                encoded.headers,
+                Outbound::Handle(encoded.body),
+                encoded.native_compaction,
+            )
+        }
+        Inference::Request(mut request) => {
+            request.model = model.to_owned();
+            if !matches!(protocol, COHERE_PROTOCOL | GATEWAY_PROTOCOL) {
+                thinking::apply(vendor_id, provider, protocol, &mut request)?;
+            }
+            let preserve = protocol == OPEN_RESPONSES_PROTOCOL
+                && stravia_protocol_contract::protocol::ir::compaction::native_compaction_requested(
+                    &request,
+                );
+            let encoded =
+                crate::parameters::encode_deferred(provider, protocol, *request, None, keep_wire)?;
+            (
+                encoded.path,
+                encoded.headers,
+                Outbound::Local(encoded.body),
+                preserve,
+            )
+        }
+    };
+    let (url, headers) = inference_target(vendor_id, provider, protocol, &path, &codec_headers)?;
     if websocket {
         let mut url = url::Url::parse(&url)
             .map_err(|_| common::plugin_error(ErrorKind::Invalid, "invalid Responses URL"))?;
@@ -210,59 +223,79 @@ pub(crate) fn execute_inference(
         })?;
         // 自定义上游可能忽略 store:true；任何 ID 都先核验原 socket 的 tip，
         // 不可复用时由宿主恢复完整历史，不能把临时 ID 送到新连接。
-        let encoded = encoded
-            .into_json()
-            .map_err(|err| err.into_request_plugin_error())?;
-        let continuation_id = encoded
-            .body
+        let request = ConnectRequest {
+            url: url.into(),
+            headers,
+        };
+        let body = match body {
+            Outbound::Handle(handle) => {
+                let continuation = handle.response_continuation();
+                return crate::openai::send_responses_websocket(
+                    host,
+                    request,
+                    continuation
+                        .as_ref()
+                        .map(|hint| hint.previous_response_id.as_str()),
+                    continuation.is_some(),
+                    preserve_upstream_errors,
+                    classify_open_responses_error,
+                    |socket| handle.ws_send(socket),
+                );
+            }
+            Outbound::Local(body) => body_json(body)?,
+        };
+        let continuation_id = body
             .get("previous_response_id")
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty())
             .map(str::to_owned);
         return crate::openai::execute_responses_websocket(
             host,
-            ConnectRequest {
-                url: url.into(),
-                headers,
-            },
+            request,
             continuation_id,
-            encoded.body,
+            body,
             preserve_upstream_errors,
             classify_open_responses_error,
         );
     }
-    let body = match encoded {
-        stravia_vendor_common::EncodedRequest {
-            body: stravia_vendor_sdk::codec::EncodedBody::Wire(bytes),
-            ..
-        } if keep_wire => bytes,
-        other => {
-            let mut body = other
-                .into_json()
-                .map_err(|err| err.into_request_plugin_error())?
-                .body;
-            if rewrite_reasoning {
-                prepare_custom_reasoning_history(reasoning_field, ensure_reasoning, &mut body);
-            }
-            prepare_gemini_imported_tool_history(protocol, model, &url, &mut body);
-            stravia_protocol_contract::json::to_vec(&body).map_err(|error| {
-                common::plugin_error(
-                    ErrorKind::Invalid,
-                    format!("failed to serialize codec request: {error}"),
-                )
-            })?
+    let response = match body {
+        Outbound::Handle(handle) => {
+            host.emit_started()?;
+            handle.http_start("POST", &url, headers, &crate::net_options())?
+        }
+        Outbound::Local(body) => {
+            let body = match body {
+                EncodedBody::Wire(bytes) if keep_wire => bytes,
+                other => {
+                    let mut body = body_json(other)?;
+                    if rewrite_reasoning {
+                        prepare_custom_reasoning_history(
+                            reasoning_field,
+                            ensure_reasoning,
+                            &mut body,
+                        );
+                    }
+                    prepare_gemini_imported_tool_history(protocol, model, &url, &mut body);
+                    stravia_protocol_contract::json::to_vec(&body).map_err(|error| {
+                        common::plugin_error(
+                            ErrorKind::Invalid,
+                            format!("failed to serialize codec request: {error}"),
+                        )
+                    })?
+                }
+            };
+            host.emit_started()?;
+            host.http_start(
+                Request {
+                    method: "POST".to_owned(),
+                    url,
+                    headers,
+                    body,
+                },
+                &crate::net_options(),
+            )?
         }
     };
-    host.emit_started()?;
-    let response = host.http_start(
-        Request {
-            method: "POST".to_owned(),
-            url,
-            headers,
-            body,
-        },
-        &crate::net_options(),
-    )?;
     if protocol == OPEN_RESPONSES_PROTOCOL {
         return decode_responses(host, response, preserve_upstream_errors);
     }
@@ -271,6 +304,11 @@ pub(crate) fn execute_inference(
         return common::decode_inference_with_options(host, protocol, response, Some(&options));
     }
     crate::decode_inference(host, protocol, response)
+}
+
+fn body_json(body: EncodedBody) -> Result<Value, PluginError> {
+    body.into_json()
+        .map_err(|err| err.into_request_plugin_error())
 }
 
 fn inference_model(provider: &ProviderSnapshot) -> Result<&str, PluginError> {
@@ -344,72 +382,6 @@ fn selected_custom_reasoning_field(options: &BTreeMap<String, Value>) -> Option<
         Some("reasoning") => Some("reasoning"),
         _ => None,
     }
-}
-
-fn prepare_custom_reasoning_history(field: &str, ensure: bool, body: &mut Value) {
-    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for message in messages {
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
-        let Some(fields) = message.as_object_mut() else {
-            continue;
-        };
-        if field != "reasoning_content"
-            && let Some(reasoning) = fields.remove("reasoning_content")
-        {
-            // canonical 思考是权威来源，只在出站边界换成上游选择的载体。
-            fields.insert(field.into(), reasoning);
-        }
-        if ensure && fields.get(field).is_none_or(Value::is_null) {
-            // 只补齐上游模板要求的字段，不伪造推理，也不改写权威历史。
-            fields.insert(field.into(), Value::String(String::new()));
-        }
-    }
-}
-
-/// Google's documented imported-history validator control, not a native signature.
-/// This is request-only and deliberately excludes Vertex and unverified proxies.
-fn prepare_gemini_imported_tool_history(protocol: &str, model: &str, url: &str, body: &mut Value) {
-    if protocol != GEMINI_PROTOCOL || !gemini::supports_imported_tool_history(model) {
-        return;
-    }
-    // Ordinary text requests need no endpoint parsing or allocations here.
-    if !body
-        .get("contents")
-        .and_then(Value::as_array)
-        .is_some_and(|contents| {
-            contents.iter().any(|content| {
-                content.get("role").and_then(Value::as_str) == Some("model")
-                    && content
-                        .get("parts")
-                        .and_then(Value::as_array)
-                        .is_some_and(|parts| {
-                            parts.iter().any(|part| part.get("functionCall").is_some())
-                        })
-            })
-        })
-    {
-        return;
-    }
-    let Ok(endpoint) = url::Url::parse(url) else {
-        return;
-    };
-    if !GOOGLE.matches_https(&endpoint)
-        || !endpoint
-            .path()
-            .strip_prefix("/v1beta/models/")
-            .is_some_and(|path| {
-                !path.contains('/')
-                    && (path.ends_with(":generateContent")
-                        || path.ends_with(":streamGenerateContent"))
-            })
-    {
-        return;
-    }
-    gemini::prepare_imported_tool_history(body);
 }
 
 fn classify_open_responses_error(value: &Value, saw_response_event: bool) -> Option<PluginError> {
