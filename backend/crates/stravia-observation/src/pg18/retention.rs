@@ -27,18 +27,30 @@ fn daily_plan(days: NonZeroU32) -> PartitionMaintenancePlan {
 
 pub(crate) const DAY_DDL_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// 只预建和善后；不允许通用维护器按单表拆开整日族。
+pub(crate) enum DailyPhase {
+    Prebuild,
+    RecoverPending,
+    Standalone,
+}
+
+/// 写者在用量屏障前只预建，屏障后才允许善后半卸载叶表。
 pub(crate) async fn prepare(
     pool: &DbPool,
     lease: &dyn ReplicaLease,
     now: DateTime<Utc>,
     days: NonZeroU32,
+    phase: DailyPhase,
 ) -> Result<(LeaderRunOutcome, DateTime<Utc>), DbError> {
     let cutoff = now
         .checked_sub_days(chrono::Days::new(days.get().into()))
         .ok_or_else(|| DbError::Other("invalid retention cutoff".into()))?;
     let mut plan = daily_plan(days);
     plan.detach_expired_daily = false;
+    match phase {
+        DailyPhase::Prebuild => plan.daily_detach_order.clear(),
+        DailyPhase::RecoverPending => plan.daily_specs.clear(),
+        DailyPhase::Standalone => {}
+    }
     let result = pool
         .partition_maintainer()
         .try_run_once_as_leader(lease, &plan, now)
@@ -54,7 +66,7 @@ pub async fn maintain(
     now: DateTime<Utc>,
     days: NonZeroU32,
 ) -> Result<LeaderRunOutcome, DbError> {
-    let (mut result, cutoff) = prepare(pool, lease, now, days).await?;
+    let (mut result, cutoff) = prepare(pool, lease, now, days, DailyPhase::Standalone).await?;
     if let LeaderRunOutcome::Executed(report) = &mut result {
         let maintainer = pool.partition_maintainer();
         let mut first_error = None;

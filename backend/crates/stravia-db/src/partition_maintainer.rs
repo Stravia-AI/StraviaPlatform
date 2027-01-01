@@ -910,7 +910,14 @@ impl PartitionMaintainer {
         let all_parents = collect_ordered_parents(plan);
         let mut failure = None;
         for parent in &all_parents {
+            // 仅预建的日表计划既不启动卸载，也不越过调用方的屏障善后 pending 叶表。
             if validate_detach_parent(parent).is_err()
+                || (!plan.detach_expired_daily
+                    && plan.daily_detach_order.is_empty()
+                    && plan
+                        .daily_specs
+                        .iter()
+                        .any(|spec| spec.parent_table == *parent))
                 || (plan.monthly_detach_order.is_empty()
                     && plan
                         .monthly_specs

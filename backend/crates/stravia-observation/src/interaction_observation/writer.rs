@@ -124,6 +124,7 @@ impl CommandEnvelope {
             || !matches!(
                 self.command,
                 WriterCommand::Event { .. }
+                    | WriterCommand::AfterOverflow { .. }
                     | WriterCommand::UserInput { .. }
                     | WriterCommand::Admit(_)
                     | WriterCommand::ClientCompletion { .. }
@@ -444,6 +445,12 @@ pub(super) enum WriterCommand {
         waiting_client: bool,
     },
     Admit(Box<AdmitPayload>),
+    // 一个队列槽，出队后先记录缺口，再按正常事件处理确认。
+    AfterOverflow {
+        run_id: String,
+        event: RunEvent,
+        occurred_at: i64,
+    },
     Event {
         run_id: String,
         event: RunEvent,
@@ -800,7 +807,9 @@ impl WriterCommand {
                     + payload.facts.logical_bytes()
                     + metadata_bytes(&payload.metadata)
             }
-            Self::Event { run_id, event, .. } => run_id.len() + event_bytes(event),
+            Self::Event { run_id, event, .. } | Self::AfterOverflow { run_id, event, .. } => {
+                run_id.len() + event_bytes(event)
+            }
             Self::Text { run_id, event, .. } => {
                 run_id.len() + event.lock().event.as_ref().map_or(0, event_bytes)
             }
@@ -851,7 +860,7 @@ fn command_kind(command: Option<&WriterCommand>) -> &'static str {
         Some(WriterCommand::Purge { .. }) => "purge",
         Some(WriterCommand::ClientCompletion { .. }) => "client_completion",
         Some(WriterCommand::Admit(_)) => "admit",
-        Some(WriterCommand::Event { .. }) => "event",
+        Some(WriterCommand::Event { .. } | WriterCommand::AfterOverflow { .. }) => "event",
         Some(WriterCommand::Text { .. }) => "text",
         Some(WriterCommand::Finish { .. }) => "finish",
         Some(WriterCommand::Reject { .. }) => "reject",
@@ -1365,7 +1374,7 @@ pub(super) fn spawn(
                     Ok(persisted) => persisted,
                     Err(error) => {
                         gap_projection_failed = true;
-                        tracing::debug!(%interaction_id, %error, "failed to refresh observation gap recovery coverage");
+                        tracing::debug!(%interaction_id, cause=%redacted_persist_cause(&error), "failed to refresh observation gap recovery coverage");
                         false
                     }
                 };
@@ -1528,6 +1537,8 @@ pub(super) fn spawn(
             }
             let batch_usage = in_batch
                 && should_batch_usage(&store, batch_queue.iter().flatten().map(|(cmd, _)| cmd));
+            // 缺口提交前不发布展示值，也不能让后续缓冲终态读取未提交的确认。
+            let mut staged_orphan = None;
             let run_batch = async {
                 let mut should_stop = false;
                 let mut processed = 0_usize;
@@ -1551,6 +1562,15 @@ pub(super) fn spawn(
                     );
                     let stop = async {
             let mut command = match command {
+                Some(WriterCommand::AfterOverflow { run_id, event, occurred_at }) => {
+                    // 命令可能被分到下一批，但确认绝不会越过缺口。
+                    batch_queue.push_front(Some((WriterCommand::Event {
+                        run_id: run_id.clone(), event, occurred_at,
+                    }, perf_context)));
+                    Some(WriterCommand::Event {
+                        run_id, event: RunEvent::ObservationGap { reason: "writer_overflow".into() }, occurred_at,
+                    })
+                }
                 Some(WriterCommand::Text { run_id, event, .. }) => {
                     let mut text = event.lock();
                     let Some(event) = text.event.take() else {
@@ -2455,16 +2475,16 @@ pub(super) fn spawn(
                             && error.downcast_ref::<PersistInvariantError>() == Some(&MISSING_ATTEMPT_AND_TERMINAL)
                             && let RunEvent::UsageConfirmed { attempt_id, usage, .. } = &batch[0].0
                         {
-                            orphans.remember(&run_id, attempt_id, usage);
                             let gap = RunEvent::ObservationGap { reason: "attempt_start_unavailable".into() };
                             result = store.persist_run_events(interaction, &run_id, &[(gap, None, at)]).await;
+                            if result.is_ok() {
+                                staged_orphan = Some((run_id.clone(), attempt_id.clone(), usage.clone()));
+                            }
                         }
                         match result {
                             Ok(events) => {
-                                // 提前确认只更新尝试投影；迟到修订随同 kind 的新终态在提交后发布。
-                                if usage_bearing && events.is_empty()
-                                    && batch.iter().any(|(event, _, _)| matches!(event, RunEvent::UsageConfirmed { .. }))
-                                {
+                                // 按原命令登记提交责任：即使只更新投影或被改写成缺口也不能漏记。
+                                if usage_bearing {
                                     let _ = BATCH_POST_COMMIT.try_with(|cell| {
                                         let mut post = cell.borrow_mut();
                                         post.first_usage_run.get_or_insert_with(|| run_id.clone());
@@ -2492,6 +2512,7 @@ pub(super) fn spawn(
                                 let kinds = match batch[0].0 {
                                     RunEvent::UsageConfirmed { .. } => "usage_confirmed",
                                     RunEvent::TargetAttemptStarted { .. } => "target_attempt_started",
+                                    RunEvent::TargetAttemptFinished { .. } => "target_attempt_finished",
                                     RunEvent::ModelTurnFinished { .. } => "model_turn_finished",
                                     _ => "diagnostic",
                                 };
@@ -2911,12 +2932,12 @@ pub(super) fn spawn(
                     pending_text.publish_live();
                     return true;
                 }
-                Some(WriterCommand::Text { .. }) => unreachable!("text command resolved above"),
+                Some(WriterCommand::Text { .. } | WriterCommand::AfterOverflow { .. }) => unreachable!("envelope resolved above"),
             }
             false
             }.instrument(processing).await;
-                    if stop {
-                        should_stop = true;
+                    if stop || staged_orphan.is_some() {
+                        should_stop = stop;
                         break;
                     }
                 }
@@ -2947,6 +2968,9 @@ pub(super) fn spawn(
                 }
                 match commit_result {
                     Ok(_) => {
+                        if let Some((run_id, attempt_id, usage)) = staged_orphan {
+                            orphans.remember(&run_id, &attempt_id, &usage);
+                        }
                         for event in post.events {
                             model_dirty = model_dirty
                                 || matches!(

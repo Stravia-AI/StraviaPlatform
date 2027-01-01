@@ -804,12 +804,20 @@ impl InteractionObservation {
         now: chrono::DateTime<chrono::Utc>,
         days: std::num::NonZeroU32,
     ) -> anyhow::Result<()> {
-        // 用量缺失只阻止卸载历史，不能耗尽未来的可写分区。
-        let prepared = crate::pg18::retention::prepare(pool, lease, now, days).await?;
+        use crate::pg18::retention::{DailyPhase, prepare};
+        use stravia_db::LeaderRunOutcome::Executed;
+        let (prepared, cutoff) = prepare(pool, lease, now, days, DailyPhase::Prebuild).await?;
         self.flush().await?;
-        let (stravia_db::LeaderRunOutcome::Executed(_), cutoff) = prepared else {
+        if !matches!(prepared, Executed(_))
+            || !matches!(
+                prepare(pool, lease, now, days, DailyPhase::RecoverPending)
+                    .await?
+                    .0,
+                Executed(_)
+            )
+        {
             return Ok(());
-        };
+        }
         let maintainer = pool.partition_maintainer();
         let reset = self.purge_reset();
         let mut first_error = None;
@@ -2248,9 +2256,11 @@ impl RunObserver {
         {
             trace.mark_partial("observation_gap", false);
         }
-        if self.inner.gap.load(Ordering::Acquire)
-            && !self.inner.gap_reported.swap(true, Ordering::AcqRel)
-        {
+        let report_overflow = self.inner.gap.load(Ordering::Acquire)
+            && !self.inner.gap_reported.load(Ordering::Acquire);
+        // 确认与待补报的缺口共享一个 FIFO 槽；两次独立 try_send 之间消费者可能释放容量。
+        let carry_overflow = report_overflow && matches!(event, RunEvent::UsageConfirmed { .. });
+        if report_overflow && !carry_overflow {
             self.inner.queued_text.lock().take();
             if self
                 .inner
@@ -2264,9 +2274,9 @@ impl RunObserver {
                     },
                     occurred_at,
                 })
-                .is_err()
+                .is_ok()
             {
-                self.inner.gap_reported.store(false, Ordering::Release);
+                self.inner.gap_reported.store(true, Ordering::Release);
             }
         }
         // 在入队前合并同一 Run 的相邻文本；入队后才合并会让细粒度 delta
@@ -2310,6 +2320,13 @@ impl RunObserver {
                 event: pending,
                 _slot: slot,
             }
+        } else if carry_overflow {
+            *queued = None;
+            WriterCommand::AfterOverflow {
+                run_id: self.inner.run_id.clone(),
+                event,
+                occurred_at,
+            }
         } else {
             *queued = None;
             WriterCommand::Event {
@@ -2329,6 +2346,8 @@ impl RunObserver {
             let _ = error;
             *queued = None;
             self.inner.gap.store(true, Ordering::Release);
+        } else if carry_overflow {
+            self.inner.gap_reported.store(true, Ordering::Release);
         }
     }
     pub fn finish(&self, mut outcome: RunOutcome) {
@@ -3885,6 +3904,110 @@ mod snapshot_tests {
 
     #[tokio::test]
     #[ignore = "pg18"]
+    async fn pg18_orphan_commit_failure_restores_confirmed_usage() -> anyhow::Result<()> {
+        let (_template, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let dir = tempfile::tempdir()?;
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            dir.path().into(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        let id = "rollback";
+        let run = test_run(&observation, id, facts(Vec::new()));
+        run.record(RunEvent::ObservationGap {
+            reason: "writer_overflow".into(),
+        });
+        run.record(early_confirmation(id));
+        observation.flush().await?;
+        let committed = observation.inner.store.max_sequence().await?;
+        let leaf: String = sqlx::query_scalar("SELECT tableoid::regclass::text FROM observation_events WHERE run_id='rollback' LIMIT 1").fetch_one(&pool).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION reject_gap() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'gap commit rejected'; END $$;
+            CREATE CONSTRAINT TRIGGER reject_gap AFTER INSERT ON {leaf} DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind='observation_gap') EXECUTE FUNCTION reject_gap()"))).execute(&pool).await?;
+        run.record(RunEvent::UsageConfirmed {
+            model_turn_id: id.into(),
+            attempt_id: id.into(),
+            usage: ConfirmedUsage {
+                input_tokens: Some(91),
+                output_tokens: Some(8),
+                ..Default::default()
+            },
+        });
+        assert!(observation.flush().await.is_err());
+        assert_eq!(observation.inner.store.max_sequence().await?, committed);
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER reject_gap ON {leaf}"
+        )))
+        .execute(&pool)
+        .await?;
+        run.record(flow_attempt_finished(id, id, "completed"));
+        drop(run);
+        assert!(observation.flush().await.is_err());
+        assert!(observation.clear_history().await.is_err());
+        // 回滚消耗的序号会让 replay 在并行事务压住 xmin 时先返回缺口前缀。
+        let events = observation.inner.store.replay(committed).await?;
+        let terminal = events
+            .iter()
+            .find(|event| event.kind == "target_attempt_finished")
+            .expect("terminal after failed commit");
+        assert_eq!(terminal.payload["usage"]["input_tokens"], 17);
+        assert!(terminal.payload["usage"]["output_tokens"].is_null());
+        observation.shutdown().await;
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "pg18"]
+    async fn pg18_single_slot_orders_overflow_and_confirmation() -> anyhow::Result<()> {
+        let (_template, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let dir = tempfile::tempdir()?;
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool),
+            dir.path().into(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        let id = "single-slot";
+        let run = test_run(&observation, id, facts(Vec::new()));
+        observation.flush().await?;
+        let writer = &observation.inner.writer;
+        let mut permits: Vec<_> =
+            std::iter::from_fn(|| writer.clone().try_reserve_owned().ok()).collect();
+        run.record(flow_attempt_started(id, id));
+        assert!(run.inner.gap.load(Ordering::Acquire));
+        // 当前线程 runtime，无 await 的发送区间只有一个可用槽，不能拆成两次投递。
+        drop(permits.pop().unwrap());
+        assert_eq!(writer.capacity(), 1);
+        run.record(early_confirmation(id));
+        assert_eq!(writer.capacity(), 0);
+        drop(permits);
+        run.record(flow_attempt_finished(id, id, "completed"));
+        drop(run);
+        observation.flush().await?;
+        let events = observation.inner.store.replay(0).await?;
+        let mut ordered = events.iter();
+        assert!(ordered.any(|e| e.payload["reason"] == "writer_overflow"));
+        assert!(ordered.any(|e| e.payload["reason"] == "attempt_start_unavailable"));
+        let terminal = ordered
+            .find(|e| e.kind == "target_attempt_finished")
+            .unwrap();
+        assert_eq!(terminal.payload["usage"]["input_tokens"], 17);
+        observation.shutdown().await;
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "pg18"]
     async fn pg18_overflow_before_confirmation_preserves_display_and_cleanup() -> anyhow::Result<()>
     {
         let (_template, db) = crate::test_db::pg18().await?;
@@ -3994,7 +4117,62 @@ mod snapshot_tests {
                 assert_eq!(usage["output_tokens"], 3);
             }
         }
+        observation.shutdown().await;
+        db.cleanup().await?;
         Ok(())
+    }
+
+    // 中断并发卸载的第二阶段，留下真实的 inhdetachpending 叶表。
+    async fn pending_event_leaf(
+        pool: &stravia_db::DbPool,
+        day: chrono::NaiveDate,
+    ) -> anyhow::Result<i64> {
+        let child = format!("observation_events_p{}", day.format("%Y%m%d"));
+        let sequence = sqlx::query_scalar("INSERT INTO observation_events(partition_day,occurred_at,kind) VALUES ($1,$1::date,'observation_gap') RETURNING sequence").bind(day).fetch_one(pool.primary()).await?;
+        let mut reader = pool.primary().begin().await?;
+        sqlx::query("SELECT 1 FROM observation_events LIMIT 1")
+            .execute(&mut *reader)
+            .await?;
+        let mut ddl = pool.primary().acquire().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *ddl)
+            .await?;
+        let detach = async {
+            let error = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE observation_events DETACH PARTITION {child} CONCURRENTLY"
+            )))
+            .execute(&mut *ddl)
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("57014")
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let cancel = async {
+            let maintainer = pool.partition_maintainer();
+            while !maintainer
+                .list_pending_detach_partitions("observation_events")
+                .await?
+                .contains(&child)
+            {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+                    .bind(pid)
+                    .fetch_one(pool.primary())
+                    .await?
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::try_join!(detach, cancel)
+        })
+        .await??;
+        reader.commit().await?;
+        Ok(sequence)
     }
 
     #[tokio::test]
@@ -4047,6 +4225,8 @@ mod snapshot_tests {
         let attached = |day: chrono::NaiveDate| {
             sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=to_regclass($1) AND inhparent='interaction_observations'::regclass)").bind(format!("interaction_observations_p{}", day.format("%Y%m%d"))).fetch_one(&pool)
         };
+        let previous = now.date_naive().pred_opt().unwrap();
+        let seq = pending_event_leaf(db.pool(), previous).await?;
         assert!(!attached(future.date_naive()).await?);
         assert!(
             observation
@@ -4056,6 +4236,15 @@ mod snapshot_tests {
         );
         assert!(attached(future.date_naive()).await?);
         assert!(attached(now.date_naive()).await?);
+        assert_eq!(
+            db.pool()
+                .partition_maintainer()
+                .list_pending_detach_partitions("observation_events")
+                .await?,
+            [format!("observation_events_p{}", previous.format("%Y%m%d"))]
+        );
+        let intact: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM observation_event_keys WHERE sequence=$1) AND NOT EXISTS(SELECT FROM history_retention_watermarks WHERE name='observation_events.sequence' AND position >= $1)").bind(seq).fetch_one(&pool).await?;
+        assert!(intact);
         lease.release().await?;
         let engine = &observation.inner.flight_recorder;
         let bucket = dir.path().join("observation-debug/rolling/bucket-1.dat");
@@ -4092,6 +4281,8 @@ mod snapshot_tests {
             writer::redacted_persist_cause(&error),
             "invariant:usage_confirmation_missing_attempt_and_terminal"
         );
+        observation.shutdown().await;
+        db.cleanup().await?;
         Ok(())
     }
 

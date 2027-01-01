@@ -163,12 +163,11 @@ async fn scoped_batch<DB: sqlx::Database, T, F: Future<Output = anyhow::Result<b
     let output = key.scope(Arc::clone(&slot), work).await;
     let tx = slot.tx.lock().await.take();
     let result = match tx {
-        Some(tx) if matches!(*slot.point.lock(), SavepointState::Pending) => {
-            if let Err(error) = tx.rollback().await {
-                tracing::warn!(%error, "observation batch rollback failed");
-            }
-            Err(invariant("unsettled_savepoint").into())
-        }
+        Some(tx) if matches!(*slot.point.lock(), SavepointState::Pending) => tx
+            .rollback()
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|_| Err(invariant("unsettled_savepoint").into())),
         Some(tx) => {
             let activity = std::mem::take(&mut *slot.activity.lock());
             commit(tx, activity, batch_usage).await
@@ -350,9 +349,8 @@ macro_rules! batch_write {
                     if let Some(slot) = &slot {
                         *slot.opened.lock() = None;
                     }
-                    if let Err(rollback) = $tx.rollback().await {
-                        tracing::warn!(%rollback, "observation transaction rollback failed");
-                    }
+                    // 回滚失败意味着事务边界未知，不能再依据原命令错误降级。
+                    $tx.rollback().await?;
                     Err(error)
                 }
             }
@@ -6317,6 +6315,29 @@ mod tests {
 
     use super::*;
     use crate::interaction_observation::types::{ClientErrorQuery, ForestQuery};
+
+    #[tokio::test]
+    #[ignore = "pg18"]
+    async fn pg18_rollback_failure_supersedes_missing_attempt() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let result: anyhow::Result<()> = pg_write!(pool, |tx| {
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *tx)
+                .await?;
+            let stopped: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1,5000)")
+                .bind(pid)
+                .fetch_one(&pool)
+                .await?;
+            assert!(stopped);
+            Err(MISSING_ATTEMPT_AND_TERMINAL.into())
+        });
+        let error = result.unwrap_err();
+        assert!(error.is::<sqlx::Error>());
+        assert!(!error.is::<PersistInvariantError>());
+        db.cleanup().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires private PostgreSQL 18 cluster"]
