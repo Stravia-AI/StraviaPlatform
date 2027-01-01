@@ -5,6 +5,7 @@ import { runMetrics } from '../src/lib/observation-timeline'
 import {
   formatPlatformToolDiagnostics,
   parsePlatformToolDiagnostics,
+  platformToolResource,
   resolveExecutionBackend,
   shouldShowWorkerFilter,
 } from '../src/lib/observation-worker'
@@ -27,6 +28,20 @@ function event(sequence: number, kind: string, payload: unknown, occurredAt = se
     rejection_id: null,
   }
 }
+
+describe('platform tool resource labels', () => {
+  test('retains only a readable skill name, never a path, selector or response body', () => {
+    const name = 'StraviaRead'
+    const path = 'stravia://skills/demo-1/docs/a.md:cursor=private'
+    expect(platformToolResource({ name, input: { path } })).toEqual({ kind: 'skill', slug: 'demo-1' })
+    expect(platformToolResource({ name, input: { path: 'stravia://skills' } })).toEqual({ kind: 'skill', slug: null })
+    expect(platformToolResource({ name, content: { path } })).toBeNull()
+    expect(platformToolResource({ name: 'other', input: { path } })).toBeNull()
+    for (const slug of ['..', 'a%2Fb', 'bad?', 'a-', 'a'.repeat(65)]) {
+      expect(platformToolResource({ name, input: { path: `stravia://skills/${slug}` } })).toBeNull()
+    }
+  })
+})
 
 describe('execution backend cell derivation', () => {
   test('renders provider rows with provider name and isWorker=false', () => {

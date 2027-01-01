@@ -18,15 +18,24 @@ mod runtime;
 #[cfg(test)]
 pub(crate) use codex_image_provider::create_image_provider;
 
+pub use crate::public_tools::skills::{
+    OAuthSkillAccess, SkillAuthKind, SkillCallerAccess, SkillCatalogProvider, SkillCliMeta,
+    SkillPath, SkillReadProvider, SystemSkillDirectory,
+};
 pub use builder::{GatewayBuilder, SlotConflict};
 use extensions::configure_gateway_extensions;
-use lifecycle::GatewayLifecycle;
+pub use lifecycle::GatewayShutdownHook;
+use lifecycle::{FinalDrain, GatewayLifecycle};
 
 /// 每个扩展独立声明贡献。列表累加，多个来源占用同一单值槽会阻止启动。
 #[derive(Default)]
 pub struct GatewayExtensions {
+    pub skill_read_provider: Option<Arc<dyn SkillReadProvider>>,
+    pub skill_catalog_provider: Option<Arc<dyn SkillCatalogProvider>>,
     pub model_routing_hold_provider: Option<Arc<dyn ModelRoutingHoldProvider>>,
     pub allowance_suspension_observer: Option<Arc<dyn AllowanceSuspensionObserver>>,
+    /// 宿主排空 HTTP、Gateway 等待后台任务退出后，按注册顺序执行，早于存储关闭。
+    pub shutdown_hooks: Vec<Arc<dyn GatewayShutdownHook>>,
     pub hooks: Vec<Arc<dyn Hook>>,
     /// 仅向进程内 Hook 提供非敏感请求头，不影响上游请求。
     pub forwarded_request_headers: Vec<String>,
@@ -110,6 +119,8 @@ pub struct PreparedGateway {
 }
 
 pub struct Gateway {
+    pub(crate) skill_read_provider: Option<Arc<dyn SkillReadProvider>>,
+    pub(crate) skill_catalog_provider: Option<Arc<dyn SkillCatalogProvider>>,
     pub(crate) fingerprints: Arc<crate::fingerprint::Runtime>,
     model_routing_hold_provider: Arc<std::sync::OnceLock<Arc<dyn ModelRoutingHoldProvider>>>,
     allowance_suspension_observer: Arc<std::sync::OnceLock<Arc<dyn AllowanceSuspensionObserver>>>,
@@ -176,6 +187,7 @@ pub struct Gateway {
     pub(crate) history_marker_execution_gate: Arc<tokio::sync::RwLock<()>>,
     gateway_lease: Option<stravia_db::PgReplicaLease>,
     pub lifecycle: Arc<GatewayLifecycle>,
+    final_drain: Arc<FinalDrain>,
     resources: Arc<crate::runtime_resources::RuntimeResources>,
     pub provider_model_sync: Arc<provider_model_sync::ProviderModelSyncRuntime>,
     project_lifecycle_hook: Arc<dyn crate::project::ProjectLifecycleHook>,
@@ -251,6 +263,8 @@ impl Gateway {
             model_turn: Arc::clone(&self.model_turn),
             web_access_run_snapshots: self.web_access_run_snapshots.clone(),
             web_provider_registry: Arc::clone(&self.web_provider_registry),
+            skill_read_provider: self.skill_read_provider.clone(),
+            skill_catalog_provider: self.skill_catalog_provider.clone(),
             public_read_fetch_policy_hook: self.public_read_fetch_policy_hook.clone(),
             policy_resolver: Arc::clone(&self.policy_resolver),
             web_search_runner_state: Arc::clone(&self.web_search_runner_state),
@@ -263,6 +277,7 @@ impl Gateway {
             allowance_suspension_observer: self.allowance_suspension_observer.clone(),
             gateway_lease: self.gateway_lease.clone(),
             lifecycle: Arc::clone(&self.lifecycle),
+            final_drain: Arc::clone(&self.final_drain),
             resources: Arc::clone(&self.resources),
             provider_model_sync: Arc::clone(&self.provider_model_sync),
             project_lifecycle_hook: Arc::clone(&self.project_lifecycle_hook),

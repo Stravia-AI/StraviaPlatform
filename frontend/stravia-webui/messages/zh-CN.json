@@ -3668,6 +3668,8 @@
   "observation_tool_diag_worker_offload": "执行节点处理",
   "observation_tool_diag_worker_offload_named": "执行节点 · {worker}",
   "observation_tool_diag_fallback_platform": "已回退至主服务",
+  "observation_tool_diag_skill": "技能",
+  "observation_tool_diag_skill_index": "技能目录",
   "observation_tool_diag_stage1_http": "直接抓取",
   "observation_tool_diag_stage2_web_provider": "网页抓取服务",
   "observation_tool_diag_audio_stt_bridge": "语音转写桥接",

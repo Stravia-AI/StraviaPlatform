@@ -366,6 +366,7 @@ where
         ReadTarget::Resource(_)
         | ReadTarget::SearchSource(_)
         | ReadTarget::ToolExecution(_)
+        | ReadTarget::Skills(_)
         | ReadTarget::History(_) => false,
     };
     if !applies {

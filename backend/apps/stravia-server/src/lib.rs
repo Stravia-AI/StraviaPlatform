@@ -472,6 +472,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_shutdown_hook_waits_for_http_and_tasks_before_returning() -> anyhow::Result<()>
+    {
+        use stravia_core::{Gateway, GatewayExtension, GatewayExtensions, GatewayShutdownHook};
+        use tokio::sync::Notify;
+
+        #[derive(Clone, Default)]
+        struct Drain {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            flushing: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl GatewayExtension for Drain {
+            async fn install(
+                &self,
+                _: &Gateway,
+                ext: &mut GatewayExtensions,
+            ) -> anyhow::Result<()> {
+                ext.shutdown_hooks.push(Arc::new(self.clone()));
+                Ok(())
+            }
+        }
+        #[async_trait::async_trait]
+        impl GatewayShutdownHook for Drain {
+            async fn shutdown(&self) -> anyhow::Result<()> {
+                self.events.lock().await.push("hook");
+                self.flushing.notify_one();
+                self.release.notified().await;
+                self.events.lock().await.push("flushed");
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let drain = Drain::default();
+        let gateway = Gateway::builder(stravia_core::config::GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            catalog_background_refresh: false,
+            catalog_base_url: None,
+            ..Default::default()
+        })
+        .extension(Arc::new(drain.clone()))
+        .build()
+        .await?;
+        let (finish, wait) = oneshot::channel();
+        let events = drain.events.clone();
+        gateway.lifecycle.spawn(async move {
+            wait.await.expect("release task");
+            events.lock().await.push("task");
+        });
+        let started = Arc::new(Notify::new());
+        let entered = started.clone();
+        let token = gateway.shutdown_token();
+        let events = drain.events.clone();
+        let app = Router::new().route(
+            "/slow",
+            get(move || {
+                let (entered, token, events) = (entered.clone(), token.clone(), events.clone());
+                async move {
+                    entered.notify_one();
+                    token.cancelled().await;
+                    events.lock().await.push("http");
+                }
+            }),
+        );
+        let server = start_http_server(("127.0.0.1", 0), app).await?;
+        let request = tokio::spawn(reqwest::get(format!("http://{}/slow", server.local_addr())));
+        started.notified().await;
+        server.handle().shutdown();
+        gateway.request_shutdown();
+        server.shutdown().await?;
+        request.await??.error_for_status()?;
+        assert_eq!(*drain.events.lock().await, ["http"]);
+
+        let other = gateway.clone();
+        let mut shutdown = std::pin::pin!(gateway.shutdown());
+        let mut concurrent = std::pin::pin!(other.shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        assert!(futures::poll!(&mut concurrent).is_pending());
+        assert_eq!(*drain.events.lock().await, ["http"]);
+        finish.send(()).expect("task still tracked");
+        tokio::select! {
+            _ = &mut shutdown => panic!("shutdown returned before hook completed"),
+            _ = drain.flushing.notified() => {}
+        }
+        assert!(futures::poll!(&mut concurrent).is_pending());
+        assert_eq!(*drain.events.lock().await, ["http", "task", "hook"]);
+        drain.release.notify_one();
+        shutdown.await;
+        assert_eq!(
+            *drain.events.lock().await,
+            ["http", "task", "hook", "flushed"]
+        );
+        concurrent.await;
+        assert_eq!(drain.events.lock().await.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn shutdown_timeout_stops_waiting_for_an_in_flight_request() {
         let (started_tx, started_rx) = oneshot::channel();
         let started_tx = Arc::new(Mutex::new(Some(started_tx)));

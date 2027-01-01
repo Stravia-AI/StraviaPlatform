@@ -184,8 +184,12 @@ function formatContent(content: unknown): string {
           {/snippet}
         </Marker.Root>
       </div>
-      {#if activity.kind === 'tool' && activity.diagnostics}
-        <PlatformToolDiagnosticsRow diagnostics={activity.diagnostics} {workerNames} class="activity-diagnostics" />
+      {#if activity.kind === 'tool' && (activity.diagnostics || activity.resource)}
+        <PlatformToolDiagnosticsRow
+          diagnostics={activity.diagnostics}
+          resource={activity.resource}
+          {workerNames}
+          class="activity-diagnostics" />
       {/if}
       <Collapsible.Content id={contentId} class="min-w-0">
         {#if open}
@@ -231,8 +235,12 @@ function formatContent(content: unknown): string {
     <Marker.Root role={activity.live ? 'status' : undefined}>
       {@render markerContents()}
     </Marker.Root>
-    {#if activity.kind === 'tool' && activity.diagnostics}
-      <PlatformToolDiagnosticsRow diagnostics={activity.diagnostics} {workerNames} class="activity-diagnostics" />
+    {#if activity.kind === 'tool' && (activity.diagnostics || activity.resource)}
+      <PlatformToolDiagnosticsRow
+        diagnostics={activity.diagnostics}
+        resource={activity.resource}
+        {workerNames}
+        class="activity-diagnostics" />
     {/if}
   {/if}
 </div>

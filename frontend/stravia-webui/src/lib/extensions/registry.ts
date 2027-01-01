@@ -1,5 +1,6 @@
 import type { FingerprintStatusProjection, ModelRoutingHoldInfo } from '#lib/generated/admin/types.gen.js'
 import type { ProviderModelSummary } from '#lib/types/provider.js'
+import type BlocksIcon from '@lucide/svelte/icons/blocks'
 import type { Component } from 'svelte'
 import type { CapabilitiesResponse } from '#lib/types/capabilities.js'
 import type { Project } from '#lib/types/project.js'
@@ -13,6 +14,7 @@ export const PROJECT_WEB_SEARCH_FETCH_EXTENSIONS_SLOT = 'project-web-search:fetc
 export const API_KEY_TOOL_POLICIES_SLOT = 'api-key:tool-policies' as const
 export const FEATURE_DEFAULTS_SECTIONS_SLOT = 'feature-defaults:sections' as const
 export const REQUEST_HISTORY_ACTIONS_SLOT = 'request-history:actions' as const
+export const TOOL_DIAGNOSTICS_LINKS_SLOT = 'tool-diagnostics:links' as const
 export const REQUEST_HISTORY_DETAIL_ACTIONS_SLOT = 'request-history:detail-actions' as const
 
 export const PROVIDER_MODEL_CATALOG_AVAILABILITY_EXTRA_SLOT = 'provider-model-catalog:availability-extra'
@@ -55,7 +57,13 @@ export interface ProviderModelEditorVerificationExtraSlotProps extends ProviderM
   readonly bankAvailable: boolean
 }
 
+export interface ToolDiagnosticsLinkProps {
+  readonly kind: 'skill'
+  readonly slug: string | null
+}
+
 export interface ExtensionSlotPropsMap {
+  [TOOL_DIAGNOSTICS_LINKS_SLOT]: ToolDiagnosticsLinkProps
   [PROVIDER_MODEL_CATALOG_AVAILABILITY_EXTRA_SLOT]: ProviderModelCatalogAvailabilityExtraSlotProps
   [PROVIDER_MODEL_CATALOG_FILTERS_SLOT]: ProviderModelCatalogFiltersSlotProps
   [PROVIDER_MODEL_EDITOR_VERIFICATION_EXTRA_SLOT]: ProviderModelEditorVerificationExtraSlotProps
@@ -187,6 +195,7 @@ export interface ProjectDetailTabContribution {
   view: string
   capability: ExtensionCapabilityRequirement
   label: () => string
+  icon?: typeof BlocksIcon
   badge?: (project: Project) => string | number | null | undefined
   order?: number
   component: Loader<ProjectDetailTabSlotProps>

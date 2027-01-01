@@ -233,6 +233,12 @@ pub struct HookRejection {
 }
 #[derive(Debug, Clone)]
 pub enum HookAction {
+    /// 同一 id 重复规划时替换；出口按 (priority, id) 升序追加。
+    AppendSystemBlock {
+        id: String,
+        content: String,
+        priority: i32,
+    },
     PatchRequest(Box<RequestPatch>),
     PatchResponse(ResponsePatch),
     PatchToolResult(ToolResultPatch),

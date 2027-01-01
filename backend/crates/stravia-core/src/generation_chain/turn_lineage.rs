@@ -1770,6 +1770,10 @@ mod tests {
         turn_lineage.set_exposed_tools(vec!["stravia__hidden_tool".into()]);
 
         let mut effective_request = Arc::clone(&original_request);
+        Arc::make_mut(&mut effective_request)
+            .meta
+            .system_blocks
+            .insert("project".into(), (0, "transient".into()));
         Arc::make_mut(&mut effective_request).tools = Some(vec![ToolSpec {
             name: "stravia__hidden_tool".into(),
             description: None,

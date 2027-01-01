@@ -64,7 +64,8 @@ pub(super) fn business_root(args: &[OsString]) -> Option<&str> {
         root = next()?;
     }
     match root {
-        "auth" | "init" | "login" | "logout" | "status" | "describe" | "commands" | "help" => None,
+        "auth" | "init" | "login" | "logout" | "status" | "describe" | "commands" | "skills"
+        | "help" => None,
         "project" if next() == Some("bind") => None,
         arg if arg.starts_with('-') => None,
         _ => Some(root),
@@ -638,6 +639,40 @@ fn preferences(
         capabilities,
         scope.map(str::to_owned),
     ))
+}
+
+/// 复用实时命令发现和本地工具偏好，不根据登录方式猜测管理权限。
+pub(super) async fn skill_scopes(
+    api: &Api,
+    credentials: &Credentials,
+    project: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let mut scopes = std::collections::HashSet::new();
+    let mut capabilities = vec![];
+    if !credentials.is_key() {
+        let discovery = Management::load(
+            api,
+            credentials,
+            Some(project),
+            false,
+            &[("schemas", "none")],
+        )
+        .await?;
+        scopes.extend(discovery.items.into_iter().map(|i| i.path));
+        let (entries, caps) = discovery.catalog.entries()?;
+        scopes.extend(entries.into_iter().map(|e| e.path));
+        capabilities = caps;
+    }
+    let preferences = preferences(DirectoryConfig::nearest()?, capabilities, None)?;
+    let mut entries = vec![];
+    match append_tools(&mut entries, api, credentials, project, &preferences).await {
+        Ok(()) => {}
+        Err(Error::Denied | Error::Remote(4, _)) if !credentials.is_key() => return Ok(scopes),
+        Err(error) => return Err(error),
+    }
+    scopes.extend(entries.into_iter().map(|e| e.path));
+    scopes.insert("project".into());
+    Ok(scopes)
 }
 
 async fn append_tools(

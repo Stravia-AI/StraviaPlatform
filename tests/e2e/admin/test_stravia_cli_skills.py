@@ -8,6 +8,7 @@ import uuid
 
 import pytest
 
+from tests.common.helpers import create_scoped_project, http_request
 from tests.e2e.admin.test_stravia_cli import authorize, cli  # noqa: F401
 from tests.e2e.admin.test_stravia_cli_files import piped
 from tests.e2e.admin.test_stravia_cli_resources import upstream
@@ -21,7 +22,43 @@ pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 @pytest.fixture
 def measured_route(admin_env):
     with usage_upstream() as (server, _, _, _):
-        yield priced_route({**admin_env, "mock": f"http://127.0.0.1:{server.server_port}"}, "skill-example")
+        yield priced_route({**admin_env, "mock": f"http://127.0.0.1:{server.server_port}"}, f"skill-{uuid.uuid4().hex[:12]}")
+
+
+def test_skill_visibility_and_incremental_pull(cli, admin_env, measured_route, tmp_path):
+    _, _, key = measured_route
+    project = key["project_id"]
+    basic = {"stravia-cli-workspace", "stravia-cli-tools"}
+    managed = {"stravia-cli-stats", "stravia-cli-diagnostics", "stravia-cli-providers"}
+
+    def check_help(visible):
+        for args in ((), ("--help",), ("help",)):
+            result = cli(*args, timeout=3)
+            assert result.returncode == 0, result.stderr
+            assert set(re.findall(r"stravia-cli-[a-z]+", result.stdout)) == visible
+
+    check_help(set())
+    authorize(cli, admin_env, project)
+    check_help(basic | managed)
+    assert {item["slug"] for item in success(cli("skills", "list"))} == basic | managed
+    dest = tmp_path / "skills"
+    pull = ("skills", "pull", "--all", "--dir", str(dest))
+    assert success(cli(*pull))["changed"] == 5
+    assert success(cli(*pull))["changed"] == 0
+    name = "stravia-cli-workspace"
+    assert success(cli("skills", "show", name))["content"] == (dest / name / "SKILL.md").read_text()
+    login = piped(cli, key["key"], "auth", "login", "--with-key", "--instance", admin_env["admin"],
+                  "--project", project, "--profile", "project")
+    assert login.returncode == 0, login.stderr
+    success(cli("auth", "switch", "project"))
+    check_help(basic)
+    other = create_scoped_project(admin_env["admin"], admin_env["auth"], [])
+    status, body = http_request("GET", f"{admin_env['admin']}/api/v1/cli/projects/{other}/skills",
+                                headers={"Authorization": f"Bearer {key['key']}"})
+    assert status == 403 and body["code"] == "project_key_mismatch"
+    assert cli("skills", "show", "stravia-cli-stats").returncode != 0
+    cli.route_http_to("http://127.0.0.1:1", include_loopback=True)
+    check_help(set())
 
 
 def test_skill_examples_against_instance(cli, admin_env, measured_route, repo_root, tmp_path):

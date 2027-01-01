@@ -1635,7 +1635,7 @@ impl GenerationChainState {
         self.model.clone_from(&request.model);
         self.canonical_controls_fingerprint =
             stravia_runtime_contract::protocol::ir::canonical::hash_hex(
-                &stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
+                &stravia_runtime_contract::protocol::ir::canonical::provider_request_controls_hash(
                     request,
                 ),
             );

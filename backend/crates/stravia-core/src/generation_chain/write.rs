@@ -257,7 +257,7 @@ impl GenerationChainWrite {
         self.provider_context = Some(ProviderHistoryContext {
             hash,
             controls:
-                stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
+                stravia_runtime_contract::protocol::ir::canonical::provider_request_controls_hash(
                     request,
                 ),
             items: request.items.len() + response.items.len(),

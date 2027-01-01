@@ -14,6 +14,7 @@ mod login_ui;
 mod output;
 mod profiles;
 mod project;
+mod skills;
 mod tools;
 
 #[derive(Parser)]
@@ -78,6 +79,9 @@ enum Command {
     /// Bind this directory to a project with `project bind ID`.
     #[command(subcommand)]
     Project(ProjectCommand),
+    /// Discover and download skills available in the current project.
+    #[command(subcommand)]
+    Skills(skills::Command),
     /// Discover commands from the signed-in instance and the selected project.
     Commands(catalog::Filter),
     /// Show a command skeleton. Use --schema for a slice or --full for the complete definition.
@@ -263,6 +267,7 @@ async fn run(cli: Cli) -> Result<()> {
         && !matches!(
             cli.command,
             Command::Status
+                | Command::Skills(_)
                 | Command::Commands(_)
                 | Command::Describe { .. }
                 | Command::Init(_)
@@ -380,6 +385,12 @@ async fn run(cli: Cli) -> Result<()> {
                 schema.as_deref().or(full.then_some("all")),
             )
             .await;
+        }
+        Command::Skills(command) => {
+            let project = project::DirectoryConfig::nearest()?
+                .select(&me, project.as_deref())?
+                .0;
+            return skills::run(&api, &credentials, &project.id, command, json).await;
         }
         Command::Commands(filter) => {
             return catalog::list(
@@ -575,6 +586,9 @@ async fn main() -> ExitCode {
                     .set(n)
                     .map_err(|_| Error::Usage("Specify --timeout once."))?;
             }
+        }
+        if let Some(help) = skills::root_help(&args) {
+            return help;
         }
         let Some(root) = catalog::business_root(&args) else {
             let cli = match Cli::try_parse_from(&args) {

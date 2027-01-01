@@ -69,7 +69,7 @@ for (const strict of [false, true]) {
         expect((await resolver.resolveId('#lib/auth.js', join(import.meta.dir, '../src/app.ts')))?.id).toEndWith(
           '/src/lib/auth.ts',
         )
-        for (const name of ['slots', 'runtime', 'client', 'i18n', 'components']) {
+        for (const name of ['slots', 'runtime', 'client', 'i18n', 'components', 'editors']) {
           expect((await resolver.resolveId(`#host/${name}`, external))?.id).toEndWith(`/host/${name}.ts`)
         }
         expect((await resolver.resolveId('#host/ui/button/index.js', external))?.id).toEndWith('/ui/button/index.ts')

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod address_policy;
 pub mod factory;
 pub mod read_path;
+pub mod skills;
 
 pub use factory::{
     OutboundProxyMode, WebProviderCapabilities, WebProviderConfig, WebProviderFactory,

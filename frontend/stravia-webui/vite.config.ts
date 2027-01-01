@@ -206,6 +206,7 @@ export default defineConfig(({ mode }) => {
         ...(strictHost
           ? []
           : [
+              { find: /^@dawnroof\/ui$/, replacement: `${dawnroofRoot}src/index.ts` },
               { find: /^@dawnroof\/ui\/components\/(.+)$/, replacement: `${dawnroofRoot}src/components/$1.svelte` },
               { find: /^@dawnroof\/ui\/utils\/(.+)$/, replacement: `${dawnroofRoot}src/utils/$1.ts` },
               { find: /^@dawnroof\/ui\/ui\/(.+)$/, replacement: `${dawnroofRoot}src/ui/$1/index.ts` },

@@ -1,6 +1,30 @@
 use super::*;
 
 #[tokio::test]
+async fn disabled_skills_hide_invalid_path_syntax() {
+    let (_dir, mut reader, mut context, _) = document_fixture().await;
+    for scope in [ReadExposureScope::FULL, ReadExposureScope::NONE] {
+        if scope == ReadExposureScope::NONE {
+            reader.gateway.skill_read_provider =
+                Some(Arc::new(crate::public_tools::tests::SkillFixture));
+        }
+        context.read_scope = scope;
+        for path in [
+            "stravia://skills",
+            "stravia://skills/BAD",
+            "stravia://skills/demo/../x",
+            "stravia://skills:raw",
+        ] {
+            let error = reader
+                .read(json!({"path":path}), context.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Skills are not available");
+        }
+    }
+}
+
+#[tokio::test]
 async fn invalid_read_arguments_are_actionable_and_redacted() {
     let (_dir, reader, context, _) = document_fixture().await;
     assert!(!PlatformTool::strict_schema(&reader));

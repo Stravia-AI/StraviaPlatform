@@ -1081,26 +1081,43 @@ fn append_history_serialized_hash(
 /// matching. The projection is intentionally positive: new request fields do
 /// not become cache identity until their Provider semantics are classified.
 pub fn cache_controls_hash(request: &AiRequest) -> [u8; 32] {
-    request_controls_hash(request, true)
+    request_controls_hash(request, ControlPurpose::Cache)
 }
 
+/// 持久历史只能使用从客户端请求重建的控制，不含本次规划临时追加的系统块。
 pub fn history_request_controls_hash(request: &AiRequest) -> [u8; 32] {
-    request_controls_hash(request, false)
+    request_controls_hash(request, ControlPurpose::History)
 }
 
-fn request_controls_hash(request: &AiRequest, cache: bool) -> [u8; 32] {
+/// 上游续接必须与原请求实际发送的控制一致，包括本次规划追加的系统块。
+pub fn provider_request_controls_hash(request: &AiRequest) -> [u8; 32] {
+    request_controls_hash(request, ControlPurpose::Provider)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlPurpose {
+    Cache,
+    History,
+    Provider,
+}
+
+fn request_controls_hash(request: &AiRequest, purpose: ControlPurpose) -> [u8; 32] {
     // 存量节点只保存客户端控制摘要，不保存完整控制参数；重建历史时无法重算。
     // 历史控制身份固定为原 SHA-256，独立于可从消息重建的 BLAKE3 上下文。
     with_serialized_json(
-        &RequestControls { request, cache },
-        if cache { blake3_digest } else { hash_bytes },
+        &RequestControls { request, purpose },
+        if purpose == ControlPurpose::Cache {
+            blake3_digest
+        } else {
+            hash_bytes
+        },
     )
     .expect("request controls must serialize as JSON")
 }
 
 struct RequestControls<'a> {
     request: &'a AiRequest,
-    cache: bool,
+    purpose: ControlPurpose,
 }
 
 impl serde::Serialize for RequestControls<'_> {
@@ -1111,11 +1128,15 @@ impl serde::Serialize for RequestControls<'_> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("model", &r.model)?;
         map.serialize_entry("instructions", &r.instructions)?;
+        let cache = self.purpose == ControlPurpose::Cache;
+        if self.purpose != ControlPurpose::History && !r.meta.system_blocks.is_empty() {
+            map.serialize_entry("system_blocks", &r.meta.system_blocks)?;
+        }
         map.serialize_entry(
             "tools",
             &r.tools
                 .as_deref()
-                .filter(|tools| self.cache || !tools.is_empty())
+                .filter(|tools| cache || !tools.is_empty())
                 .map(ControlTools),
         )?;
         map.serialize_entry("tool_choice", &r.tool_choice)?;
@@ -1129,7 +1150,7 @@ impl serde::Serialize for RequestControls<'_> {
                 }
             };
         }
-        if !self.cache {
+        if !cache {
             optional!("temperature", &r.generation.temperature);
             optional!("top_p", &r.generation.top_p);
             optional!("seed", &r.generation.seed);
@@ -1160,7 +1181,7 @@ impl serde::Serialize for RequestControls<'_> {
             map.serialize_entry("native_tools", &p.native_tools)?;
         }
         optional!("compaction", &p.compaction);
-        if self.cache {
+        if cache {
             optional!("cache_key", &p.cache.key);
             optional!("cache_retention", &p.cache.retention);
         }

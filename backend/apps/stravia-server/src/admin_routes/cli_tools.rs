@@ -44,6 +44,7 @@ struct Tools {
 
 pub(super) fn router(auth: CliAuth, gateway: Gateway) -> Router {
     Router::new()
+        .route("/cli/projects/{project}/skills", get(skills))
         .route("/cli/projects/{project}/commands", get(project_commands))
         .route("/cli/projects/{project}/tools", get(list))
         .route(
@@ -64,13 +65,20 @@ struct Scope {
     scope: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Skills,
+    Discover,
+    Execute,
+}
+
 impl Tools {
     async fn authorize(
         &self,
         headers: &HeaderMap,
         project: &str,
         query: &Scope,
-        execute: bool,
+        operation: Operation,
     ) -> Result<AuthorizedTools, Response> {
         if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
             return Err(failure(CliError::Unauthorized));
@@ -78,13 +86,19 @@ impl Tools {
         let token = bearer_token(headers).ok_or_else(|| failure(CliError::Unauthorized))?;
         let (mut context, mut history, key) = match self.auth.authenticate(token).await {
             Ok(session) => {
-                self.auth
-                    .require_tools(&session.user, project)
+                let access = self
+                    .auth
+                    .skill_access(&session.user, project)
                     .await
                     .map_err(failure)?;
-                let history = self.auth.may_read_history(&session.user, project).await;
+                if operation != Operation::Skills && !access.has_execute_tools {
+                    return Err(failure(CliError::Forbidden));
+                }
+                let history = operation != Operation::Skills
+                    && self.auth.may_read_history(&session.user, project).await;
                 (
-                    ToolContext::cli(session.user.user_id, project.to_owned()),
+                    ToolContext::cli(session.user.user_id, project.to_owned())
+                        .with_oauth_skill_access(access),
                     history,
                     None,
                 )
@@ -153,7 +167,9 @@ impl Tools {
             .authorize_tools(context, query.scope.as_deref().unwrap_or("unified"))
             .await
             .map_err(access_error)?;
-        if execute && let Some(key) = key {
+        if operation == Operation::Execute
+            && let Some(key) = key
+        {
             key.admit().await.map_err(tool_error)?;
         }
         Ok(tools)
@@ -259,13 +275,46 @@ fn metadata(tool: ResolvedTool) -> Value {
 }
 
 // 与工具发现共用主体、项目权限和本次能力偏好，不能作为后续调用的授权证明。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillQuery {
+    slug: Option<String>,
+}
+
+async fn skills(
+    State(state): State<Tools>,
+    Path(project): Path<String>,
+    Query(query): Query<SkillQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let catalog = match state
+        .authorize(
+            &headers,
+            &project,
+            &Scope { scope: None },
+            Operation::Skills,
+        )
+        .await
+    {
+        Ok(catalog) => catalog,
+        Err(response) => return response,
+    };
+    match catalog.skills(query.slug.as_deref()).await {
+        Ok(directory) => success(directory),
+        Err(error) => tool_error(error),
+    }
+}
+
 async fn project_commands(
     State(state): State<Tools>,
     Path(project): Path<String>,
     Query(scope): Query<Scope>,
     headers: HeaderMap,
 ) -> Response {
-    let catalog = match state.authorize(&headers, &project, &scope, false).await {
+    let catalog = match state
+        .authorize(&headers, &project, &scope, Operation::Discover)
+        .await
+    {
         Ok(catalog) => catalog,
         Err(response) => return response,
     };
@@ -281,7 +330,10 @@ async fn list(
     Query(scope): Query<Scope>,
     headers: HeaderMap,
 ) -> Response {
-    let catalog = match state.authorize(&headers, &project, &scope, false).await {
+    let catalog = match state
+        .authorize(&headers, &project, &scope, Operation::Discover)
+        .await
+    {
         Ok(catalog) => catalog,
         Err(response) => return response,
     };
@@ -299,7 +351,10 @@ async fn describe(
     Query(scope): Query<Scope>,
     headers: HeaderMap,
 ) -> Response {
-    let catalog = match state.authorize(&headers, &project, &scope, false).await {
+    let catalog = match state
+        .authorize(&headers, &project, &scope, Operation::Discover)
+        .await
+    {
         Ok(catalog) => catalog,
         Err(response) => return response,
     };
@@ -366,7 +421,7 @@ async fn call(
     request: Request,
 ) -> Response {
     let catalog = match state
-        .authorize(request.headers(), &project, &scope, true)
+        .authorize(request.headers(), &project, &scope, Operation::Execute)
         .await
     {
         Ok(catalog) => catalog,
@@ -389,7 +444,7 @@ async fn call(
         let target = project.clone();
         let verify = stream::once(async move {
             match state
-                .authorize(&parts.headers, &target, &scope, false)
+                .authorize(&parts.headers, &target, &scope, Operation::Discover)
                 .await
             {
                 Ok(_) => Ok(Bytes::new()),

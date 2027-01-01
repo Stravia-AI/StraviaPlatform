@@ -5,6 +5,7 @@
     "strict": true,
     "types": ["$app/types", "bun"],
     "paths": {
+      "@dawnroof/ui": ["./vendor/dawnroof-ui/src/index.ts"],
       "@dawnroof/ui/components/*": ["./vendor/dawnroof-ui/src/components/*.svelte"],
       "@dawnroof/ui/ui/*": ["./vendor/dawnroof-ui/src/ui/*/index.ts"],
       "@dawnroof/ui/utils/*": ["./vendor/dawnroof-ui/src/utils/*.ts"],
@@ -13,6 +14,7 @@
       "#host/i18n": ["./src/lib/host/i18n.ts"],
       "#host/runtime": ["./src/lib/host/runtime.ts"],
       "#host/components": ["./src/lib/host/components.ts"],
+      "#host/editors": ["./src/lib/host/editors.ts"],
       "#host/ui/*": ["./src/lib/components/ui/*"]
     }
   },

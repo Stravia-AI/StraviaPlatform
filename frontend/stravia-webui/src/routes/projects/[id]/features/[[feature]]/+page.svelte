@@ -47,7 +47,7 @@ const title = $derived(
 <RoutePage
   variant={extension || isRedaction ? 'workspace' : 'settings'}
   class={isRedaction ? 'route-tabbed' : undefined}>
-  <PageHeader {title} meta={feature || extension ? back : undefined} />
+  <PageHeader {title} meta={feature ? back : undefined} />
   {#if extension}
     {#await extension.component() then mod}
       {@const ExtensionComponent = mod.default}

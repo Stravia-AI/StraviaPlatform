@@ -2557,6 +2557,9 @@ where
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestMetadata {
+    /// 仅本次请求计划可写；出口投影在插件边界前合成，不从持久历史继承。
+    #[serde(skip)]
+    pub system_blocks: std::collections::BTreeMap<String, (i32, String)>,
     /// The protocol the client spoke.
     #[serde(serialize_with = "serialize_optional_protocol")]
     pub source_protocol: Option<ProtocolId>,

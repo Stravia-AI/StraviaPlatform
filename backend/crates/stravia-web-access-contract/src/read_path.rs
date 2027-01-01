@@ -13,6 +13,7 @@
 //!   归属与存在性由 core 按当前 Principal 校验。
 //! - `stravia://tool-executions/<id>`：观察已有执行；等待秒数放在 `wait`。
 //! - `stravia://artifacts/<artifact-id>[选择器]`：Artifact 资源（7 词紧凑词表 CamelCase ID，短期双读旧 55 位小写摘要 ID）。
+//! - `stravia://skills[/<slug>[/<relative-file>[:selector]]]`：技能索引、说明和附属文件。
 //! - `http(s)://…[选择器]`：公网资源。
 //! - `stravia://history/…[选择器]`：历史回看的目录、交互转录与工具文件（[`HistoryNode`]）；
 //!   根目录、链路目录和转录接受 `question` 在该范围内检索，工具文件不接受；选择器只有行范围（仅文件）与 `cursor=`，
@@ -98,6 +99,48 @@ pub enum ReadTarget {
     Resource(ResourcePath),
     ToolExecution(ToolExecutionPath),
     History(HistoryPath),
+    Skills(SkillPath),
+}
+
+/// 无 slug 表示目录；只有 slug 时返回 SKILL.md 和附属文件清单。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillPath {
+    pub slug: Option<String>,
+    pub path: Option<String>,
+    pub options: ReadOptions,
+}
+
+/// URI 和 CLI 下载共享保守的可移植路径语法，不解码转义。
+pub fn valid_skill_slug(slug: &str) -> bool {
+    (1..=64).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && valid_skill_path(slug)
+}
+
+pub fn valid_skill_path(path: &str) -> bool {
+    path.len() <= 1024
+        && path.split('/').all(|part| {
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            !stem.is_empty()
+                && part.len() <= 255
+                && !part.ends_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                && !matches!(
+                    stem.as_bytes(),
+                    [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+                )
+        })
 }
 
 /// 一次历史回看读取；是否允许由 core 按执行范围判定，解析器只校验语法。
@@ -520,6 +563,9 @@ pub fn parse_read_input(input: &ReadInput) -> Result<ReadTarget, ReadPathError> 
     if path.starts_with(ARTIFACT_REFERENCE_PREFIX) {
         return parse_artifact(&fields, path);
     }
+    if is_skills_path(path) {
+        return parse_skills(&fields, path);
+    }
     if is_history_path(path) {
         return parse_history(&fields, path);
     }
@@ -718,6 +764,53 @@ fn parse_tool_execution(fields: &PresentFields, path: &str) -> Result<ReadTarget
         id: id.to_owned(),
         wait_seconds: fields.wait.unwrap_or(0),
     }))
+}
+
+const SKILLS_ROOT: &str = "stravia://skills";
+
+/// 包括错误的路径和选择器，供执行方在返回语法错误之前检查范围。
+pub fn is_skills_path(path: &str) -> bool {
+    path.strip_prefix(SKILLS_ROOT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', ':', '?', '#']))
+}
+
+fn parse_skills(fields: &PresentFields, path: &str) -> Result<ReadTarget, ReadPathError> {
+    let invalid = ReadPathError::InvalidInput {
+        message: "Use stravia://skills[/<slug>[/<relative-file>[:selector]]] without body fields",
+    };
+    reject_resource_fields(fields)?;
+    if fields.question.is_some() {
+        return Err(invalid);
+    }
+    let mut target = SkillPath {
+        slug: None,
+        path: None,
+        options: ReadOptions::default(),
+    };
+    if path != SKILLS_ROOT {
+        let Some(rest) = path
+            .strip_prefix(SKILLS_ROOT)
+            .and_then(|s| s.strip_prefix('/'))
+        else {
+            return Err(invalid);
+        };
+        let (slug, file) = rest
+            .split_once('/')
+            .map_or((rest, None), |(s, f)| (s, Some(f)));
+        if !valid_skill_slug(slug) {
+            return Err(invalid);
+        }
+        target.slug = Some(slug.to_owned());
+        if let Some(file) = file {
+            let (name, selectors) = split_selectors(file, Some(0))?;
+            if !valid_skill_path(&name) {
+                return Err(invalid);
+            }
+            target.path = Some(name);
+            target.options = finish_resource_options(fields, selectors, true)?;
+        }
+    }
+    Ok(ReadTarget::Skills(target))
 }
 
 fn parse_artifact(fields: &PresentFields, path: &str) -> Result<ReadTarget, ReadPathError> {
@@ -1317,6 +1410,36 @@ mod tests {
 
     fn parse(path: &str) -> Result<ReadTarget, ReadPathError> {
         parse_read_input(&read_input(path))
+    }
+
+    #[test]
+    fn skills_paths_and_selectors() {
+        for path in ["stravia://skills", "stravia://skills/demo"] {
+            assert!(matches!(parse(path), Ok(ReadTarget::Skills(_))));
+        }
+        for suffix in [":raw", ":download", ":cursor=YWJj", ":1-3"] {
+            let ReadTarget::Skills(target) =
+                parse(&format!("stravia://skills/demo/docs/a.md{suffix}")).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(target.path.as_deref(), Some("docs/a.md"));
+            assert_ne!(target.options, ReadOptions::default());
+        }
+        for bad in [
+            "",
+            "../x",
+            "demo//a",
+            "demo/../x",
+            "demo/x/..",
+            "demo/%2e%2e/x",
+            "demo/C:/x",
+            r"demo/a\b",
+            "demo:raw",
+            "demo/x:bad",
+        ] {
+            assert!(parse(&format!("stravia://skills/{bad}")).is_err(), "{bad}");
+        }
     }
 
     fn artifact_path() -> String {

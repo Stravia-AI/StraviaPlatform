@@ -205,7 +205,7 @@ pub fn observe_provider_request(
         return Ok(());
     }
     let canonical = crate::protocol::ir::canonical::history_context_hash(&request.items);
-    let controls = crate::protocol::ir::canonical::history_request_controls_hash(request);
+    let controls = crate::protocol::ir::canonical::provider_request_controls_hash(request);
     trace.set_provider_proof(Some(ProviderProof {
         context_hash: canonical,
         context_messages: request.items.len(),

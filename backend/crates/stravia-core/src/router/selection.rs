@@ -1523,7 +1523,12 @@ pub(crate) fn estimate_uncached_input_tokens(request: &AiRequest) -> u64 {
     let mut count = CountBytes(0);
     serde_json::to_writer(
         &mut count,
-        &(&request.items, &request.instructions, &request.tools),
+        &(
+            &request.items,
+            &request.instructions,
+            &request.meta.system_blocks,
+            &request.tools,
+        ),
     )
     .expect("canonical prompt fields serialize to an infallible byte counter");
     count.0.div_ceil(4)

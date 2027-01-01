@@ -48,6 +48,7 @@ pub struct ReadExposureScope {
     image: bool,
     audio: bool,
     history: bool,
+    skills: bool,
 }
 
 impl ReadExposureScope {
@@ -61,7 +62,7 @@ impl ReadExposureScope {
         ..Self::NONE
     };
     /// 显式声明和公开工具 的候选范围；实际执行仍需验证 Key 与项目权限。
-    pub const FULL: Self = Self::new(true, true).with_history();
+    pub const FULL: Self = Self::new(true, true).with_history().with_skills();
 
     pub const fn new(networking: bool, media: bool) -> Self {
         Self::branches(networking, networking, media, media)
@@ -76,7 +77,19 @@ impl ReadExposureScope {
             image,
             audio,
             history: false,
+            skills: false,
         }
+    }
+
+    pub const fn with_skills(self) -> Self {
+        Self {
+            skills: true,
+            ..self
+        }
+    }
+
+    pub const fn skills(self) -> bool {
+        self.skills
     }
 
     pub const fn with_history(self) -> Self {
@@ -123,6 +136,7 @@ impl ReadExposureScope {
             image: self.image || other.image,
             audio: self.audio || other.audio,
             history: self.history || other.history,
+            skills: self.skills || other.skills,
         }
     }
 
@@ -135,6 +149,7 @@ impl ReadExposureScope {
             image: self.image && other.image,
             audio: self.audio && other.audio,
             history: self.history && other.history,
+            skills: self.skills && other.skills,
         }
     }
 }
@@ -179,7 +194,7 @@ impl TransparentInjectionSnapshot {
             read: if history_recall {
                 ReadExposureScope::FULL
             } else {
-                ReadExposureScope::new(true, true)
+                ReadExposureScope::new(true, true).with_skills()
             },
             generate: GenerateExposureScope::FULL,
         }

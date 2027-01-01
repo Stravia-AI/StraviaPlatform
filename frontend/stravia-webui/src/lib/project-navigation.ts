@@ -53,7 +53,7 @@ export function projectSwitchPath(
 export function projectNavigation(
   route: ProjectRoute,
   view: string | null,
-  tabs: readonly Pick<ProjectDetailTabContribution, 'view' | 'label' | 'badge'>[],
+  tabs: readonly Pick<ProjectDetailTabContribution, 'view' | 'label' | 'icon' | 'badge'>[],
   canObserve = true,
 ) {
   const items = [
@@ -63,7 +63,7 @@ export function projectNavigation(
       featureView: tab.view,
       label: tab.label,
       badge: tab.badge,
-      icon: BlocksIcon,
+      icon: tab.icon ?? BlocksIcon,
     })),
   ].map((item) => ({ ...item, href: taskPath(route.id, item) }))
   const extension = route.task === 'features' && view ? items.find((item) => item.featureView === view) : undefined

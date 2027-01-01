@@ -202,6 +202,14 @@ impl CliAuth {
         project_id: &str,
     ) -> Result<(), CliError> {
         self.require_project(user, project_id).await?;
+        self.check_execute_tools(user, project_id).await
+    }
+
+    async fn check_execute_tools(
+        &self,
+        user: &AdminPrincipal,
+        project_id: &str,
+    ) -> Result<(), CliError> {
         self.authorizer
             .authorize(
                 user,
@@ -214,6 +222,50 @@ impl CliAuth {
             )
             .await
             .map_err(|_| CliError::Forbidden)
+    }
+
+    /// 技能目录本身不是工具执行。项目读取权是前提，管理资源和工具执行分别授权。
+    pub async fn skill_access(
+        &self,
+        user: &AdminPrincipal,
+        project_id: &str,
+    ) -> Result<stravia_core::gateway::OAuthSkillAccess, CliError> {
+        self.require_project(user, project_id).await?;
+        let mut access = stravia_core::gateway::OAuthSkillAccess {
+            has_execute_tools: self.check_execute_tools(user, project_id).await.is_ok(),
+            is_instance_admin: user.is_instance_admin(),
+            authorized_scopes: ["project"].into(),
+        };
+        for kind in ["project_feature", "stats"] {
+            let resource = AdminResourceRef {
+                kind,
+                id: None,
+                project_id: Some(project_id),
+            };
+            if self
+                .authorizer
+                .authorize(user, AdminAction::Read, &resource)
+                .await
+                .is_ok()
+            {
+                access.authorized_scopes.insert(kind);
+            }
+        }
+        if access.is_instance_admin {
+            let allows = |kind| async move {
+                self.authorizer
+                    .authorize(user, AdminAction::Read, &AdminResourceRef::new(kind, None))
+                    .await
+                    .is_ok()
+            };
+            if allows("provider").await {
+                access.authorized_scopes.insert("provider");
+            }
+            if allows("performance").await && allows("observation").await {
+                access.authorized_scopes.insert("performance");
+            }
+        }
+        Ok(access)
     }
 
     /// 已通过 `require_tools` 的当前请求还需项目观测、目录和正文读取权，缺一即隐藏历史。
@@ -654,6 +706,130 @@ mod tests {
                 Err(DeviceError::Expired)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn skill_catalog_receives_only_granted_project_and_instance_reads() {
+        use crate::identity::AuthorizationDenied;
+        use stravia_core::{
+            gateway::{
+                OAuthSkillAccess, SkillCallerAccess, SkillCatalogProvider, SystemSkillDirectory,
+            },
+            public_tools::{ToolContext, ToolError},
+        };
+
+        struct Policy {
+            observation: bool,
+            execute: bool,
+        }
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Policy {
+            async fn authorize(
+                &self,
+                user: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                assert!(!user.user_id.is_empty());
+                let allowed = match resource.kind {
+                    "project_tools" => {
+                        assert_eq!(action, AdminAction::Custom("execute_tools".into()));
+                        assert_eq!(resource.project_id, Some("default"));
+                        self.execute
+                    }
+                    "project" | "project_feature" | "stats" => {
+                        assert_eq!(action, AdminAction::Read);
+                        assert_eq!(resource.project_id, Some("default"));
+                        resource.kind != "stats" || user.is_instance_admin()
+                    }
+                    "provider" | "performance" | "observation" => {
+                        assert_eq!(action, AdminAction::Read);
+                        assert_eq!(resource.project_id, None);
+                        resource.kind != "observation" || self.observation
+                    }
+                    _ => false,
+                };
+                allowed
+                    .then_some(())
+                    .ok_or_else(|| AuthorizationDenied::forbidden("denied", "Denied"))
+            }
+        }
+        #[derive(Default)]
+        struct Catalog(std::sync::Mutex<Option<OAuthSkillAccess>>);
+        #[async_trait::async_trait]
+        impl SkillCatalogProvider for Catalog {
+            async fn catalog(
+                &self,
+                context: &ToolContext,
+                access: SkillCallerAccess<'_>,
+                _: Option<&str>,
+            ) -> Result<SystemSkillDirectory, ToolError> {
+                assert_eq!(context.project_id, "default");
+                let SkillCallerAccess::OAuth(grants) = access else {
+                    panic!("expected OAuth")
+                };
+                *self.0.lock().unwrap() = Some(grants.clone());
+                Ok(Default::default())
+            }
+        }
+        let (mut cli, mut user, _) = login().await;
+        let catalog = Arc::new(Catalog::default());
+        let dir = tempfile::tempdir().unwrap();
+        let config = stravia_core::config::GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let gateway = stravia_core::Gateway::builder(config)
+            .storage(cli.storage.clone())
+            .skill_catalog_provider(catalog.clone())
+            .build()
+            .await
+            .unwrap();
+        for (instance, observation, execute, scopes) in [
+            (false, true, false, vec!["project", "project_feature"]),
+            (
+                true,
+                true,
+                false,
+                vec![
+                    "project",
+                    "project_feature",
+                    "stats",
+                    "provider",
+                    "performance",
+                ],
+            ),
+            (
+                true,
+                false,
+                true,
+                vec!["project", "project_feature", "stats", "provider"],
+            ),
+        ] {
+            user.project_scopes = (!instance).then(|| vec!["default".into()]);
+            cli.authorizer = Arc::new(Policy {
+                observation,
+                execute,
+            });
+            let access = cli.skill_access(&user, "default").await.unwrap();
+            let context = ToolContext::cli(user.user_id.clone(), "default".into())
+                .with_oauth_skill_access(access);
+            let tools = gateway.authorize_tools(context, "unified").await.unwrap();
+            tools.skills(None).await.unwrap().unwrap();
+            assert_eq!(
+                catalog.0.lock().unwrap().take(),
+                Some(OAuthSkillAccess {
+                    has_execute_tools: execute,
+                    is_instance_admin: instance,
+                    authorized_scopes: scopes.into_iter().collect()
+                })
+            );
+        }
+        user.project_scopes = Some(vec!["other".into()]);
+        assert!(matches!(
+            cli.skill_access(&user, "default").await,
+            Err(CliError::Forbidden)
+        ));
     }
 
     #[tokio::test]

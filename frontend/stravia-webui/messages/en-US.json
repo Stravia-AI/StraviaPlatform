@@ -3668,6 +3668,8 @@
   "observation_tool_diag_worker_offload": "Worker node",
   "observation_tool_diag_worker_offload_named": "Worker · {worker}",
   "observation_tool_diag_fallback_platform": "Fell back to main service",
+  "observation_tool_diag_skill": "Skill",
+  "observation_tool_diag_skill_index": "Skill directory",
   "observation_tool_diag_stage1_http": "Direct fetch",
   "observation_tool_diag_stage2_web_provider": "Web fetch service",
   "observation_tool_diag_audio_stt_bridge": "Speech-to-text bridge",

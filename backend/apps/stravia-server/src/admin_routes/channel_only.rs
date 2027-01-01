@@ -273,6 +273,7 @@ pub(super) const TASKS: &[TaskSpec] = &[
         "dynamic_tools",
         &[
             "GET /api/v1/cli/projects/{project}/commands",
+            "GET /api/v1/cli/projects/{project}/skills",
             "GET /api/v1/cli/projects/{project}/tools",
             "GET /api/v1/cli/projects/{project}/tools/{name}",
             "POST /api/v1/cli/projects/{project}/tools/{name}",

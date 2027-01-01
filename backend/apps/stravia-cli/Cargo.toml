@@ -32,6 +32,7 @@ tokio-util = { workspace = true, features = ["io-util"] }
 toml.workspace = true
 url.workspace = true
 stravia-api-contract = { path = "../../crates/stravia-api-contract", default-features = false }
+stravia-web-access-contract.workspace = true
 stravia-workspace-hack = { version = "0.1", path = "../../crates/stravia-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]

@@ -375,6 +375,7 @@ mod tests {
         assert_eq!(sanitize_activity_title("bad <tag>"), None);
         assert_eq!(sanitize_activity_title("bad `code`"), None);
         assert_eq!(sanitize_activity_title("line1\nline2"), None);
+        assert_eq!(sanitize_activity_title("Read stravia://skills/demo"), None);
         assert_eq!(sanitize_activity_title("Read stravia://turns/abc"), None);
         assert_eq!(
             sanitize_activity_title("Read STRAVIA://artifacts/xyz"),

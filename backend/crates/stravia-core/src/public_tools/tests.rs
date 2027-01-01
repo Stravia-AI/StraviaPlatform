@@ -9,6 +9,126 @@ mod media_generation;
 mod snapshots;
 mod tool_executions;
 
+pub(super) struct SkillFixture;
+
+#[async_trait]
+impl skills::SkillReadProvider for SkillFixture {
+    async fn available(
+        &self,
+        _: &stravia_runtime_contract::Principal,
+        _: skills::SkillCallerAccess<'_>,
+    ) -> bool {
+        true
+    }
+    async fn read(
+        &self,
+        context: &stravia_runtime_contract::hook::ToolExecutionContext,
+        access: skills::SkillCallerAccess<'_>,
+        target: skills::SkillPath,
+    ) -> Result<
+        stravia_runtime_contract::hook::PlatformToolOutput,
+        stravia_runtime_contract::hook::PlatformToolError,
+    > {
+        assert!(context.read_scope.skills());
+        match access {
+            skills::SkillCallerAccess::ApiKey => assert!(context.principal.api_key_id().is_some()),
+            skills::SkillCallerAccess::OAuth(grants) => {
+                assert!(context.principal.cli_identity().is_some());
+                assert_eq!(grants, &cli_grants());
+            }
+        }
+        Ok(stravia_runtime_contract::hook::PlatformToolOutput::ok(
+            json!({"file":target.path,"raw":target.options.raw}),
+        ))
+    }
+}
+
+#[async_trait]
+impl skills::SkillCatalogProvider for SkillFixture {
+    async fn catalog(
+        &self,
+        _: &ToolContext,
+        access: skills::SkillCallerAccess<'_>,
+        _: Option<&str>,
+    ) -> Result<skills::SystemSkillDirectory, ToolError> {
+        assert_eq!(access, skills::SkillCallerAccess::ApiKey);
+        Ok(skills::SystemSkillDirectory {
+            skills: vec![skills::SkillCliMeta {
+                slug: "restricted".into(),
+                description: "Restricted".into(),
+                required_scopes: vec![],
+                auth_kind: skills::SkillAuthKind::OAuth,
+            }],
+            files: [("SKILL.md".into(), "Restricted".into())].into(),
+        })
+    }
+}
+
+fn cli_grants() -> skills::OAuthSkillAccess {
+    skills::OAuthSkillAccess {
+        has_execute_tools: true,
+        is_instance_admin: false,
+        authorized_scopes: ["project", "stats"].into(),
+    }
+}
+
+#[tokio::test]
+async fn skill_providers_share_read_and_filter_catalog_for_project_keys() {
+    let app = test_app_with_builder(Default::default(), |builder| {
+        builder
+            .skill_read_provider(Arc::new(SkillFixture))
+            .skill_catalog_provider(Arc::new(SkillFixture))
+    })
+    .await;
+    let tools = app.tools().await;
+    let cli = app
+        .gateway
+        .authorize_tools(
+            ToolContext::cli("owner".into(), "default".into())
+                .with_oauth_skill_access(cli_grants()),
+            "unified",
+        )
+        .await
+        .unwrap();
+    let output = cli
+        .call(
+            "StraviaRead",
+            json!({"path":"stravia://skills/demo/docs/a.md:raw"}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        output.structured_content,
+        json!({"file":"docs/a.md","raw":true})
+    );
+    let directory = tools.skills(Some("restricted")).await.unwrap().unwrap();
+    assert!(directory.skills.is_empty() && directory.files.is_empty());
+    let list = tools.list().await.unwrap();
+    let read = list
+        .iter()
+        .find(|t| t.exposed_name == "StraviaRead")
+        .unwrap();
+    assert!(
+        read.description
+            .as_ref()
+            .unwrap()
+            .contains("stravia://skills")
+    );
+    let result = tools
+        .call(
+            "StraviaRead",
+            json!({"path":"stravia://skills/demo/docs/a.md:raw"}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.structured_content,
+        json!({"file":"docs/a.md","raw":true})
+    );
+}
+
 #[derive(Clone)]
 struct Contribution {
     name: &'static str,

@@ -277,6 +277,14 @@ impl ReadTool {
                 "Read a cited page with report.sources[].path (stravia://turns/<turn-id>/sources/<n>).",
             ),
             (scope.history(), HISTORY_DESCRIPTION),
+            (
+                context.read_scope.skills()
+                    && project.is_enabled
+                    && self
+                        .skills_available(&principal, context.skill_access())
+                        .await,
+                SKILLS_DESCRIPTION,
+            ),
             (!context.task_queries_disabled, tasks::DESCRIPTION),
         ] {
             if visible {
@@ -327,6 +335,11 @@ impl ReadTool {
         let resource = match parse_read_input(&input).map_err(|_| invalid())? {
             ReadTarget::ToolExecution(_) if context.task_queries_disabled => return Err(denied()),
             ReadTarget::ToolExecution(task) => return self.query_cli_task(task, context).await,
+            ReadTarget::Skills(_) => {
+                let mut reader = self.clone();
+                reader.oauth_skill_access = context.oauth_skill_access.clone();
+                return reader.cli_platform_read(arguments, context).await;
+            }
             ReadTarget::History(path) => {
                 if !context.cli_history {
                     return Err(ToolError::new(

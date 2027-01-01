@@ -51,7 +51,7 @@ pub(super) fn parse(headers: &HeaderMap) -> Result<TransparentInjectionSnapshot,
             Ok(TransparentInjectionSnapshot::default())
         };
     }
-    let read = ReadExposureScope::branches(query, fetch, image, audio);
+    let read = ReadExposureScope::branches(query, fetch, image, audio).with_skills();
     Ok(TransparentInjectionSnapshot {
         enabled: true,
         read: if history { read.with_history() } else { read },

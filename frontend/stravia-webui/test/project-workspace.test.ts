@@ -1,4 +1,7 @@
 import { expect, test } from 'bun:test'
+import BlocksIcon from '@lucide/svelte/icons/blocks'
+import BookIcon from '@lucide/svelte/icons/book'
+import { projectNavigation } from '../src/lib/project-navigation'
 import { bookmarkDestination, projectTaskSearch } from '../src/lib/workspace-bookmarks'
 import { canDeleteProject, projectRoute, projectPath, workspaceProject } from '../src/lib/project-workspace'
 
@@ -18,6 +21,17 @@ test('project switches keep a complete time window and portable task, never the 
   expect(projectTaskSearch('chat', new URLSearchParams('view=history&conversation=c'))).toBe('?view=history')
   expect(projectTaskSearch('connect', new URLSearchParams('tab=mcp&key_id=k'))).toBe('')
   expect(projectTaskSearch('connect', new URLSearchParams('tab=stravia-cli&key_id=k'))).toBe('?tab=stravia-cli')
+})
+
+test('project tabs use their own sidebar icon or fall back to the features icon', () => {
+  const nav = projectNavigation({ id: 'team', task: 'features' }, 'docs', [
+    { view: 'docs', label: () => 'Docs', icon: BookIcon },
+    { view: 'reports', label: () => 'Reports' },
+  ])
+  expect(nav.active.icon).toBe(BookIcon)
+  expect(nav.groups.flatMap((group) => group.items).find((item) => item.featureView === 'reports')?.icon).toBe(
+    BlocksIcon,
+  )
 })
 
 test('feature bookmarks wait for extension eligibility even when the project segment is percent-encoded', () => {

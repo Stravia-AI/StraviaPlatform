@@ -3,6 +3,7 @@ use std::borrow::Cow;
 
 pub(super) fn action_kind(action: &HookAction) -> &'static str {
     match action {
+        HookAction::AppendSystemBlock { .. } => "append_system_block",
         HookAction::PatchRequest(_) => "patch_request",
         HookAction::PatchResponse(_) => "patch_response",
         HookAction::PatchToolResult(_) => "patch_tool_result",
@@ -130,7 +131,8 @@ pub(super) fn apply_response_actions(
                 &mut control,
                 HookControl::StreamAbort { message },
             )?,
-            HookAction::PatchRequest(_)
+            HookAction::AppendSystemBlock { .. }
+            | HookAction::PatchRequest(_)
             | HookAction::PatchToolResult(_)
             | HookAction::ExposeTool(_)
             | HookAction::ExposeGenerate { .. }
@@ -369,6 +371,24 @@ fn apply_request_actions_staged(
 
     for action in batch.actions {
         match action {
+            HookAction::AppendSystemBlock {
+                id,
+                content,
+                priority,
+            } => {
+                if id.trim().is_empty() || content.trim().is_empty() {
+                    return Err(invalid_action(
+                        hook_id,
+                        EventKind::Request,
+                        "Empty system block id or content",
+                    ));
+                }
+                staged_request
+                    .to_mut()
+                    .meta
+                    .system_blocks
+                    .insert(id, (priority, content));
+            }
             HookAction::PatchRequest(patch) => {
                 if refresh_context && matches!(patch.as_ref(), RequestPatch::ReplaceContextSpans(_))
                 {

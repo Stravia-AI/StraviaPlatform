@@ -282,6 +282,10 @@ pub fn project_guest_request<'a>(
             .items
             .retain(|item| item.tool_search_payload().is_none());
     }
+    // format-1 客体和句柄路径都只接收投影后的普通系统指令，无需客体识别宿主元数据。
+    if !request.meta.system_blocks.is_empty() {
+        ir::instructions::append_system_blocks(projected.to_mut());
+    }
     Ok(projected)
 }
 

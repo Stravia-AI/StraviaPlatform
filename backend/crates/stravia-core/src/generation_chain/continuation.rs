@@ -245,6 +245,11 @@ pub(super) fn prepare_upstream(
         return false;
     }
     *full_fallback = Some(fallback);
+    // 续接已证明系统块相同。前导消息随上游历史保留，不再把其中的块重发为
+    // instructions；没有前导消息时，Responses 的顶层 instructions 每轮都需重发。
+    if leading > 0 && split >= leading {
+        request.meta.system_blocks.clear();
+    }
     request.items = request.items.split_off(split);
     crate::router::stamp_previous_response_id(request, upstream_id);
     true
@@ -289,6 +294,100 @@ mod tests {
             allow_ephemeral_response: true,
             prefix: None,
         }
+    }
+
+    #[test]
+    fn responses_system_blocks_are_not_repeated_after_trimming_leading_items() {
+        use stravia_runtime_contract::protocol::ir::{
+            Role,
+            canonical::{cache_controls_hash, history_request_controls_hash},
+            instructions::append_system_blocks,
+        };
+        let state = |request: &AiRequest| {
+            GenerationChainState::from_request(request, "provider", Some(OPEN_RESPONSES_2026_04_24))
+        };
+        let mut system = AiItem::output_text("client");
+        system.role = Role::System;
+        let mut history = AiRequest::new("model", vec![system, AiItem::output_text("first")]);
+        history.parameters.store = Some(true);
+        let cold = history.clone();
+        history
+            .meta
+            .system_blocks
+            .insert("project".into(), (0, "original".into()));
+        let parent = state(&history);
+        let mut first = history.clone();
+        append_system_blocks(&mut first);
+        assert_eq!(first.items[0].content.to_text(), "client\n\noriginal");
+        for block in ["original", "updated"] {
+            let mut next = history.clone();
+            next.items.push(AiItem::output_text("next"));
+            next.meta
+                .system_blocks
+                .insert("project".into(), (0, block.into()));
+            let candidate = state(&next);
+            let mut request = Arc::new(next);
+            let mut fallback = None;
+            let continued = prepare_upstream(
+                Some(&"upstream".to_string()),
+                Some(&parent),
+                None,
+                &mut request,
+                &candidate,
+                false,
+                &mut fallback,
+            );
+            assert_eq!(continued, block == "original");
+            append_system_blocks(Arc::make_mut(&mut request));
+            assert!(request.instructions.is_none());
+            let full = if let Some(mut fallback) = fallback {
+                assert_eq!(request.items.len(), 1);
+                append_system_blocks(Arc::make_mut(&mut fallback));
+                fallback
+            } else {
+                request
+            };
+            assert_eq!(
+                full.items[0].content.to_text(),
+                format!("client\n\n{block}")
+            );
+        }
+        assert_eq!(
+            history_request_controls_hash(&history),
+            history_request_controls_hash(&cold)
+        );
+        assert_ne!(cache_controls_hash(&history), cache_controls_hash(&cold));
+    }
+
+    #[test]
+    fn responses_continuation_resends_request_level_blocks_without_leading_items() {
+        use stravia_runtime_contract::protocol::ir::instructions::append_system_blocks;
+        let state = |request: &AiRequest| {
+            GenerationChainState::from_request(request, "provider", Some(OPEN_RESPONSES_2026_04_24))
+        };
+        let mut history = AiRequest::new("model", vec![AiItem::output_text("first")]);
+        history.parameters.store = Some(true);
+        history.instructions = Some("client".into());
+        history
+            .meta
+            .system_blocks
+            .insert("project".into(), (0, "extra".into()));
+        let parent = state(&history);
+        history.items.push(AiItem::output_text("next"));
+        let candidate = state(&history);
+        let mut request = Arc::new(history);
+        let mut fallback = None;
+        assert!(prepare_upstream(
+            Some(&"upstream".to_string()),
+            Some(&parent),
+            None,
+            &mut request,
+            &candidate,
+            false,
+            &mut fallback
+        ));
+        append_system_blocks(Arc::make_mut(&mut request));
+        assert_eq!(request.instructions.as_deref(), Some("client\n\nextra"));
     }
 
     #[test]

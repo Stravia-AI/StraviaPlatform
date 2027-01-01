@@ -55,6 +55,12 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 登录后执行 `stravia commands` 查看当前可用的命令组、数量和示例。用 `stravia commands --group project` 或 `stravia commands --search create` 查看匹配的操作摘要；`stravia commands --all` 的管道输出包含 `instance`、`project_id` 和 `commands`（命令路径数组）。用 `stravia project --help`、`stravia tools call --help` 或 `stravia read --help` 查看当前用法。业务帮助和调用都需要连接实例；目录缓存仅在实例重新校验权限并返回 304 后复用，无法写入缓存不影响调用。发现和帮助不执行操作，也不提交文件、路径或调用正文。
 
+直接运行 `stravia`、`stravia help` 或 `stravia --help` 时，客户端在短时限内查询当前项目可用的技能。离线、未登录或无法确认权限时不展示技能名称。`stravia skills list` 列出可见技能；`stravia skills show <slug> [path]` 默认查看 `SKILL.md`；`stravia skills pull <slug> --dir <目录>` 或 `stravia skills pull --all --dir <目录>` 只替换哈希不同的文件，不清理旧文件。请先检查技能来源和内容，再让 Agent 使用。
+
+`GET /api/v1/cli/projects/{project}/skills` 要求项目 Key 与目标项目匹配，或 OAuth 用户有该项目的读取权。未安装提供者时返回 `null`，CLI 按实时命令权限过滤内置目录；已安装时返回 `skills` 元数据数组，追加 `?slug=<slug>` 只返回该技能及 `files`（相对路径到 UTF-8 内容）。空目录不触发回退，宿主对列表与单项读取分别授权。
+
+OAuth 用户即使没有 `execute_tools` 也能查看已获授权的管理技能，但不能发现或执行项目工具。技能目录和 `StraviaRead` 的提供者按请求接收同一套授权信息：`project`、`project_feature`、`stats` 按目标项目检查；`provider`、`performance` 要求实例管理员及对应读取权，后者还要求 `observation` 读取权。项目 Key 不携带管理权限。
+
 管理目录与项目工具目录分开获取。`GET /api/v1/cli/projects/{project_id}/commands` 只返回该项目可见的工具命令；没有工具权限时仍可发现和执行管理命令。两个目录均使用版本 2，不协商旧协议。目录只提供声明，不能指定本地文件或替代权限校验。
 
 ### 管理目录 v2 与单次审批

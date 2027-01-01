@@ -103,6 +103,7 @@ async fn classify(
     Ok(match &target {
         // 候选续页仍须经 cli_history 校验签发主体和完整位置；失败不得回退为新检索。
         ReadTarget::History(path) if path.cursor.is_some() => Action::Retrieve,
+        ReadTarget::Skills(_) => Action::ExistingRead,
         ReadTarget::History(path) if path.question.is_none() => Action::ExistingRead,
         ReadTarget::ToolExecution(_) => Action::Retrieve,
         ReadTarget::Resource(resource) => {

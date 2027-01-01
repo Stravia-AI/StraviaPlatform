@@ -274,6 +274,14 @@ impl Credentials {
         explicit: Option<&str>,
         workspace: bool,
     ) -> Result<(Api, Self, Identity)> {
+        Self::resolve(explicit, workspace, true).await
+    }
+
+    pub(super) async fn resolve(
+        explicit: Option<&str>,
+        workspace: bool,
+        refresh: bool,
+    ) -> Result<(Api, Self, Identity)> {
         let profile = Index::current()?;
         let env = std::env::var_os("STRAVIA_API_KEY")
             .map(|s| {
@@ -350,6 +358,10 @@ impl Credentials {
         }
         check_instance(&saved.instance)?;
         let api = Api::new(&saved.instance)?;
+        if !refresh {
+            let me = api.identity(&saved.access_token).await?;
+            return Ok((api, saved, me));
+        }
         let (current, me) = saved.identify(&api).await?;
         Ok((api, current, me))
     }

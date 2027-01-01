@@ -318,6 +318,20 @@ impl Api {
         }
         Ok(result)
     }
+    pub(super) async fn skills(
+        &self,
+        token: &str,
+        project: &str,
+        slug: Option<&str>,
+    ) -> Result<Option<stravia_web_access_contract::skills::SystemSkillDirectory>> {
+        let preferences = crate::tools::Preferences::new(Default::default(), vec![], None);
+        let mut url = self.tool_url(project, "skills", None, &preferences)?;
+        if let Some(slug) = slug {
+            url.query_pairs_mut().append_pair("slug", slug);
+        }
+        Self::json(self.client.get(url).bearer_auth(token)).await
+    }
+
     pub(super) async fn verify_key(&self, token: &str, project: &str) -> Result<()> {
         let preferences = crate::tools::Preferences::new(Default::default(), vec![], None);
         let doc: serde_json::Value = self.commands(token, project, &preferences).await?;
@@ -341,7 +355,7 @@ impl Api {
         }
         if !query
             .iter()
-            .any(|(k, _)| matches!(*k, "operation" | "command"))
+            .any(|(k, _)| matches!(*k, "operation" | "command" | "schemas"))
         {
             url.query_pairs_mut().append_pair("schemas", "none");
         }

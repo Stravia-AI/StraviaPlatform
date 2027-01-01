@@ -24,6 +24,7 @@ pub use files::ToolFile;
 pub mod read;
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod read;
+pub mod skills;
 
 /// 仅供实例内部签发 CLI 历史分页；普通设置接口不得读写该项。
 pub const CLI_HISTORY_CURSOR_KEY_SETTING: &str = "cli_history_cursor_signing_key";
@@ -39,6 +40,7 @@ pub struct ToolContext {
     pub(crate) read_scope: ReadExposureScope,
     read_disabled: bool,
     cli_history: bool,
+    oauth_skill_access: skills::OAuthSkillAccess,
     task_queries_disabled: bool,
     pub(crate) generate_scope: GenerateExposureScope,
     execution: Option<CallExecution>,
@@ -67,6 +69,7 @@ impl ToolContext {
     /// 为已认证的 Key 创建默认项目上下文，非默认项目须调用 `with_project_id`。
     pub fn new(api_key_id: String) -> Self {
         Self {
+            oauth_skill_access: Default::default(),
             subject: ToolSubject::ApiKey(stravia_runtime_contract::Principal::new(api_key_id)),
             project_id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
             tool_call_id: None,
@@ -87,6 +90,7 @@ impl ToolContext {
     pub fn cli(user_id: String, project_id: String) -> Self {
         Self {
             subject: ToolSubject::Cli { user_id },
+            oauth_skill_access: Default::default(),
             project_id,
             tool_call_id: None,
             read_scope: ReadExposureScope::FULL,
@@ -110,17 +114,21 @@ impl ToolContext {
 
     /// 仅收窄本次 CLI 目录、网页读取和网页快照续读，不改变项目策略或既有任务的查询权限。
     pub fn without_web_fetch(mut self) -> Self {
-        self.read_scope = self
-            .read_scope
-            .intersection(ReadExposureScope::branches(true, false, true, true).with_history());
+        self.read_scope = self.read_scope.intersection(
+            ReadExposureScope::branches(true, false, true, true)
+                .with_history()
+                .with_skills(),
+        );
         self
     }
 
     /// 仅收窄本次 CLI 请求的搜索、来源和报告续读；不禁用直接网页读取或媒体追问。
     pub fn without_search(mut self) -> Self {
-        self.read_scope = self
-            .read_scope
-            .intersection(ReadExposureScope::branches(false, true, true, true).with_history());
+        self.read_scope = self.read_scope.intersection(
+            ReadExposureScope::branches(false, true, true, true)
+                .with_history()
+                .with_skills(),
+        );
         self
     }
 
@@ -177,9 +185,25 @@ impl ToolContext {
         }
     }
 
+    /// 仅供 OAuth 入口绑定当前项目的可信授权快照。
+    pub fn with_oauth_skill_access(mut self, access: skills::OAuthSkillAccess) -> Self {
+        if matches!(self.subject, ToolSubject::Cli { .. }) {
+            self.oauth_skill_access = access;
+        }
+        self
+    }
+
+    fn skill_access(&self) -> skills::SkillCallerAccess<'_> {
+        match self.subject {
+            ToolSubject::ApiKey(_) => skills::SkillCallerAccess::ApiKey,
+            ToolSubject::Cli { .. } => skills::SkillCallerAccess::OAuth(&self.oauth_skill_access),
+        }
+    }
+
     /// 绑定本次认证得到的项目，不改变 Key 的数据隔离身份。
     pub fn with_project_id(mut self, project_id: String) -> Self {
         self.cli_history = false;
+        self.oauth_skill_access = Default::default();
         self.project_id = project_id;
         self
     }
@@ -203,6 +227,7 @@ impl ToolContext {
             cli_history: false,
             task_queries_disabled: false,
             generate_scope: GenerateExposureScope::FULL,
+            oauth_skill_access: Default::default(),
             execution: Some(CallExecution {
                 cancellation,
                 deadline,

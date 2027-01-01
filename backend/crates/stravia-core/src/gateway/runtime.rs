@@ -313,12 +313,22 @@ impl Gateway {
         self.lifecycle.shutdown().await;
     }
 
+    /// 宿主必须先停止接收并排空 HTTP，再等待本方法返回，最后关闭底层存储。
     pub async fn shutdown(&self) {
+        // 克隆句柄并发停机时，第二个调用者不能越过第一个正在等待的任务或排空钩子。
+        self.final_drain
+            .complete
+            .get_or_init(|| self.shutdown_inner())
+            .await;
+    }
+
+    async fn shutdown_inner(&self) {
         self.worker_control_plane
             .broadcast_server_going_away(1000, Some("platform gateway shutting down".to_owned()))
             .await;
         self.worker_control_plane.flush_pending_telemetry().await;
         self.lifecycle.shutdown().await;
+        self.final_drain.run().await;
         self.instance_window.shutdown().await;
         self.observation.shutdown().await;
         if let Some(lease) = &self.gateway_lease {
@@ -727,6 +737,8 @@ impl Gateway {
             model_turn: model_turn::unreachable_executor(),
             web_access_run_snapshots: web_access::WebAccessRunSnapshotStore::default(),
             web_provider_registry: Arc::new(stravia_web_access::WebProviderRegistry::new()),
+            skill_read_provider: None,
+            skill_catalog_provider: None,
             public_read_fetch_policy_hook: None,
             policy_resolver: Arc::new(crate::policy::AllowAllPolicyResolver),
             web_search_runner_state: Arc::new(tokio::sync::RwLock::new(None)),
@@ -738,6 +750,7 @@ impl Gateway {
             model_routing_hold_provider: Default::default(),
             allowance_suspension_observer: Default::default(),
             lifecycle,
+            final_drain: Arc::default(),
             gateway_lease: gateway_lease.clone(),
             resources: Arc::default(),
             provider_model_sync: Arc::new(
@@ -798,6 +811,10 @@ impl Gateway {
             None,
         );
         let mut ext = setup.resolve(&gw).await?;
+        gw.final_drain = Arc::new(FinalDrain {
+            hooks: ext.shutdown_hooks,
+            ..Default::default()
+        });
         if let Some(resolver) = ext.policy_resolver.take() {
             gw.policy_resolver = resolver;
         }
@@ -856,6 +873,8 @@ impl Gateway {
             }
             gw.web_provider_registry = Arc::new(registry);
         }
+        gw.skill_read_provider = ext.skill_read_provider;
+        gw.skill_catalog_provider = ext.skill_catalog_provider;
         gw.public_read_fetch_policy_hook = ext.public_read_fetch_policy_hook;
         {
             let scheduler = Arc::clone(&gw.worker_download_scheduler);

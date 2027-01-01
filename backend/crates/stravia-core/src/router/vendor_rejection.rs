@@ -205,7 +205,11 @@ pub(crate) fn normalize_vendor(vendor: Option<&str>) -> Option<String> {
 
 fn request_fingerprint(prefix: &CanonicalPrefixView) -> [u8; 32] {
     let input = RequestFingerprintInput {
-        controls: prefix.history_controls_hash(),
+        controls: if prefix.request().meta.system_blocks.is_empty() {
+            prefix.history_controls_hash()
+        } else {
+            ir::canonical::provider_request_controls_hash(prefix.request())
+        },
         continuation: prefix.request().parameters.continuation.as_ref(),
         item_hashes: prefix.item_hashes(),
     };

@@ -6,6 +6,59 @@ use std::collections::HashSet;
 use super::super::ids::MidConversationSystem;
 use super::{AiItem, ContentBlock, MessageContent, Role, ToolCall, ToolCallId};
 
+/// 在出口副本上消费一次，不增加输入间隙，也不移动对话内的指令。
+pub fn append_system_blocks(request: &mut super::AiRequest) {
+    use super::vendor_ext::IngressCarrier;
+    use serde_json::{Value, json};
+    if request.meta.system_blocks.is_empty() {
+        return;
+    }
+    let mut blocks: Vec<_> = std::mem::take(&mut request.meta.system_blocks)
+        .into_iter()
+        .collect();
+    blocks.sort_by_key(|(_, (priority, _))| *priority); // 稳定排序保留 BTreeMap 的 id 顺序。
+    let text = blocks
+        .into_iter()
+        .map(|(_, (_, text))| text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    // 同协议重放优先使用原始快照，保留已有块的缓存标记。
+    let ingress = &mut request.meta.vendor.ingress;
+    if let Some(raw) = ingress.get_mut(IngressCarrier::AnthropicSystem.key()) {
+        match raw {
+            Value::Array(parts) => parts.push(json!({"type":"text", "text":text})),
+            Value::String(original) => original.push_str(&format!("\n\n{text}")),
+            _ => {
+                IngressCarrier::AnthropicSystem.take(ingress);
+            }
+        }
+    }
+    if let Some(raw) = ingress.get_mut(IngressCarrier::GoogleSystemInstruction.key()) {
+        if let Some(parts) = raw.get_mut("parts").and_then(Value::as_array_mut) {
+            parts.push(json!({"text":text}));
+        } else {
+            IngressCarrier::GoogleSystemInstruction.take(ingress);
+        }
+    }
+    let leading = leading_count(&request.items);
+    if let Some(last) = request.items[..leading].last_mut() {
+        let suffix = format!("\n\n{text}");
+        match &mut last.content {
+            MessageContent::Text(value) => std::sync::Arc::make_mut(value).push_str(&suffix),
+            MessageContent::Blocks(parts) => parts.push(ContentBlock::Text {
+                text: suffix.into(),
+                cache_control: None,
+            }),
+        }
+    } else {
+        let original = request.instructions.get_or_insert_default();
+        if !original.is_empty() {
+            original.push_str("\n\n");
+        }
+        original.push_str(&text);
+    }
+}
+
 pub struct ProjectedItem<'a> {
     /// 原始元数据、工具字段和来源角色。不能根据正文标签推断来源。
     pub source: &'a AiItem,

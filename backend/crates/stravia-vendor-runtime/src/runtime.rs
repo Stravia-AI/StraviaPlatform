@@ -2806,6 +2806,24 @@ mod profile_admission_tests {
     }
 
     #[test]
+    fn guest_system_blocks_survive_format_one_projection() {
+        let mut request = AiRequest::new("model", vec![]);
+        request.instructions = Some("client".into());
+        request
+            .meta
+            .system_blocks
+            .insert("demo".into(), (0, "block".into()));
+        let provider = snapshot("alpha");
+        let projected = crate::project_guest_request(&descriptor(), &provider, &request).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(
+            &crate::encode_request_payload(&projected, &provider.protocol).body,
+        )
+        .unwrap();
+        assert_eq!(wire["instructions"], "client\n\nblock");
+        assert_eq!(request.instructions.as_deref(), Some("client"));
+    }
+
+    #[test]
     fn guest_custom_tool_output_joins_only_for_non_responses_protocols() {
         use stravia_protocol_contract::protocol::ir::{AiItem, ContentBlock, MessageContent, Role};
         let mut item = AiItem {

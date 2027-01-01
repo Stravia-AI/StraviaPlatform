@@ -43,6 +43,39 @@ pub enum VendorRequestError {
     Transform(#[from] TransformError),
 }
 
+use stravia_runtime_contract::protocol::ir::instructions::append_system_blocks;
+
+#[test]
+fn system_blocks_are_sorted_once_before_reminder_projection() {
+    use stravia_runtime_contract::protocol::ir::{AiItem, Role};
+    let mut user = AiItem::output_text("hello");
+    user.role = Role::User;
+    let mut system = AiItem::output_text("late");
+    system.role = Role::System;
+    let mut request = AiRequest::new("model", vec![user, system]);
+    request.instructions = Some("client".into());
+    request.meta.system_blocks = [
+        ("b".into(), (0, "second".into())),
+        ("a".into(), (0, "first".into())),
+        ("z".into(), (-1, "before".into())),
+    ]
+    .into();
+    append_system_blocks(&mut request);
+    append_system_blocks(&mut request);
+    project_instructions(&mut request, MidConversationSystem::UserReminder).unwrap();
+    assert_eq!(
+        request.instructions.as_deref(),
+        Some("client\n\nbefore\n\nfirst\n\nsecond")
+    );
+    assert_eq!(request.items[1].role, Role::User);
+    assert!(
+        request.items[1]
+            .content
+            .to_text()
+            .contains("<system-reminder>")
+    );
+}
+
 pub(super) fn project_instructions(
     request: &mut AiRequest,
     capability: MidConversationSystem,
@@ -59,6 +92,7 @@ impl ProtocolTransform {
         capabilities: &EndpointCapabilities,
         request: &mut AiRequest,
     ) -> Result<EncodedRequestDiagnostics, &'static str> {
+        append_system_blocks(request);
         let diagnostics = project_instructions(request, capabilities.mid_conversation_system)?;
         Self::prune_request_for(endpoint, capabilities, request);
         Ok(diagnostics)
@@ -116,6 +150,7 @@ impl<'a> Outbound<'a> {
         target: &'a dyn ProtocolAdapter,
         mut request: AiRequest,
     ) -> Self {
+        append_system_blocks(&mut request);
         request.normalize_parameters();
         Self {
             pair: ProtocolPair {

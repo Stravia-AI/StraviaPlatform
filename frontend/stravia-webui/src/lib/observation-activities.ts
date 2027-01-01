@@ -1,5 +1,5 @@
 import { payloadRecord, payloadString } from './observation-payload'
-import { parsePlatformToolDiagnostics } from './observation-worker'
+import { parsePlatformToolDiagnostics, platformToolResource } from './observation-worker'
 import type { InteractionDetail, LiveContentBlock, PlatformToolDiagnostics, RunDetail } from './types/observation'
 
 export interface ThinkingActivity {
@@ -32,6 +32,7 @@ export interface ToolActivity {
   status: 'running' | 'waiting' | 'returned' | 'error' | 'missing-result'
   reason?: string
   input?: unknown
+  resource?: ReturnType<typeof platformToolResource>
   diagnostics?: PlatformToolDiagnostics
   results: ActivityToolResult[]
   receiveOrder?: number
@@ -151,6 +152,7 @@ function durableActivities(detail: InteractionDetail): Map<string, ObservationAc
           entry.activity.receiveOrder = typeof payload.receive_order === 'number' ? payload.receive_order : undefined
           if (turn) entry.modelTurnId = turn
           entry.activity.at = Math.min(entry.activity.at, event.occurred_at)
+          if (source === 'platform') entry.activity.resource = platformToolResource(payload)
           if (Object.hasOwn(payload, 'input')) entry.activity.input = payload.input
         }
       } else if (event.kind === 'platform_tool_finished' && entry?.source === 'platform') {

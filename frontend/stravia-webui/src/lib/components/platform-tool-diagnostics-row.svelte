@@ -1,14 +1,19 @@
 <script lang="ts">
+import type { Snippet } from 'svelte'
+import type { ToolDiagnosticsLinkProps } from '#lib/extensions/registry.js'
+import * as m from '#lib/paraglide/messages.js'
 import { formatPlatformToolDiagnostics } from '#lib/observation-worker.js'
 import type { PlatformToolDiagnostics } from '#lib/types/observation.js'
 
 interface Props {
+  resource?: ToolDiagnosticsLinkProps | null
+  links?: Snippet<[ToolDiagnosticsLinkProps]>
   diagnostics?: PlatformToolDiagnostics | null
   workerNames?: ReadonlyMap<string, string>
   class?: string
 }
 
-let { diagnostics, workerNames, class: className }: Props = $props()
+let { diagnostics, resource, links, workerNames, class: className }: Props = $props()
 
 const formatted = $derived(formatPlatformToolDiagnostics(diagnostics, workerNames))
 const details = $derived(
@@ -20,9 +25,16 @@ const details = $derived(
 )
 </script>
 
-{#if formatted}
-  <div class={['tool-diag-row', className]} data-tool-diagnostics="" data-location-tone={formatted.locationTone}>
-    {#if formatted.locationLabel}
+{#if formatted || resource}
+  <div class={['tool-diag-row', className]} data-tool-diagnostics="" data-location-tone={formatted?.locationTone}>
+    {#if resource}
+      <span class="tool-diag-location">
+        {resource.slug ? m.observation_tool_diag_skill() : m.observation_tool_diag_skill_index()}
+      </span>
+      {#if resource.slug}<span class="tool-diag-meta">{resource.slug}</span>{/if}
+      {@render links?.(resource)}
+    {/if}
+    {#if formatted?.locationLabel}
       <span class="tool-diag-location" data-tone={formatted.locationTone}>{formatted.locationLabel}</span>
     {/if}
     {#each details as detail (detail)}

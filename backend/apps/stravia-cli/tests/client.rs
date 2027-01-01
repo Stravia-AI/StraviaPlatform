@@ -16,13 +16,26 @@ async fn discovery_and_binding() {
     let instance = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let log = requests.clone();
+    let management_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let restricted = management_only.clone();
     let router = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
         let log = log.clone();
+        let restricted = restricted.load(std::sync::atomic::Ordering::Relaxed);
         async move {
             let cached = headers.contains_key("if-none-match");
             let mut requests = log.lock().unwrap();
             if uri.path() == "/api/v1/api-keys" && requests.iter().any(|(url,_): &(String,bool)| url.starts_with("/api/v1/api-keys")) { return StatusCode::CONFLICT.into_response(); }
             requests.push((uri.to_string(), cached));
+            if restricted {
+                match uri.path() {
+                    "/api/v1/cli/projects/demo/skills" | "/api/v1/cli/projects/demo/commands" => return (StatusCode::FORBIDDEN,Json(json!({"code":"denied"}))).into_response(),
+                    "/api/v1/cli/v2/catalog" => {
+                        assert_eq!(uri.query(),Some("project_id=demo&schemas=none"));
+                        return Json(json!({"version":2,"commands":[],"items":[{"path":"stats overview","summary":"Overview"},{"path":"stats series","summary":"Series"}]})).into_response();
+                    }
+                    _=>()
+                }
+            }
             if cached { return StatusCode::NOT_MODIFIED.into_response(); }
             let mut body = match uri.path() {
                 "/api/v1/cli/me" => json!({"user":{"id":"user"},"default_project_id":"demo","projects":[{"id":"demo","name":"Demo"}]}),
@@ -114,6 +127,30 @@ async fn discovery_and_binding() {
             serde_json::from_slice(&out.stderr).unwrap()
         }
     };
+    management_only.store(true, std::sync::atomic::Ordering::Relaxed);
+    let skills = cli(&["skills", "list"], 0).await;
+    assert_eq!(skills.as_array().unwrap().len(), 1);
+    assert_eq!(skills[0]["slug"], "stravia-cli-stats");
+    for args in [&[][..], &["--help"], &["help"]] {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_stravia"))
+            .env_remove("STRAVIA_PROFILE")
+            .env_remove("STRAVIA_API_KEY")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env("NO_PROXY", "*")
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .current_dir(home.path())
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(help.contains("stravia-cli-stats"));
+        assert_eq!(help.matches("stravia-cli-").count(), 1);
+    }
+    management_only.store(false, std::sync::atomic::Ordering::Relaxed);
+    requests.lock().unwrap().clear();
     let unbound = tokio::process::Command::new(env!("CARGO_BIN_EXE_stravia"))
         .env_remove("STRAVIA_PROFILE")
         .env(

@@ -39,7 +39,7 @@ import {
   observationStatusTone,
 } from '#lib/observation-event-summary.js'
 import { extractRunPrefixDiagnostics, parsePrefixDiagnostics } from '#lib/observation-prefix-diagnostics.js'
-import { parsePlatformToolDiagnostics, resolveExecutionBackend } from '#lib/observation-worker.js'
+import { parsePlatformToolDiagnostics, platformToolResource, resolveExecutionBackend } from '#lib/observation-worker.js'
 import {
   formatAudioDuration,
   formatCharCount,
@@ -172,6 +172,7 @@ async function showRunInDiagnostics(runId: string) {
   {@const summary = observationEventSummary(event, mode, event.run_id ? timeline.metrics.get(event.run_id) : undefined)}
   <!-- 原始详情展示存储的事件：合并事件拆出的尝试行与轮次行都指向同一条存储记录。 -->
   {@const stored = event.stored ?? event}
+  {@const resource = event.kind === 'platform_tool_started' ? platformToolResource(event.payload) : null}
   {@const toolDiagnostics =
     event.kind === 'platform_tool_finished' ? parsePlatformToolDiagnostics(event.payload) : null}
   {@const prefixDiagnostics = event.kind === 'checkpoint' ? parsePrefixDiagnostics(event.payload) : null}
@@ -199,8 +200,12 @@ async function showRunInDiagnostics(runId: string) {
         </time>
         <ChevronRightIcon size={14} class="stream-chev" aria-hidden="true" />
       </Collapsible.Trigger>
-      {#if toolDiagnostics}
-        <PlatformToolDiagnosticsRow diagnostics={toolDiagnostics} {workerNames} class="event-diagnostics" />
+      {#if toolDiagnostics || resource}
+        <PlatformToolDiagnosticsRow diagnostics={toolDiagnostics} {resource} {workerNames} class="event-diagnostics">
+          {#snippet links(props)}
+            <ExtensionSlot slot="tool-diagnostics:links" capabilities={capabilities.data?.capabilities ?? []} {props} />
+          {/snippet}
+        </PlatformToolDiagnosticsRow>
       {/if}
       {#if summary.note}<p class="event-note">{summary.note}</p>{/if}
       <Collapsible.Content>

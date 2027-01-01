@@ -22,6 +22,55 @@ impl Hook for TestHook {
     }
 }
 
+struct SystemBlocks;
+#[async_trait]
+impl HookSession for SystemBlocks {
+    async fn handle(&mut self, _: HookEvent<'_>) -> Result<ActionBatch, String> {
+        Ok(ActionBatch {
+            actions: [("z", 1), ("b", 0), ("a", 0)]
+                .map(|(id, priority)| HookAction::AppendSystemBlock {
+                    id: id.into(),
+                    priority,
+                    content: id.into(),
+                })
+                .into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn system_blocks_survive_bridge_and_partition_cache() {
+    use stravia_runtime_contract::protocol::ir::{
+        canonical::cache_controls_hash,
+        request::{MediaRoutingMode, MediaRoutingPlan},
+    };
+    let runtime = HookRuntime::new(vec![Arc::new(TestHook {
+        descriptor: HookDescriptor::all("blocks"),
+        make: Arc::new(|| Box::new(SystemBlocks)),
+    })]);
+    let mut client = AiRequest::new("model", vec![]);
+    client.instructions = Some("client".into());
+    let mut request = client.clone();
+    request.meta.media_routing = Some(MediaRoutingPlan {
+        mode: MediaRoutingMode::Bridge,
+        target_keys: vec![],
+        source_artifact_ids: vec![],
+    });
+    request.instructions = Some("bridge".into());
+    let mut run = runtime
+        .begin(session_context(), &request, ContextCompleteness::Full, 0)
+        .unwrap();
+    run.on_request_with_provenance(&mut request).await.unwrap();
+    assert_eq!(request.instructions.as_deref(), Some("bridge"));
+    InferenceRun::restore_tool_controls(&mut request, &client, |_| false);
+    assert_eq!(request.instructions, client.instructions);
+    assert_eq!(request.meta.system_blocks.len(), 3);
+    let hash = cache_controls_hash(&request);
+    assert_eq!(hash, cache_controls_hash(&request.clone()));
+    request.meta.system_blocks.get_mut("b").unwrap().1.push('!');
+    assert_ne!(hash, cache_controls_hash(&request));
+}
+
 struct AppendModelSession {
     suffix: &'static str,
     seen: Arc<Mutex<Vec<String>>>,

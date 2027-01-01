@@ -7763,6 +7763,7 @@ dependencies = [
  "sha2 0.11.3",
  "sse-stream 0.3.0",
  "stravia-api-contract",
+ "stravia-web-access-contract",
  "stravia-workspace-hack",
  "tempfile",
  "tokio",

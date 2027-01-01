@@ -65,6 +65,8 @@ impl ExtensionSetup {
                 worker_entitlement_provider,
                 worker_admission_policy,
                 worker_engine_upstream_source,
+                skill_read_provider,
+                skill_catalog_provider,
                 public_read_fetch_policy_hook
             );
             if let Some(error) = self.conflict {
@@ -74,6 +76,7 @@ impl ExtensionSetup {
             ext.hooks.extend(host.hooks);
             ext.forwarded_request_headers
                 .extend(host.forwarded_request_headers);
+            ext.shutdown_hooks.extend(host.shutdown_hooks);
             ext.platform_tools.extend(host.platform_tools);
             ext.dynamic_tool_loaders.extend(host.dynamic_tool_loaders);
             ext.public_tools.extend(host.public_tools);
@@ -117,6 +120,11 @@ impl GatewayBuilder {
 
     pub fn storage(mut self, storage: DynStorage) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    pub fn shutdown_hook(mut self, hook: Arc<dyn GatewayShutdownHook>) -> Self {
+        self.setup.extensions.shutdown_hooks.push(hook);
         self
     }
 
@@ -183,6 +191,16 @@ impl GatewayBuilder {
         factory: Arc<dyn stravia_web_access::WebProviderFactory>,
     ) -> Self {
         self.setup.extensions.web_provider_factories.push(factory);
+        self
+    }
+
+    pub fn skill_read_provider(mut self, provider: Arc<dyn SkillReadProvider>) -> Self {
+        register!(self.setup, skill_read_provider, provider);
+        self
+    }
+
+    pub fn skill_catalog_provider(mut self, provider: Arc<dyn SkillCatalogProvider>) -> Self {
+        register!(self.setup, skill_catalog_provider, provider);
         self
     }
 

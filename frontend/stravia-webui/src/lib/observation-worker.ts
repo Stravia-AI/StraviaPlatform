@@ -1,3 +1,4 @@
+import type { ToolDiagnosticsLinkProps } from '#lib/extensions/registry.js'
 import { formatBytes } from '#lib/format.js'
 import { payloadCount, payloadRecord, payloadString } from '#lib/observation-payload.js'
 import * as m from '#lib/paraglide/messages.js'
@@ -56,6 +57,19 @@ export function shouldShowWorkerFilter(
     Boolean(nonEmpty(urlWorkerParam)) ||
     (Boolean(nonEmpty(currentWorkerFilter)) && currentWorkerFilter !== 'all')
   )
+}
+
+// 只从平台工具开始事件的结构化输入提取名称，不扫描正文，也不向扩展传递路径或选择器。
+export function platformToolResource(payload: unknown): ToolDiagnosticsLinkProps | null {
+  const { name, input } = payloadRecord(payload)
+  if (name !== 'StraviaRead') return null
+  const path = payloadString(payloadRecord(input).path)
+  const root = 'stravia://skills'
+  if (path === root) return { kind: 'skill', slug: null }
+  if (!path?.startsWith(`${root}/`)) return null
+  const slug = path.slice(root.length + 1).split('/', 1)[0]
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug) || slug.endsWith('-')) return null
+  return { kind: 'skill', slug }
 }
 
 export function parsePlatformToolDiagnostics(payload: unknown): PlatformToolDiagnostics | null {

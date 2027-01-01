@@ -944,6 +944,7 @@ onMount(() => {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  min-height: 100%;
   width: 100%;
   max-width: var(--content-max-width);
   align-self: center;

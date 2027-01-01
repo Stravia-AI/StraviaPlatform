@@ -190,7 +190,7 @@ impl Snapshot {
         let allowed = match header.origin {
             Some(origin) => origin.allowed(scope),
             // History Recall never creates read snapshots.
-            None => scope.with_history() == ReadExposureScope::FULL,
+            None => scope.with_history().with_skills() == ReadExposureScope::FULL,
         };
         if !allowed {
             return Err(invalid("Read snapshot is unavailable in this run"));
