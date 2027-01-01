@@ -24,6 +24,19 @@ use crate::content_store::Content;
 /// 读取侧拼接可见输出时，不同 Model Turn 的输出以空行分隔，才能按 Markdown 段落换行。
 pub(super) const TURN_SEPARATOR: &str = "\n\n";
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("observation invariant: {code}")]
+pub(super) struct PersistInvariantError {
+    pub code: &'static str,
+}
+
+pub(super) const MISSING_ATTEMPT_AND_TERMINAL: PersistInvariantError =
+    invariant("usage_confirmation_missing_attempt_and_terminal");
+
+const fn invariant(code: &'static str) -> PersistInvariantError {
+    PersistInvariantError { code }
+}
+
 #[derive(Clone)]
 pub enum ObservationStore {
     Sqlite(SqlitePool, FlightRecorderEngine),
@@ -84,7 +97,7 @@ where
                     .await?;
             }
             SavepointState::Ready => {}
-            SavepointState::Pending => anyhow::bail!("unsettled observation savepoint"),
+            SavepointState::Pending => anyhow::bail!(invariant("unsettled_savepoint")),
         }
         Ok(CommandPoint(outer))
     }
@@ -154,7 +167,7 @@ async fn scoped_batch<DB: sqlx::Database, T, F: Future<Output = anyhow::Result<b
             if let Err(error) = tx.rollback().await {
                 tracing::warn!(%error, "observation batch rollback failed");
             }
-            Err(anyhow::anyhow!("unsettled observation savepoint"))
+            Err(invariant("unsettled_savepoint").into())
         }
         Some(tx) => {
             let activity = std::mem::take(&mut *slot.activity.lock());
@@ -2335,7 +2348,7 @@ impl ObservationStore {
                     block = Some(PreparedBlock {
                         model_turn_id: Some(model_turn_id.clone()),
                         attempt_id: Some(attempt_id.clone()),
-                        item_ordinal: i64::try_from(parse_item_block_id(block_id)?)?,
+                        item_ordinal: item_ordinal(block_id)?,
                         complete: *complete,
                         envelope: split.envelope,
                         unit_count,
@@ -2355,7 +2368,7 @@ impl ObservationStore {
                     block = Some(PreparedBlock {
                         model_turn_id: None,
                         attempt_id: None,
-                        item_ordinal: i64::try_from(parse_item_block_id(block_id)?)?,
+                        item_ordinal: item_ordinal(block_id)?,
                         complete: *complete,
                         envelope: split.envelope,
                         unit_count,
@@ -3837,7 +3850,7 @@ async fn next_sqlite(tx: &mut sqlx::SqliteConnection<'_>) -> anyhow::Result<i64>
 fn checked_event_count(len: usize) -> anyhow::Result<i64> {
     let count = i64::try_from(len)
         .map_err(|_| anyhow::anyhow!("observation event batch size overflows i64"))?;
-    anyhow::ensure!(count > 0, "observation event batch allocates no sequence");
+    anyhow::ensure!(count > 0, invariant("empty_sequence_batch"));
     Ok(count)
 }
 
@@ -3864,7 +3877,7 @@ async fn next_sqlite_batch(
         };
         let next = first
             .checked_add(count)
-            .context("observation event sequence is exhausted")?;
+            .context(invariant("sequence_exhausted"))?;
         slot.activity.lock().sqlite_next = Some(next);
         return Ok(first);
     }
@@ -3917,6 +3930,11 @@ pub(super) fn encode_attrs(payload: &Value) -> anyhow::Result<Option<Vec<u8>>> {
     )
 }
 
+fn item_ordinal(id: &str) -> anyhow::Result<i64> {
+    let ordinal = parse_item_block_id(id).context(invariant("invalid_block_id"))?;
+    i64::try_from(ordinal).context(invariant("invalid_block_id"))
+}
+
 /// 上游地址仅供调试，不能随开始事件落盘；计费投影仍消费原始 RunEvent。
 pub(super) fn encode_event_attrs(kind: &str, payload: &Value) -> anyhow::Result<Option<Vec<u8>>> {
     let Value::Object(object) = payload else {
@@ -3929,7 +3947,9 @@ pub(super) fn encode_event_attrs(kind: &str, payload: &Value) -> anyhow::Result<
             *key != "kind" && !(kind == "target_attempt_started" && *key == "upstream_url")
         }),
     )?;
-    Ok(Some(crate::storage_codec::encode(bytes.into())?))
+    Ok(Some(
+        crate::storage_codec::encode(bytes.into()).context(invariant("codec_error"))?,
+    ))
 }
 
 pub(super) fn attrs_value(payload: &Value) -> Option<&Value> {
@@ -3966,7 +3986,7 @@ async fn insert_event_sqlite(
     Ok(())
 }
 fn pg_time(at: i64) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::from_timestamp_millis(at).context("invalid observation timestamp")
+    chrono::DateTime::from_timestamp_millis(at).context(invariant("invalid_observation_timestamp"))
 }
 
 // 事件的时间、类型与归属先写入，投影和正文引用使用数据库实际返回的序号。
@@ -4258,7 +4278,7 @@ fn missing_attempt_revision(
         attempt_id,
         current.as_ref().unwrap_or(usage),
     )?
-    .context("observation terminal lost its attempt")?;
+    .context(invariant("observation_terminal_lost_attempt"))?;
     Ok(Some(UsageChange::MissingAttempt(revision)))
 }
 
@@ -4268,7 +4288,7 @@ macro_rules! bind_day {
         $query
     }};
     (Postgres, $query:expr, $day:expr) => {
-        $query.bind($day.context("missing observation partition day")?)
+        $query.bind($day.context(invariant("missing_partition_day"))?)
     };
 }
 
@@ -4305,12 +4325,12 @@ macro_rules! usage_change {
                     "SELECT kind,attrs FROM observation_events WHERE run_id=$1 ", $scope, " AND kind IN ('target_attempt_finished','model_turn_finished') AND attrs IS NOT NULL ORDER BY sequence DESC"
                 )).bind(run_id),day).fetch(&mut *tx);
                 while let Some((kind, bytes)) = rows.try_next().await? {
-                    let payload = serde_json::from_slice(&crate::storage_codec::decode(&bytes)?)?;
+                    let payload = serde_json::from_slice(&crate::storage_codec::decode(&bytes).context(invariant("codec_error"))?)?;
                     if let Some(change) = missing_attempt_revision(&kind, &payload, attempt_id, usage)? {
                         return Ok(change);
                     }
                 }
-                anyhow::bail!("usage confirmation has neither an attempt nor a terminal fact");
+                anyhow::bail!(MISSING_ATTEMPT_AND_TERMINAL);
             };
             let previous = ConfirmedUsage {
                 input_tokens: row.try_get("input_tokens")?,
@@ -4342,7 +4362,7 @@ macro_rules! usage_change {
                         .await?;
                     match stored {
                         Some((kind, bytes)) => {
-                            let attrs = serde_json::from_slice(&crate::storage_codec::decode(&bytes)?)?;
+                            let attrs = serde_json::from_slice(&crate::storage_codec::decode(&bytes).context(invariant("codec_error"))?)?;
                             Some((kind, attrs))
                         }
                         None => None,
@@ -4413,7 +4433,7 @@ macro_rules! event_sequence {
     (next_postgres,$tx:expr,$day:expr,$iid:expr,$rid:expr,$at:expr,$kind:expr) => {
         append_header(
             $tx,
-            $day.context("missing event partition day")?,
+            $day.context(invariant("missing_partition_day"))?,
             $iid,
             $rid,
             $at,
@@ -4463,7 +4483,7 @@ macro_rules! insert_start {
                 let RunEvent::ModelTurnStarted {
                     model_turn_id, route_id, model_display_name, route_purpose,
                     estimated_input_tokens, ..
-                } = event else { anyhow::bail!("turn start requires a model turn") };
+                } = event else { anyhow::bail!(invariant("expected_turn_start")) };
                 if paired && $postgres {
                     sql.push("WITH created AS (");
                 }
@@ -4490,7 +4510,7 @@ macro_rules! insert_start {
                     model_turn_id, attempt_id, target_id, backend_kind, provider_id, provider_name,
                     worker_id, worker_name, engine_id, upstream_model, protocol, route_purpose,
                     cost_basis, ..
-                } = event else { anyhow::bail!("attempt start requires a target attempt") };
+                } = event else { anyhow::bail!(invariant("expected_attempt_start")) };
                 sql.push(if $postgres { "INSERT INTO " } else { "INSERT OR IGNORE INTO " })
                     .push("target_attempt_observations (id,model_turn_id,run_id,interaction_id,project_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence");
                 if $postgres { sql.push(",partition_day"); }
@@ -4620,7 +4640,7 @@ macro_rules! finish_attempt {
             usage,
             amounts,
             ..
-        } = event else { anyhow::bail!("attempt settlement requires a terminal attempt") };
+        } = event else { anyhow::bail!(invariant("expected_terminal_attempt")) };
             let usage=usage.as_ref();
             macro_rules! returning {
                 ($update:literal) => {concat!($update," RETURNING usage_recorded,",settlement_day!($backend),",input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms")};
@@ -4715,7 +4735,7 @@ async fn gap_postgres(
 ) -> anyhow::Result<()> {
     sqlx::query("UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1 AND partition_day=$2 AND NOT observation_gap")
         .bind(interaction_id)
-        .bind(day.context("missing observation partition day")?)
+        .bind(day.context(invariant("missing_partition_day"))?)
         .persistent(false)
         .execute(tx).await?;
     Ok(())
@@ -4850,7 +4870,7 @@ async fn usage_sqlite(
     seq: i64,
 ) -> anyhow::Result<()> {
     let updated = sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected();
-    anyhow::ensure!(updated == 1, "usage projection lost its attempt");
+    anyhow::ensure!(updated == 1, invariant("usage_projection_missing_attempt"));
     Ok(())
 }
 async fn usage_postgres(
@@ -4861,7 +4881,7 @@ async fn usage_postgres(
     seq: i64,
 ) -> anyhow::Result<()> {
     let updated = sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE($1,input_tokens),output_tokens=COALESCE($2,output_tokens),cache_read_tokens=COALESCE($3,cache_read_tokens),cache_write_tokens=COALESCE($4,cache_write_tokens),reasoning_tokens=COALESCE($5,reasoning_tokens),image_count=COALESCE($6,image_count),input_characters=COALESCE($7,input_characters),audio_duration_ms=COALESCE($8,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$9 WHERE id=$10 AND partition_day=$11").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).bind(day).execute(&mut *tx).await?.rows_affected();
-    anyhow::ensure!(updated == 1, "usage projection lost its attempt");
+    anyhow::ensure!(updated == 1, invariant("usage_projection_missing_attempt"));
     Ok(())
 }
 fn resolved_evidence(
@@ -5606,7 +5626,7 @@ fn event_kind(payload: &Value) -> anyhow::Result<String> {
     payload["kind"]
         .as_str()
         .map(str::to_owned)
-        .context("serialized run event has no kind")
+        .context(invariant("missing_event_kind"))
 }
 
 /// 不携带任何发现的凭据映射事件没有可展示的内容，所有写入路径一律不落库。
@@ -6161,12 +6181,13 @@ macro_rules! backend_ordered_writer {
                     let end = content_cursor + block.unit_count;
                     let block_content_ids = content_ids
                         .get(content_cursor..end)
-                        .context("ordered batch ran out of interned block contents")?;
+                        .context(invariant("missing_interned_block"))?;
                     content_cursor = end;
                     let envelope = block
                         .envelope
                         .map(|envelope| {
                             crate::storage_codec::encode(serde_json::to_vec(&envelope)?.into())
+                                .context(invariant("codec_error"))
                         })
                         .transpose()?;
                     writes.push_fact(
@@ -6197,7 +6218,7 @@ macro_rules! backend_ordered_writer {
                 if let Some(tool) = tool_result {
                     let content_id = *content_ids
                         .get(content_cursor)
-                        .context("ordered batch ran out of interned tool contents")?;
+                        .context(invariant("missing_interned_tool"))?;
                     content_cursor += 1;
                     writes.push_event(sequence, at, &kind, &payload)?;
                     writes.push_tool_results(sequence, std::iter::once(tool), &[content_id])?;

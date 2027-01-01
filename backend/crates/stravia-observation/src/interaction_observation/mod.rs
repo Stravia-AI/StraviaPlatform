@@ -531,13 +531,13 @@ impl InteractionObservation {
         now: i64,
         retention: std::time::Duration,
     ) -> anyhow::Result<u64> {
-        self.flush().await?;
         if let Err(error) = self.inner.flight_recorder.sweep_rolling(now).await {
             tracing::warn!(%error, "flight recorder rolling sweep failed");
         }
         if let Err(error) = self.inner.flight_recorder.sweep_platform_ops(now).await {
             tracing::warn!(%error, "flight recorder platform op sweep failed");
         }
+        self.flush().await?;
         let cutoff = now.saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
         let removed = self.purge_history(Some(cutoff)).await?;
         for event in self
@@ -804,10 +804,10 @@ impl InteractionObservation {
         now: chrono::DateTime<chrono::Utc>,
         days: std::num::NonZeroU32,
     ) -> anyhow::Result<()> {
+        // 用量缺失只阻止卸载历史，不能耗尽未来的可写分区。
+        let prepared = crate::pg18::retention::prepare(pool, lease, now, days).await?;
         self.flush().await?;
-        let (stravia_db::LeaderRunOutcome::Executed(_), cutoff) =
-            crate::pg18::retention::prepare(pool, lease, now, days).await?
-        else {
+        let (stravia_db::LeaderRunOutcome::Executed(_), cutoff) = prepared else {
             return Ok(());
         };
         let maintainer = pool.partition_maintainer();
@@ -3869,6 +3869,229 @@ mod snapshot_tests {
         .await?;
         assert_eq!(events, 0);
         assert!(observation.inner.active_traces.lock().is_empty());
+        Ok(())
+    }
+
+    fn early_confirmation(id: &str) -> RunEvent {
+        RunEvent::UsageConfirmed {
+            model_turn_id: id.into(),
+            attempt_id: id.into(),
+            usage: ConfirmedUsage {
+                input_tokens: Some(17),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "pg18"]
+    async fn pg18_overflow_before_confirmation_preserves_display_and_cleanup() -> anyhow::Result<()>
+    {
+        let (_template, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let dir = tempfile::tempdir()?;
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            dir.path().into(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        for id in [
+            "lost-turn",
+            "lost-attempt",
+            "lost-both",
+            "lost-terminal",
+            "missing-parent",
+        ] {
+            let run = test_run(&observation, id, facts(Vec::new()));
+            if id == "lost-attempt" {
+                run.record(flow_turn_started(id));
+            }
+            let permits: Vec<_> =
+                std::iter::from_fn(|| observation.inner.writer.clone().try_reserve_owned().ok())
+                    .collect();
+            if !matches!(id, "lost-attempt" | "missing-parent") {
+                run.record(flow_turn_started(id));
+            }
+            let send_attempt = matches!(id, "lost-turn" | "missing-parent");
+            if !send_attempt {
+                run.record(flow_attempt_started(id, id));
+            }
+            drop(permits);
+            if send_attempt {
+                run.record(flow_attempt_started(id, id));
+            }
+            assert_eq!(
+                run.inner.gap.load(Ordering::Acquire),
+                id != "missing-parent"
+            );
+            run.record_settled(early_confirmation(id)).await?;
+            if id == "lost-turn" {
+                observation.flush().await?;
+            }
+            if id != "lost-terminal" {
+                let mut terminal = flow_attempt_finished(id, id, "completed");
+                if let RunEvent::TargetAttemptFinished { usage, amounts, .. } = &mut terminal {
+                    use crate::billing::{Amount, AttemptAmounts, BillingOutcome, CostBasis};
+                    *amounts = Some(AttemptAmounts {
+                        cost_basis: CostBasis::Usage,
+                        cost: None,
+                        billing: Some(BillingOutcome::Charged(Amount {
+                            usd_nanos: 5,
+                            custom_nanos: None,
+                        })),
+                    });
+                    *usage = Some(ConfirmedUsage {
+                        output_tokens: Some(3),
+                        ..Default::default()
+                    });
+                }
+                run.record_settled(terminal).await?;
+            }
+            run.finish(RunOutcome {
+                client_output_committed: true,
+                delivery: None,
+                delivery_completed_at: None,
+                status: "completed".into(),
+                terminal_reason: None,
+                generation_node_id: None,
+                generation_root_id: None,
+            });
+            drop(run);
+            observation.flush().await?;
+            observation
+                .sweep_history(writer::now(), retention_window(&observation))
+                .await?;
+            let gap: bool = sqlx::query_scalar(
+                "SELECT observation_gap FROM interaction_observations WHERE root_run_id=$1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+            assert!(gap);
+            let charged: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM billing_entries WHERE run_id=$1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(charged, i64::from(id != "lost-terminal"));
+            let events = observation.inner.store.replay(0).await?;
+            let mut events = events.iter().filter(|e| e.run_id.as_deref() == Some(id));
+            assert!(
+                events
+                    .clone()
+                    .any(|e| e.payload["reason"] == "attempt_start_unavailable")
+            );
+            let terminal = events.find(|e| e.kind == "target_attempt_finished");
+            if id == "lost-terminal" {
+                assert!(terminal.is_none());
+            } else {
+                let usage = &terminal.unwrap().payload["usage"];
+                assert_eq!(usage["input_tokens"], 17);
+                assert_eq!(usage["output_tokens"], 3);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "pg18"]
+    async fn pg18_usage_latch_protects_history_but_not_preparation_or_local_files()
+    -> anyhow::Result<()> {
+        use stravia_runtime_contract::replica_lease::{
+            ReplicaLease, ReplicaLeaseRegistration, ReplicaRole,
+        };
+        let (_template, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let dir = tempfile::tempdir()?;
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            dir.path().into(),
+            crate::history_retention::HistoryRetention::new(1),
+            true,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        let run = test_run(&observation, "invalid", facts(Vec::new()));
+        observation.flush().await?;
+        let iid: String = sqlx::query_scalar(
+            "SELECT interaction_id FROM inference_run_observations WHERE id='invalid'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let error = observation
+            .inner
+            .store
+            .persist_run_event(
+                &iid,
+                "invalid",
+                &early_confirmation("invalid"),
+                writer::now(),
+            )
+            .await
+            .unwrap_err();
+        run.record(early_confirmation("invalid"));
+        drop(run);
+        assert!(observation.flush().await.is_err());
+        let lease = db.pool().replica_lease(ReplicaLeaseRegistration::new(
+            "writer",
+            ReplicaRole::Gateway,
+        ));
+        lease.acquire().await?;
+        let now = chrono::Utc::now();
+        let future = now + chrono::TimeDelta::days(10);
+        let attached = |day: chrono::NaiveDate| {
+            sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=to_regclass($1) AND inhparent='interaction_observations'::regclass)").bind(format!("interaction_observations_p{}", day.format("%Y%m%d"))).fetch_one(&pool)
+        };
+        assert!(!attached(future.date_naive()).await?);
+        assert!(
+            observation
+                .maintain_partitions(db.pool(), &lease, future, std::num::NonZeroU32::MIN)
+                .await
+                .is_err()
+        );
+        assert!(attached(future.date_naive()).await?);
+        assert!(attached(now.date_naive()).await?);
+        lease.release().await?;
+        let engine = &observation.inner.flight_recorder;
+        let bucket = dir.path().join("observation-debug/rolling/bucket-1.dat");
+        std::fs::write(&bucket, [])?;
+        crate::flight_recorder::PlatformOpHandle::start(
+            engine.clone(),
+            "oauth_refresh",
+            None,
+            None,
+            1,
+        )
+        .finish_error("failed", "test", Some(400), false)
+        .await;
+        assert_eq!(engine.list_platform_errors(None, None, None, None).len(), 1);
+        assert!(
+            observation
+                .sweep_history(future.timestamp_millis(), retention_window(&observation))
+                .await
+                .is_err()
+        );
+        assert!(!bucket.exists());
+        let retained: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM interaction_observations WHERE id=$1)")
+                .bind(&iid)
+                .fetch_one(&pool)
+                .await?;
+        assert!(retained);
+        assert!(
+            engine
+                .list_platform_errors(None, None, None, None)
+                .is_empty()
+        );
+        assert_eq!(
+            writer::redacted_persist_cause(&error),
+            "invariant:usage_confirmation_missing_attempt_and_terminal"
+        );
         Ok(())
     }
 

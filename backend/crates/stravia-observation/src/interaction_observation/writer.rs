@@ -18,7 +18,10 @@ use tracing::Instrument as _;
 
 use super::{
     attribution::{ObservationEvidence, RunAttribution},
-    store::{Admission, ObservationStore, TailSource},
+    store::{
+        Admission, MISSING_ATTEMPT_AND_TERMINAL, ObservationStore, PersistInvariantError,
+        TailSource,
+    },
     types::*,
 };
 
@@ -1114,7 +1117,7 @@ struct BatchPostCommit {
     retired_thinking: Vec<String>,
     admitted_runs: Vec<String>,
     touched_interactions: HashMap<String, i64>,
-    had_usage: bool,
+    first_usage_run: Option<String>,
     actions: Vec<DeferredTraceAction>,
 }
 
@@ -1333,6 +1336,7 @@ pub(super) fn spawn(
         // A discarded stats-bearing transaction cannot be declared summarized by a later barrier.
         // Keep cleanup blocked for this runtime; ordinary diagnostic gaps do not set this state.
         let mut failures = PersistFailures::default();
+        let mut orphans = OrphanUsage::default();
         let mut phases = PhaseBuffers {
             turns: HashMap::new(),
             finishes: HashMap::new(),
@@ -1546,7 +1550,7 @@ pub(super) fn spawn(
                         command_kind = command_kind(command.as_ref())
                     );
                     let stop = async {
-            let command = match command {
+            let mut command = match command {
                 Some(WriterCommand::Text { run_id, event, .. }) => {
                     let mut text = event.lock();
                     let Some(event) = text.event.take() else {
@@ -1561,6 +1565,11 @@ pub(super) fn spawn(
                 }
                 command => command,
             };
+            match &mut command {
+                Some(WriterCommand::Event { run_id, event: RunEvent::TargetAttemptFinished { attempt_id, usage, .. }, .. }) => orphans.merge(run_id, attempt_id, usage),
+                Some(WriterCommand::Finish { run_id, .. } | WriterCommand::Finalize { run_id: Some(run_id), .. }) => orphans.clear(run_id),
+                _ => {}
+            }
             // 规范项可能出现在 attempt 与 turn 结束之间。暂存它不应拆开同一轮的结算。
             let command = match command {
                 Some(WriterCommand::Event { run_id, event: event @ RunEvent::ModelThinking { .. }, occurred_at })
@@ -1624,7 +1633,7 @@ pub(super) fn spawn(
                                         }
                                     }
                                     Err(error) => {
-                                        failures.lose_usage(interaction, occurred_at);
+                                        failures.lose_usage(interaction, occurred_at, &run_id, "turn_start", &error);
                                         tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "turn start persistence failed");
                                     }
                                 }
@@ -1757,7 +1766,7 @@ pub(super) fn spawn(
                                     Ok(None) => {}
                                     Err(error) => {
                                         Box::pin(PendingTurnFinish::preserve_usage(&store, &interaction, &run_id, &finish.attempt, finish.confirmed_at, &updates, &trace_sequence)).await;
-                                        failures.lose_usage(interaction, occurred_at);
+                                        failures.lose_usage(interaction, occurred_at, &run_id, "turn_finish", &error);
                                         tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "turn finish persistence failed");
                                     }
                                 }
@@ -1783,7 +1792,7 @@ pub(super) fn spawn(
                                         }
                                     }
                                     Err(error) => {
-                                        failures.lose_usage(interaction, occurred_at);
+                                        failures.lose_usage(interaction, occurred_at, &run_id, "request_failure", &error);
                                         tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "request failure persistence failed");
                                     }
                                 }
@@ -1813,7 +1822,7 @@ pub(super) fn spawn(
                                         }
                                     }
                                     Err(error) => {
-                                        failures.lose_usage(interaction, at);
+                                        failures.lose_usage(interaction, at, &run_id, "attempt_finish", &error);
                                         tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "attempt finish persistence failed");
                                     }
                                 }
@@ -2033,6 +2042,7 @@ pub(super) fn spawn(
                         pending_text.retain(retained);
                         pending_text.thinking.retain(retained);
                         failures.run_has_gap.retain(|run| retained(run));
+                        orphans.retain(retained);
                         if expired_before.is_none() {
                             attribution.clear_tail();
                             store.remove_orphan_manifests().await?;
@@ -2251,8 +2261,8 @@ pub(super) fn spawn(
                         Err(error) => {
                             attribution.abandon_admission(&start.id);
                             replayed_tool_results.remove(&start.id);
-                            failures.incomplete_usage = true;
-                            tracing::warn!(run_id=%start.id, %error, "observation admission persistence failed")
+                            failures.latch(&start.id, "admission", &error);
+                            tracing::warn!(run_id=%start.id, cause=%redacted_persist_cause(&error), "observation admission persistence failed")
                         }
                     }
                 }
@@ -2346,11 +2356,16 @@ pub(super) fn spawn(
                     // Optional diagnostic writes must not roll back usage facts in
                     // the same transaction and poison their durability barrier.
                     let usage_bearing = affects_usage(&event);
+                    // 已知缺口的 PG 展示确认单独占用保存点，避免降级时回滚其他确认。
+                    let may_defer = matches!(event, RunEvent::UsageConfirmed { .. })
+                        && failures.run_has_gap.contains(&run_id)
+                        && matches!(store, ObservationStore::Postgres(..))
+                        && DISPLAY_ONLY.try_with(|_| ()).is_ok();
                     let mut latest_at = occurred_at;
                     let mut batch = vec![(event, block_id, occurred_at)];
                     let mut received = vec![(occurred_at, receive_order)];
                     let mut batch_spans = Vec::new();
-                    while batch.len() < 64 {
+                    while !may_defer && batch.len() < 64 {
                         let next_item = if in_batch {
                             match batch_queue.pop_front() {
                                 Some(Some(item)) => Some(item),
@@ -2370,6 +2385,11 @@ pub(super) fn spawn(
                                 occurred_at: next_occurred_at,
                             }, context)) if next_run == run_id
                                 && affects_usage(&event) == usage_bearing
+                                // 开始可能因缺失父 Turn 降级为缺口；必须先消费该结果，
+                                // 再判断后续确认是否允许暂存。
+                                && (!matches!(event, RunEvent::UsageConfirmed { .. })
+                                    || matches!(batch[0].0, RunEvent::UsageConfirmed { .. })
+                                    || matches!(store, ObservationStore::Sqlite(..)))
                                 && !matches!(
                                     event,
                                     RunEvent::ClientVisibleContentDelta { .. }
@@ -2429,15 +2449,17 @@ pub(super) fn spawn(
                     }
                     if let Some(interaction) = attribution.interaction_for_run(&run_id) {
                         let at = latest_at;
-                        match store
-                            .persist_ordered_run_events(
-                                interaction,
-                                &run_id,
-                                &batch,
-                                &received,
-                            )
-                            .await
+                        let mut result = store.persist_ordered_run_events(interaction, &run_id, &batch, &received).await;
+                        if may_defer
+                            && let Err(error) = &result
+                            && error.downcast_ref::<PersistInvariantError>() == Some(&MISSING_ATTEMPT_AND_TERMINAL)
+                            && let RunEvent::UsageConfirmed { attempt_id, usage, .. } = &batch[0].0
                         {
+                            orphans.remember(&run_id, attempt_id, usage);
+                            let gap = RunEvent::ObservationGap { reason: "attempt_start_unavailable".into() };
+                            result = store.persist_run_events(interaction, &run_id, &[(gap, None, at)]).await;
+                        }
+                        match result {
                             Ok(events) => {
                                 // 提前确认只更新尝试投影；迟到修订随同 kind 的新终态在提交后发布。
                                 if usage_bearing && events.is_empty()
@@ -2445,17 +2467,21 @@ pub(super) fn spawn(
                                 {
                                     let _ = BATCH_POST_COMMIT.try_with(|cell| {
                                         let mut post = cell.borrow_mut();
-                                        post.had_usage = true;
+                                        post.first_usage_run.get_or_insert_with(|| run_id.clone());
                                         post.touched_interactions.insert(interaction.to_owned(), at);
                                     });
                                 }
                                 for event in events {
+                                    // 缺失父 Turn 时，store 会将 attempt 开始改写为缺口。
+                                    if event.kind == "observation_gap" {
+                                        failures.run_has_gap.insert(run_id.clone());
+                                    }
                                     publish(&updates, &trace_sequence, event);
                                 }
                             }
                             Err(error) => {
                                 if usage_bearing {
-                                    failures.incomplete_usage = true;
+                                    failures.latch(&run_id, "event", &error);
                                 }
                                 failures.gaps.insert(interaction.to_owned(), at);
                                 live.emit(ObservationUpdate::LiveGap {
@@ -2463,7 +2489,13 @@ pub(super) fn spawn(
                                     run_id: run_id.clone(),
                                     reason: "persistence_failed".into(),
                                 });
-                                tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "observation event persistence failed");
+                                let kinds = match batch[0].0 {
+                                    RunEvent::UsageConfirmed { .. } => "usage_confirmed",
+                                    RunEvent::TargetAttemptStarted { .. } => "target_attempt_started",
+                                    RunEvent::ModelTurnFinished { .. } => "model_turn_finished",
+                                    _ => "diagnostic",
+                                };
+                                tracing::warn!(%run_id, usage_bearing, kinds, cause=%redacted_persist_cause(&error), "observation event persistence failed");
                             }
                         }
                     }
@@ -2548,8 +2580,8 @@ pub(super) fn spawn(
                             publish(&updates, &trace_sequence, value);
                         }
                         Err(error) => {
-                            failures.incomplete_usage = true;
-                            tracing::warn!(rejection_id=%ingress.id,%error,"rejection observation persistence failed")
+                            failures.latch(&ingress.id, "rejection", &error);
+                            tracing::warn!(rejection_id=%ingress.id,cause=%redacted_persist_cause(&error),"rejection observation persistence failed")
                         }
                     }
                 }
@@ -2606,7 +2638,7 @@ pub(super) fn spawn(
                                     Ok(None) => {}
                                     Err(error) => {
                                         failures.gaps.insert(interaction.to_owned(), at);
-                                        tracing::warn!(%run_id,%error,"observation gap persistence failed")
+                                        tracing::warn!(%run_id,cause=%redacted_persist_cause(&error),"observation gap persistence failed")
                                     }
                                 }
                             }
@@ -2656,7 +2688,7 @@ pub(super) fn spawn(
                                 Ok(None) => {}
                                 Err(error) => {
                                     failures.gaps.insert(interaction.to_owned(), at);
-                                    tracing::warn!(%run_id, %error, "observation activity finalization failed");
+                                    tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "observation activity finalization failed");
                                 }
                             }
                         }
@@ -2933,10 +2965,11 @@ pub(super) fn spawn(
                         }
                     }
                     Err(error) => {
-                        if post.had_usage {
-                            failures.incomplete_usage = true;
+                        if let Some(run_id) = &post.first_usage_run {
+                            failures.latch(run_id, "batch_commit", &error);
                         }
                         for run_id in &post.admitted_runs {
+                            orphans.clear(run_id);
                             attribution.abandon_admission(run_id);
                             pending_text.take_thinking(run_id);
                             replayed_tool_results.remove(run_id);
@@ -3028,10 +3061,15 @@ async fn queue_active_traces(
     }
 }
 
-/// Persistence errors may echo SQL statements, bind values or payload text;
-/// only the driver error class and database error code are safe diagnostics.
+/// 只记录静态不变量码、序列化错误类别或驱动错误类别与错误码，不展开 SQL 和载荷。
 pub(crate) fn redacted_persist_cause(error: &anyhow::Error) -> String {
+    if let Some(invariant) = error.downcast_ref::<PersistInvariantError>() {
+        return format!("invariant:{}", invariant.code);
+    }
     for cause in error.chain() {
+        if cause.is::<serde_json::Error>() {
+            return "serde_json".to_owned();
+        }
         match cause.downcast_ref::<sqlx::Error>() {
             Some(sqlx::Error::Database(database)) => {
                 return match database.code() {
@@ -3047,6 +3085,67 @@ pub(crate) fn redacted_persist_cause(error: &anyhow::Error) -> String {
         }
     }
     "persistence".to_owned()
+}
+
+/// 仅暂存已标缺口的 PG 展示值；不回送结算入口。全局限额也约束单 Run 多次重试。
+#[derive(Default)]
+struct OrphanUsage {
+    runs: HashMap<String, HashMap<String, Option<ConfirmedUsage>>>,
+    count: usize,
+}
+
+impl OrphanUsage {
+    fn remember(&mut self, run: &str, attempt: &str, usage: &ConfirmedUsage) {
+        if let Some(value) = self.runs.get_mut(run).and_then(|r| r.get_mut(attempt)) {
+            super::store::coalesce_usage(value, usage);
+        } else if self.count < QUEUE_CAPACITY {
+            self.runs
+                .entry(run.to_owned())
+                .or_default()
+                .insert(attempt.to_owned(), Some(usage.clone()));
+            self.count += 1;
+        } else {
+            tracing::warn!(
+                run_id = run,
+                reason = "orphan_usage_capacity",
+                "observation display usage unavailable"
+            );
+        }
+    }
+
+    fn merge(&mut self, run: &str, attempt: &str, terminal: &mut Option<ConfirmedUsage>) {
+        let Some(values) = self.runs.get_mut(run) else {
+            return;
+        };
+        let Some(mut early) = values.remove(attempt) else {
+            return;
+        };
+        self.count -= 1;
+        if values.is_empty() {
+            self.runs.remove(run);
+        }
+        if let Some(newer) = terminal.as_ref() {
+            super::store::coalesce_usage(&mut early, newer);
+        }
+        *terminal = early;
+    }
+
+    fn clear(&mut self, run: &str) {
+        if let Some(values) = self.runs.remove(run) {
+            self.count -= values.len();
+            tracing::warn!(
+                run_id = run,
+                reason = "attempt_finish_unavailable",
+                count = values.len(),
+                "observation display usage unavailable"
+            );
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.runs.retain(|id, _| keep(id));
+        self.count = self.runs.values().map(HashMap::len).sum();
+    }
 }
 
 /// 每个 Run 各自缓冲的阶段：轮次开始与 attempt 结束。并发 Run 的阶段事件在队列里交错到达，
@@ -3126,7 +3225,7 @@ async fn commit_buffered_completions(
             Ok(Some(event)) => publish(context.updates, context.trace_sequence, event),
             Ok(None) => {}
             Err(error) => {
-                failures.incomplete_usage = true;
+                failures.latch(&run_id, "client_completion", &error);
                 tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "client completion persistence failed");
                 failures.gaps.insert(interaction, completion.delivered_at);
             }
@@ -3149,9 +3248,23 @@ struct PersistFailures {
 }
 
 impl PersistFailures {
+    fn latch(&mut self, run_id: &str, site: &'static str, error: &anyhow::Error) {
+        if !self.incomplete_usage {
+            self.incomplete_usage = true;
+            tracing::error!(run_id, site, cause=%redacted_persist_cause(error), "incomplete usage blocked history cleanup");
+        }
+    }
+
     /// 承载 Turn/用量事实的写入失败：记缺口并阻止清理。
-    fn lose_usage(&mut self, interaction: String, at: i64) {
-        self.incomplete_usage = true;
+    fn lose_usage(
+        &mut self,
+        interaction: String,
+        at: i64,
+        run_id: &str,
+        site: &'static str,
+        error: &anyhow::Error,
+    ) {
+        self.latch(run_id, site, error);
         self.gaps.insert(interaction, at);
     }
 }
@@ -3187,7 +3300,7 @@ async fn commit_buffered_phases(
                 }
             }
             Err(error) => {
-                failures.lose_usage(interaction, at);
+                failures.lose_usage(interaction, at, &run_id, "turn_start", &error);
                 tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "turn start persistence failed");
             }
         }
@@ -3221,7 +3334,7 @@ async fn commit_buffered_phases(
                 }
             }
             Err(error) => {
-                failures.lose_usage(interaction, at);
+                failures.lose_usage(interaction, at, &run_id, "attempt_finish", &error);
                 tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "attempt finish persistence failed");
             }
         }
@@ -3257,7 +3370,13 @@ fn publish(
                     | "delivery_finished"
                     | "client_output_committed"
             ) {
-                post.had_usage = true;
+                post.first_usage_run.get_or_insert_with(|| {
+                    event
+                        .run_id
+                        .clone()
+                        .or_else(|| event.rejection_id.clone())
+                        .unwrap_or_default()
+                });
             }
             post.events.push(event);
         })
@@ -3363,7 +3482,7 @@ async fn persist_finish(
                 publish(context.updates, context.trace_sequence, value);
             }
             Err(error) => {
-                failures.incomplete_usage = true;
+                failures.latch(run_id, "run_finish", &error);
                 failures.run_has_gap.insert(run_id.to_owned());
                 // 与其他写入失败一样在事务外补记，避免失败批整体回滚时连缺口也丢失。
                 failures.gaps.insert(interaction.to_owned(), at);
@@ -3887,6 +4006,70 @@ mod block_tests {
         assert_eq!(writer.capacity(), 2);
     }
     use super::*;
+
+    #[test]
+    fn persistence_causes_and_first_latch_are_redacted() {
+        use tracing_subscriber::layer::SubscriberExt;
+        struct Errors(Arc<AtomicI64>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Errors {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::ERROR {
+                    for field in ["run_id", "cause", "site"] {
+                        assert!(event.metadata().fields().field(field).is_some());
+                    }
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let error = anyhow::anyhow!("SELECT private_payload").context(MISSING_ATTEMPT_AND_TERMINAL);
+        assert_eq!(
+            redacted_persist_cause(&error),
+            "invariant:usage_confirmation_missing_attempt_and_terminal"
+        );
+        let json = serde_json::from_str::<u32>("\"private_payload\"").unwrap_err();
+        assert_eq!(redacted_persist_cause(&json.into()), "serde_json");
+        assert_eq!(
+            redacted_persist_cause(&anyhow::anyhow!("SELECT private_payload")),
+            "persistence"
+        );
+        let count = Arc::new(AtomicI64::new(0));
+        let subscriber = tracing_subscriber::registry().with(Errors(count.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            let mut failures = PersistFailures::default();
+            failures.latch("first", "event", &error);
+            failures.latch("second", "batch_commit", &error);
+            assert!(failures.incomplete_usage);
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn orphan_usage_is_bounded_and_released_by_attempt_and_run() {
+        let mut orphans = OrphanUsage::default();
+        let usage = ConfirmedUsage {
+            input_tokens: Some(7),
+            ..Default::default()
+        };
+        for n in 0..=QUEUE_CAPACITY {
+            orphans.remember("run", &n.to_string(), &usage);
+        }
+        assert_eq!(orphans.count, QUEUE_CAPACITY);
+        let mut terminal = None;
+        orphans.merge("run", "0", &mut terminal);
+        assert_eq!(terminal, Some(usage.clone()));
+        assert_eq!(orphans.count, QUEUE_CAPACITY - 1);
+        orphans.remember("other", "0", &usage);
+        orphans.clear("run");
+        assert_eq!(orphans.count, 1);
+        orphans.merge("other", "0", &mut terminal);
+        assert!(orphans.runs.is_empty());
+        assert_eq!(orphans.count, 0);
+    }
+
     #[tokio::test]
     async fn live_revisions_replace_and_committed_identity_is_removable() {
         use futures::StreamExt;
