@@ -4,7 +4,8 @@ use anyhow::{Result, bail, ensure};
 
 // 0014 的全局候选投影没有独立 v1 来源，待两种导入路径写完后统一构建。
 // 0015 两张派生表由日叶触发器维护，不加入 SAME，也不另行插入。
-pub const CE_TARGET_VERSION: i64 = 21;
+// 0022 新增的 providers.rpm_limit 在 v1 无来源，按未限额导入。
+pub const CE_TARGET_VERSION: i64 = 22;
 
 pub const PROJECTION_BATCH: usize = 16;
 

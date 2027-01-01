@@ -1152,7 +1152,9 @@ async fn target_rpm_queue_full_is_a_service_failure() -> anyhow::Result<()> {
     assert_eq!(error["error"]["code"], "target_rpm_queue_full");
     assert_eq!(error["error"]["type"], "server_error");
     assert_eq!(app.window().await?["total"], 1);
-    config["destinations"][0]["rpm_limit"] = json!(2);
+    // 1 → 2 RPM 保留首发的 60 秒 TAT，扣除 30 秒容差后仍需等待。
+    // 解除目的地限额，让配置发布立即唤醒唯一的等待者。
+    config["destinations"] = json!([]);
     app.set_rpm(&config).await?;
     let (accepted, ()) =
         tokio::try_join!(async { anyhow::Ok(waiting.await?) }, serve_one(&mut worker))?;

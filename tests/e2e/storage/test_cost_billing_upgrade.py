@@ -115,6 +115,10 @@ def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
 
         if backend == "postgres":
             database = migrate()
+            with fixture_database(backend, sqlite_path, database["url"]) as connection:
+                assert connection.execute(
+                    "SELECT rpm_limit FROM providers WHERE id = 'legacy-provider'"
+                ).fetchone() == (None,)
         process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
         wait_until_ready(base + "/api/v1/auth/state")
         session = initialize_server(base, wait_for_setup_token(logs, process), database)
