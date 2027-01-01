@@ -17,6 +17,7 @@ import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import { toast } from 'svelte-sonner'
 
+import { hasPermission } from '#lib/session-permissions.js'
 import { adminPath } from '#lib/admin-workspace.js'
 import { selectedProjectPath } from '#lib/workspace-bookmarks.js'
 import { projectNavigation } from '#lib/project-navigation.js'
@@ -64,6 +65,8 @@ function detailPath(id: string) {
   return governance ? adminPath(`projects/${encodeURIComponent(id)}`) : selectedProjectPath(id, page.url.searchParams)
 }
 
+const capabilities = createQuery(() => capabilitiesQueryOptions())
+const canManage = $derived(hasPermission(capabilities.data, 'project:write'))
 let createOpen = $state(page.url.searchParams.get('create') === '1')
 let createName = $state('')
 let createDescription = $state('')
@@ -72,7 +75,7 @@ let creating = $state(false)
 let quota = $state(spendDraft())
 const spend = createSpendEditor(
   () => quota,
-  () => createOpen,
+  () => canManage && createOpen,
 )
 let createError = $state('')
 
@@ -86,7 +89,6 @@ const hasKeys = $derived(
   Boolean(deleteTarget?.api_key_count || conflict?.blockers.some((item) => item.kind === 'api_key')),
 )
 const extensions = ensureBuildExtensionsRegistered()
-const capabilities = createQuery(() => ({ ...capabilitiesQueryOptions(), enabled: !!conflict }))
 const extensionLinks = $derived.by(() => {
   if (!conflict || !deleteTarget) return []
   const tabs = extensions.activeProjectDetailTabs(capabilities.data?.capabilities ?? [])
@@ -208,7 +210,9 @@ async function confirmDelete(): Promise<void> {
 <svelte:head><title>{title} · Stravia</title></svelte:head>
 
 {#snippet createAction()}
-  <Button disabled={stale} onclick={openCreate}><PlusIcon data-icon="inline-start" />{m.projects_create()}</Button>
+  {#if canManage}<Button disabled={stale} onclick={openCreate}>
+      <PlusIcon data-icon="inline-start" />{m.projects_create()}
+    </Button>{/if}
 {/snippet}
 
 {#snippet projectActions(project: Project)}
@@ -278,7 +282,10 @@ async function confirmDelete(): Promise<void> {
     {:else if !projects.length && !projectsQuery.error}
       <Empty.Root class="mx-auto my-auto w-full max-w-xl border-0 py-10">
         <Empty.Header>
-          <Empty.Title>{m.projects_none_available()}</Empty.Title>
+          <Empty.Title>{canManage ? m.projects_none_available() : m.projects_request_access()}</Empty.Title>
+          {#if !canManage}<Button href={resolve('/account')} variant="outline">
+              {m.account_personal_settings()}
+            </Button>{/if}
         </Empty.Header>
       </Empty.Root>
     {:else if projects.length && !governance}
@@ -289,36 +296,38 @@ async function confirmDelete(): Promise<void> {
   </section>
 </RoutePage>
 
-<FormSheet
-  bind:open={createOpen}
-  title={m.projects_create()}
-  description={m.projects_create_description()}
-  draft={() => [createName, createDescription, createEnabled, quota]}
-  saving={creating}
-  error={createError}
-  submitLabel={m.projects_create()}
-  submitDisabled={stale || !!spend.issue}
-  onsubmit={submitCreate}>
-  <Field.Group>
-    <Field.Field>
-      <Field.Label for="project-create-name">{m.projects_name()}</Field.Label>
-      <Input id="project-create-name" bind:value={createName} placeholder={m.projects_name_placeholder()} required />
-    </Field.Field>
-    <Field.Field>
-      <Field.Label for="project-create-description">{m.projects_description_label()}</Field.Label>
-      <Textarea
-        id="project-create-description"
-        bind:value={createDescription}
-        placeholder={m.projects_description_placeholder()}
-        rows={3} />
-    </Field.Field>
-    <SpendFields id="project-create-spend" projectBudget bind:draft={quota} editor={spend} />
-    <div class="flex items-center justify-between gap-4 py-1">
-      <span class="text-sm font-medium">{m.common_enabled_status()}</span>
-      <Switch aria-label={m.common_enabled_status()} bind:checked={createEnabled} />
-    </div>
-  </Field.Group>
-</FormSheet>
+{#if canManage}
+  <FormSheet
+    bind:open={createOpen}
+    title={m.projects_create()}
+    description={m.projects_create_description()}
+    draft={() => [createName, createDescription, createEnabled, quota]}
+    saving={creating}
+    error={createError}
+    submitLabel={m.projects_create()}
+    submitDisabled={stale || !!spend.issue}
+    onsubmit={submitCreate}>
+    <Field.Group>
+      <Field.Field>
+        <Field.Label for="project-create-name">{m.projects_name()}</Field.Label>
+        <Input id="project-create-name" bind:value={createName} placeholder={m.projects_name_placeholder()} required />
+      </Field.Field>
+      <Field.Field>
+        <Field.Label for="project-create-description">{m.projects_description_label()}</Field.Label>
+        <Textarea
+          id="project-create-description"
+          bind:value={createDescription}
+          placeholder={m.projects_description_placeholder()}
+          rows={3} />
+      </Field.Field>
+      <SpendFields id="project-create-spend" projectBudget bind:draft={quota} editor={spend} />
+      <div class="flex items-center justify-between gap-4 py-1">
+        <span class="text-sm font-medium">{m.common_enabled_status()}</span>
+        <Switch aria-label={m.common_enabled_status()} bind:checked={createEnabled} />
+      </div>
+    </Field.Group>
+  </FormSheet>
+{/if}
 
 <AlertDialog.Root bind:open={deleteOpen} pending={deleting}>
   {#if deleteTarget}

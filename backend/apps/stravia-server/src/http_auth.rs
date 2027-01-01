@@ -166,6 +166,55 @@ fn route_param<'a>(params: &'a RawPathParams, name: &str) -> Option<&'a str> {
     (!value.trim().is_empty() && values.next().is_none()).then_some(value)
 }
 
+/// 在资源授权处绑定真实项目，避免预读密钥和写入之间发生改绑，跨项目操作逐端检查。
+struct ProjectRoutePolicy {
+    inner: Arc<dyn AdminAuthorizer>,
+    action: AdminAction,
+    path: String,
+}
+
+#[async_trait::async_trait]
+impl AdminAuthorizer for ProjectRoutePolicy {
+    fn allows_unfiltered_reports(&self, principal: &AdminPrincipal) -> bool {
+        self.inner.allows_unfiltered_reports(principal)
+    }
+
+    async fn authorize(
+        &self,
+        principal: &AdminPrincipal,
+        action: AdminAction,
+        resource: &AdminResourceRef<'_>,
+    ) -> Result<(), stravia_admin::identity::AuthorizationDenied> {
+        self.inner
+            .authorize(
+                principal,
+                self.action.clone(),
+                &AdminResourceRef {
+                    kind: "http_route",
+                    id: Some(&self.path),
+                    project_id: resource.project_id,
+                },
+            )
+            .await?;
+        self.inner.authorize(principal, action, resource).await
+    }
+}
+
+pub(crate) fn bind_project_route(
+    request: &mut Request,
+    inner: Arc<dyn AdminAuthorizer>,
+    action: AdminAction,
+) {
+    let policy = ProjectRoutePolicy {
+        inner,
+        action,
+        path: request.uri().path().to_owned(),
+    };
+    request
+        .extensions_mut()
+        .insert(Arc::new(policy) as Arc<dyn AdminAuthorizer>);
+}
+
 pub(crate) async fn require_admin(
     State(state): State<AdminHttpState>,
     mut request: Request,
@@ -278,6 +327,9 @@ pub(crate) async fn require_admin(
         .await
     {
         return response;
+    }
+    if let SessionAccess::ProjectWrite(_, action) = access {
+        bind_project_route(&mut request, state.authorizer.clone(), action);
     }
     request.extensions_mut().insert(principal.to_session());
     request.extensions_mut().insert(principal);

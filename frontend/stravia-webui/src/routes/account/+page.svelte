@@ -16,6 +16,9 @@ import ExperimentalFeaturesSettings from '#lib/components/settings/experimental-
 import SettingsSection from '@dawnroof/ui/components/settings-section'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
+import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
+
+const securitySlot = !isTauri && ensureBuildExtensionsRegistered().accountSecuritySlot
 const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: !isTauri }))
 </script>
 
@@ -40,7 +43,16 @@ const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: !isTauri }))
         retry={() => auth.refetch()}
         retrying={auth.isFetching} />
     {:else if auth.data}
-      <AccountCredentialsSettings username={auth.data.username?.trim() ?? ''} />
+      {@const username = auth.data.username?.trim() ?? ''}
+      {#if securitySlot}
+        {#await securitySlot() then slot}
+          <slot.default {username} />
+        {:catch}
+          <p role="alert">{m.error_reason_module_load()}</p>
+        {/await}
+      {:else}
+        <AccountCredentialsSettings {username} />
+      {/if}
     {/if}
   {/if}
   <CliDeviceSettings />

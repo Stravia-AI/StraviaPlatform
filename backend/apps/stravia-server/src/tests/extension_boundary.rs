@@ -26,7 +26,7 @@ struct ProjectAdmin;
 #[async_trait::async_trait]
 impl stravia_admin::identity::AdminAuthProvider for ProjectAdmin {
     fn session_cookie_names(&self) -> &[&str] {
-        &["custom_session"]
+        &["custom_session", "secondary_session"]
     }
     async fn authenticate(&self, token: &str) -> Result<AdminPrincipal, AuthError> {
         match token {
@@ -176,16 +176,19 @@ async fn session_cookie_fallback_stops_on_storage_failure_and_clears_root() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert!(
-            response
-                .headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .any(|value| {
-                    let value = value.to_str().unwrap();
-                    value.starts_with("custom_session=; Path=/;") && value.contains("Max-Age=0")
-                })
-        );
+        for name in ["custom_session", "secondary_session"] {
+            assert!(
+                response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .any(|value| {
+                        let value = value.to_str().unwrap();
+                        value.starts_with(&format!("{name}=; Path=/;"))
+                            && value.contains("Max-Age=0")
+                    })
+            );
+        }
     }
 }
 
@@ -257,6 +260,15 @@ async fn scoped_sessions_cannot_use_unfiltered_reports_even_with_global_opt_in()
         (Method::GET, "observations/interactions"),
         (Method::GET, "observations/events"),
         (Method::GET, "observations/interactions?project_id=default"),
+        (Method::POST, "api-keys?project_id=default"),
+        (Method::PATCH, "api-keys/missing?project_id=default"),
+        (Method::DELETE, "api-keys/missing?project_id=default"),
+        (Method::POST, "api-keys/missing/rotate?project_id=default"),
+        (Method::POST, "api-keys/missing/reveal?project_id=default"),
+        (
+            Method::POST,
+            "api-keys/missing/spend/reset?project_id=default",
+        ),
         (Method::DELETE, "projects/proj_a"),
         (Method::PATCH, "projects/proj_a"),
         (Method::POST, "projects/proj_a/spend/reset"),
@@ -282,6 +294,67 @@ async fn scoped_sessions_cannot_use_unfiltered_reports_even_with_global_opt_in()
             "{path}"
         );
     }
+}
+
+#[tokio::test]
+async fn site_redirects_preserve_raw_query_and_only_accept_static_local_paths() {
+    for path in [
+        "relative",
+        "https://invalid.test",
+        "//invalid.test",
+        "/\\invalid.test",
+        "/%2fexample",
+        "/a\r\nheader",
+        "/../target",
+        "/{id}",
+        "/x?y",
+        "/x#y",
+    ] {
+        assert!(
+            MountedHttpRoutes::default()
+                .with_site_redirect(path, "/target")
+                .is_err()
+        );
+        assert!(
+            MountedHttpRoutes::default()
+                .with_site_redirect("/source", path)
+                .is_err()
+        );
+    }
+    for path in ["/api/v1/status", "/v1/models", "/worker/state", "/source"] {
+        assert!(
+            MountedHttpRoutes::default()
+                .with_site_redirect(path, "/source")
+                .is_err()
+        );
+    }
+    let routes = MountedHttpRoutes::default()
+        .with_site_redirect("/source", "/target")
+        .unwrap();
+    assert!(
+        routes
+            .clone()
+            .with_site_redirect("/source", "/other")
+            .is_err()
+    );
+    let (app, _, _dir) = desktop_gateway_and_token(routes).await;
+    for query in ["", "?a=1&a=%2B+%20&next=%2Fitem%3Fx%3D1"] {
+        let request = Request::get(format!("/source{query}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/target{query}")
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let request = Request::post("/source").body(Body::empty()).unwrap();
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
 }
 
 #[tokio::test]

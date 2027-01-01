@@ -56,7 +56,7 @@ pub mod workers;
 
 pub use runtime::{AdminRuntime, GatewayAdminExt, GatewayBuilderAdminExt, PreparedGatewayAdminExt};
 
-pub use api_keys::{CreateManagedApiKey, KeyOwnership, OperationCommitted};
+pub use api_keys::{ApiKeyAccess, CreateManagedApiKey, KeyOwnership, OperationCommitted};
 pub use money::{ProviderCostPlanInput, provider_cost_plan_value};
 pub use oauth::ProviderOAuthSave;
 pub use projects::{ProjectCommitted, ProjectModel};

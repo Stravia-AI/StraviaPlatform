@@ -8,6 +8,10 @@ use stravia_core::runtime_resources::{ResourceRange, ResourceSnapshot};
 mod schema;
 use super::plugin_output::scrub_report;
 use schema::StatsData;
+use stravia_admin::{
+    ApiKeyAccess,
+    identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef},
+};
 
 pub(super) fn operations() -> OperationRegistry {
     let mut registry = OperationRegistry::default();
@@ -144,11 +148,57 @@ async fn get_status() -> Json<GatewayStatus> {
 #[derive(Clone)]
 pub(super) struct CapabilityContext(pub Arc<dyn CapabilityProvider>, pub &'static str);
 
+#[derive(Deserialize)]
+struct PermissionQuery {
+    project_id: Option<String>,
+}
+
 #[utoipa::path(get, path="/capabilities", operation_id="system_capabilities", summary="Show edition and enabled features",
+    params(("project_id"=Option<String>,Query)),
     responses((status=200, description="Current snapshot", body=schema::CapabilitiesResponse), (status="default", description="Request failed", body=ErrorEnvelope)))]
 async fn capabilities(
     Extension(CapabilityContext(provider, auth_mode)): Extension<CapabilityContext>,
+    Extension(user): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
+    Query(query): Query<PermissionQuery>,
 ) -> Json<CapabilitiesResponse> {
+    let project_id = query.project_id.as_deref();
+    let mut permissions = Vec::new();
+    // 仅作界面提示；各请求仍按实际目标重新授权。
+    for (name, kind, action, scope) in [
+        ("platform:manage", "platform", AdminAction::Write, None),
+        ("project:write", "project", AdminAction::Write, None),
+        ("provider:manage", "provider", AdminAction::Write, None),
+        (
+            "observation:read",
+            "observation",
+            AdminAction::Read,
+            project_id,
+        ),
+        ("api_key:read", "api_key", AdminAction::Read, project_id),
+        (
+            "own_api_key:read",
+            "own_api_key",
+            AdminAction::Read,
+            project_id,
+        ),
+    ] {
+        if (scope.is_some() || user.project_scopes.is_none())
+            && cli::allows_resource(
+                &user,
+                authorizer.as_ref(),
+                action,
+                &AdminResourceRef {
+                    kind,
+                    project_id: scope,
+                    id: None,
+                },
+            )
+            .await
+        {
+            permissions.push(name.to_string());
+        }
+    }
     let mut snapshot = provider.capabilities();
     if let Some(reason) = &mut snapshot.degraded_reason {
         scrub_report(reason);
@@ -164,6 +214,7 @@ async fn capabilities(
         capabilities,
         degraded_reason: snapshot.degraded_reason,
         auth_mode: auth_mode.to_string(),
+        permissions,
     })
 }
 
@@ -464,14 +515,29 @@ struct SubjectStatsParams {
     params(SubjectStatsParams), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::ApiKeyStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
 async fn stats_by_api_key(
     State(gw): State<Gateway>,
+    Extension(user): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(params): Query<SubjectStatsParams>,
 ) -> impl IntoResponse {
     let (window, id) = match params.window_and_project() {
         Ok(v) => v,
         Err(e) => return stats_error(e.into()),
     };
+    let access = match ApiKeyAccess::authorize(
+        &user,
+        authorizer.as_ref(),
+        AdminAction::Read,
+        id,
+        None,
+    )
+    .await
+    {
+        Ok(access) => access,
+        Err(denied) => return err(denied.into()),
+    };
     match gw.admin().get_stats_by_api_key(window, id).await {
         Ok(mut data) => {
+            data.retain(|row| access.includes(&user, row.owner_user_id.as_deref()));
             for row in &mut data {
                 scrub_report(&mut row.api_key_id);
                 scrub_report(&mut row.api_key_name);

@@ -83,6 +83,43 @@ describe('WebUiExtensionRegistry', () => {
     expect(registry.listModuleIds()).toEqual([])
   })
 
+  test('authentication slots are unique and permission gates require a snapshot', () => {
+    const registry = new WebUiExtensionRegistry()
+    const load = () => Promise.resolve({ default: dummyComponent })
+    registry.register({
+      id: 'identity',
+      loginView: load,
+      accountSecuritySlot: load,
+      navItems: [
+        {
+          id: 'tools',
+          capability: 'tools',
+          section: 'system',
+          label: () => 'Tools',
+          href: '/ext/tools',
+          permitted: (data) => data.permissions?.includes('platform:manage') === true,
+        },
+      ],
+    })
+    expect(registry.loginView).toBe(load)
+    expect(registry.accountSecuritySlot).toBe(load)
+    expect(() => registry.register({ id: 'other', loginView: load })).toThrow('loginView')
+    expect(() => registry.register({ id: 'other', accountSecuritySlot: load })).toThrow('accountSecuritySlot')
+    const snapshot = {
+      edition: 'ce' as const,
+      capabilities: ['tools'],
+      auth_mode: 'custom',
+      license_tier: null,
+      license_status: null,
+      degraded_reason: null,
+    }
+    expect(registry.activeNavItems(['tools'])).toEqual([])
+    expect(registry.activeNavItems(['tools'], 'system', snapshot)).toEqual([])
+    expect(
+      registry.activeNavItems(['tools'], 'system', { ...snapshot, permissions: ['platform:manage'] }),
+    ).toHaveLength(1)
+  })
+
   test('desktop startup can resolve a gate before capabilities are available', () => {
     const registry = new WebUiExtensionRegistry()
     registry.register({ id: 'other' })

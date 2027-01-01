@@ -50,8 +50,15 @@ export const adminIdentityQuery = {
 
 export const capabilitiesQueryKey = ['capabilities'] as const
 
-export function capabilitiesQueryOptions() {
-  return { queryKey: capabilitiesQueryKey, queryFn: capabilities.get, staleTime: 60_000, retry: false }
+export function capabilitiesQueryOptions(projectId?: string) {
+  return {
+    queryKey: projectId ? ([...capabilitiesQueryKey, projectId] as const) : capabilitiesQueryKey,
+    queryFn: projectId
+      ? () => readReport(systemCapabilities({ ...adminSdk, query: { project_id: projectId } }), reports.capabilities)
+      : capabilities.get,
+    staleTime: 60_000,
+    retry: false,
+  }
 }
 
 export function productUpdateNotesQueryOptions(

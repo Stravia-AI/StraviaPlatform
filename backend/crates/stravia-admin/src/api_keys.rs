@@ -32,46 +32,92 @@ pub struct CreateManagedApiKey {
     pub input: CreateApiKey,
 }
 
+/// 项目级密钥授权。个人范围必须在分页、投影或变更前核对不可变归属。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ApiKeyAccess {
+    All,
+    Own,
+}
+
+impl ApiKeyAccess {
+    pub async fn authorize(
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        action: AdminAction,
+        project: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<Self, AuthorizationDenied> {
+        if principal.user_id.trim().is_empty()
+            || principal
+                .project_scopes
+                .as_ref()
+                .is_some_and(|ids| !ids.iter().any(|p| Some(p.as_str()) == project))
+        {
+            return Err(AuthorizationDenied::forbidden(
+                "forbidden",
+                "Project access required",
+            ));
+        }
+        let resource = AdminResourceRef {
+            kind: "api_key",
+            id,
+            project_id: project,
+        };
+        if authorizer
+            .authorize(principal, action.clone(), &resource)
+            .await
+            .is_ok()
+        {
+            return Ok(Self::All);
+        }
+        authorizer
+            .authorize(
+                principal,
+                action,
+                &AdminResourceRef {
+                    kind: "own_api_key",
+                    ..resource
+                },
+            )
+            .await?;
+        Ok(Self::Own)
+    }
+
+    pub fn includes(self, principal: &AdminPrincipal, owner: Option<&str>) -> bool {
+        self == Self::All || owner == Some(principal.user_id.as_str())
+    }
+}
+
 async fn authorize_key_write(
     principal: &AdminPrincipal,
     authorizer: &dyn AdminAuthorizer,
     action: AdminAction,
     id: Option<&str>,
     project_id: &str,
-    ownership: KeyOwnership,
-) -> Result<(), AuthorizationDenied> {
-    if principal.user_id.trim().is_empty()
-        || principal
-            .project_scopes
-            .as_ref()
-            .is_some_and(|scopes| !scopes.iter().any(|p| p == project_id))
-    {
-        return Err(AuthorizationDenied::forbidden(
-            "forbidden",
-            "Project access required",
-        ));
+    owner: Option<&str>,
+) -> anyhow::Result<ApiKeyAccess> {
+    let access =
+        ApiKeyAccess::authorize(principal, authorizer, action, Some(project_id), id).await?;
+    if !access.includes(principal, owner) {
+        if id.is_some() {
+            return Err(crate::AdminError::missing_api_key().into());
+        }
+        return Err(key_denied());
     }
-    let resource = AdminResourceRef {
-        kind: "api_key",
-        id,
-        project_id: Some(project_id),
-    };
-    authorizer.authorize(principal, action, &resource).await?;
-    authorize_ownership(principal, authorizer, &resource, ownership).await
-}
-
-async fn authorize_ownership(
-    principal: &AdminPrincipal,
-    authorizer: &dyn AdminAuthorizer,
-    resource: &AdminResourceRef<'_>,
-    ownership: KeyOwnership,
-) -> Result<(), AuthorizationDenied> {
-    if ownership == KeyOwnership::Shared {
+    if owner.is_none() {
         authorizer
-            .authorize(principal, AdminAction::ManageSecurity, resource)
+            .authorize(
+                principal,
+                AdminAction::ManageSecurity,
+                &AdminResourceRef::project_scoped("api_key", id, project_id),
+            )
             .await?;
     }
-    Ok(())
+    Ok(access)
+}
+
+fn key_denied() -> anyhow::Error {
+    AuthorizationDenied::forbidden("forbidden", "API key management required").into()
 }
 
 pub use stravia_core::admin_seam::OperationCommitted;
@@ -207,16 +253,23 @@ impl AdminService {
         let project_id = self
             .resolve_project_id_for_api_key(input.project_id.as_deref())
             .await?;
-        authorize_key_write(
+        let owner = (ownership == KeyOwnership::Personal).then_some(principal.user_id.as_str());
+        let access = authorize_key_write(
             principal,
             authorizer,
             AdminAction::Write,
             None,
             &project_id,
-            ownership,
+            owner,
         )
         .await?;
-        let owner = (ownership == KeyOwnership::Personal).then_some(principal.user_id.as_str());
+        if access == ApiKeyAccess::Own
+            && (input.history_recall_enabled
+                || input.transparent_injection_enabled
+                || input.spend_reset_policy.is_some())
+        {
+            return Err(key_denied());
+        }
         self.create_key_for(project_id, owner, input).await
     }
 
@@ -309,27 +362,15 @@ impl AdminService {
             .await
             .context(RevealReadFailed)?
             .with_context(crate::AdminError::missing_api_key)?;
-        if principal.user_id.trim().is_empty()
-            || principal
-                .project_scopes
-                .as_ref()
-                .is_some_and(|ids| !ids.contains(&key.project_id))
-        {
-            return Err(
-                AuthorizationDenied::forbidden("forbidden", "Project access required").into(),
-            );
-        }
-        authorizer
-            .authorize(
-                principal,
-                AdminAction::ManageSecurity,
-                &AdminResourceRef {
-                    kind: "api_key",
-                    id: Some(id),
-                    project_id: Some(&key.project_id),
-                },
-            )
-            .await?;
+        authorize_key_write(
+            principal,
+            authorizer,
+            AdminAction::RevealCredentials,
+            Some(id),
+            &key.project_id,
+            key.owner_user_id.as_deref(),
+        )
+        .await?;
         Ok(key)
     }
 
@@ -360,29 +401,51 @@ impl AdminService {
         if scope.is_some() {
             check_project_binding(&current.project_id, input.project_id.as_deref())?;
         }
-        let ownership = KeyOwnership::of(&current);
-        authorize_key_write(
+        let owner = current.owner_user_id.as_deref();
+        let access = authorize_key_write(
             principal,
             authorizer,
             AdminAction::Write,
             Some(id),
             &current.project_id,
-            ownership,
+            owner,
         )
         .await?;
+        // 自助操作只允许重命名或轮换；其他字段即使显式清空也不能覆盖管理设置。
+        if access == ApiKeyAccess::Own
+            && !matches!(
+                &input,
+                UpdateApiKey {
+                    name: _,
+                    key: _,
+                    project_id: None,
+                    rpm_limit: None,
+                    spend_limit: None,
+                    spend_reset_policy: None,
+                    is_enabled: None,
+                    transparent_injection_enabled: None,
+                    history_recall_enabled: None,
+                    expires_at: None,
+                }
+            )
+        {
+            return Err(key_denied());
+        }
         if let Some(target) = input.project_id.as_deref().map(str::trim)
             && target != current.project_id
             && !target.is_empty()
-        {
-            authorize_key_write(
+            && authorize_key_write(
                 principal,
                 authorizer,
                 AdminAction::Write,
                 Some(id),
                 target,
-                ownership,
+                owner,
             )
-            .await?;
+            .await?
+                != ApiKeyAccess::All
+        {
+            return Err(key_denied());
         }
         self.persist_key_update(save, current, input).await
     }
@@ -475,15 +538,19 @@ impl AdminService {
     ) -> anyhow::Result<()> {
         let current = self.scoped_api_key(id, scope).await?;
         if let Some((principal, authorizer)) = actor {
-            authorize_key_write(
+            let reset = action == AdminAction::Write;
+            let access = authorize_key_write(
                 principal,
                 authorizer,
                 action,
                 Some(id),
                 &current.project_id,
-                KeyOwnership::of(&current),
+                current.owner_user_id.as_deref(),
             )
             .await?;
+            if reset && access == ApiKeyAccess::Own {
+                return Err(key_denied());
+            }
         }
         Ok(())
     }

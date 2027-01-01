@@ -54,6 +54,8 @@ pub struct CapabilitiesResponse {
     pub capabilities: Vec<String>,
     pub degraded_reason: Option<String>,
     pub auth_mode: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
 }
 
 /// Supplies edition, license status, and active capability keys to `/api/v1/capabilities`.
@@ -128,6 +130,38 @@ pub enum AdminRouteScope {
     },
 }
 
+/// 只接受已验证的站内静态路径，不提供任意根路由或跨站跳转。
+#[derive(Clone, Default)]
+pub struct SiteRedirects(std::collections::BTreeMap<String, String>);
+
+impl SiteRedirects {
+    pub(crate) fn mount(self, mut app: Router) -> Router {
+        use axum::{
+            http::{StatusCode, Uri, header},
+            routing::get,
+        };
+        for (from, to) in self.0 {
+            app = app.route(
+                &from,
+                get(move |uri: Uri| async move {
+                    let location = match uri.query() {
+                        Some(query) => format!("{to}?{query}"),
+                        None => to,
+                    };
+                    (
+                        StatusCode::FOUND,
+                        [
+                            (header::LOCATION, location),
+                            (header::CACHE_CONTROL, "no-store".to_owned()),
+                        ],
+                    )
+                }),
+            );
+        }
+        app
+    }
+}
+
 /// 本次启动的 HTTP 装配结果。自定义验证器必须接受本地签发的原生管理会话。
 #[derive(Clone, Default)]
 pub struct MountedHttpRoutes {
@@ -138,9 +172,36 @@ pub struct MountedHttpRoutes {
     pub extra_admin_routes: Option<Router<Gateway>>,
     pub scoped_admin_routes: Vec<(AdminRouteScope, Router<Gateway>)>,
     pub extra_public_routes: Option<Router<Gateway>>,
+    pub site_redirects: SiteRedirects,
 }
 
 impl MountedHttpRoutes {
+    /// GET/HEAD 使用 302 跳转并原样保留查询串。来源不能覆盖协议或管理接口。
+    pub fn with_site_redirect(mut self, from_path: &str, to_path: &str) -> anyhow::Result<Self> {
+        for path in [from_path, to_path] {
+            anyhow::ensure!(
+                path.starts_with('/')
+                    && !path.contains("//")
+                    && path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+                    && !path.split('/').any(|segment| matches!(segment, "." | "..")),
+                "expected a static site path"
+            );
+        }
+        anyhow::ensure!(
+            !crate::is_reserved_api_namespace(from_path) && from_path != to_path,
+            "invalid site redirect source"
+        );
+        anyhow::ensure!(
+            self.site_redirects
+                .0
+                .insert(from_path.into(), to_path.into())
+                .is_none(),
+            "duplicate site redirect"
+        );
+        Ok(self)
+    }
     /// 在挂载前校验扩展与内置操作的冲突，共用管理鉴权、CLI 目录和 OpenAPI。
     pub fn with_extra_operations(
         mut self,

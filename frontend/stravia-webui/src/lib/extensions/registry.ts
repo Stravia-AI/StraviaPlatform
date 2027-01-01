@@ -103,6 +103,7 @@ export interface ExtensionNavItem {
   id: string
   capability: ExtensionCapabilityRequirement
   section: ExtensionNavSection
+  permitted?: (snapshot: Readonly<CapabilitiesResponse>) => boolean
   href: string
   label: () => string
   badge?: () => string
@@ -191,8 +192,20 @@ export interface ProjectDetailTabContribution {
   component: Loader<ProjectDetailTabSlotProps>
 }
 
+export interface LoginViewProps {
+  cliQuery: string | null
+  projectReturn: string | undefined
+  onSignedIn: () => Promise<void>
+}
+
+export interface AccountSecurityProps {
+  username: string
+}
+
 export interface WebUiExtensionModule {
   id: string
+  loginView?: Loader<LoginViewProps>
+  accountSecuritySlot?: Loader<AccountSecurityProps>
   /** Mounted alongside desktop startup before storage is ready. Render an overlay only while awaiting input. */
   desktopFirstRunGate?: Component
   navItems?: readonly ExtensionNavItem[]
@@ -262,8 +275,9 @@ export class WebUiExtensionRegistry {
   #modules = new Map<string, WebUiExtensionModule>()
 
   register(module: WebUiExtensionModule): void {
-    if (module.desktopFirstRunGate && this.desktopFirstRunGate && !this.#modules.get(module.id)?.desktopFirstRunGate) {
-      throw new Error('A desktopFirstRunGate is already registered')
+    for (const key of ['desktopFirstRunGate', 'loginView', 'accountSecuritySlot'] as const) {
+      if (module[key] && this[key] && !this.#modules.get(module.id)?.[key])
+        throw new Error(`A ${key} is already registered`)
     }
     for (const route of module.publicRoutes ?? []) {
       if (route.matchPrefix && !/^(?:\/[a-zA-Z0-9_-]+)+$/.test(route.pattern)) {
@@ -279,6 +293,16 @@ export class WebUiExtensionRegistry {
 
   clear(): void {
     this.#modules.clear()
+  }
+
+  get loginView(): WebUiExtensionModule['loginView'] {
+    for (const mod of this.#modules.values()) if (mod.loginView) return mod.loginView
+    return undefined
+  }
+
+  get accountSecuritySlot(): WebUiExtensionModule['accountSecuritySlot'] {
+    for (const mod of this.#modules.values()) if (mod.accountSecuritySlot) return mod.accountSecuritySlot
+    return undefined
   }
 
   get desktopFirstRunGate(): Component | undefined {
@@ -300,13 +324,18 @@ export class WebUiExtensionRegistry {
     return capability.some((cap) => active.has(cap))
   }
 
-  activeNavItems(capabilities: readonly string[], section?: ExtensionNavSection): ExtensionNavItem[] {
+  activeNavItems(
+    capabilities: readonly string[],
+    section?: ExtensionNavSection,
+    snapshot?: Readonly<CapabilitiesResponse>,
+  ): ExtensionNavItem[] {
     const active = new Set(capabilities)
     const items: ExtensionNavItem[] = []
     for (const mod of this.#modules.values()) {
       for (const item of mod.navItems ?? []) {
         if (!matchesCapability(active, item.capability)) continue
         if (section && item.section !== section) continue
+        if (item.permitted && (!snapshot || !item.permitted(snapshot))) continue
         items.push(item)
       }
     }

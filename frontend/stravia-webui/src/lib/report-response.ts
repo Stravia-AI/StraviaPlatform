@@ -174,6 +174,7 @@ export const reports = {
   capabilities: shape<Api.CapabilitiesResponse>({
     edition: choice('ce', 'commercial'),
     auth_mode: text,
+    permissions: optional(nullable(list(text))),
     capabilities: list(text),
     degraded_reason: nullable(text),
     license_tier: nullable(choice('pro', 'enterprise')),

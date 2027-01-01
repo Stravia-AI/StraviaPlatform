@@ -496,7 +496,13 @@ pub(in crate::admin_routes) async fn authorize(
             };
             let mut route = AdminResourceRef::new("http_route", Some(request.uri().path()));
             route.project_id = project.as_deref();
-            if flow
+            if request.method() == axum::http::Method::POST && operation.observation() {
+                crate::http_auth::bind_project_route(
+                    &mut request,
+                    flow.state.authorizer.clone(),
+                    action,
+                );
+            } else if flow
                 .state
                 .authorizer
                 .authorize(&user, action, &route)

@@ -315,11 +315,11 @@ fn create_router_inner(
         public_api = public_api.merge(flow.client(catalog.clone()));
         static_routes = static_routes
             .layer(Extension(grants.clone()))
-            .layer(Extension(auth_state.authorizer.clone()))
             .layer(middleware::from_fn_with_state(
                 (flow, catalog.clone()),
                 cli::step_up::authorize,
-            ));
+            ))
+            .layer(Extension(auth_state.authorizer.clone()));
         public_api = public_api.merge(cli_tools::router(grants.clone(), gateway.clone()));
         if auth_state.mode == crate::AdminMode::Server {
             let flow = stravia_admin::identity::cli::device::DeviceFlow::new(grants.clone());

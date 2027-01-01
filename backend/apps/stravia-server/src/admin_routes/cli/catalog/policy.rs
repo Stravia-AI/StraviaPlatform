@@ -59,7 +59,7 @@ impl Registered {
     pub(super) fn diagnostic(&self) -> bool {
         self.profile() == Profile::Diagnostic
     }
-    pub(super) fn observation(&self) -> bool {
+    pub(in crate::admin_routes::cli) fn observation(&self) -> bool {
         self.profile() == Profile::Observation
     }
     pub(super) fn personal(&self) -> bool {

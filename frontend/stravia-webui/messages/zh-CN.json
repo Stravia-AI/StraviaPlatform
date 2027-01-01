@@ -4822,6 +4822,7 @@
   "projects_load_failed": "无法加载项目。",
   "projects_all": "全部项目",
   "projects_unavailable": "此项目已无法访问，请选择其他项目。",
+  "projects_request_access": "暂无可访问的项目，请联系管理员开通访问权限。",
   "projects_none_available": "暂无可访问的项目。请新建项目或联系管理员获取访问权限。",
   "projects_recent": "最近访问",
   "projects_switch": "切换项目",

@@ -40,7 +40,8 @@ import type { DesktopStartupState } from '#lib/desktop-startup.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localeState } from '#lib/localization.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
-import { admin, adminIdentityQuery, isTauri } from '#lib/admin-client.js'
+import { admin, adminIdentityQuery, capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
+import { hasPermission } from '#lib/session-permissions.js'
 import { getAuthState, restoreAuthentication } from '#lib/auth.js'
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
 
@@ -138,6 +139,9 @@ $effect(() => {
 
   void (async () => {
     try {
+      if (!isTauri && !hasPermission(await queryClient.fetchQuery(capabilitiesQueryOptions()), 'platform:manage'))
+        return
+      if (!active) return
       await updates.load(controller.signal)
       if (!active) return
 
@@ -230,7 +234,8 @@ function startApplication() {
       if (
         (state.mode === 'desktop' ||
           ((state.mode === 'server' || state.mode === 'unavailable') && state.authenticated)) &&
-        (authenticationPage || setupPage)
+        (authenticationPage || setupPage) &&
+        !(authenticationPage && !desktop && extensions.loginView)
       ) {
         const cli = authenticationPage && !desktop && page.url.searchParams.get('cli')
         const destination = authenticationPage ? (page.state.projectReturn ?? '/') : '/'

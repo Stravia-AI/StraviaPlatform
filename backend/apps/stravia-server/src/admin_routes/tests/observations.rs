@@ -16,6 +16,11 @@ async fn observation_scope_is_identical_for_cookie_and_oauth() -> anyhow::Result
             resource: &AdminResourceRef<'_>,
         ) -> Result<(), AuthorizationDenied> {
             if action != AdminAction::Read
+                || (resource.kind == "http_route"
+                    && resource
+                        .id
+                        .is_some_and(|path| path.ends_with("/interactions/changes"))
+                    && resource.project_id != Some("default"))
                 || (resource.kind == "observation"
                     && (resource.project_id != Some("default") || resource.id == Some("denied")))
             {
