@@ -359,7 +359,9 @@ function startApplication() {
           class: 'pointer-events-none',
           classes: { actionButton: 'pointer-events-auto', cancelButton: 'pointer-events-auto' },
         }} />
-      {#if authReady}
+      {#if authReady && !isTauri && page.route.id === '/login'}
+        <div class="min-h-dvh w-full">{@render children()}</div>
+      {:else if authReady}
         <ModelChangesSheet bind:this={modelChanges} />
         <ProductUpdateOverlay />
         {#if isTauri}<DesktopCliApproval />{/if}

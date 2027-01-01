@@ -148,7 +148,7 @@
     padding: 0;
     width: 100%;
   }
-  .auth-page > [data-variant='slit'] {
+  .shell-standalone .auth-page > [data-variant='slit'] {
     min-height: calc(100dvh - var(--shell-titlebar-height));
   }
 }
