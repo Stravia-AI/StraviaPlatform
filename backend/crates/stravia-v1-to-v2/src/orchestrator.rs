@@ -452,7 +452,17 @@ async fn migrate_copy(
         tokio::select! {
             Some((completed, total, label))=receiver.recv()=>progress.emit(SqliteUpgrade,completed,total,label)?,
             result=&mut migration=>{
-                result.map_err(|_|unsupported("Incompatible SQLite history or failed upgrade to 0112"))?;
+                result.map_err(|error| {
+                    // SQLite 消息可能包含触发器文本或行数据，只记录数值错误码。
+                    if let Some(code) = error.downcast_ref::<sqlx::Error>()
+                        .and_then(sqlx::Error::as_database_error)
+                        .and_then(|db| db.code())
+                        .and_then(|code| code.parse::<i32>().ok())
+                    {
+                        tracing::warn!(sqlite_code = code, "SQLite snapshot upgrade failed");
+                    }
+                    unsupported("Incompatible SQLite history or failed upgrade to 0112")
+                })?;
                 break;
             }
         }

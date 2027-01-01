@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import subprocess
@@ -11,10 +12,9 @@ from urllib.parse import urlencode
 import pytest
 
 from tests.common.helpers import (
-    find_free_port, initialize_server, start_stravia_server, stop_stravia_server,
+    SERVER_STARTUP_TIMEOUT, find_free_port, initialize_server, start_stravia_server, stop_stravia_server,
     wait_for_setup_token, wait_until_ready,
 )
-from tests.e2e.admin.test_observations import _wait_for
 from tests.e2e.storage.conftest import REPO_ROOT, storage_harness_binary
 from tests.e2e.storage.test_cost_and_billing import admin
 
@@ -34,7 +34,7 @@ def fixture_database(backend, sqlite_path, dsn):
 
 def install_failure(connection, backend, model, name, message):
     # Faults belong only to isolated legacy fixtures. Startup and recovery use
-    # the real migrator; a second guard proves committed batches are not replayed.
+    # the real migrator; PostgreSQL also guards against replay of committed batches.
     if backend == "sqlite":
         connection.execute(f"""CREATE TRIGGER {name} BEFORE UPDATE ON provider_models
             WHEN OLD.model_id = '{model}' AND json_extract(OLD.snapshot_state,'$.type') = 'edited'
@@ -105,13 +105,28 @@ def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
                 with pytest.raises(RuntimeError, match="injected billing upgrade failure"):
                     migrate()
             else:
-                process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
-                _wait_for("second migration batch failure", lambda: any("injected billing upgrade failure" in line for line in logs), timeout=30)
-                stop_stravia_server(process, logs)
-                process = None
+                # SQLite upgrades a disposable snapshot, not the original database.
+                connection.close()
+                before = hashlib.sha256(sqlite_path.read_bytes()).digest()
+                failed = subprocess.run(
+                    [str(stravia_binary), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=SERVER_STARTUP_TIMEOUT, env={**os.environ, "NO_COLOR": "1"},
+                )
+                assert failed.returncode != 0
+                assert "Incompatible SQLite history or failed upgrade to 0112." in failed.stdout
+                assert f"sqlite_code={sqlite3.SQLITE_CONSTRAINT_TRIGGER}" in failed.stdout
+                assert "injected billing upgrade failure" not in failed.stdout
+                assert hashlib.sha256(sqlite_path.read_bytes()).digest() == before
+                assert not (tmp_path / "pg-state.json").exists()
+                assert not (tmp_path / "pg-data/18").exists()
+                assert not list(tmp_path.glob(".stravia-migrate-*"))
+                # Preserve the failed fixture's backup separately: removing the trigger
+                # changes the source, so the next snapshot requires its own archive.
+                (tmp_path / "stravia.db.v1.bak").rename(tmp_path / "faulted.db.v1.bak")
             with fixture_database(backend, sqlite_path, dsn) as connection:
                 remove_failure(connection, backend, "cost_upgrade_fault")
-                install_failure(connection, backend, "legacy-000", "cost_upgrade_replay_guard", "committed batch was retried")
+                if backend == "postgres":
+                    install_failure(connection, backend, "legacy-000", "cost_upgrade_replay_guard", "committed batch was retried")
 
         if backend == "postgres":
             database = migrate()
@@ -123,11 +138,20 @@ def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
         wait_until_ready(base + "/api/v1/auth/state")
         session = initialize_server(base, wait_for_setup_token(logs, process), database)
         env = {"admin": base, "auth": session.auth_headers()}
-        for model in ("legacy-000", "legacy-100", "legacy-200"):
+        models = ["legacy-000", "legacy-100", "legacy-200"]
+        if interrupted and backend == "sqlite":
+            assert (tmp_path / "pg-data/18/PG_VERSION").read_text().strip() == "18"
+            models = [f"legacy-{index:03}" for index in range(201)]
+            inventory = admin(env, "GET", "providers/legacy-provider/models")["items"]
+            assert sorted(row["id"] for row in inventory) == [*models, "local"]
+        for model in models:
             detail = admin(env, "GET", "providers/legacy-provider/model?" + urlencode({"model_id": model}))
             assert detail["metadata"]["name"] == "Administrator model"
             assert {"name", "reasoning_efforts", "cost.input", "cost.output", "cost.tiers"}.issubset(detail["pinned_fields"])
             assert detail["restorable_fields"] == []
+            if interrupted and backend == "sqlite":
+                cost = detail["metadata"]["cost"]
+                assert (cost["input"], cost["output"]) == ("1", "2")
         local = admin(env, "GET", "providers/legacy-provider/model?model_id=local")
         assert local["metadata"]["name"] == "Local model"
         assert local["pinned_fields"] == []
