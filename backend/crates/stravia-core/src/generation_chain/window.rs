@@ -260,6 +260,78 @@ pub(crate) fn project_history_boundaries_with_prefix(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VirtualWindow {
+    pub id: uuid::Uuid,
+    pub index: u64,
+}
+
+struct HashWriter(Sha256);
+impl Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl VirtualWindow {
+    pub(crate) fn root() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            index: 0,
+        }
+    }
+
+    /// Derive one virtual replacement identity from the entire verified
+    /// boundary proof. Equivalent registrations deliberately yield one ID;
+    /// record IDs, arrival order and provider session guesses are not inputs.
+    pub(crate) fn install(
+        self,
+        principal: &Principal,
+        boundary: &crate::compaction::ResolvedCompaction,
+    ) -> anyhow::Result<Self> {
+        if boundary.source_window != Some(self) {
+            anyhow::bail!("compaction source window does not match current window");
+        }
+        if boundary.source_history.is_none() {
+            anyhow::bail!("compaction source history proof is unavailable");
+        }
+        let index = self
+            .index
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("context window index overflow"))?;
+        let (window_hash, unit_count) =
+            canonical::history_context_hash_with_count(&boundary.window);
+        let mut writer = HashWriter(Sha256::new());
+        writer.0.update(b"stravia-virtual-context-window-v1\0");
+        serde_json::to_writer(
+            &mut writer,
+            &(
+                principal.continuation_key(),
+                self,
+                &boundary.source_generation_id,
+                boundary.source_history,
+                &boundary.target,
+                window_hash,
+                unit_count,
+            ),
+        )?;
+        let hash = writer.0.finalize();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&hash[..16]);
+        // RFC 9562 UUIDv8: application-defined SHA-256-based identity.
+        bytes[6] = (bytes[6] & 0x0f) | 0x80;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Ok(Self {
+            id: uuid::Uuid::from_bytes(bytes),
+            index,
+        })
+    }
+}
+
 #[cfg(test)]
 mod prefix_tests {
     use super::*;
@@ -331,77 +403,5 @@ mod prefix_tests {
             source_history_proof_with_prefix(&request, Some(&trigger)).items,
             1
         );
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct VirtualWindow {
-    pub id: uuid::Uuid,
-    pub index: u64,
-}
-
-struct HashWriter(Sha256);
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl VirtualWindow {
-    pub(crate) fn root() -> Self {
-        Self {
-            id: uuid::Uuid::new_v4(),
-            index: 0,
-        }
-    }
-
-    /// Derive one virtual replacement identity from the entire verified
-    /// boundary proof. Equivalent registrations deliberately yield one ID;
-    /// record IDs, arrival order and provider session guesses are not inputs.
-    pub(crate) fn install(
-        self,
-        principal: &Principal,
-        boundary: &crate::compaction::ResolvedCompaction,
-    ) -> anyhow::Result<Self> {
-        if boundary.source_window != Some(self) {
-            anyhow::bail!("compaction source window does not match current window");
-        }
-        if boundary.source_history.is_none() {
-            anyhow::bail!("compaction source history proof is unavailable");
-        }
-        let index = self
-            .index
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("context window index overflow"))?;
-        let (window_hash, unit_count) =
-            canonical::history_context_hash_with_count(&boundary.window);
-        let mut writer = HashWriter(Sha256::new());
-        writer.0.update(b"stravia-virtual-context-window-v1\0");
-        serde_json::to_writer(
-            &mut writer,
-            &(
-                principal.continuation_key(),
-                self,
-                &boundary.source_generation_id,
-                boundary.source_history,
-                &boundary.target,
-                window_hash,
-                unit_count,
-            ),
-        )?;
-        let hash = writer.0.finalize();
-        let mut bytes = [0u8; 16];
-        bytes.copy_from_slice(&hash[..16]);
-        // RFC 9562 UUIDv8: application-defined SHA-256-based identity.
-        bytes[6] = (bytes[6] & 0x0f) | 0x80;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        Ok(Self {
-            id: uuid::Uuid::from_bytes(bytes),
-            index,
-        })
     }
 }
