@@ -35,6 +35,91 @@ describe('WebUiExtensionRegistry', () => {
     )
   })
 
+  test('public prefixes only cover complete segments on the catch-all page', () => {
+    const registry = new WebUiExtensionRegistry()
+    const load = () => Promise.resolve({ default: dummyComponent })
+    const pattern = '/p'
+    registry.register({
+      id: 'sample',
+      publicRoutes: [
+        { id: 'root', pattern, matchPrefix: true, load },
+        { id: 'nested', pattern: `${pattern}/docs`, matchPrefix: true, load },
+        { id: 'exact', pattern: `${pattern}/:slug`, load },
+      ],
+    })
+    expect(registry.matchPublicRoute(pattern)?.route.id).toBe('root')
+    expect(registry.matchPublicRoute(`${pattern}/demo/login`)?.route.id).toBe('root')
+    expect(registry.matchPublicRoute(`${pattern}/docs/start`)?.route.id).toBe('nested')
+    expect(registry.matchPublicRoute(`${pattern}/docs`)?.route.id).toBe('exact')
+    for (const segment of ['.', '..', '%2e', '.%2E']) {
+      expect(registry.matchPublicRoute(`${pattern}/${segment}/admin`)).toBeNull()
+    }
+    registry.register({ id: 'tie', publicRoutes: [{ id: 'first', pattern, matchPrefix: true, load }] })
+    expect(registry.matchPublicRoute(pattern)?.route.id).toBe('first')
+    for (const path of ['/projects', '/providers', '/login', '/cli/authorize', '/setup', '/']) {
+      expect(registry.matchPublicRoute(path)).toBeNull()
+    }
+    for (const path of ['/login', '/cli/authorize', '/setup', '/admin']) {
+      registry.register({
+        id: 'collision',
+        publicRoutes: [{ id: 'collision', pattern: path, matchPrefix: true, load }],
+      })
+      expect(registry.matchPublicRoute(path, undefined, false)).toBeNull()
+    }
+  })
+
+  test('rejects unsafe public prefixes before registration', () => {
+    const registry = new WebUiExtensionRegistry()
+    for (const pattern of ['', '/', 'relative', '//host', '/a/..', '/a..b', '/%2e%2e', '/:any', '/a?b', '/a#b']) {
+      expect(() =>
+        registry.register({
+          id: 'unsafe',
+          publicRoutes: [
+            { id: 'bad', pattern, matchPrefix: true, load: () => Promise.resolve({ default: dummyComponent }) },
+          ],
+        }),
+      ).toThrow('Invalid public route prefix')
+    }
+    expect(registry.listModuleIds()).toEqual([])
+  })
+
+  test('authentication slots are unique and permission gates require a snapshot', () => {
+    const registry = new WebUiExtensionRegistry()
+    const load = () => Promise.resolve({ default: dummyComponent })
+    registry.register({
+      id: 'identity',
+      loginView: load,
+      accountSecuritySlot: load,
+      navItems: [
+        {
+          id: 'tools',
+          capability: 'tools',
+          section: 'system',
+          label: () => 'Tools',
+          href: '/ext/tools',
+          permitted: (data) => data.permissions?.includes('platform:manage') === true,
+        },
+      ],
+    })
+    expect(registry.loginView).toBe(load)
+    expect(registry.accountSecuritySlot).toBe(load)
+    expect(() => registry.register({ id: 'other', loginView: load })).toThrow('loginView')
+    expect(() => registry.register({ id: 'other', accountSecuritySlot: load })).toThrow('accountSecuritySlot')
+    const snapshot = {
+      edition: 'ce' as const,
+      capabilities: ['tools'],
+      auth_mode: 'custom',
+      license_tier: null,
+      license_status: null,
+      degraded_reason: null,
+    }
+    expect(registry.activeNavItems(['tools'])).toEqual([])
+    expect(registry.activeNavItems(['tools'], 'system', snapshot)).toEqual([])
+    expect(
+      registry.activeNavItems(['tools'], 'system', { ...snapshot, permissions: ['platform:manage'] }),
+    ).toHaveLength(1)
+  })
+
   test('desktop startup can resolve a gate before capabilities are available', () => {
     const registry = new WebUiExtensionRegistry()
     registry.register({ id: 'other' })

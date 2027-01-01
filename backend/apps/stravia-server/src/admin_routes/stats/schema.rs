@@ -57,6 +57,7 @@ pub(super) struct CapabilitiesResponse {
     #[schema(required)]
     degraded_reason: Option<String>,
     auth_mode: String,
+    permissions: Option<Vec<String>>,
 }
 
 #[derive(ToSchema)]

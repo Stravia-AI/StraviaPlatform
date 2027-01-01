@@ -8,6 +8,10 @@ use stravia_core::runtime_resources::{ResourceRange, ResourceSnapshot};
 mod schema;
 use super::plugin_output::scrub_report;
 use schema::StatsData;
+use stravia_admin::{
+    ApiKeyAccess,
+    identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef},
+};
 
 pub(super) fn operations() -> OperationRegistry {
     let mut registry = OperationRegistry::default();
@@ -144,11 +148,60 @@ async fn get_status() -> Json<GatewayStatus> {
 #[derive(Clone)]
 pub(super) struct CapabilityContext(pub Arc<dyn CapabilityProvider>, pub &'static str);
 
+#[derive(Deserialize)]
+struct PermissionQuery {
+    project_id: Option<String>,
+}
+
 #[utoipa::path(get, path="/capabilities", operation_id="system_capabilities", summary="Show edition and enabled features",
+    params(("project_id"=Option<String>,Query)),
     responses((status=200, description="Current snapshot", body=schema::CapabilitiesResponse), (status="default", description="Request failed", body=ErrorEnvelope)))]
 async fn capabilities(
     Extension(CapabilityContext(provider, auth_mode)): Extension<CapabilityContext>,
-) -> Json<CapabilitiesResponse> {
+    Extension(user): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
+    Query(query): Query<PermissionQuery>,
+) -> impl IntoResponse {
+    let project_id = query.project_id.as_deref();
+    if project_id.is_some_and(|id| id.trim().is_empty()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut permissions = Vec::new();
+    // 仅作界面提示；各请求仍按实际目标重新授权。
+    for (name, kind, action, scope) in [
+        ("platform:manage", "platform", AdminAction::Write, None),
+        ("project:write", "project", AdminAction::Write, None),
+        ("provider:manage", "provider", AdminAction::Write, None),
+        (
+            "observation:read",
+            "observation",
+            AdminAction::Read,
+            project_id,
+        ),
+        ("api_key:read", "api_key", AdminAction::Read, project_id),
+        (
+            "own_api_key:read",
+            "own_api_key",
+            AdminAction::Read,
+            project_id,
+        ),
+    ] {
+        if (scope.is_some() || user.project_scopes.is_none())
+            && cli::allows_resource(
+                &user,
+                authorizer.as_ref(),
+                action,
+                &AdminResourceRef {
+                    kind,
+                    project_id: scope,
+                    id: None,
+                },
+            )
+            .await
+        {
+            permissions.push(name.to_string());
+        }
+    }
     let mut snapshot = provider.capabilities();
     if let Some(reason) = &mut snapshot.degraded_reason {
         scrub_report(reason);
@@ -164,7 +217,9 @@ async fn capabilities(
         capabilities,
         degraded_reason: snapshot.degraded_reason,
         auth_mode: auth_mode.to_string(),
+        permissions,
     })
+    .into_response()
 }
 
 #[utoipa::path(get, path="/instance-window", operation_id="system_instance_window",
@@ -464,14 +519,17 @@ struct SubjectStatsParams {
     params(SubjectStatsParams), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::ApiKeyStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
 async fn stats_by_api_key(
     State(gw): State<Gateway>,
+    Extension(user): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(params): Query<SubjectStatsParams>,
 ) -> impl IntoResponse {
-    let (window, id) = match params.window_and_project() {
+    let (window, id, access) = match params.authorized_window(&user, authorizer.as_ref()).await {
         Ok(v) => v,
-        Err(e) => return stats_error(e.into()),
+        Err(response) => return response,
     };
     match gw.admin().get_stats_by_api_key(window, id).await {
         Ok(mut data) => {
+            data.retain(|row| access.includes(&user, row.owner_user_id.as_deref()));
             for row in &mut data {
                 scrub_report(&mut row.api_key_id);
                 scrub_report(&mut row.api_key_name);
@@ -486,17 +544,27 @@ async fn stats_by_api_key(
 }
 
 impl SubjectStatsParams {
-    fn window_and_project(&self) -> Result<(StatsWindow, Option<&str>), StatsQueryError> {
+    async fn authorized_window(
+        &self,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+    ) -> Result<(StatsWindow, Option<&str>, ApiKeyAccess), axum::response::Response> {
         let id = self.project_id.as_deref();
         if id.is_some_and(|id| id.is_empty() || id.contains(',')) {
-            return Err(StatsQueryError("expected one project_id"));
+            return Err(stats_error(
+                StatsQueryError("expected one project_id").into(),
+            ));
         }
+        let access = ApiKeyAccess::authorize(user, authorizer, AdminAction::Read, id, None)
+            .await
+            .map_err(|denied| err(denied.into()))?;
         Ok((
             StatsWindow {
                 start_at: self.start_at,
                 end_at: self.end_at,
             },
             id,
+            access,
         ))
     }
 }
@@ -505,14 +573,20 @@ impl SubjectStatsParams {
     params(SubjectStatsParams), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::UsageSourceStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
 async fn stats_by_source(
     State(gw): State<Gateway>,
+    Extension(user): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(params): Query<SubjectStatsParams>,
 ) -> impl IntoResponse {
-    let (window, id) = match params.window_and_project() {
+    let (window, id, access) = match params.authorized_window(&user, authorizer.as_ref()).await {
         Ok(v) => v,
-        Err(e) => return stats_error(e.into()),
+        Err(response) => return response,
     };
     match gw.admin().get_stats_by_source(window, id).await {
         Ok(mut data) => {
+            data.retain(|row| {
+                access.includes(&user, row.owner_user_id.as_deref())
+                    && (access == ApiKeyAccess::All || row.usage_source != "shared_key")
+            });
             for row in &mut data {
                 scrub_report(&mut row.usage_source);
                 if let Some(label) = &mut row.owner_user_id {

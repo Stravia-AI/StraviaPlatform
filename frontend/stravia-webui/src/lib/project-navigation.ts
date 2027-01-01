@@ -54,9 +54,10 @@ export function projectNavigation(
   route: ProjectRoute,
   view: string | null,
   tabs: readonly Pick<ProjectDetailTabContribution, 'view' | 'label' | 'badge'>[],
+  canObserve = true,
 ) {
   const items = [
-    ...tasks,
+    ...tasks.filter((item) => canObserve || item.task !== 'logs'),
     ...tabs.map((tab) => ({
       task: 'features',
       featureView: tab.view,

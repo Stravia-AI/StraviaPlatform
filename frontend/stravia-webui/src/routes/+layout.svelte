@@ -11,7 +11,7 @@ import { ModeWatcher } from 'mode-watcher'
 import { useShellAppearance } from '#lib/shell-appearance.svelte.js'
 import { provideDraftNavigation } from '#lib/draft-guard.svelte.js'
 import { personalSettings } from '#lib/personal-settings.svelte.js'
-import { onMount, type Snippet } from 'svelte'
+import { untrack, type Snippet } from 'svelte'
 import '../app.css'
 import '#lib/components/shell.css'
 import AppShell from '#lib/components/app-shell.svelte'
@@ -40,7 +40,8 @@ import type { DesktopStartupState } from '#lib/desktop-startup.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localeState } from '#lib/localization.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
-import { admin, adminIdentityQuery, isTauri } from '#lib/admin-client.js'
+import { admin, adminIdentityQuery, capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
+import { hasPermission } from '#lib/session-permissions.js'
 import { getAuthState, restoreAuthentication } from '#lib/auth.js'
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
 
@@ -79,7 +80,9 @@ afterNavigate(({ shallow, type }) => {
 
 let authReady = $state(false)
 const extensions = ensureBuildExtensionsRegistered()
-const matchedPublicRoute = $derived(extensions.matchPublicRoute(page.url.pathname))
+const matchedPublicRoute = $derived(
+  extensions.matchPublicRoute(page.url.pathname, undefined, page.route.id === '/[...path]'),
+)
 const isPublicExtensionRoute = $derived(matchedPublicRoute !== null)
 const isPublicAuthRoute = $derived(['/login', '/setup', '/cli/authorize'].includes(page.url.pathname))
 // The registry returns the same route object for parameter-only changes. Load once per matched route.
@@ -136,6 +139,9 @@ $effect(() => {
 
   void (async () => {
     try {
+      if (!isTauri && !hasPermission(await queryClient.fetchQuery(capabilitiesQueryOptions()), 'platform:manage'))
+        return
+      if (!active) return
       await updates.load(controller.signal)
       if (!active) return
 
@@ -170,7 +176,14 @@ if (browser) {
   experimentalFeatures.restore()
 }
 
-onMount(() => {
+// 公开页不启动管理会话；通过站内导航离开公开页时再启动。
+$effect(() => {
+  if (!isPublicExtensionRoute) return untrack(startApplication)
+})
+
+function startApplication() {
+  serverConnectionError = false
+  serverAuthenticationError = undefined
   let disposed = false
   let applicationInitializationStarted = false
   let disconnectDesktopStartup: (() => void) | undefined
@@ -185,11 +198,9 @@ onMount(() => {
   }
 
   const initializeAuth = async (desktop: boolean) => {
-    if (extensions.matchPublicRoute(window.location.pathname)) {
-      return false
-    }
     try {
       const state = await restoreAuthentication(await getAuthState())
+      if (disposed) return false
       if (state.authenticated && state.mode === 'server') {
         queryClient.setQueryData(adminIdentityQuery.queryKey, { username: state.username })
       }
@@ -223,7 +234,8 @@ onMount(() => {
       if (
         (state.mode === 'desktop' ||
           ((state.mode === 'server' || state.mode === 'unavailable') && state.authenticated)) &&
-        (authenticationPage || setupPage)
+        (authenticationPage || setupPage) &&
+        !(authenticationPage && !desktop && extensions.loginView)
       ) {
         const cli = authenticationPage && !desktop && page.url.searchParams.get('cli')
         const destination = authenticationPage ? (page.state.projectReturn ?? '/') : '/'
@@ -232,6 +244,7 @@ onMount(() => {
       }
       if (state.authenticated) await personalSettings.refresh()
     } catch (cause) {
+      if (disposed) return false
       if (desktop) {
         failDesktopStartup('session', 'frontend_auth_bootstrap_failed')
         return false
@@ -279,12 +292,6 @@ onMount(() => {
     }
   }
 
-  if (extensions.matchPublicRoute(window.location.pathname)) {
-    return () => {
-      disposed = true
-    }
-  }
-
   if (isTauri) void initializeDesktop()
   else {
     disconnectServerStartup = connectServerStartup(
@@ -301,10 +308,11 @@ onMount(() => {
 
   return () => {
     disposed = true
+    authReady = false
     disconnectDesktopStartup?.()
     disconnectServerStartup?.()
   }
-})
+}
 </script>
 
 <!-- beforeunload can still be cancelled by the user. Live chunks are already checkpointed locally. -->
@@ -351,7 +359,9 @@ onMount(() => {
           class: 'pointer-events-none',
           classes: { actionButton: 'pointer-events-auto', cancelButton: 'pointer-events-auto' },
         }} />
-      {#if authReady}
+      {#if authReady && !isTauri && page.route.id === '/login'}
+        <div class="min-h-dvh w-full">{@render children()}</div>
+      {:else if authReady}
         <ModelChangesSheet bind:this={modelChanges} />
         <ProductUpdateOverlay />
         {#if isTauri}<DesktopCliApproval />{/if}

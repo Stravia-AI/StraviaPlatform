@@ -25,7 +25,15 @@ struct ProjectAdmin;
 
 #[async_trait::async_trait]
 impl stravia_admin::identity::AdminAuthProvider for ProjectAdmin {
-    async fn authenticate(&self, _: &str) -> Result<AdminPrincipal, AuthError> {
+    fn session_cookie_names(&self) -> &[&str] {
+        &["custom_session", "secondary_session"]
+    }
+    async fn authenticate(&self, token: &str) -> Result<AdminPrincipal, AuthError> {
+        match token {
+            "expired" => return Err(AuthError::Unauthorized),
+            "unavailable" => return Err(AuthError::Storage(anyhow::anyhow!("unavailable"))),
+            _ => {}
+        }
         Ok(AdminPrincipal {
             user_id: "user".into(),
             session_id: "session".into(),
@@ -43,8 +51,9 @@ impl stravia_admin::identity::AdminAuthProvider for ProjectAdmin {
         unreachable!()
     }
 
-    async fn logout(&self, _: &str) -> Result<(), AuthError> {
-        unreachable!()
+    async fn logout(&self, session: &str) -> Result<(), AuthError> {
+        assert_eq!(session, "session");
+        Ok(())
     }
 
     async fn change_credentials(
@@ -54,7 +63,10 @@ impl stravia_admin::identity::AdminAuthProvider for ProjectAdmin {
         _: Option<&str>,
         _: Option<&str>,
     ) -> Result<CredentialChangeResult, AuthError> {
-        unreachable!()
+        Ok(CredentialChangeResult {
+            username: None,
+            sessions_revoked: true,
+        })
     }
 }
 
@@ -64,14 +76,24 @@ struct ResourcePolicy;
 impl AdminAuthorizer for ResourcePolicy {
     async fn authorize(
         &self,
-        _: &AdminPrincipal,
+        principal: &AdminPrincipal,
         action: AdminAction,
         target: &AdminResourceRef<'_>,
     ) -> Result<(), AuthorizationDenied> {
+        if target.kind == "report" {
+            assert_eq!(action, AdminAction::Read);
+            assert_eq!(target.project_id, None);
+            assert_eq!(target.id, Some("summary"));
+            assert!(!principal.is_instance_admin());
+            return Ok(());
+        }
         assert_eq!(action, AdminAction::Write);
         match target.kind {
             "http_route" => assert_eq!(target.id, Some("/global")),
-            "settings" => assert_eq!(target.project_id, None),
+            "settings" => {
+                assert_eq!(target.project_id, None);
+                assert!(principal.is_instance_admin());
+            }
             "widget" => {
                 assert!(matches!(target.project_id, Some("proj_a" | "proj_b")));
                 if target.id == Some("locked") {
@@ -83,6 +105,272 @@ impl AdminAuthorizer for ResourcePolicy {
         }
         Ok(())
     }
+}
+
+#[test]
+fn session_cookie_handles_split_fields_and_rejects_ambiguity() {
+    use crate::http_auth::cookie;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.append(
+        header::COOKIE,
+        "=bad; session= ; x_session=other".parse().unwrap(),
+    );
+    headers.append(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(b"note=\x80; session= padded==  ").unwrap(),
+    );
+    assert_eq!(cookie(&headers, ""), None);
+    assert_eq!(cookie(&headers, "session"), Some("padded=="));
+    headers.append(header::COOKIE, "session=second".parse().unwrap());
+    assert_eq!(cookie(&headers, "session"), None);
+    headers.insert(header::COOKIE, "session=one; session=two".parse().unwrap());
+    assert_eq!(cookie(&headers, "session"), None);
+}
+
+#[tokio::test]
+async fn session_cookie_fallback_stops_on_storage_failure_and_clears_root() {
+    let routes = MountedHttpRoutes::default().with_admin_auth_provider(Arc::new(ProjectAdmin));
+    let (app, token, _dir) = gateway_and_token(
+        routes,
+        AdminMode::Server,
+        AdminEntryPolicy::new(&[], &[]).unwrap(),
+    )
+    .await;
+    let request = |method, path: &str, first: &str| {
+        Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/auth/{path}"))
+            .extension(ConnectInfo("127.0.0.1:1".parse::<SocketAddr>().unwrap()))
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::http_auth::CSRF_HEADER, "1")
+            .header(
+                header::COOKIE,
+                format!(
+                    "custom_session={first}; {}={token}",
+                    crate::http_auth::ACCESS_COOKIE
+                ),
+            )
+            .body(Body::from(json!({"current_password":""}).to_string()))
+            .unwrap()
+    };
+    let failed = app
+        .clone()
+        .oneshot(request(Method::GET, "state", "unavailable"))
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let state = app
+        .clone()
+        .oneshot(request(Method::GET, "state", "expired"))
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(state.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(body["authenticated"], true);
+    for (method, path) in [(Method::POST, "logout"), (Method::PUT, "credentials")] {
+        let response = app
+            .clone()
+            .oneshot(request(method, path, "expired"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        for name in ["custom_session", "secondary_session"] {
+            assert!(
+                response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .any(|value| {
+                        let value = value.to_str().unwrap();
+                        value.starts_with(&format!("{name}=; Path=/;"))
+                            && value.contains("Max-Age=0")
+                    })
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_cookie_and_unscoped_resource_use_configured_providers() {
+    for custom in [false, true] {
+        let mut routes = MountedHttpRoutes::default().with_scoped_admin_routes(
+            AdminRouteScope::ResourcePolicy {
+                kind: "report",
+                id_param: Some("id"),
+            },
+            Router::new().route("/report/{id}", get(|| async { StatusCode::OK })),
+        );
+        if custom {
+            routes = routes
+                .with_admin_auth_provider(Arc::new(ProjectAdmin))
+                .with_admin_authorizer(Arc::new(ResourcePolicy));
+        }
+        let (app, token, _dir) = gateway_and_token(
+            routes,
+            AdminMode::Server,
+            AdminEntryPolicy::new(&[], &[]).unwrap(),
+        )
+        .await;
+        for name in ["custom_session", crate::http_auth::ACCESS_COOKIE] {
+            let request = Request::builder()
+                .uri("/api/v1/report/summary")
+                .extension(ConnectInfo("127.0.0.1:1".parse::<SocketAddr>().unwrap()))
+                .header(header::HOST, "localhost")
+                .header(header::COOKIE, format!("{name}={token}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let expected = if custom || name == crate::http_auth::ACCESS_COOKIE {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(response.status(), expected, "{name} custom={custom}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn scoped_sessions_cannot_use_unfiltered_reports_even_with_global_opt_in() {
+    struct Allow;
+    #[async_trait::async_trait]
+    impl AdminAuthorizer for Allow {
+        fn allows_unfiltered_reports(&self, _: &AdminPrincipal) -> bool {
+            true
+        }
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            _: AdminAction,
+            _: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            Ok(())
+        }
+    }
+    let routes = MountedHttpRoutes::default()
+        .with_admin_auth_provider(Arc::new(ProjectAdmin))
+        .with_admin_authorizer(Arc::new(Allow));
+    let (app, token, _dir) = desktop_gateway_and_token(routes).await;
+    for (method, path) in [
+        (Method::GET, "stats/overview"),
+        (Method::GET, "stats/projects"),
+        (Method::GET, "stats/overview?project_id=default"),
+        (Method::GET, "observations/interactions"),
+        (Method::GET, "observations/events"),
+        (Method::GET, "observations/interactions?project_id=default"),
+        (Method::POST, "api-keys?project_id=default"),
+        (Method::PATCH, "api-keys/missing?project_id=default"),
+        (Method::DELETE, "api-keys/missing?project_id=default"),
+        (Method::POST, "api-keys/missing/rotate?project_id=default"),
+        (Method::POST, "api-keys/missing/reveal?project_id=default"),
+        (
+            Method::POST,
+            "api-keys/missing/spend/reset?project_id=default",
+        ),
+        (Method::DELETE, "projects/proj_a"),
+        (Method::PATCH, "projects/proj_a"),
+        (Method::POST, "projects/proj_a/spend/reset"),
+        (Method::POST, "projects"),
+        (Method::GET, "projects/default"),
+        (Method::PATCH, "projects/default"),
+        (Method::POST, "projects/default/spend/reset"),
+        (Method::GET, "projects/default/models"),
+        (Method::GET, "projects/default/capabilities"),
+        (Method::PUT, "projects/default/features/web-fetch"),
+        (Method::GET, "projects/default/redaction/custom-rules"),
+        (Method::POST, "projects/default/redaction/custom-rules"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn site_redirects_preserve_raw_query_and_only_accept_static_local_paths() {
+    for path in [
+        "relative",
+        "https://invalid.test",
+        "//invalid.test",
+        "/\\invalid.test",
+        "/%2fexample",
+        "/a\r\nheader",
+        "/../target",
+        "/{id}",
+        "/x?y",
+        "/x#y",
+    ] {
+        assert!(
+            MountedHttpRoutes::default()
+                .with_site_redirect(path, "/target")
+                .is_err()
+        );
+        assert!(
+            MountedHttpRoutes::default()
+                .with_site_redirect("/source", path)
+                .is_err()
+        );
+    }
+    for path in [
+        "/api/v1/status",
+        "/v1/models",
+        "/worker/state",
+        "/source",
+        "/healthz",
+        "/readyz",
+        "/antigravity",
+        "/antigravity/models",
+        "/antigravity/other",
+    ] {
+        assert!(
+            MountedHttpRoutes::default()
+                .with_site_redirect(path, "/source")
+                .is_err()
+        );
+    }
+    let routes = MountedHttpRoutes::default()
+        .with_site_redirect("/source", "/target")
+        .unwrap();
+    assert!(
+        routes
+            .clone()
+            .with_site_redirect("/source", "/other")
+            .is_err()
+    );
+    let (app, _, _dir) = desktop_gateway_and_token(routes).await;
+    for (method, query) in [
+        (Method::GET, ""),
+        (Method::GET, "?a=1&a=%2B+%20&next=%2Fitem%3Fx%3D1"),
+        (Method::HEAD, "?n=1&n=2"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/source{query}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/target{query}")
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let request = Request::post("/source").body(Body::empty()).unwrap();
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
 }
 
 #[tokio::test]

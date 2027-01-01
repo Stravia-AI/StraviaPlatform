@@ -1,6 +1,7 @@
 import { rejects } from 'node:assert/strict'
 import { afterEach, expect, test } from 'bun:test'
-import { admin } from '../src/lib/admin-client'
+import { admin, capabilitiesQueryOptions } from '../src/lib/admin-client'
+import { hasPermission } from '../src/lib/session-permissions'
 import { localizeBackendErrorMessage } from '../src/lib/backend-error'
 import { emptyStats } from '../e2e/stats-fixtures'
 
@@ -31,6 +32,30 @@ test('system status uses the SDK wire response and rejects an envelope or missin
     reply(JSON.stringify(value))
     await rejects(admin.settings.status())
   }
+})
+
+test('permissions are scoped by project and only legacy single-admin snapshots default to full access', async () => {
+  const legacy = {
+    edition: 'ce' as const,
+    auth_mode: 'single_admin',
+    capabilities: [],
+    license_status: null,
+    license_tier: null,
+    degraded_reason: null,
+  }
+  expect(hasPermission(legacy, 'platform:manage')).toBe(true)
+  expect(hasPermission({ ...legacy, auth_mode: 'custom' }, 'platform:manage')).toBe(false)
+  expect(hasPermission(undefined, 'platform:manage')).toBe(false)
+  const scoped = capabilitiesQueryOptions('team')
+  expect(scoped.queryKey).not.toEqual(capabilitiesQueryOptions().queryKey)
+  expect(scoped.queryKey).not.toEqual(capabilitiesQueryOptions('another').queryKey)
+  reply(JSON.stringify({ ...legacy, permissions: ['own_api_key:read'] }))
+  const data = await scoped.queryFn()
+  expect(hasPermission(data, 'own_api_key:read')).toBe(true)
+  expect(hasPermission(data, 'api_key:read')).toBe(false)
+  expect(hasPermission(data, 'observation:read')).toBe(false)
+  reply(JSON.stringify({ ...legacy, permissions: [true] }))
+  await rejects(scoped.queryFn())
 })
 
 test('reports reject missing or wrongly typed required values and mixed failure envelopes', async () => {

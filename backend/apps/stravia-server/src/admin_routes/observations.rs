@@ -252,9 +252,7 @@ impl ObservationAccess {
     async fn check(&self, project_id: Option<&str>, id: Option<&str>) -> Result<(), Response> {
         if let Some(project) = project_id {
             if project.is_empty() || project.trim() != project || project.contains(',') {
-                return Err(observation_query_error(
-                    ObservationQueryError::InvalidFilter.into(),
-                ));
+                return Err(invalid_filter());
             }
             self.auth
                 .require_project(&self.user, project)
@@ -1024,6 +1022,10 @@ fn bundle_unavailable() -> Response {
         }),
     )
         .into_response()
+}
+
+pub(super) fn invalid_filter() -> Response {
+    observation_query_error(ObservationQueryError::InvalidFilter.into())
 }
 
 fn observation_query_error(error: anyhow::Error) -> Response {

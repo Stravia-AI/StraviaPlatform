@@ -85,6 +85,24 @@ impl AdminPrincipal {
         }
     }
 
+    pub(crate) async fn may_read_project(
+        &self,
+        authorizer: &dyn AdminAuthorizer,
+        id: &str,
+    ) -> bool {
+        self.project_scopes
+            .as_ref()
+            .is_none_or(|scopes| scopes.iter().any(|scope| scope == id))
+            && authorizer
+                .authorize(
+                    self,
+                    AdminAction::Read,
+                    &AdminResourceRef::project_scoped("project", Some(id), id),
+                )
+                .await
+                .is_ok()
+    }
+
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.iter().any(|candidate| candidate == role)
     }
@@ -133,6 +151,14 @@ pub struct AdminResourceRef<'a> {
 }
 
 impl<'a> AdminResourceRef<'a> {
+    pub fn project_scoped(kind: &'a str, id: Option<&'a str>, project_id: &'a str) -> Self {
+        Self {
+            kind,
+            id,
+            project_id: Some(project_id),
+        }
+    }
+
     pub fn new(kind: &'a str, id: Option<&'a str>) -> Self {
         Self {
             kind,
@@ -167,6 +193,12 @@ pub trait AdminAuthProvider: Send + Sync {
     /// Stable identifier of the active admin authentication mode (e.g. `"single_admin"`).
     fn auth_mode(&self) -> &'static str {
         "single_admin"
+    }
+
+    /// 按声明顺序尝试额外会话 Cookie，未认证时再尝试原生会话。仅声明合法且互异的名称。
+    /// 登出或凭据变更撤销会话时，服务端清除当前主机 Path=/ 的额外 Cookie；其他范围由宿主清理。
+    fn session_cookie_names(&self) -> &[&str] {
+        &[]
     }
 
     async fn authenticate(&self, access_token: &str) -> Result<AdminPrincipal, AuthError>;
@@ -207,6 +239,11 @@ pub trait AdminAuthProvider: Send + Sync {
 /// Implementations MUST fail closed when an action or resource is not permitted.
 #[async_trait::async_trait]
 pub trait AdminAuthorizer: Send + Sync {
+    /// 仅在能保证所有项目（含历史和未来项目）都没有局部拒绝时允许无筛选统计与观测。
+    /// 仍需通过对应资源和路由授权；受限主体不能使用此能力。
+    fn allows_unfiltered_reports(&self, _principal: &AdminPrincipal) -> bool {
+        false
+    }
     async fn authorize(
         &self,
         principal: &AdminPrincipal,
@@ -310,6 +347,9 @@ pub struct SingleAdminAuthorizer;
 
 #[async_trait::async_trait]
 impl AdminAuthorizer for SingleAdminAuthorizer {
+    fn allows_unfiltered_reports(&self, principal: &AdminPrincipal) -> bool {
+        principal.is_instance_admin()
+    }
     async fn authorize(
         &self,
         principal: &AdminPrincipal,
@@ -922,6 +962,7 @@ mod tests {
             .expect("create admin");
         let provider = SingleAdminAuthProvider::new(auth);
         assert_eq!(provider.auth_mode(), "single_admin");
+        assert!(provider.session_cookie_names().is_empty());
 
         let tokens = provider
             .login("rootadmin", "strong-password")

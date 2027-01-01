@@ -32,7 +32,7 @@ pub mod operations;
 pub use extensions::{
     CapabilitiesResponse, CapabilitiesSnapshot, CapabilityProvider, CeCapabilityProvider, Edition,
     HttpAppExtensions, LicenseStatus, LicenseTier, MountedHttpRoutes, PostPrepareHook,
-    ServerHostExtension, build_host_gateway,
+    ServerHostExtension, SiteRedirects, build_host_gateway,
 };
 mod http_auth;
 mod oauth_callback;
@@ -158,7 +158,10 @@ pub fn build_http_app(mut gateway: Gateway, config: HttpAppConfig) -> Router {
             ),
         ))
         .layer(build_proxy_cors_layer(&config.proxy_cors_origins));
-    let app = admin_router.merge(proxy_router);
+    let app = config
+        .extensions
+        .site_redirects
+        .mount(admin_router.merge(proxy_router));
 
     #[cfg(all(feature = "embed-webui", not(debug_assertions)))]
     {
@@ -325,13 +328,16 @@ fn is_gateway_namespace(path: &str) -> bool {
     )
 }
 
-#[cfg(all(feature = "embed-webui", not(debug_assertions)))]
 fn is_reserved_api_namespace(path: &str) -> bool {
     // 已退役的协议路径也不能命中 SPA 首页；它们不再享有网关的管理入口豁免。
     is_gateway_namespace(path)
         || path == "/mcp"
         || path.starts_with("/mcp/")
-        || matches!(path, "/api" | "/worker")
+        || matches!(
+            path,
+            "/api" | "/worker" | "/healthz" | "/readyz" | "/antigravity"
+        )
+        || path.starts_with("/antigravity/")
         || path.starts_with("/api/")
         || path.starts_with("/worker/")
 }
@@ -716,6 +722,16 @@ mod tests {
             .unwrap();
         assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
 
+        for scope in ["", "%20%20"] {
+            let request = Request::get(format!("/api/v1/capabilities?project_id={scope}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
         let authed = app
             .oneshot(
                 Request::builder()

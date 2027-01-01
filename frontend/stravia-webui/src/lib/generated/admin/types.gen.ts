@@ -236,6 +236,7 @@ export type CapabilitiesResponse = {
     edition: Edition;
     license_status: LicenseStatus | null;
     license_tier: LicenseTier | null;
+    permissions?: Array<string> | null;
 };
 
 export type CapabilityOverrideAudioSettings = {
@@ -6781,7 +6782,9 @@ export type ApiKeyResetSpendResponse = ApiKeyResetSpendResponses[keyof ApiKeyRes
 export type SystemCapabilitiesData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        project_id?: string;
+    };
     url: '/capabilities';
 };
 

@@ -79,14 +79,6 @@ let sidebarCollapsed = $state(localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'col
 let signedOut = $state(false)
 const hasNavigation = $derived(!signedOut && shellMode === 'navigation')
 
-const marketplaceQuery = createQuery(() => ({
-  queryKey: ['plugin-marketplace'],
-  queryFn: admin.pluginMarketplace.get,
-  enabled: hasNavigation,
-  refetchInterval: 60_000,
-}))
-const marketplaceUpdateCount = $derived(marketplaceQuery.data?.update_count ?? 0)
-
 const workspace = useWorkspaceNavigation(
   () => hasNavigation,
   () => jumpOpen,
@@ -107,7 +99,15 @@ const {
   jumpItems,
   breadcrumbItems,
   shellTopSlots,
+  canManage,
 } = $derived(workspace.current)
+const marketplaceQuery = createQuery(() => ({
+  queryKey: ['plugin-marketplace'],
+  queryFn: admin.pluginMarketplace.get,
+  enabled: hasNavigation && canManage,
+  refetchInterval: 60_000,
+}))
+const marketplaceUpdateCount = $derived(marketplaceQuery.data?.update_count ?? 0)
 const visibleCrumbs = $derived(
   !isDesktopNavigation ? breadcrumbItems.slice(-1) : compact ? breadcrumbItems.slice(-2) : breadcrumbItems,
 )
@@ -406,7 +406,7 @@ onMount(() => {
         <EditionInfo sidebar capabilities={capabilitiesQuery.isSuccess ? capabilitiesQuery.data : undefined} />
         {#if inAdmin}
           {@render workspaceLink(returnTask ?? '/projects', m.app_shell_project_workspace(), PanelsTopLeftIcon)}
-        {:else}
+        {:else if canManage}
           {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GlobeIcon)}
         {/if}
       </Sidebar.Menu>
@@ -439,7 +439,7 @@ onMount(() => {
 {#snippet instanceMenu()}
   <Sidebar.Group>
     <Sidebar.Menu>
-      {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GaugeIcon, currentPath === '')}
+      {#if canManage}{@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GaugeIcon, currentPath === '')}{/if}
     </Sidebar.Menu>
   </Sidebar.Group>
   {@render resourceGroups()}

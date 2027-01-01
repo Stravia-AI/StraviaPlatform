@@ -103,6 +103,7 @@ export interface ExtensionNavItem {
   id: string
   capability: ExtensionCapabilityRequirement
   section: ExtensionNavSection
+  permitted?: (snapshot: Readonly<CapabilitiesResponse>) => boolean
   href: string
   label: () => string
   badge?: () => string
@@ -170,6 +171,11 @@ export interface ExtensionRoute<Props extends PublicRouteProps = ExtensionRouteP
   breadcrumbLabel?: () => string
 }
 
+export interface PublicExtensionRoute extends ExtensionRoute<PublicRouteProps> {
+  /** Match this static path and descendants on the catch-all page. Exact patterns take precedence. */
+  matchPrefix?: boolean
+}
+
 export interface MatchedExtensionRoute<Props extends PublicRouteProps = ExtensionRouteProps> {
   route: ExtensionRoute<Props>
   params: Record<string, string>
@@ -186,8 +192,20 @@ export interface ProjectDetailTabContribution {
   component: Loader<ProjectDetailTabSlotProps>
 }
 
+export interface LoginViewProps {
+  cliQuery: string | null
+  projectReturn: string | undefined
+  onSignedIn: () => Promise<void>
+}
+
+export interface AccountSecurityProps {
+  username: string
+}
+
 export interface WebUiExtensionModule {
   id: string
+  loginView?: Loader<LoginViewProps>
+  accountSecuritySlot?: Loader<AccountSecurityProps>
   /** Mounted alongside desktop startup before storage is ready. Render an overlay only while awaiting input. */
   desktopFirstRunGate?: Component
   navItems?: readonly ExtensionNavItem[]
@@ -197,7 +215,7 @@ export interface WebUiExtensionModule {
   projectDetailTabs?: readonly ProjectDetailTabContribution[]
   routes?: readonly ExtensionRoute[]
   /** Standalone unauthenticated routes matched before admin auth redirect and AppShell. */
-  publicRoutes?: readonly ExtensionRoute<PublicRouteProps>[]
+  publicRoutes?: readonly PublicExtensionRoute[]
 }
 
 function sortByOrder<T extends { id: string; order?: number }>(items: T[]): T[] {
@@ -257,8 +275,14 @@ export class WebUiExtensionRegistry {
   #modules = new Map<string, WebUiExtensionModule>()
 
   register(module: WebUiExtensionModule): void {
-    if (module.desktopFirstRunGate && this.desktopFirstRunGate && !this.#modules.get(module.id)?.desktopFirstRunGate) {
-      throw new Error('A desktopFirstRunGate is already registered')
+    for (const key of ['desktopFirstRunGate', 'loginView', 'accountSecuritySlot'] as const) {
+      if (module[key] && this[key] && !this.#modules.get(module.id)?.[key])
+        throw new Error(`A ${key} is already registered`)
+    }
+    for (const route of module.publicRoutes ?? []) {
+      if (route.matchPrefix && !/^(?:\/[a-zA-Z0-9_-]+)+$/.test(route.pattern)) {
+        throw new Error(`Invalid public route prefix: ${route.id}`)
+      }
     }
     this.#modules.set(module.id, module)
   }
@@ -269,6 +293,16 @@ export class WebUiExtensionRegistry {
 
   clear(): void {
     this.#modules.clear()
+  }
+
+  get loginView(): WebUiExtensionModule['loginView'] {
+    for (const mod of this.#modules.values()) if (mod.loginView) return mod.loginView
+    return undefined
+  }
+
+  get accountSecuritySlot(): WebUiExtensionModule['accountSecuritySlot'] {
+    for (const mod of this.#modules.values()) if (mod.accountSecuritySlot) return mod.accountSecuritySlot
+    return undefined
   }
 
   get desktopFirstRunGate(): Component | undefined {
@@ -290,13 +324,18 @@ export class WebUiExtensionRegistry {
     return capability.some((cap) => active.has(cap))
   }
 
-  activeNavItems(capabilities: readonly string[], section?: ExtensionNavSection): ExtensionNavItem[] {
+  activeNavItems(
+    capabilities: readonly string[],
+    section?: ExtensionNavSection,
+    snapshot?: Readonly<CapabilitiesResponse>,
+  ): ExtensionNavItem[] {
     const active = new Set(capabilities)
     const items: ExtensionNavItem[] = []
     for (const mod of this.#modules.values()) {
       for (const item of mod.navItems ?? []) {
         if (!matchesCapability(active, item.capability)) continue
         if (section && item.section !== section) continue
+        if (item.permitted && (!snapshot || !item.permitted(snapshot))) continue
         items.push(item)
       }
     }
@@ -384,7 +423,11 @@ export class WebUiExtensionRegistry {
   matchPublicRoute(
     path: string,
     activeCapabilities?: readonly string[],
+    isFallbackPage = true,
   ): MatchedExtensionRoute<PublicRouteProps> | null {
+    const pathname = path.split(/[?#]/, 1)[0]
+    if (/(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i.test(pathname)) return null
+    let prefix: PublicExtensionRoute | undefined
     const active = activeCapabilities !== undefined ? new Set(activeCapabilities) : null
     const candidates: Array<{
       route: ExtensionRoute<PublicRouteProps>
@@ -396,12 +439,24 @@ export class WebUiExtensionRegistry {
         if (active !== null && route.capability !== undefined && !matchesCapability(active, route.capability)) {
           continue
         }
+        if (route.matchPrefix) {
+          if (
+            isFallbackPage &&
+            (!prefix ||
+              route.pattern.length > prefix.pattern.length ||
+              (route.pattern.length === prefix.pattern.length && route.id.localeCompare(prefix.id) < 0)) &&
+            (pathname === route.pattern || pathname.startsWith(`${route.pattern}/`))
+          ) {
+            prefix = route
+          }
+          continue
+        }
         const matched = matchPattern(route.pattern, path)
         if (!matched) continue
         candidates.push({ route, params: matched.params, staticCount: matched.staticCount })
       }
     }
-    if (candidates.length === 0) return null
+    if (candidates.length === 0) return prefix ? { route: prefix, params: {} } : null
     candidates.sort((a, b) => b.staticCount - a.staticCount || a.route.id.localeCompare(b.route.id))
     const winner = candidates[0]
     return { route: winner.route, params: winner.params }

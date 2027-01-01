@@ -1,7 +1,9 @@
 use super::account_preferences::schema::UserRpmResult;
 use super::*;
 use stravia_admin::GatewayAdminExt;
-use stravia_admin::identity::{AdminAuthorizer, AdminPrincipal};
+use stravia_admin::identity::{
+    AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, cli::CliError,
+};
 
 use super::projects::schema::SpendResult;
 use crate::operations::OperationRegistry;
@@ -253,24 +255,89 @@ pub(super) async fn put_user_rpm(
     }
 }
 
+use stravia_admin::ApiKeyAccess;
+
+async fn key_read_access(
+    principal: &AdminPrincipal,
+    authorizer: &dyn AdminAuthorizer,
+    project: &str,
+    key: Option<&str>,
+) -> Option<ApiKeyAccess> {
+    if !cli::allows_resource(
+        principal,
+        authorizer,
+        AdminAction::Read,
+        &AdminResourceRef::project_scoped("project", Some(project), project),
+    )
+    .await
+    {
+        return None;
+    }
+    ApiKeyAccess::authorize(principal, authorizer, AdminAction::Read, Some(project), key)
+        .await
+        .ok()
+}
+
 // ── API Keys ──
 
 #[utoipa::path(get,path="/api-keys",operation_id="api_key_list",tag="api-key",params(("project_id"=Option<String>,Query),("search"=Option<String>,Query),("limit"=Option<u32>,Query),("offset"=Option<u32>,Query)),responses((status=200,description="List API keys",body=KeyListResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn list_api_keys_handler(
     State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(query): Query<ListApiKeysQuery>,
 ) -> impl IntoResponse {
+    let project = query.project_id.as_deref().map(str::trim);
+    let mut allowed = std::collections::HashMap::new();
+    if let Some(id) = project {
+        let access = key_read_access(&principal, authorizer.as_ref(), id, None).await;
+        if access.is_none() {
+            return cli::failure(CliError::Forbidden);
+        }
+        allowed.insert(id.to_owned(), access);
+    }
+    if project.is_none() && principal.project_scopes.as_ref().is_some_and(Vec::is_empty) {
+        return Json(serde_json::json!({"data":{"items":[], "total":0}})).into_response();
+    }
+    // 全局搜索先按实际归属过滤，再计算总数和分页，不能泄露被拒项目的匹配数。
+    let filter = !allowed
+        .values()
+        .any(|access| *access == Some(ApiKeyAccess::All))
+        && query.limit != Some(0);
     match gw
         .admin()
         .query_api_keys(
-            query.project_id.as_deref(),
+            project,
             query.search.as_deref(),
-            query.limit,
-            query.offset,
+            if filter { None } else { query.limit },
+            if filter { 0 } else { query.offset },
         )
         .await
     {
-        Ok((v, total)) => {
+        Ok((mut v, mut total)) => {
+            if filter {
+                for key in &v {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        allowed.entry(key.project_id.clone())
+                    {
+                        entry.insert(
+                            key_read_access(&principal, authorizer.as_ref(), &key.project_id, None)
+                                .await,
+                        );
+                    }
+                }
+                v.retain(|key| {
+                    allowed[&key.project_id].is_some_and(|access| {
+                        access.includes(&principal, key.owner_user_id.as_deref())
+                    })
+                });
+                total = v.len() as i64;
+                v = v
+                    .into_iter()
+                    .skip(query.offset as usize)
+                    .take(query.limit.unwrap_or(u32::MAX) as usize)
+                    .collect();
+            }
             let admin = gw.admin();
             let custom = match admin.custom_currency().await {
                 Ok(custom) => custom,
@@ -292,18 +359,37 @@ pub(super) async fn list_api_keys_handler(
 #[utoipa::path(get,path="/api-keys/{api_key_id}",operation_id="api_key_get",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),responses((status=200,description="Get API key",body=KeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn get_api_key_handler(
     State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(query): Query<ListApiKeysQuery>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match gw
-        .admin()
-        .scoped_api_key(&id, query.project_id.as_deref())
-        .await
-    {
-        Ok(v) => match gw.admin().api_key_json(&v).await {
-            Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-            Err(e) => err(e),
-        },
+    let project = query.project_id.as_deref();
+    let access = if let Some(scope) = project {
+        if scope.is_empty() || scope.trim() != scope {
+            return cli::failure(CliError::InvalidRequest);
+        }
+        let Some(access) = key_read_access(&principal, authorizer.as_ref(), scope, Some(&id)).await
+        else {
+            return cli::failure(CliError::Forbidden);
+        };
+        Some(access)
+    } else {
+        None
+    };
+    let v = match gw.admin().scoped_api_key(&id, project).await {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    let access = match access {
+        Some(access) => Some(access),
+        None => key_read_access(&principal, authorizer.as_ref(), &v.project_id, Some(&id)).await,
+    };
+    if !access.is_some_and(|a| a.includes(&principal, v.owner_user_id.as_deref())) {
+        return err(stravia_admin::AdminError::missing_api_key().into());
+    }
+    match gw.admin().api_key_json(&v).await {
+        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
         Err(e) => err(e),
     }
 }

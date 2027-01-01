@@ -72,6 +72,8 @@ impl ExtensionSetup {
             }
             let ext = &mut self.extensions;
             ext.hooks.extend(host.hooks);
+            ext.forwarded_request_headers
+                .extend(host.forwarded_request_headers);
             ext.platform_tools.extend(host.platform_tools);
             ext.dynamic_tool_loaders.extend(host.dynamic_tool_loaders);
             ext.public_tools.extend(host.public_tools);

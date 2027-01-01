@@ -714,6 +714,7 @@ mod tests {
         ingress: stravia_runtime_contract::protocol::ids::ProtocolId,
     ) -> SessionContext {
         SessionContext {
+            custom_headers: Default::default(),
             tools_fixed: false,
             request_id: "req-1".into(),
             run_id: "run-1".into(),

@@ -81,7 +81,11 @@ test.describe('Login', () => {
       await expect(page.getByRole('heading', { level: 1, name: 'Sign in to Stravia' })).toBeVisible()
       await expect(page.getByRole('heading', { level: 2 })).toHaveCount(0)
       await expectNoApplicationNavigation(page)
-      expect((await box(page, '.shell-titlebar')).height).toBe(40)
+      await expect(page.locator('.shell-titlebar')).toHaveCount(0)
+      await expect(page.locator('.brand-mark')).toHaveCount(1)
+      const shell = await box(page, '[data-variant="slit"][data-stage="signin"]')
+      expect(shell).toEqual({ x: 0, y: 0, ...viewport })
+      expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(viewport.height)
 
       const username = await box(page, '#admin-username')
       const submit = await box(page, 'button[type="submit"]')

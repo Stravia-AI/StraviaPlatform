@@ -16,7 +16,8 @@ import { formatCompactCount, formatExactCount, formatLogTime, formatMinuteTime, 
 import UsageCount from '#lib/components/usage-count.svelte'
 import { clientErrorTypeLabel } from '#lib/observation-labels.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
-import { admin, currencyQueryOptions } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions, currencyQueryOptions } from '#lib/admin-client.js'
+import { hasPermission } from '#lib/session-permissions.js'
 import { adminPath } from '#lib/admin-workspace.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { eligibleConnectKeys, projectReadOnlyReason } from '#lib/connect.js'
@@ -34,6 +35,10 @@ const project = $derived(currentProject())
 const projectId = untrack(() => currentProject().id)
 const path = (task: string) => projectPath(projectId, task)
 
+const permissions = createQuery(() => capabilitiesQueryOptions(projectId))
+const canObserve = $derived(hasPermission(permissions.data, 'observation:read'))
+const canManageProviders = $derived(hasPermission(permissions.data, 'provider:manage'))
+const canManageProjects = $derived(hasPermission(permissions.data, 'project:write'))
 const currentWindow = overviewWindow()
 const range = $derived(currentWindow())
 const filter = { project_ids: [projectId] }
@@ -61,7 +66,7 @@ const needsModel = $derived(clients?.length === 0 && !projectReadOnlyReason(proj
 const providers = createQuery(() => ({
   queryKey: ['providers'],
   queryFn: admin.providers.list,
-  enabled: needsModel && project.allow_all_models,
+  enabled: canManageProviders && needsModel && project.allow_all_models,
   staleTime: 0,
 }))
 const keys = createQuery(() => ({
@@ -73,11 +78,13 @@ const keys = createQuery(() => ({
 }))
 const allocation = adminPath('projects/' + encodeURIComponent(projectId))
 const nextStep = $derived.by(() => {
-  if (projectReadOnlyReason(project)) return { href: allocation, label: m.projects_overview_review_access() }
+  if (projectReadOnlyReason(project))
+    return canManageProjects ? { href: allocation, label: m.projects_overview_review_access() } : undefined
   if (!clients) return
   if (!clients.length) {
-    if (!project.allow_all_models) return { href: allocation, label: m.projects_overview_review_models() }
-    if (!providers.data || providers.isFetching) return
+    if (!project.allow_all_models)
+      return canManageProjects ? { href: allocation, label: m.projects_overview_review_models() } : undefined
+    if (!canManageProviders || !providers.data || providers.isFetching) return
     return providers.data.some((provider) => provider.is_enabled)
       ? { href: adminPath('models'), label: m.common_add_model() }
       : { href: adminPath('providers'), label: m.common_connect_model_service() }
@@ -91,7 +98,7 @@ const nextStep = $derived.by(() => {
 const setupFailure = $derived(
   models.error
     ? models
-    : needsModel && project.allow_all_models && providers.error
+    : canManageProviders && needsModel && project.allow_all_models && providers.error
       ? providers
       : clients?.length && keys.error
         ? keys
@@ -130,6 +137,7 @@ const errors = createQuery(() => {
   const view = { ...range, project_id: projectId }
   return {
     queryKey: ['project-error-groups', view],
+    enabled: canObserve,
     queryFn: ({ signal }) => admin.observations.clientErrorGroups(view, signal),
     ...monitoring,
   }
@@ -210,58 +218,63 @@ function errorReason(group: ClientErrorGroup) {
         {#snippet children(model: ModelStats)}
           <OverviewRequestShare
             name={model.model + (model.deleted ? ' · ' + m.stats_deleted_resource() : '')}
-            href={model.model_id ? logs + '&model=' + encodeURIComponent(model.model_id) : usage}
+            href={canObserve && model.model_id ? logs + '&model=' + encodeURIComponent(model.model_id) : usage}
             count={model.request_count}
             total={overview.error ? undefined : overview.data?.total_requests} />
         {/snippet}
       </OverviewList>
     </div>
     <div class="overview-column">
-      <section class="route-section" aria-label={m.overview_recent_issues()}>
-        <div class="mb-2 flex flex-wrap items-center gap-2">
-          <h2 class="route-section-title">{m.overview_recent_issues()}</h2>
-          {#if errors.data && !errors.error}
-            <span class="text-muted-foreground tabular-nums"><UsageCount value={errors.data.total} /></span>
-          {/if}
-          <a
-            class="ms-auto inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-brand"
-            href={resolve(errorLog)}>
-            {m.overview_view_errors()}<ArrowUpRightIcon class="size-3.5" />
-          </a>
-        </div>
-        {#if errors.error}
-          {@render failure(errors)}
-        {:else if errors.isPending}
-          <Skeleton class="h-16" />
-        {:else if errors.data?.items.length}
-          {#each errors.data.items as group (group)}
-            {@const model = group.model_display_name || group.model || group.route_id || '—'}
-            {@const href =
-              errorLog + '&type=' + group.type + (group.route_id ? '&model=' + encodeURIComponent(group.route_id) : '')}
+      {#if canObserve}
+        <section class="route-section" aria-label={m.overview_recent_issues()}>
+          <div class="mb-2 flex flex-wrap items-center gap-2">
+            <h2 class="route-section-title">{m.overview_recent_issues()}</h2>
+            {#if errors.data && !errors.error}
+              <span class="text-muted-foreground tabular-nums"><UsageCount value={errors.data.total} /></span>
+            {/if}
             <a
-              href={resolve(href)}
-              class="overview-link grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 py-2 text-sm tabular-nums hover:text-brand @min-[24rem]/overview:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto_4rem]">
-              <span class="truncate" title={model}>{model}</span>
-              <span
-                class="col-start-1 row-start-2 truncate text-muted-foreground @min-[24rem]/overview:col-auto @min-[24rem]/overview:row-auto"
-                title={[clientErrorTypeLabel(group.type), group.code, group.status_code].filter(Boolean).join(' · ')}>
-                {errorReason(group)}
-              </span>
-              <span title={m.usage_exact_value({ value: formatExactCount(group.count) })}>
-                {m.overview_issue_count({ count: formatCompactCount(group.count) })}
-              </span>
-              <time
-                class="text-end text-muted-foreground"
-                datetime={new Date(group.started_at).toISOString()}
-                title={formatLogTime(group.started_at)}>
-                {formatMinuteTime(group.started_at)}
-              </time>
+              class="ms-auto inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-brand"
+              href={resolve(errorLog)}>
+              {m.overview_view_errors()}<ArrowUpRightIcon class="size-3.5" />
             </a>
-          {/each}
-        {:else}
-          <p class="text-sm text-muted-foreground">{m.observation_no_client_errors()}</p>
-        {/if}
-      </section>
+          </div>
+          {#if errors.error}
+            {@render failure(errors)}
+          {:else if errors.isPending}
+            <Skeleton class="h-16" />
+          {:else if errors.data?.items.length}
+            {#each errors.data.items as group (group)}
+              {@const model = group.model_display_name || group.model || group.route_id || '—'}
+              {@const href =
+                errorLog +
+                '&type=' +
+                group.type +
+                (group.route_id ? '&model=' + encodeURIComponent(group.route_id) : '')}
+              <a
+                href={resolve(href)}
+                class="overview-link grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 py-2 text-sm tabular-nums hover:text-brand @min-[24rem]/overview:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto_4rem]">
+                <span class="truncate" title={model}>{model}</span>
+                <span
+                  class="col-start-1 row-start-2 truncate text-muted-foreground @min-[24rem]/overview:col-auto @min-[24rem]/overview:row-auto"
+                  title={[clientErrorTypeLabel(group.type), group.code, group.status_code].filter(Boolean).join(' · ')}>
+                  {errorReason(group)}
+                </span>
+                <span title={m.usage_exact_value({ value: formatExactCount(group.count) })}>
+                  {m.overview_issue_count({ count: formatCompactCount(group.count) })}
+                </span>
+                <time
+                  class="text-end text-muted-foreground"
+                  datetime={new Date(group.started_at).toISOString()}
+                  title={formatLogTime(group.started_at)}>
+                  {formatMinuteTime(group.started_at)}
+                </time>
+              </a>
+            {/each}
+          {:else}
+            <p class="text-sm text-muted-foreground">{m.observation_no_client_errors()}</p>
+          {/if}
+        </section>
+      {/if}
       <section class="route-section" aria-label={m.overview_project_access()}>
         <h2 class="route-section-title">{m.overview_project_access()}</h2>
         <div class="flex flex-wrap items-center gap-x-7 gap-y-3 text-sm tabular-nums">

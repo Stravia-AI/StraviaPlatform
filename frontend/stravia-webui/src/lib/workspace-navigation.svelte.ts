@@ -26,6 +26,7 @@ import { featureTemplates } from '#lib/feature-templates.js'
 import { adminPath, projectReturn } from '#lib/admin-workspace.js'
 import { bookmarkDestination } from '#lib/workspace-bookmarks.js'
 import { projectNavigation } from '#lib/project-navigation.js'
+import { hasPermission } from '#lib/session-permissions.js'
 
 interface NavigationItem {
   href: string
@@ -96,7 +97,9 @@ export function useWorkspaceNavigation(enabled: () => boolean, jumping: () => bo
   const hasNavigation = $derived(enabled())
   // 版本能力决定哪些扩展入口出现；社区版构建不注册任何扩展模块，导航与今天完全一致。
   const extensions = ensureBuildExtensionsRegistered()
-  const capabilitiesQuery = createQuery(() => ({ ...capabilitiesQueryOptions(), enabled: hasNavigation }))
+  const route = $derived(hasNavigation ? projectRoute(page.route.id, page.params.id) : null)
+  const capabilitiesQuery = createQuery(() => ({ ...capabilitiesQueryOptions(route?.id), enabled: hasNavigation }))
+  const canManage = $derived(hasPermission(capabilitiesQuery.data, 'platform:manage'))
   const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
   const shellTopSlots = $derived.by(() =>
     extensions
@@ -131,7 +134,6 @@ export function useWorkspaceNavigation(enabled: () => boolean, jumping: () => bo
     }
   })
 
-  const route = $derived(hasNavigation ? projectRoute(page.route.id, page.params.id) : null)
   const managedId = $derived(hasNavigation && page.route.id === '/admin/projects/[id]' ? page.params.id : undefined)
   const projectId = $derived(route?.id ?? managedId)
   const projectQuery = createQuery(() => {
@@ -166,7 +168,7 @@ export function useWorkspaceNavigation(enabled: () => boolean, jumping: () => bo
         ...group.items.filter(
           (item) => !item.experimentalFeature || experimentalFeatures.isEnabled(item.experimentalFeature),
         ),
-        ...(group.section ? extensions.activeNavItems(capabilities, group.section) : []).map(
+        ...(group.section ? extensions.activeNavItems(capabilities, group.section, capabilitiesQuery.data) : []).map(
           ({ href, label, badge }): NavigationItem => ({ href, label, badge, icon: BlocksIcon }),
         ),
       ],
@@ -199,7 +201,12 @@ export function useWorkspaceNavigation(enabled: () => boolean, jumping: () => bo
   const projectTabs = $derived(extensions.activeProjectDetailTabs(capabilities))
   const projectNav = $derived(
     route
-      ? projectNavigation(route, page.params.feature ? null : page.url.searchParams.get('view'), projectTabs)
+      ? projectNavigation(
+          route,
+          page.params.feature ? null : page.url.searchParams.get('view'),
+          projectTabs,
+          hasPermission(capabilitiesQuery.data, 'observation:read'),
+        )
       : null,
   )
   // 跳转只列当前工作空间已有的页面，沿用侧栏的能力、实验功能和扩展筛选。
@@ -219,7 +226,7 @@ export function useWorkspaceNavigation(enabled: () => boolean, jumping: () => bo
     if (!inAdmin) {
       return [
         { href: '/projects', label: m.projects_all, icon: FolderKanbanIcon, current: currentPath === '/projects' },
-        overview,
+        ...(canManage ? [overview] : []),
       ]
     }
     return [
@@ -328,6 +335,7 @@ export function useWorkspaceNavigation(enabled: () => boolean, jumping: () => bo
         projectId,
         project,
         projectNav,
+        canManage,
         inAdmin,
         currentPath,
         returnTask,

@@ -111,6 +111,8 @@ pub(crate) struct Catalog {
 
 pub(super) enum PermissionTarget<'a> {
     Request(Option<&'a str>),
+    // 会话账户接口仍须同时检查 http_route 和资源。
+    SessionAccount,
     // Cookie/Desktop 已由 require_admin 验过 http_route。
     Session,
     SessionObject(Option<&'a str>),
@@ -343,6 +345,33 @@ impl Registered {
         self.project_scoped
     }
 
+    // 只有实际消费项目筛选的读取操作才允许把查询参数作为路由授权范围。
+    pub(super) fn read_project(
+        &self,
+        uri: &axum::http::Uri,
+    ) -> Result<Option<String>, stravia_admin::identity::cli::CliError> {
+        if !self.project_scoped {
+            return Ok(None);
+        }
+        let mut project = None;
+        for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        {
+            if !super::step_up::is_project_filter(&key) {
+                continue;
+            }
+            if !(key == "project_id" || (self.observation() && key == "project"))
+                || project.is_some()
+                || value.is_empty()
+                || value.trim() != value
+                || value.contains(',')
+            {
+                return Err(stravia_admin::identity::cli::CliError::InvalidRequest);
+            }
+            project = Some(value.into_owned());
+        }
+        Ok(project)
+    }
+
     // 仅统计视图允许省略项目以查询全局；API Key 等操作仍须绑定项目。
     pub(super) fn global_report(&self) -> bool {
         self.project_scoped && self.meta.permissions.iter().any(|p| p.resource == "stats")
@@ -358,9 +387,25 @@ impl Registered {
         target: PermissionTarget<'_>,
     ) -> Option<Option<bool>> {
         let meta = self.meta;
+        // 仅会话可读取启动信息、币种和只读预览，不影响 CLI 目录与执行。
+        let session_bootstrap = self.read_only()
+            && match target {
+                PermissionTarget::Session => {
+                    self.method == axum::http::Method::GET
+                        && matches!(meta.operation_id, "system_status" | "system_capabilities")
+                }
+                PermissionTarget::SessionAccount => matches!(
+                    (self.method.as_str(), meta.operation_id),
+                    ("GET", "currency_get") | ("POST", "spend_preview")
+                ),
+                _ => false,
+            };
         if meta.guard == Guard::ChannelOnly
             || (self.target == Target::InstanceWindow && !user.is_instance_admin())
-            || (project_id.is_none() && user.project_scopes.is_some() && !self.scoped_allowed())
+            || (project_id.is_none()
+                && user.project_scopes.is_some()
+                && !self.scoped_allowed()
+                && !session_bootstrap)
             || (self.personal() && user.user_id.trim().is_empty())
         {
             return None;
@@ -379,19 +424,19 @@ impl Registered {
             target,
             PermissionTarget::Session | PermissionTarget::SessionObject(_)
         ) {
+            let mut resource = AdminResourceRef::new("http_route", Some(route));
+            if self.read_only() || self.path.contains("{project_id}") {
+                resource.project_id = project_id;
+            }
             authorizer
-                .authorize(
-                    user,
-                    route_action,
-                    &AdminResourceRef::new("http_route", Some(route)),
-                )
+                .authorize(user, route_action, &resource)
                 .await
                 .ok()?;
         }
         let id = match target {
             PermissionTarget::Request(id) | PermissionTarget::Catalog(id) => id,
             PermissionTarget::SessionObject(id) => id,
-            PermissionTarget::Session => None,
+            PermissionTarget::Session | PermissionTarget::SessionAccount => None,
         };
         // PUT 返回完整双模态快照，必须同时具备等价 GET 的路由与集合读取权。
         if self.target == Target::MediaKind {
@@ -454,6 +499,9 @@ impl Registered {
 pub(crate) enum SessionAccess<'a> {
     Object(&'a Registered),
     Report(&'a Registered),
+    Project(&'a Registered),
+    ProjectRead(&'a Registered),
+    ProjectWrite(&'a Registered, AdminAction),
     Route(AdminAction),
 }
 
@@ -487,24 +535,15 @@ impl SessionAccess<'_> {
                     if id.is_empty() || index >= stravia_core::db::models::StatsFilter::MAX_IDS {
                         return Err(StatusCode::BAD_REQUEST);
                     }
-                    let project = AdminResourceRef {
-                        kind: "project",
-                        id: Some(id),
-                        project_id: Some(id),
-                    };
-                    if user
-                        .project_scopes
-                        .as_ref()
-                        .is_some_and(|scope| !scope.iter().any(|p| p == id))
-                        || !super::allows_resource(user, authorizer, AdminAction::Read, &project)
-                            .await
+                    let project = AdminResourceRef::project_scoped("project", Some(id), id);
+                    if !super::allows_resource(user, authorizer, AdminAction::Read, &project).await
                         || op
                             .allowed(
                                 user,
                                 authorizer,
                                 uri.path(),
                                 Some(id),
-                                PermissionTarget::Session,
+                                PermissionTarget::Request(None),
                             )
                             .await
                             .is_none()
@@ -520,7 +559,11 @@ impl SessionAccess<'_> {
             authorizer,
             uri.path(),
             None,
-            PermissionTarget::Session,
+            if op.global_report() {
+                PermissionTarget::Request(None)
+            } else {
+                PermissionTarget::Session
+            },
         )
         .await
         .ok_or(StatusCode::FORBIDDEN)?;
@@ -558,7 +601,11 @@ impl SessionAccess<'_> {
                 authorizer,
                 path,
                 None,
-                PermissionTarget::Request(id.as_deref()),
+                if account {
+                    PermissionTarget::SessionAccount
+                } else {
+                    PermissionTarget::Request(id.as_deref())
+                },
             )
             .await
             .is_some();
@@ -575,10 +622,38 @@ impl SessionAccess<'_> {
         uri: &axum::http::Uri,
         user: &AdminPrincipal,
         authorizer: &dyn AdminAuthorizer,
+        path_project: Option<&str>,
     ) -> Result<(), axum::response::Response> {
         use crate::http_auth::auth_error;
         use axum::{Json, http::StatusCode, response::IntoResponse};
         let action = match self {
+            Self::Project(op) => {
+                let denied = || auth_error(StatusCode::FORBIDDEN, "forbidden");
+                if op.path.contains("{project_id}") {
+                    let id = path_project.ok_or_else(denied)?;
+                    if !super::allows_resource(
+                        user,
+                        authorizer,
+                        AdminAction::Read,
+                        &AdminResourceRef::project_scoped("project", Some(id), id),
+                    )
+                    .await
+                    {
+                        return Err(denied());
+                    }
+                }
+                return op
+                    .allowed(
+                        user,
+                        authorizer,
+                        uri.path(),
+                        path_project,
+                        PermissionTarget::Request(path_project),
+                    )
+                    .await
+                    .map(|_| ())
+                    .ok_or_else(denied);
+            }
             Self::Object(_) => {
                 return match self.object_allowed(uri, user, authorizer).await {
                     Ok(Some(true)) => Ok(()),
@@ -586,22 +661,43 @@ impl SessionAccess<'_> {
                     Err(status) => Err(auth_error(status, "invalid_request")),
                 };
             }
-            Self::Report(_) => AdminAction::Read,
+            Self::Report(_) | Self::ProjectRead(_) => AdminAction::Read,
+            // 真实项目取自已解码的请求或写锁内的记录，由请求级授权器检查路由。
+            Self::ProjectWrite(op, action) => {
+                if let Some(project) = op.read_project(uri).map_err(super::failure)? {
+                    let route =
+                        AdminResourceRef::project_scoped("http_route", Some(uri.path()), &project);
+                    if !super::allows_resource(user, authorizer, action.clone(), &route).await {
+                        return Err(auth_error(StatusCode::FORBIDDEN, "forbidden"));
+                    }
+                }
+                return Ok(());
+            }
             Self::Route(action) => action.clone(),
         };
-        let resource = AdminResourceRef::new("http_route", Some(uri.path()));
-        authorizer
-            .authorize(user, action, &resource)
-            .await
-            .map_err(|denied| {
-                (
-                    StatusCode::FORBIDDEN,
-                    Json(
-                        serde_json::json!({"error":{"code":denied.code,"message":denied.message}}),
-                    ),
-                )
-                    .into_response()
-            })?;
+        let project = match self {
+            Self::ProjectRead(op) => op.read_project(uri).map_err(|error| {
+                if op.observation() {
+                    crate::admin_routes::observations::invalid_filter()
+                } else {
+                    super::failure(error)
+                }
+            })?,
+            _ => None,
+        };
+        let mut resource = AdminResourceRef::new("http_route", Some(uri.path()));
+        resource.project_id = project.as_deref();
+        // 可筛选统计在 authorize_report 内逐项目验路由，不能先要求无项目范围的全局权限。
+        if !matches!(self, Self::Report(op) if op.global_report()) {
+            authorizer
+                .authorize(user, action, &resource)
+                .await
+                .map_err(|denied| {
+                    let error =
+                        serde_json::json!({"error":{"code":denied.code,"message":denied.message}});
+                    (StatusCode::FORBIDDEN, Json(error)).into_response()
+                })?;
+        }
         self.authorize_report(uri, user, authorizer)
             .await
             .map_err(|status| {
@@ -630,7 +726,29 @@ impl Catalog {
         else {
             return fallback;
         };
-        if op.cli_auth_supported
+        // GET /projects 没有单个目标，仍由处理器逐项目过滤，不能要求全局读取权。
+        if op.path.contains("{project_id}") || (op.path == "/projects" && !op.read_only()) {
+            SessionAccess::Project(op)
+        } else if matches!(
+            op.meta.operation_id,
+            "api_key_create"
+                | "api_key_update"
+                | "api_key_delete"
+                | "api_key_rotate"
+                | "api_key_rebind"
+                | "api_key_reveal"
+                | "api_key_reset_spend"
+                | "observation_interaction_changes"
+        ) {
+            SessionAccess::ProjectWrite(
+                op,
+                if op.observation() {
+                    AdminAction::Read
+                } else {
+                    crate::http_auth::admin_action(method)
+                },
+            )
+        } else if op.cli_auth_supported
             && ((!head && op.profile().account())
                 || crate::admin_routes::is_media_operation(op.meta.operation_id)
                 || crate::admin_routes::is_system_setting(op.meta.operation_id))
@@ -646,6 +764,10 @@ impl Catalog {
             )
         {
             SessionAccess::Report(op)
+        } else if op.method == Method::GET
+            && (op.observation() || matches!(op.meta.operation_id, "api_key_list" | "api_key_get"))
+        {
+            SessionAccess::ProjectRead(op)
         } else if op.read_only() {
             SessionAccess::Route(AdminAction::Read)
         } else {
@@ -760,10 +882,11 @@ impl Catalog {
                 method: method.to_ascii_uppercase().parse()?,
                 path: path.clone(),
                 project_scoped: meta.operation_id == "observation_interaction_changes"
-                    || params.iter().any(|(p, _)| {
-                        p.name == "project_id"
-                            && matches!(p.parameter_in, ParameterIn::Path | ParameterIn::Query)
-                    }),
+                    || (meta.operation_id != "system_capabilities"
+                        && params.iter().any(|(p, _)| {
+                            p.name == "project_id"
+                                && matches!(p.parameter_in, ParameterIn::Path | ParameterIn::Query)
+                        })),
                 summary: ["summary", "description"]
                     .iter()
                     .find_map(|field| {
@@ -1778,6 +1901,9 @@ mod tests {
         struct Denied(AtomicUsize, AtomicUsize);
         #[async_trait::async_trait]
         impl AdminAuthorizer for Denied {
+            fn allows_unfiltered_reports(&self, _: &AdminPrincipal) -> bool {
+                true
+            }
             async fn authorize(
                 &self,
                 _: &AdminPrincipal,
@@ -1818,6 +1944,9 @@ mod tests {
         struct Only(String);
         #[async_trait::async_trait]
         impl AdminAuthorizer for Only {
+            fn allows_unfiltered_reports(&self, _: &AdminPrincipal) -> bool {
+                true
+            }
             async fn authorize(
                 &self,
                 _: &AdminPrincipal,
@@ -2480,6 +2609,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_preflight_uses_only_project_filters_consumed_by_the_handler() -> Result<()> {
+        struct ProjectRoute;
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for ProjectRoute {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                _: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if resource.project_id == Some("team") {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("denied", "Access denied"))
+                }
+            }
+        }
+        let (_dir, _admin, user) = fixture().await?;
+        let catalog = crate::admin_routes::operations().into_registered()?.1;
+        let mut scoped = user.clone();
+        scoped.project_scopes = Some(vec!["team".into()]);
+        for (method, suffix) in [
+            (axum::http::Method::GET, "/models"),
+            (axum::http::Method::PUT, "/features/web-fetch"),
+        ] {
+            let template = format!("/api/v1/projects/{{project_id}}{suffix}");
+            let uri = template.replace("{project_id}", "team").parse()?;
+            catalog
+                .session(&method, &template)
+                .authorize(&uri, &scoped, &ProjectRoute, Some("team"))
+                .await
+                .expect("authorized project path");
+        }
+        for (path, query) in [
+            ("/api-keys", "project_id=team&project_id=other"),
+            ("/api-keys", "project_id=team&scope=other"),
+            ("/api-keys", "project_id=%20team"),
+            (
+                "/observations/interactions",
+                "project=team&project_id=other",
+            ),
+            (
+                "/observations/interactions",
+                "project_id=team&project_ids=other",
+            ),
+        ] {
+            let access = catalog.session(&axum::http::Method::GET, &format!("/api/v1{path}"));
+            let uri = format!("{path}?{query}").parse()?;
+            assert_eq!(
+                access
+                    .authorize(&uri, &user, &ProjectRoute, None)
+                    .await
+                    .unwrap_err()
+                    .status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+        for (path, allowed) in [
+            ("/api-keys", true),
+            ("/api-keys/{api_key_id}", true),
+            ("/observations/interactions", true),
+            ("/stats/overview", true),
+            ("/projects", false),
+            ("/stats/projects", false),
+        ] {
+            let access = catalog.session(&axum::http::Method::GET, &format!("/api/v1{path}"));
+            let uri =
+                format!("{}?project_id=te%61m", path.replace("{api_key_id}", "key")).parse()?;
+            assert_eq!(
+                access
+                    .authorize(&uri, &user, &ProjectRoute, None)
+                    .await
+                    .is_ok(),
+                allowed,
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn project_scoped_catalog_excludes_global_operations_even_under_permissive_policy()
     -> Result<()> {
         struct Permissive;
@@ -2497,9 +2708,71 @@ mod tests {
         let (_dir, admin, mut user) = fixture().await?;
         user.project_scopes = Some(vec!["team".into()]);
         let registry = crate::admin_routes::operations().into_registered()?;
+        for (method, path) in [
+            (axum::http::Method::GET, "/api/v1/status"),
+            (axum::http::Method::GET, "/api/v1/capabilities"),
+            (axum::http::Method::GET, "/api/v1/currency"),
+            (axum::http::Method::POST, "/api/v1/spend/preview"),
+            (axum::http::Method::GET, "/api/v1/user-quota/spend"),
+            (axum::http::Method::GET, "/api/v1/user-quota/rpm"),
+            (
+                axum::http::Method::GET,
+                "/api/v1/account/preferences/background",
+            ),
+            (axum::http::Method::GET, "/api/v1/cli/devices"),
+            (axum::http::Method::DELETE, "/api/v1/cli/devices/{id}"),
+        ] {
+            let session = registry.1.session(&method, path);
+            assert!(
+                session
+                    .authorize(&path.parse()?, &user, &Permissive, None)
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                session
+                    .authorize(&path.parse()?, &user, &SingleAdminAuthorizer, None)
+                    .await
+                    .is_err()
+            );
+        }
+        for (method, path) in [
+            (axum::http::Method::PUT, "/api/v1/currency"),
+            (axum::http::Method::PUT, "/api/v1/user-quota/spend"),
+            (axum::http::Method::PUT, "/api/v1/user-quota/rpm"),
+            (axum::http::Method::POST, "/api/v1/user-quota/spend/reset"),
+        ] {
+            assert!(
+                registry
+                    .1
+                    .session(&method, path)
+                    .authorize(&path.parse()?, &user, &Permissive, None)
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        for op in registry
+            .1
+            .commands
+            .iter()
+            .filter(|op| matches!(op.meta.operation_id, "currency_get" | "spend_preview"))
+        {
+            assert!(
+                op.allowed(
+                    &user,
+                    &Permissive,
+                    &op.path,
+                    None,
+                    PermissionTarget::Request(None)
+                )
+                .await
+                .is_none()
+            );
+        }
         for (path, query) in [
             ("/stats/projects", "?project_id=team"),
-            ("/status", ""),
+            ("/instance-window", ""),
             ("/stats/overview", ""),
             ("/stats/models", "?project_ids=team,other"),
             ("/stats/series", "?project_id=other"),

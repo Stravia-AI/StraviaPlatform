@@ -33,6 +33,7 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
         tool: crate::public_tools::read::ReadTool::new(&gateway),
     };
     let session = SessionContext {
+        custom_headers: Default::default(),
         tools_fixed: false,
         request_id: "request".into(),
         run_id: "run".into(),

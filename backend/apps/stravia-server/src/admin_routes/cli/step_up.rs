@@ -490,8 +490,19 @@ pub(in crate::admin_routes) async fn authorize(
             return failure(CliError::InvalidRequest);
         }
         if let Some(action) = operation.deferred_action() {
-            let route = AdminResourceRef::new("http_route", Some(request.uri().path()));
-            if flow
+            let project = match operation.read_project(request.uri()) {
+                Ok(project) => project,
+                Err(error) => return failure(error),
+            };
+            let mut route = AdminResourceRef::new("http_route", Some(request.uri().path()));
+            route.project_id = project.as_deref();
+            if request.method() == axum::http::Method::POST && operation.observation() {
+                crate::http_auth::bind_project_route(
+                    &mut request,
+                    flow.state.authorizer.clone(),
+                    action,
+                );
+            } else if flow
                 .state
                 .authorizer
                 .authorize(&user, action, &route)
