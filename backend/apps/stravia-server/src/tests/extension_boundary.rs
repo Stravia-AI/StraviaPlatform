@@ -321,7 +321,17 @@ async fn site_redirects_preserve_raw_query_and_only_accept_static_local_paths() 
                 .is_err()
         );
     }
-    for path in ["/api/v1/status", "/v1/models", "/worker/state", "/source"] {
+    for path in [
+        "/api/v1/status",
+        "/v1/models",
+        "/worker/state",
+        "/source",
+        "/healthz",
+        "/readyz",
+        "/antigravity",
+        "/antigravity/models",
+        "/antigravity/other",
+    ] {
         assert!(
             MountedHttpRoutes::default()
                 .with_site_redirect(path, "/source")
@@ -338,8 +348,14 @@ async fn site_redirects_preserve_raw_query_and_only_accept_static_local_paths() 
             .is_err()
     );
     let (app, _, _dir) = desktop_gateway_and_token(routes).await;
-    for query in ["", "?a=1&a=%2B+%20&next=%2Fitem%3Fx%3D1"] {
-        let request = Request::get(format!("/source{query}"))
+    for (method, query) in [
+        (Method::GET, ""),
+        (Method::GET, "?a=1&a=%2B+%20&next=%2Fitem%3Fx%3D1"),
+        (Method::HEAD, "?n=1&n=2"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/source{query}"))
             .body(Body::empty())
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();

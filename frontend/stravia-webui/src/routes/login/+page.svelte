@@ -4,7 +4,7 @@ import { goto } from '$app/navigation'
 import { page } from '$app/state'
 import { resolve } from '$app/paths'
 import { useQueryClient } from '@tanstack/svelte-query'
-import { adminIdentityQuery, isTauri } from '#lib/admin-client.js'
+import { adminIdentityQuery, capabilitiesQueryKey, isTauri } from '#lib/admin-client.js'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import * as m from '#lib/paraglide/messages.js'
 import SecretInput from '#lib/components/secret-input.svelte'
@@ -24,6 +24,12 @@ const loginView = !isTauri && ensureBuildExtensionsRegistered().loginView?.()
 const cliQuery = $derived(page.url.searchParams.get('cli'))
 
 async function onSignedIn(): Promise<void> {
+  if (loginView) {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: adminIdentityQuery.queryKey }),
+      queryClient.invalidateQueries({ queryKey: capabilitiesQueryKey }),
+    ])
+  }
   if (cliQuery?.startsWith('?')) {
     window.location.replace(`/cli/authorize${cliQuery}`)
     return

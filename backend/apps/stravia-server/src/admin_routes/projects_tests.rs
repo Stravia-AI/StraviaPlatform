@@ -1216,7 +1216,30 @@ async fn own_key_lifecycle_keeps_project_ownership_and_limits() -> anyhow::Resul
             .execute(&mut *tx)
             .await?;
     }
+    for owner in [
+        created["data"]["owner_user_id"].as_str().unwrap(),
+        "colleague",
+    ] {
+        sqlx::query("INSERT INTO stats_usage_buckets(scope, identity, bucket_start, entity_id, label, request_count, last_used_at)
+            VALUES ('project_cli:default', ?1, ?2, ?1, 'CLI', 1, ?2)")
+            .bind(owner).bind(bucket).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
+    let sources = format!(
+        "/api/v1/stats/sources?project_id=default&start_at={bucket}&end_at={}",
+        bucket + 900_000
+    );
+    for (router, expected) in [(&console, 5), (&app, 2)] {
+        let (status, report) = send_json(router, &token, Method::GET, &sources, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        let rows = report["data"].as_array().unwrap();
+        assert_eq!(rows.len(), expected);
+        if expected == 2 {
+            assert!(rows.iter().all(|row| row["owner_user_id"]
+                == created["data"]["owner_user_id"]
+                && row["usage_source"] != "shared_key"));
+        }
+    }
     let (status, stats) = send_json(
         &app,
         &token,
@@ -1470,19 +1493,41 @@ async fn key_ownership_and_project_moves_require_project_authorization() -> anyh
     assert_eq!(status, StatusCode::OK);
     assert_eq!(moved["data"]["project_id"], *destination);
     assert_eq!(moved["data"]["owner_user_id"], original["owner_user_id"]);
-    for (method, suffix) in [(Method::POST, "/spend/reset"), (Method::DELETE, "")] {
-        assert_eq!(
-            send_json(
-                &restricted,
-                &token,
-                method,
-                &format!("{key_path}{suffix}"),
-                None
-            )
-            .await?
-            .0,
-            StatusCode::FORBIDDEN
-        );
+    for (method, suffix, body) in [
+        (Method::PATCH, "", Some(json!({"name":"Rename"}))),
+        (
+            Method::POST,
+            "/rotate",
+            Some(json!({"key":uuid::Uuid::new_v4().to_string()})),
+        ),
+        (
+            Method::POST,
+            "/rebind",
+            Some(json!({"project_id":DEFAULT_PROJECT_ID})),
+        ),
+        (Method::POST, "/spend/reset", None),
+        (Method::POST, "/reveal", None),
+        (Method::DELETE, "", None),
+    ] {
+        let absent = send_json(
+            &restricted,
+            &token,
+            method.clone(),
+            &format!("{path}/missing{suffix}"),
+            body.clone(),
+        )
+        .await?;
+        assert_eq!(absent.0, StatusCode::NOT_FOUND);
+        let hidden = send_json(
+            &restricted,
+            &token,
+            method,
+            &format!("{key_path}{suffix}"),
+            body,
+        )
+        .await?;
+        assert_eq!(hidden.0, absent.0, "{suffix}");
+        assert_eq!(hidden.1["code"], absent.1["code"]);
     }
     assert_eq!(
         send_json(&app, &token, Method::DELETE, &key_path, None)
@@ -2836,6 +2881,10 @@ async fn project_reads_filter_before_paging_and_delete_requires_global_permissio
         None,
     );
     let scoped = |ids| {
+        let user = AdminPrincipal {
+            project_scopes: Some(ids),
+            ..principal.clone()
+        };
         create_router_inner(
             gw.clone(),
             None,
@@ -2844,10 +2893,8 @@ async fn project_reads_filter_before_paging_and_delete_requires_global_permissio
             None,
             None,
         )
-        .layer(Extension(AdminPrincipal {
-            project_scopes: Some(ids),
-            ..principal.clone()
-        }))
+        .layer(Extension(user.to_session()))
+        .layer(Extension(user))
         .layer(Extension(Arc::new(Policy(None)) as Arc<dyn AdminAuthorizer>))
     };
     for (method, suffix) in [
@@ -2889,6 +2936,26 @@ async fn project_reads_filter_before_paging_and_delete_requires_global_permissio
                 .0,
             StatusCode::OK,
             "{path}"
+        );
+    }
+    let empty = scoped(vec![]);
+    for project in [other, " missing "] {
+        let (status, _) = send_json(
+            &empty,
+            &token,
+            Method::POST,
+            "/api/v1/api-keys",
+            Some(json!({"name":"Denied", "project_id":project})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    for key in &keys {
+        assert_eq!(
+            send_json(&empty, &token, Method::POST, &format!("{key}/reveal"), None)
+                .await?
+                .0,
+            StatusCode::NOT_FOUND
         );
     }
     for app in [&restricted, &scoped(vec![DEFAULT_PROJECT_ID.into()])] {

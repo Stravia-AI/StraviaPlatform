@@ -116,6 +116,32 @@ async fn authorize_key_write(
     Ok(access)
 }
 
+async fn authorize_existing_key(
+    principal: &AdminPrincipal,
+    authorizer: &dyn AdminAuthorizer,
+    action: AdminAction,
+    scope: Option<&str>,
+    key: &ApiKeyWithBindings,
+) -> anyhow::Result<ApiKeyAccess> {
+    // 未显式指定项目时，隐藏不可见项目的密钥；项目可见但动作被拒仍返回权限错误。
+    if scope.is_none()
+        && !principal
+            .may_read_project(authorizer, &key.project_id)
+            .await
+    {
+        return Err(crate::AdminError::missing_api_key().into());
+    }
+    authorize_key_write(
+        principal,
+        authorizer,
+        action,
+        Some(&key.id),
+        &key.project_id,
+        key.owner_user_id.as_deref(),
+    )
+    .await
+}
+
 fn key_denied() -> anyhow::Error {
     AuthorizationDenied::forbidden("forbidden", "API key management required").into()
 }
@@ -250,19 +276,35 @@ impl AdminService {
             check_project_binding(project_id, input.project_id.as_deref())?;
             input.project_id = Some(project_id.to_owned());
         }
-        let project_id = self
-            .resolve_project_id_for_api_key(input.project_id.as_deref())
-            .await?;
         let owner = (ownership == KeyOwnership::Personal).then_some(principal.user_id.as_str());
-        let access = authorize_key_write(
-            principal,
-            authorizer,
-            AdminAction::Write,
-            None,
-            &project_id,
-            owner,
-        )
-        .await?;
+        let authorize = async |project: &str| {
+            authorize_key_write(
+                principal,
+                authorizer,
+                AdminAction::Write,
+                None,
+                project,
+                owner,
+            )
+            .await
+        };
+        // 显式项目先授权再查存在性；省略时只能对解析后的默认项目授权。
+        let (project_id, access) = match input
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => {
+                let access = authorize(id).await?;
+                (self.resolve_project_id_for_api_key(Some(id)).await?, access)
+            }
+            None => {
+                let id = self.resolve_project_id_for_api_key(None).await?;
+                let access = authorize(&id).await?;
+                (id, access)
+            }
+        };
         if access == ApiKeyAccess::Own
             && (input.history_recall_enabled
                 || input.transparent_injection_enabled
@@ -362,13 +404,12 @@ impl AdminService {
             .await
             .context(RevealReadFailed)?
             .with_context(crate::AdminError::missing_api_key)?;
-        authorize_key_write(
+        authorize_existing_key(
             principal,
             authorizer,
             AdminAction::RevealCredentials,
-            Some(id),
-            &key.project_id,
-            key.owner_user_id.as_deref(),
+            scope,
+            &key,
         )
         .await?;
         Ok(key)
@@ -402,15 +443,9 @@ impl AdminService {
             check_project_binding(&current.project_id, input.project_id.as_deref())?;
         }
         let owner = current.owner_user_id.as_deref();
-        let access = authorize_key_write(
-            principal,
-            authorizer,
-            AdminAction::Write,
-            Some(id),
-            &current.project_id,
-            owner,
-        )
-        .await?;
+        let access =
+            authorize_existing_key(principal, authorizer, AdminAction::Write, scope, &current)
+                .await?;
         // 自助操作只允许重命名或轮换；其他字段即使显式清空也不能覆盖管理设置。
         if access == ApiKeyAccess::Own
             && !matches!(
@@ -539,15 +574,8 @@ impl AdminService {
         let current = self.scoped_api_key(id, scope).await?;
         if let Some((principal, authorizer)) = actor {
             let reset = action == AdminAction::Write;
-            let access = authorize_key_write(
-                principal,
-                authorizer,
-                action,
-                Some(id),
-                &current.project_id,
-                current.owner_user_id.as_deref(),
-            )
-            .await?;
+            let access =
+                authorize_existing_key(principal, authorizer, action, scope, &current).await?;
             if reset && access == ApiKeyAccess::Own {
                 return Err(key_denied());
             }

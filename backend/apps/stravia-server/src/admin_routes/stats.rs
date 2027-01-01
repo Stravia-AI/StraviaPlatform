@@ -161,8 +161,11 @@ async fn capabilities(
     Extension(user): Extension<AdminPrincipal>,
     Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(query): Query<PermissionQuery>,
-) -> Json<CapabilitiesResponse> {
+) -> impl IntoResponse {
     let project_id = query.project_id.as_deref();
+    if project_id.is_some_and(|id| id.trim().is_empty()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let mut permissions = Vec::new();
     // 仅作界面提示；各请求仍按实际目标重新授权。
     for (name, kind, action, scope) in [
@@ -216,6 +219,7 @@ async fn capabilities(
         auth_mode: auth_mode.to_string(),
         permissions,
     })
+    .into_response()
 }
 
 #[utoipa::path(get, path="/instance-window", operation_id="system_instance_window",
@@ -519,21 +523,9 @@ async fn stats_by_api_key(
     Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(params): Query<SubjectStatsParams>,
 ) -> impl IntoResponse {
-    let (window, id) = match params.window_and_project() {
+    let (window, id, access) = match params.authorized_window(&user, authorizer.as_ref()).await {
         Ok(v) => v,
-        Err(e) => return stats_error(e.into()),
-    };
-    let access = match ApiKeyAccess::authorize(
-        &user,
-        authorizer.as_ref(),
-        AdminAction::Read,
-        id,
-        None,
-    )
-    .await
-    {
-        Ok(access) => access,
-        Err(denied) => return err(denied.into()),
+        Err(response) => return response,
     };
     match gw.admin().get_stats_by_api_key(window, id).await {
         Ok(mut data) => {
@@ -552,17 +544,27 @@ async fn stats_by_api_key(
 }
 
 impl SubjectStatsParams {
-    fn window_and_project(&self) -> Result<(StatsWindow, Option<&str>), StatsQueryError> {
+    async fn authorized_window(
+        &self,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+    ) -> Result<(StatsWindow, Option<&str>, ApiKeyAccess), axum::response::Response> {
         let id = self.project_id.as_deref();
         if id.is_some_and(|id| id.is_empty() || id.contains(',')) {
-            return Err(StatsQueryError("expected one project_id"));
+            return Err(stats_error(
+                StatsQueryError("expected one project_id").into(),
+            ));
         }
+        let access = ApiKeyAccess::authorize(user, authorizer, AdminAction::Read, id, None)
+            .await
+            .map_err(|denied| err(denied.into()))?;
         Ok((
             StatsWindow {
                 start_at: self.start_at,
                 end_at: self.end_at,
             },
             id,
+            access,
         ))
     }
 }
@@ -571,14 +573,20 @@ impl SubjectStatsParams {
     params(SubjectStatsParams), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::UsageSourceStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
 async fn stats_by_source(
     State(gw): State<Gateway>,
+    Extension(user): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(params): Query<SubjectStatsParams>,
 ) -> impl IntoResponse {
-    let (window, id) = match params.window_and_project() {
+    let (window, id, access) = match params.authorized_window(&user, authorizer.as_ref()).await {
         Ok(v) => v,
-        Err(e) => return stats_error(e.into()),
+        Err(response) => return response,
     };
     match gw.admin().get_stats_by_source(window, id).await {
         Ok(mut data) => {
+            data.retain(|row| {
+                access.includes(&user, row.owner_user_id.as_deref())
+                    && (access == ApiKeyAccess::All || row.usage_source != "shared_key")
+            });
             for row in &mut data {
                 scrub_report(&mut row.usage_source);
                 if let Some(label) = &mut row.owner_user_id {

@@ -85,6 +85,24 @@ impl AdminPrincipal {
         }
     }
 
+    pub(crate) async fn may_read_project(
+        &self,
+        authorizer: &dyn AdminAuthorizer,
+        id: &str,
+    ) -> bool {
+        self.project_scopes
+            .as_ref()
+            .is_none_or(|scopes| scopes.iter().any(|scope| scope == id))
+            && authorizer
+                .authorize(
+                    self,
+                    AdminAction::Read,
+                    &AdminResourceRef::project_scoped("project", Some(id), id),
+                )
+                .await
+                .is_ok()
+    }
+
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.iter().any(|candidate| candidate == role)
     }

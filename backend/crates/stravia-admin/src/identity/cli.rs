@@ -185,28 +185,11 @@ impl CliAuth {
             .ok_or_else(|| CliError::Unavailable(anyhow::anyhow!("CLI grants unavailable")))
     }
 
-    async fn may_read_project(&self, user: &AdminPrincipal, id: &str) -> bool {
-        user.project_scopes
-            .as_ref()
-            .is_none_or(|scopes| scopes.iter().any(|scope| scope == id))
-            && self
-                .authorizer
-                .authorize(
-                    user,
-                    AdminAction::Read,
-                    &AdminResourceRef {
-                        kind: "project",
-                        id: Some(id),
-                        project_id: Some(id),
-                    },
-                )
-                .await
-                .is_ok()
-    }
-
     /// 按当前权限及项目存在性检查，不依据默认值回退，也不因额度或停用阻断管理。
     pub async fn require_project(&self, user: &AdminPrincipal, id: &str) -> Result<(), CliError> {
-        if !self.may_read_project(user, id).await || self.projects()?.get(id).await?.is_none() {
+        if !user.may_read_project(self.authorizer.as_ref(), id).await
+            || self.projects()?.get(id).await?.is_none()
+        {
             return Err(CliError::Forbidden);
         }
         Ok(())
@@ -279,7 +262,10 @@ impl CliAuth {
     ) -> Result<Vec<CliProject>, CliError> {
         let mut projects = Vec::new();
         for project in self.projects()?.list().await? {
-            if self.may_read_project(user, &project.id).await {
+            if user
+                .may_read_project(self.authorizer.as_ref(), &project.id)
+                .await
+            {
                 projects.push(CliProject {
                     id: project.id,
                     name: project.name,
