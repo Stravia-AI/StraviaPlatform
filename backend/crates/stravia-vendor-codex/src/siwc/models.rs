@@ -58,7 +58,7 @@ fn infer_only(model: &mut DiscoveredModel, input: Option<Vec<String>>) {
         .insert("operations".into(), serde_json::json!(["infer"]));
     model.capabilities.push(Capability::Infer.as_str().into());
     if let Some(mut input) = input {
-        input.retain(|kind| matches!(kind.as_str(), "text" | "image"));
+        input.retain(|kind| !kind.trim().is_empty() && !kind.contains(char::is_control));
         model
             .metadata
             .insert("modalities".into(), serde_json::json!({"input":input}));

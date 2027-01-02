@@ -262,6 +262,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 此通道使用 ChatGPT 登录（Sign in with ChatGPT），直连 OpenAI 官方 Responses API。
 
 - 可自动获取账号可用模型。手动指定的静态清单优先，重复项自动去重。否则仅用访问令牌请求 `GET https://api.openai.com/v1/models`，不跟随重定向。只保留 `visibility` 为 `list` 且 `supported_in_api` 明确为 `true` 的模型；缺少支持声明时不推定可用。清单为空、过滤后的远端模型标识重复或请求失败时报告错误，不回退到公共目录。
+- 远端模型只登记 `infer` 操作。按原顺序保留 `input_modalities` 中非空白且不含控制字符的标签，包括 `audio` 和 `video`；不登记 `output_modalities`。输入模态声明不代表 Responses 编码器能发送所有对应的媒体格式。
 - 仅向 `https://api.openai.com/v1/responses` 发送 Zstd 压缩的 HTTP 推理请求，不保存服务端会话。`session-id` 和 `thread-id` 使用按主体、目标和会话隔离的标识；没有会话亲和键时逐次生成。`x-client-request-id` 每次请求单独生成。不支持连接探测、套餐额度查询、独立压缩、WebSocket 或 Fast 模式。
 - 请求须提供完整历史，不支持未解析的 `item_reference` 或原生压缩项。消息和[工具结果](open-responses.md#子代理历史与自定义工具结果)沿用 Responses 编码，不另设媒体类型或 `file_id` 白名单。具体媒体支持和文件访问权限由目标模型及账户决定。
 - 可使用本地函数和自定义工具。自动选择时忽略托管工具。强制选择托管工具时，插件只能拒绝统一请求模型能表达的选择（如 `web_search`）；`file_search` 等选择会在协议解码时被丢弃，插件无法识别。
