@@ -3,7 +3,7 @@ import * as m from '#lib/paraglide/messages.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import { formatMinuteTime, formatMonthDay } from '#lib/format.js'
 import type { ActivityGridModel } from '#lib/stats-chart.js'
-import { formatActivityCellText, TOKEN_ACTIVITY_SCALE_STYLE } from './token-activity-shared.js'
+import { formatActivityCellText } from './token-activity-shared.js'
 
 const ACTIVITY_DAY_MS = 86_400_000
 
@@ -65,7 +65,7 @@ const colLabels = $derived.by(() => {
 })
 </script>
 
-<div class="token-activity flex w-full min-w-0 flex-col items-center" style={TOKEN_ACTIVITY_SCALE_STYLE}>
+<div class="token-activity flex w-full min-w-0 flex-col items-center">
   <div class="flex max-w-full flex-col items-start">
     <div
       class="grid w-fit gap-1"
@@ -86,7 +86,7 @@ const colLabels = $derived.by(() => {
           <Tooltip.Trigger
             type="button"
             class="token-activity-cell cursor-default rounded-[3px] bg-secondary p-0"
-            style="grid-column:{cell.col + 1};grid-row:{cell.row + 1};--t:{cell.intensity ?? 0}"
+            style="grid-column:{cell.col + 1};grid-row:{cell.row + 1};--t:{(cell.intensity ?? 0) ** 1.35}"
             data-intensity={cell.intensity ?? undefined}
             data-start={cell.start}
             onclick={() => (activeStart = cell.start)}
