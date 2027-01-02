@@ -694,6 +694,28 @@ pub(crate) mod tests {
         index_postgres_batch_on(pool, ids, None).await
     }
 
+    // 隔离库仍共享集群 xmin。用夹具提交后的独立事务标记同时覆盖事件和终态行，
+    // 只等待索引的可见性前提，不重试索引，也不串行化后续并发调用。
+    pub(crate) async fn wait_for_index_fixture(pool: &PgPool) -> anyhow::Result<()> {
+        let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+            .fetch_one(pool)
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT pg_snapshot_xmin(pg_current_snapshot()) > $1::text::xid8",
+            )
+            .bind(&xid)
+            .fetch_one(pool)
+            .await?
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, sqlx::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
     #[test]
     fn segments_overlap_and_preserve_source_ranges() {
         let text = (0..500)
@@ -797,6 +819,7 @@ pub(crate) mod tests {
         seed_pg_interaction(pool, "b", "run-b", "completed", 2).await?;
         insert_pg_user_event(pool, "a", 1, "alpha").await?;
         insert_pg_user_event(pool, "b", 2, "bravo").await?;
+        wait_for_index_fixture(pool).await?;
 
         // 乱序与重复 ID 去重并在单事务内原子提交。
         let batch = vec![
@@ -828,6 +851,7 @@ pub(crate) mod tests {
         )
         .execute(pool)
         .await?;
+        wait_for_index_fixture(pool).await?;
         let error = index_postgres_batch(pool, &batch).await.unwrap_err();
         assert!(error.to_string().contains("progress blocked"));
         let seg_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_search_segments")
@@ -897,6 +921,7 @@ pub(crate) mod tests {
             String::from("active"),
         ];
         // 首轮完成 small + huge 以及 active 首页 BATCH 条，返回 active 续页。
+        wait_for_index_fixture(pool).await?;
         let more = index_postgres_batch(pool, &batch).await?;
         assert_eq!(more, vec![String::from("active")]);
         let hit: (String, i64) = sqlx::query_as(
@@ -925,6 +950,7 @@ pub(crate) mod tests {
         insert_pg_user_event(pool, "peer", last + 2, "newpeer").await?;
         let forward = vec![String::from("small"), String::from("peer")];
         let reverse = vec![String::from("peer"), String::from("small")];
+        wait_for_index_fixture(pool).await?;
         let (left, right) = tokio::join!(
             index_postgres_batch(pool, &forward),
             index_postgres_batch(pool, &reverse)
@@ -959,6 +985,7 @@ pub(crate) mod tests {
             .bind(last + 3)
             .execute(pool)
             .await?;
+        wait_for_index_fixture(pool).await?;
         assert!(index_postgres_batch(pool, &forward).await?.is_empty());
         let hits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_search_segments WHERE event_sequence=$1 AND tokens @@ to_tsquery('simple','bigtool')")
             .bind(last+3).fetch_one(pool).await?;

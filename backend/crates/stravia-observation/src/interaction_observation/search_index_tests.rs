@@ -75,6 +75,13 @@ impl Fixture {
         Ok(())
     }
 
+    async fn wait_for_index_fixture(&self) -> anyhow::Result<()> {
+        if let Db::Postgres(pool) = &self.db {
+            crate::history_recall::index::tests::wait_for_index_fixture(pool).await?;
+        }
+        Ok(())
+    }
+
     async fn index(&self) -> anyhow::Result<bool> {
         match &self.db {
             Db::Sqlite(pool) => index_sqlite(pool, "i").await,
@@ -186,6 +193,7 @@ async fn lifecycle(f: &Fixture) -> anyhow::Result<()> {
     }
     f.execute("UPDATE interaction_observations SET last_event_sequence=(SELECT max(sequence) FROM observation_events) WHERE id='i'")
         .await?;
+    f.wait_for_index_fixture().await?;
     assert!(f.index().await?);
     assert_eq!(f.segments().await?.len(), batch);
     assert!(!f.index().await?);
@@ -217,6 +225,7 @@ async fn lifecycle(f: &Fixture) -> anyhow::Result<()> {
     f.tool_event(last + 3, "client_tool_handoff", json!({"query":"needle"}))
         .await?;
     f.execute("UPDATE interaction_observations SET status='completed',last_event_sequence=(SELECT max(sequence) FROM observation_events) WHERE id='i'; UPDATE inference_run_observations SET status='completed', client_output_committed=true WHERE id='run'").await?;
+    f.wait_for_index_fixture().await?;
     let (left, right) = tokio::join!(f.index(), f.index());
     assert!(!left?);
     assert!(!right?);
@@ -241,6 +250,7 @@ async fn lifecycle(f: &Fixture) -> anyhow::Result<()> {
     f.user_event(last + 5, &"word ".repeat(260)).await?;
     f.execute("UPDATE interaction_observations SET last_event_sequence=(SELECT max(sequence) FROM observation_events) WHERE id='i'")
         .await?;
+    f.wait_for_index_fixture().await?;
     assert!(!f.index().await?);
     let extended = f.segments().await?;
     assert!(extended.contains(&(last + 4, 0, 3, 0, 11)));
@@ -273,6 +283,7 @@ async fn lifecycle(f: &Fixture) -> anyhow::Result<()> {
         Db::Postgres(pool) => seed_pg_interaction(pool,"i","run","completed",1).await?,
     }
     f.user_event(1, "clear this").await?;
+    f.wait_for_index_fixture().await?;
     assert!(!f.index().await?);
     assert_eq!(f.counts().await?, (1, 1));
     f.observation.clear_history().await?;

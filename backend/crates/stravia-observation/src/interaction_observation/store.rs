@@ -7901,9 +7901,22 @@ mod tests {
         let (_cluster, db) = crate::test_db::pg18().await?;
         let pool = PgPool::from_native(db.pool().primary().clone());
         let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
-        let now = chrono::Utc::now();
+        // 固定跨年边界，模拟两天均有真实写入时已预建的日分区和统计月分区。
+        let now = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2027, 1, 1, 12, 0, 0).unwrap();
         let today = now.date_naive();
         let old = today.pred_opt().unwrap();
+        let maintainer = db.pool().partition_maintainer();
+        let plan = stravia_db::PartitionMaintenancePlan::ce_default();
+        for spec in &plan.daily_specs {
+            maintainer.ensure_daily_partitions(spec, old, today).await?;
+        }
+        for spec in &plan.monthly_specs {
+            if matches!(spec.parent_table, "usage_rollups_15m" | "model_rollups_15m") {
+                maintainer
+                    .ensure_monthly_partitions(spec, old.and_time(now.time()).and_utc())
+                    .await?;
+            }
+        }
         let id = "same-run";
         let key = ("alice".to_owned(), "old-node".to_owned());
         let outcome = |node: &str| RunOutcome {
@@ -7958,8 +7971,8 @@ mod tests {
             assert_eq!(partition::generation_day(&key), Some(old));
             // 生产清理要求先结清归属日的统计 outbox，不能绕过 detach 守卫。
             let worker = crate::pg18::rollup_worker::StatsRollupWorker::from_pool(pool.clone());
-            worker.fold_once().await?;
-            let removed = db.pool().partition_maintainer().drop_history_day(old, now, std::time::Duration::from_secs(10)).await?;
+            assert!(worker.fold_once().await? > 0);
+            let removed = maintainer.drop_history_day(old, now, std::time::Duration::from_secs(10)).await?;
             assert_eq!(removed.unwrap().0, [id]);
             assert_eq!(lookup().await?, None);
             assert!(store.observed_generation_parent("old-node", "alice").await?.is_none());
