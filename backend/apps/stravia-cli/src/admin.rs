@@ -1348,11 +1348,28 @@ fn report_data(mut result: Value, route: &str) -> Result<Value> {
     {
         data["total_tokens"] = json!(0);
     }
+    // 权限标签使用 resource:action 格式，形似凭据赋值。只保留契约定义的完整列表；
+    // 非标准内容和其他字段仍走通用报表脱敏。
+    let permissions = data
+        .get_mut("permissions")
+        .filter(|value| {
+            route == "capabilities"
+                && value.as_array().is_some_and(|items| {
+                    items.iter().all(|item| {
+                        item.as_str()
+                            .is_some_and(stravia_api_contract::session_permission::is_public)
+                    })
+                })
+        })
+        .map(Value::take);
     redact_metadata(
         &mut data,
         plugin_output::scrub_report,
         plugin_output::report_secret,
     );
+    if let Some(permissions) = permissions {
+        data["permissions"] = permissions;
+    }
     Ok(data)
 }
 
@@ -4324,6 +4341,21 @@ mod tests {
         .unwrap();
         assert_eq!(zip["files"], json!(["metrics.prom", "trace.json"]));
         assert!(Destination::prepare(Path::new("out.zip")).is_ok());
+    }
+
+    #[test]
+    fn capabilities_preserve_only_public_permission_labels() {
+        let mut snapshot = json!({
+            "edition":"ce", "auth_mode":"single_admin", "capabilities":[],
+            "license_status":null, "license_tier":null, "degraded_reason":"api_key:read",
+            "permissions":["api_key:read", "own_api_key:read"]
+        });
+        let report = report_data(snapshot.clone(), "capabilities").unwrap();
+        assert_eq!(report["permissions"], snapshot["permissions"]);
+        assert_eq!(report["degraded_reason"], "[redacted]");
+        snapshot["permissions"] = json!(["api_key:private", {"api_key":"private"}]);
+        let report = report_data(snapshot, "capabilities").unwrap();
+        assert!(!report.to_string().contains("private"));
     }
 
     #[test]

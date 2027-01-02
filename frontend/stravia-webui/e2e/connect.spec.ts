@@ -1091,10 +1091,9 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
   baseURL,
 }) => {
   const nonLoopbackOrigin = 'http://gateway.example.test'
-  await page.route(`${nonLoopbackOrigin}/**`, async (route) => {
-    const response = await route.fetch({ url: route.request().url().replace(nonLoopbackOrigin, baseURL!) })
-    await route.fulfill({ response })
-  })
+  await page.route(`${nonLoopbackOrigin}/**`, (route) =>
+    route.continue({ url: route.request().url().replace(nonLoopbackOrigin, baseURL!) }),
+  )
   await setup(page, [key('InjectionOff'), key('InjectionOn', { transparent_injection_enabled: true })])
   await page.route('**/api/v1/projects/default/capabilities', (route) =>
     route.fulfill({ json: { data: projectCapabilitiesFixture('default', true) } }),

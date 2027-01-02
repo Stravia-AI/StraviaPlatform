@@ -166,21 +166,22 @@ async fn capabilities(
     if project_id.is_some_and(|id| id.trim().is_empty()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    use stravia_api_contract::session_permission as hint;
     let mut permissions = Vec::new();
     // 仅作界面提示；各请求仍按实际目标重新授权。
     for (name, kind, action, scope) in [
-        ("platform:manage", "platform", AdminAction::Write, None),
-        ("project:write", "project", AdminAction::Write, None),
-        ("provider:manage", "provider", AdminAction::Write, None),
+        (hint::PLATFORM_MANAGE, "platform", AdminAction::Write, None),
+        (hint::PROJECT_WRITE, "project", AdminAction::Write, None),
+        (hint::PROVIDER_MANAGE, "provider", AdminAction::Write, None),
         (
-            "observation:read",
+            hint::OBSERVATION_READ,
             "observation",
             AdminAction::Read,
             project_id,
         ),
-        ("api_key:read", "api_key", AdminAction::Read, project_id),
+        (hint::API_KEY_READ, "api_key", AdminAction::Read, project_id),
         (
-            "own_api_key:read",
+            hint::OWN_API_KEY_READ,
             "own_api_key",
             AdminAction::Read,
             project_id,

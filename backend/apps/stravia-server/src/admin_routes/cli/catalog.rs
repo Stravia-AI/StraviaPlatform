@@ -868,6 +868,10 @@ impl Catalog {
             if meta.permissions.iter().any(|p| p.resource == "stats") {
                 params.retain(|(p, _)| p.name != "project_ids");
             }
+            // 项目参数仅供 Web 会话查询权限提示，CLI 的系统能力报告始终是实例级。
+            if meta.operation_id == "system_capabilities" {
+                params.retain(|(p, _)| p.name != "project_id");
+            }
             let mut schemas = BTreeSet::new();
             for value in params
                 .iter()
@@ -882,11 +886,10 @@ impl Catalog {
                 method: method.to_ascii_uppercase().parse()?,
                 path: path.clone(),
                 project_scoped: meta.operation_id == "observation_interaction_changes"
-                    || (meta.operation_id != "system_capabilities"
-                        && params.iter().any(|(p, _)| {
-                            p.name == "project_id"
-                                && matches!(p.parameter_in, ParameterIn::Path | ParameterIn::Query)
-                        })),
+                    || params.iter().any(|(p, _)| {
+                        p.name == "project_id"
+                            && matches!(p.parameter_in, ParameterIn::Path | ParameterIn::Query)
+                    }),
                 summary: ["summary", "description"]
                     .iter()
                     .find_map(|field| {

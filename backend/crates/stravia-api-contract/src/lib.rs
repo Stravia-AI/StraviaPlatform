@@ -13,6 +13,28 @@ pub mod web_output;
 pub mod worker_redaction;
 pub use request_origin::{AdminOriginContext, RequestOrigin, RequestProvenance, RequestSource};
 
+/// 能力快照中的公开权限标签，不是凭据赋值或授权依据。
+pub mod session_permission {
+    pub const PLATFORM_MANAGE: &str = "platform:manage";
+    pub const PROJECT_WRITE: &str = "project:write";
+    pub const PROVIDER_MANAGE: &str = "provider:manage";
+    pub const OBSERVATION_READ: &str = "observation:read";
+    pub const API_KEY_READ: &str = "api_key:read";
+    pub const OWN_API_KEY_READ: &str = "own_api_key:read";
+
+    pub fn is_public(label: &str) -> bool {
+        matches!(
+            label,
+            PLATFORM_MANAGE
+                | PROJECT_WRITE
+                | PROVIDER_MANAGE
+                | OBSERVATION_READ
+                | API_KEY_READ
+                | OWN_API_KEY_READ
+        )
+    }
+}
+
 pub mod receipt;
 pub use receipt::public_setting_key;
 

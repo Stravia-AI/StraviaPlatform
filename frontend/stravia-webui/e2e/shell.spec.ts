@@ -4,6 +4,13 @@ import { communityCapabilities, installDesktop, prepareApp } from './prepare-app
 
 const mobileTitlebarHeight = 44
 
+function useExternalAuth(page: Page) {
+  return page.route(
+    (url) => url.pathname === '/api/v1/capabilities',
+    (route) => route.fulfill({ json: { ...communityCapabilities, auth_mode: 'external' } }),
+  )
+}
+
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
 })
@@ -30,9 +37,7 @@ test('the shell omits absent tenants and only shows account details outside sing
   await expect(detail).not.toContainText(/playwright-admin|Global admin|Standalone/)
   await page.keyboard.press('Escape')
   await expect(scope).toBeFocused()
-  await page.route('**/api/v1/capabilities', (route) =>
-    route.fulfill({ json: { ...communityCapabilities, auth_mode: 'external' } }),
-  )
+  await useExternalAuth(page)
   await page.reload()
   await expect(personal).toContainText('playwright-admin')
   await personal.click()
@@ -576,9 +581,7 @@ test('history aligns with the panel through resizes, sidebar changes and long la
       json: { data: { id: 'default', name, is_default: true, is_enabled: true, allow_all_models: true } },
     }),
   )
-  await page.route('**/api/v1/capabilities', (route) =>
-    route.fulfill({ json: { ...communityCapabilities, auth_mode: 'external' } }),
-  )
+  await useExternalAuth(page)
   await page.goto('/projects/default/settings')
   const bar = page.locator('.shell-titlebar')
   const back = bar.getByRole('button', { name: 'Go back' })

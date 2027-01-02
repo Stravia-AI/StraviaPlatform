@@ -288,7 +288,9 @@ def test_diagnostic_limits_preserve_real_host_inference(
 ):
     stravia_binary = request.getfixturevalue('stravia_binary') if host == 'server' else None
     hold_port = find_free_port()
-    controls = ({'STRAVIA_TEST_OBSERVATION_QUEUE_CAPACITY': '4',
+    # Run 准入需要四个槽（准入、收据、终态、清理）。启动时的历史扫描也可能
+    # 占用一个槽等待屏障或清理完成；要让普通事件溢出，而不是让 Run 无法准入。
+    controls = ({'STRAVIA_TEST_OBSERVATION_QUEUE_CAPACITY': '5',
                  'STRAVIA_TEST_OBSERVATION_QUEUE_HOLD_ADDR': f'127.0.0.1:{hold_port}'}
                 if control == 'queue-full' else {'STRAVIA_TEST_TRACE_WIRE_CAPTURE_LIMIT_BYTES': '32'})
     with isolated_host(host, stravia_binary, storage_runtime, tmp_path, controls) as (env, process, log):
