@@ -473,17 +473,23 @@ let
   };
 
   # CLI 只共享离线依赖源和 workspace 补丁，不继承服务端特性图、WebUI 或 Wasm 产物。
-  # 只带公开的规则身份，不打包检测快照。
+  # 只带公开的规则身份与内嵌的 CLI 技能文档，不打包检测快照。
   cliSource = cleanSource (
     path:
     builtins.elem path [
       "Cargo.toml"
       "Cargo.lock"
       "LICENSE"
+      ".agents"
+      ".agents/skills"
       "backend"
       "backend/apps"
       "backend/crates"
     ]
+    || (
+      lib.hasPrefix ".agents/skills/stravia-cli-" path
+      && (builtins.length (lib.splitString "/" path) == 3 || lib.hasSuffix "/SKILL.md" path)
+    )
     || inTree ".cargo" path
     || (inAnyTree cliCrateDirs path && !(isCrateTestDir path) && !(isVendorFixtureDir path))
   );
