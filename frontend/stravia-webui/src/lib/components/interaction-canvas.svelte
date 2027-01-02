@@ -1166,6 +1166,14 @@ export async function focusLatest(): Promise<void> {
   .observation-canvas :global(.canvas-progress) {
     margin: 0.375rem;
   }
+  .active-list button {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    row-gap: 0.25rem;
+  }
+  .active-name {
+    flex-basis: 100%;
+  }
   .active-toggle,
   .canvas-loading-status {
     padding: 0.25rem 0.5rem;

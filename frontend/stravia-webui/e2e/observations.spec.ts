@@ -5631,6 +5631,13 @@ test.describe('Interaction Observation canvas', () => {
       expect((await panel.boundingBox())!.width).toBeCloseTo(box.width, 0)
       await page.mouse.click(box.x + box.width - 2, box.y + box.height / 2)
       await expect(items).toHaveCount(2)
+      if (width === 390) {
+        const list = page.locator('.active-list')
+        const names = list.locator('.active-name > *')
+        await expect(names).toHaveText(['Cinder', '#roota', 'Boreal', '#roota'])
+        expect(await list.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+        expect(await names.evaluateAll((nodes) => nodes.every((el) => el.clientWidth >= el.scrollWidth))).toBe(true)
+      }
       await page.mouse.click(box.x + box.width / 2, box.y + 2)
       await expect(items).toHaveCount(0)
       await toggle.press('ArrowDown')
