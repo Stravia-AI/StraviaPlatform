@@ -203,7 +203,7 @@ function keydown(event: KeyboardEvent & { currentTarget: HTMLDivElement }) {
 .plot {
   position: relative;
   margin: 1.5rem 0.375rem 2.25rem 3.5rem;
-  color: color-mix(in oklab, oklch(0.78 0.13 292) 52%, var(--foreground));
+  color: var(--chart-1);
   font-size: 0.8125rem;
   font-variant-numeric: tabular-nums;
   cursor: crosshair;
