@@ -108,6 +108,7 @@ export class ObservationWorkspace {
   clientErrorTotal = $state(0)
   clientErrorCursor = $state.raw<string | null>()
   clientErrorLoading = $state(false)
+  clientErrorAppendFailed = $state(false)
   clientErrorError = $state.raw<unknown>()
   upstreamErrorOutcomeFilter = $state<UpstreamErrorOutcome | 'all'>('all')
   selectedUpstreamError = $state.raw<UpstreamErrorSummary>()
@@ -118,6 +119,7 @@ export class ObservationWorkspace {
   upstreamErrorTotal = $state(0)
   upstreamErrorCursor = $state.raw<string | null>()
   upstreamErrorLoading = $state(false)
+  upstreamErrorAppendFailed = $state(false)
   upstreamErrorError = $state.raw<unknown>()
 
   readonly #controller: ObservationWorkspaceController
@@ -227,6 +229,7 @@ export class ObservationWorkspace {
     this.clientErrorTotal = snapshot.clientErrorTotal
     this.clientErrorCursor = snapshot.clientErrorCursor
     this.clientErrorLoading = snapshot.clientErrorLoading
+    this.clientErrorAppendFailed = snapshot.clientErrorAppendFailed
     this.clientErrorError = snapshot.clientErrorError
     this.upstreamErrorOutcomeFilter = snapshot.upstreamErrorOutcomeFilter
     this.selectedUpstreamError = snapshot.selectedUpstreamError
@@ -237,6 +240,7 @@ export class ObservationWorkspace {
     this.upstreamErrorTotal = snapshot.upstreamErrorTotal
     this.upstreamErrorCursor = snapshot.upstreamErrorCursor
     this.upstreamErrorLoading = snapshot.upstreamErrorLoading
+    this.upstreamErrorAppendFailed = snapshot.upstreamErrorAppendFailed
     this.upstreamErrorError = snapshot.upstreamErrorError
   }
 }

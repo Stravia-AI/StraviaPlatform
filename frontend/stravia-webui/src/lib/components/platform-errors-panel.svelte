@@ -7,6 +7,7 @@ import {
 } from '#lib/observation-session-visibility.js'
 import * as m from '#lib/paraglide/messages.js'
 import { platformErrorDomainLabel } from '#lib/observation-labels.js'
+import { appendObservationPage } from '#lib/observation-workspace.js'
 import type { ObservationInspectorLayout } from '#lib/observation-workspace.svelte.js'
 import { createQuery } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
@@ -64,7 +65,8 @@ let {
 } = $props()
 
 let extraPage = $state.raw<(PlatformErrorPage & { scopeKey: string }) | null>(null)
-let loadingMore = $state(false)
+let pageRequest = $state.raw<AbortController>()
+let appendFailed = $state(false)
 const select = platformErrorSelection()
 let selection = $state.raw<ReturnType<typeof select>>(null)
 const selectedOpId = $derived(selection?.id ?? null)
@@ -104,7 +106,12 @@ const listScopeKey = $derived(listQueryKey.join('\0'))
 let previousScope: string | undefined
 $effect(() => {
   if (!active || (previousScope && previousScope !== listScopeKey)) closeDetail()
+  if (previousScope !== listScopeKey) appendFailed = false
   previousScope = listScopeKey
+  return () => {
+    pageRequest?.abort()
+    pageRequest = undefined
+  }
 })
 
 function currentWindowBounds(): { start_at?: number; end_at?: number } {
@@ -128,6 +135,8 @@ const listQuery = createQuery(() => {
         },
         AbortSignal.any([signal, requests.signal]),
       )
+      if (signal.aborted) return page
+      if (key.join('\0') === listScopeKey) pageRequest?.abort()
       if (extraPage?.scopeKey === key.join('\0')) {
         extraPage = null
       }
@@ -139,12 +148,7 @@ const listQuery = createQuery(() => {
 const currentExtra = $derived(extraPage?.scopeKey === listScopeKey ? extraPage : null)
 const latestPage = $derived(currentExtra ?? listQuery.data)
 const nextCursor = $derived(latestPage?.next_cursor)
-const visibleItems = $derived.by(() => {
-  const base = listQuery.data?.items ?? []
-  if (!currentExtra?.items.length) return base
-  const seen = new Set(base.map((item) => item.id))
-  return [...base, ...currentExtra.items.filter((item) => !seen.has(item.id))]
-})
+const visibleItems = $derived(latestPage?.items ?? [])
 
 // 工具栏读取与当前列表相同的分页结果，不再维护第二份计数或查询。
 export const results = {
@@ -181,11 +185,13 @@ $effect(() => {
 })
 
 async function loadMore(): Promise<void> {
-  if (!visible || loadingMore || !nextCursor) return
-  const signal = requests.signal
+  if (!active || !visible || pageRequest || listQuery.isFetching || !nextCursor) return
+  const request = new AbortController()
+  pageRequest = request
+  const signal = AbortSignal.any([request.signal, requests.signal])
   const scopeKey = listScopeKey
   const cursor = nextCursor
-  loadingMore = true
+  appendFailed = false
   try {
     const page = await admin.observations.platformErrors(
       {
@@ -198,11 +204,13 @@ async function loadMore(): Promise<void> {
       signal,
     )
     if (signal.aborted || scopeKey !== listScopeKey) return
-    extraPage = { ...page, scopeKey, items: currentExtra ? [...currentExtra.items, ...page.items] : page.items }
-  } catch (error) {
-    if (!signal.aborted) toast.error(localizeBackendErrorMessage(error))
+    const items = appendObservationPage(visibleItems, cursor, page, (item) => item.id)
+    if (!items) appendFailed = true
+    else extraPage = { ...page, scopeKey, items }
+  } catch {
+    if (!signal.aborted && scopeKey === listScopeKey) appendFailed = true
   } finally {
-    loadingMore = false
+    if (pageRequest === request) pageRequest = undefined
   }
 }
 
@@ -379,10 +387,12 @@ const columns = helper.columns([
         {/each}
       </ul>
       <ObservationErrorFooter
-        loaded={results.loaded}
+        items={visibleItems}
+        active={active && visible && !listQuery.isFetching}
+        failed={appendFailed}
         total={results.total}
         hasMore={nextCursor != null}
-        loading={loadingMore}
+        loading={!!pageRequest}
         onloadmore={() => void loadMore()} />
     </div>
   {/if}

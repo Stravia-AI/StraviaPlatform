@@ -2732,7 +2732,7 @@
   "observation_live": "实时",
   "observation_fixed_range": "固定历史",
   "observation_locate_interaction": "定位链路",
-  "observation_load_more": "加载更多",
+  "observation_load_more_failed": "未能加载更多记录。",
   "observation_showing_count": "已显示 {loaded} / {total} 条",
   "observation_all_shown": "共 {total} 条，已全部显示",
   "observation_loading_all_roots": "正在加载全部链路…",

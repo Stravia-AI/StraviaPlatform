@@ -2105,7 +2105,7 @@ test.describe('Interaction Observation canvas', () => {
     expect(fixture.detailRequests).toEqual([])
   })
 
-  test('fills remaining window space in both tabs and keeps failed request rows and footer actions reachable', async ({
+  test('fills remaining window space and automatically pages failed requests in desktop and mobile lists', async ({
     page,
   }) => {
     const fixture = await installObservationFixture(page)
@@ -2154,10 +2154,13 @@ test.describe('Interaction Observation canvas', () => {
       // 窄工作区（容器 ≤52rem）以行列表取代表格。
       const failures = page.getByRole(viewport.width <= 500 ? 'list' : 'table', { name: 'Client Errors', exact: true })
       await expect(failures).toBeVisible()
-      const lastRowTime = failures.getByRole('button').last()
-      await scrollListToBottom(lastRowTime)
-      await expect(lastRowTime).toBeInViewport()
-      await expect(page.getByRole('button', { name: 'Load more', exact: true })).toBeInViewport()
+      await scrollListToBottom(failures.getByRole('button').nth(29))
+      await expect(failures.getByRole('button')).toHaveCount(31)
+      await expect(failures.getByRole('button').nth(29)).toBeInViewport()
+      await scrollListToBottom(failures.getByRole('button').last())
+      await expect(failures.getByRole('button').last()).toBeInViewport()
+      await expect(page.getByText('All 31 shown', { exact: true })).toBeInViewport()
+      await expect(page.getByRole('button', { name: 'Load more', exact: true })).toHaveCount(0)
     }
   })
 
@@ -2808,7 +2811,17 @@ test.describe('Interaction Observation canvas', () => {
     await expect(page.getByText('Showing 30 / 31', { exact: true })).toBeVisible()
     await expect(table.getByRole('button', { name: logTime(startedAt + 50_000), exact: true })).toHaveCount(1)
 
-    await page.getByRole('button', { name: 'Load more', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Load more', exact: true })).toHaveCount(0)
+    const release = fixture.holdNextFailureRead()
+    try {
+      await scrollListToBottom(table)
+      await expect(page.getByText('Loading more…', { exact: true })).toBeVisible()
+      await scrollListToBottom(table)
+      await expect(tab).toHaveAccessibleDescription('31')
+      expect(fixture.failureRequests.filter((url) => url.searchParams.has('cursor'))).toHaveLength(1)
+    } finally {
+      release()
+    }
     await expect(table.getByRole('button')).toHaveCount(31)
     await expect(tab).toHaveAccessibleDescription('31')
     await expect(page.getByText('All 31 shown', { exact: true })).toBeVisible()
@@ -2822,8 +2835,18 @@ test.describe('Interaction Observation canvas', () => {
 
     await page.getByRole('button', { name: 'Refresh and pin the latest time range' }).click()
     await expect(table.getByRole('button')).toHaveCount(30)
-    await expect(page.getByText('Showing 30 / 31', { exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Load more', exact: true })).toBeInViewport()
+    await expect(page.getByText('Showing 30 / 31', { exact: true })).toBeInViewport()
+    // 同一帧内滚到底并离开，隐藏列表不得发出下一页请求。
+    await table.evaluate((element) => {
+      const viewport = element.closest('[data-scroll-area-viewport]')!
+      viewport.scrollTop = viewport.scrollHeight
+      Array.from(document.querySelectorAll<HTMLElement>('[role="tab"]'))
+        .find((el) => el.textContent?.trim() === 'Interaction Chains')!
+        .click()
+    })
+    await expect(table).toBeHidden()
+    await expect(node(page, 'Atlas', 'completed')).toBeVisible()
+    expect(fixture.failureRequests.filter((url) => url.searchParams.has('cursor'))).toHaveLength(1)
   })
 
   test('separates the empty, failed, and loading states of the failed request list', async ({ page }) => {
@@ -6821,8 +6844,21 @@ test.describe('Interaction Observation canvas', () => {
       debug_status: 'none',
       observation_gap: false,
     }))
+    const cursors: string[] = []
     await page.route('**/api/v1/observations/upstream-errors**', async (route) => {
-      await route.fulfill({ json: { data: { items, total: 1234, next_cursor: 'more', snapshot_sequence: 10 } } })
+      const cursor = new URL(route.request().url()).searchParams.get('cursor')
+      if (!cursor) {
+        await route.fulfill({ json: { data: { items, total: 1234, next_cursor: 'more', snapshot_sequence: 10 } } })
+        return
+      }
+      cursors.push(cursor)
+      if (cursors.length === 1) {
+        await route.fulfill({ status: 503, json: { error: 'unavailable' } })
+        return
+      }
+      const next = cursors.length === 2 ? cursor : cursor === 'more' ? 'last' : null
+      const row = { ...items[0], id: `page-${cursor}` }
+      await route.fulfill({ json: { data: { items: [row], total: 62, next_cursor: next, snapshot_sequence: 10 } } })
     })
     await page.goto('/logs')
     const tab = page.getByRole('tab', { name: 'Upstream Errors', exact: true })
@@ -6844,6 +6880,19 @@ test.describe('Interaction Observation canvas', () => {
     await table.getByRole('row').nth(1).hover()
     await page.mouse.wheel(0, 600)
     await expect.poll(() => scroller.evaluate((node) => (node as HTMLElement).scrollTop)).toBeGreaterThan(0)
+    await scrollListToBottom(table)
+    const retry = page.getByRole('button', { name: 'Retry', exact: true })
+    for (const attempt of [1, 2]) {
+      await expect(page.getByRole('alert').filter({ hasText: 'Couldn’t load more records.' })).toBeVisible()
+      await expect(retry).toBeInViewport()
+      await expect(table.getByRole('row')).toHaveCount(items.length + 1)
+      expect(cursors).toHaveLength(attempt)
+      await retry.click()
+      await expect.poll(() => cursors.length).toBeGreaterThan(attempt)
+    }
+    await expect(page.getByText('All 62 shown', { exact: true })).toBeVisible()
+    expect(cursors).toEqual(['more', 'more', 'more', 'last'])
+    await expect(retry).toHaveCount(0)
   })
 
   test('inspects platform errors alongside the results and adapts to a mobile list', async ({ page }) => {
@@ -6957,10 +7006,13 @@ test.describe('Interaction Observation canvas', () => {
   }) => {
     await installObservationFixture(page)
     const requests: URL[] = []
+    const refreshedPage = Promise.withResolvers<void>()
+    let refreshing = false
     await page.route('**/api/v1/observations/platform-errors**', async (route) => {
       const url = new URL(route.request().url())
       requests.push(url)
       const more = url.searchParams.has('cursor')
+      if (more && refreshing) await refreshedPage.promise
       const items = [
         {
           id: more ? 'second' : 'first',
@@ -6984,6 +7036,7 @@ test.describe('Interaction Observation canvas', () => {
     })
     await page.goto('/logs?tab=platform-errors')
     await expect(page.getByRole('table', { name: 'Platform errors' })).toContainText('latest failure')
+    await expect(page.getByText('All 2 shown', { exact: true })).toBeVisible()
     await page.route('**/api/v1/auth/state', (route) => route.fulfill({ status: 503 }), { times: 1 })
     await page.route('**/api/v1/observations/platform-errors**', (route) => route.fulfill({ status: 401 }), {
       times: 1,
@@ -6992,18 +7045,26 @@ test.describe('Interaction Observation canvas', () => {
     await expect(page.getByText('Authentication required.', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Retry', exact: true }).click()
     await expect.poll(() => requests.at(-1)?.searchParams.has('end_at')).toBe(true)
-    await page.getByRole('button', { name: 'Load more', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Load more', exact: true })).toHaveCount(0)
     await expect(page.getByRole('table', { name: 'Platform errors' })).toContainText('earlier failure')
     await expect(page.getByRole('status').filter({ hasText: 'All 2 shown' })).toBeVisible()
     const range = requests.at(-1)!.searchParams
     await page.getByRole('button', { name: 'Enter fullscreen' }).click()
     await page.getByRole('button', { name: 'More actions' }).click()
+    refreshing = true
+    const index = requests.length
     await page.getByRole('menuitem', { name: 'Refresh platform errors' }).click()
-    await expect(page.getByRole('status').filter({ hasText: 'Showing 1 / 3' })).toBeVisible()
-    const refreshed = requests.at(-1)!.searchParams
-    expect(refreshed.has('cursor')).toBe(false)
-    expect(refreshed.get('start_at')).toBe(range.get('start_at'))
-    expect(refreshed.get('end_at')).toBe(range.get('end_at'))
+    try {
+      await expect(page.getByRole('status').filter({ hasText: 'Showing 1 / 3' })).toBeVisible()
+      await expect(page.getByText('Loading more…', { exact: true })).toBeVisible()
+      const refreshed = requests[index].searchParams
+      expect(refreshed.has('cursor')).toBe(false)
+      expect(refreshed.get('start_at')).toBe(range.get('start_at'))
+      expect(refreshed.get('end_at')).toBe(range.get('end_at'))
+    } finally {
+      refreshedPage.resolve()
+    }
+    await expect(page.getByText('All 2 shown', { exact: true })).toBeVisible()
   })
 
   test('platform errors stay stable across live clock ticks, refresh without flashing skeletons, and track window changes', async ({

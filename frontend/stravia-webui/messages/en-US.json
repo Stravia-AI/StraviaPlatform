@@ -2732,7 +2732,7 @@
   "observation_live": "Live",
   "observation_fixed_range": "Fixed range",
   "observation_locate_interaction": "Locate interaction",
-  "observation_load_more": "Load more",
+  "observation_load_more_failed": "Couldn’t load more records.",
   "observation_showing_count": "Showing {loaded} / {total}",
   "observation_all_shown": "All {total} shown",
   "observation_loading_all_roots": "Loading all chains",

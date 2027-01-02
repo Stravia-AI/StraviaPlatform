@@ -204,6 +204,7 @@ export interface ObservationWorkspaceSnapshot {
   clientErrorTotal: number
   clientErrorCursor: string | null | undefined
   clientErrorLoading: boolean
+  clientErrorAppendFailed: boolean
   clientErrorError: unknown
   upstreamErrorOutcomeFilter: UpstreamErrorOutcome | 'all'
   selectedUpstreamError?: UpstreamErrorSummary
@@ -214,7 +215,27 @@ export interface ObservationWorkspaceSnapshot {
   upstreamErrorTotal: number
   upstreamErrorCursor: string | null | undefined
   upstreamErrorLoading: boolean
+  upstreamErrorAppendFailed: boolean
   upstreamErrorError: unknown
+}
+
+/** 游标停滞或结果完全重复时拒绝整页，保留原游标供手动重试。 */
+export function appendObservationPage<T>(
+  items: T[],
+  cursor: string,
+  page: { items: T[]; next_cursor?: string | null },
+  identity: (item: T) => string,
+): T[] | null {
+  if (page.next_cursor === cursor) return null
+  const seen = new Set(items.map(identity))
+  const merged = [...items]
+  for (const item of page.items) {
+    const id = identity(item)
+    if (seen.has(id)) continue
+    seen.add(id)
+    merged.push(item)
+  }
+  return page.next_cursor != null && merged.length === items.length ? null : merged
 }
 
 interface ObservationErrorPage<T> {
@@ -238,6 +259,7 @@ class ObservationErrorList<T, D> {
   items: T[] = []
   total = 0
   cursor: string | null | undefined
+  appendFailed = false
   loading = false
   error: unknown
   /** 最近写入列表的快照序列，用来判断待刷新水位是否已被覆盖。 */
@@ -265,6 +287,7 @@ class ObservationErrorList<T, D> {
   invalidate(): void {
     this.total = 0
     this.cursor = undefined
+    this.appendFailed = false
     this.scope += 1
     this.requestVersion += 1
     this.pending = 0
@@ -1069,7 +1092,8 @@ export class ObservationWorkspaceController {
     background: boolean,
     fetchPage: (query: { cursor?: string; limit: number }) => Promise<ObservationErrorPage<T>>,
   ): Promise<void> {
-    if (!replace && state.loading) return
+    const cursor = replace ? undefined : (state.cursor ?? undefined)
+    if (!replace && (state.loading || !cursor)) return
     const scope = state.scope
     const requestVersion = ++state.requestVersion
     // 后台重查覆盖已加载的全部行，免得实时事件把「加载更多」翻出的页折回第一页；超出服务端上限时由其截断。
@@ -1077,26 +1101,27 @@ export class ObservationWorkspaceController {
     if (!background) {
       state.loading = true
       state.error = undefined
+      state.appendFailed = false
       this.#publish()
     }
     try {
-      const page = await fetchPage({ cursor: replace ? undefined : (state.cursor ?? undefined), limit })
+      const page = await fetchPage({ cursor, limit })
       if (scope !== state.scope || requestVersion !== state.requestVersion) return
-      state.items = replace
-        ? page.items
-        : [
-            ...state.items,
-            ...page.items.filter(
-              (item) => !state.items.some((known) => state.identity(known) === state.identity(item)),
-            ),
-          ]
+      const items = cursor ? appendObservationPage(state.items, cursor, page, state.identity) : page.items
+      if (!items) {
+        state.appendFailed = true
+        return
+      }
+      state.items = items
       state.sequence = page.snapshot_sequence
       this.#ensureStream(page.snapshot_sequence)
       state.total = page.total
       state.cursor = page.next_cursor
       state.error = undefined
     } catch (error) {
-      if (scope === state.scope && requestVersion === state.requestVersion && !this.#denied(error)) state.error = error
+      if (scope !== state.scope || requestVersion !== state.requestVersion || this.#denied(error)) return
+      if (replace) state.error = error
+      else state.appendFailed = true
     } finally {
       if (scope === state.scope && requestVersion === state.requestVersion) state.loading = false
       this.#publish()
@@ -2012,6 +2037,7 @@ export class ObservationWorkspaceController {
       clientErrorTotal: this.#clientErrorList.total,
       clientErrorCursor: this.#clientErrorList.cursor,
       clientErrorLoading: this.#clientErrorList.loading,
+      clientErrorAppendFailed: this.#clientErrorList.appendFailed,
       clientErrorError: this.#clientErrorList.error,
       upstreamErrorOutcomeFilter: this.#upstreamErrorOutcomeFilter,
       selectedUpstreamError: this.#upstreamErrorList.selected,
@@ -2022,6 +2048,7 @@ export class ObservationWorkspaceController {
       upstreamErrorTotal: this.#upstreamErrorList.total,
       upstreamErrorCursor: this.#upstreamErrorList.cursor,
       upstreamErrorLoading: this.#upstreamErrorList.loading,
+      upstreamErrorAppendFailed: this.#upstreamErrorList.appendFailed,
       upstreamErrorError: this.#upstreamErrorList.error,
     }
   }

@@ -1993,6 +1993,36 @@ describe('failures paging', () => {
     expect(queries[1].live_window).toBe(true)
   })
 
+  test('stalled and failed pages keep the previous rows and cursor until retry succeeds', async () => {
+    const requests: (string | undefined)[] = []
+    const h = harness({
+      clientErrors: ({ cursor }) => {
+        requests.push(cursor)
+        const page = (id: string, next_cursor: string | null) =>
+          Promise.resolve({ items: [clientErrorSummary(id)], total: 2, snapshot_sequence: 10, next_cursor })
+        if (!cursor) return page('a', 'next')
+        if (requests.length === 2) return Promise.reject(new Error('page unavailable'))
+        if (requests.length === 3) return page('b', cursor)
+        if (requests.length === 4) return page('a', 'changed')
+        return page('b', null)
+      },
+    })
+    await h.controller.loadClientErrors()
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await h.controller.loadClientErrors(false)
+      expect(h.snap().clientErrorAppendFailed).toBe(true)
+      expect(h.snap().clientErrorError).toBeUndefined()
+      expect(h.snap().clientErrors.map((item) => item.id)).toEqual(['a'])
+      expect(h.snap().clientErrorCursor).toBe('next')
+    }
+    await h.controller.loadClientErrors(false)
+    expect(requests).toEqual([undefined, 'next', 'next', 'next', 'next'])
+    expect(h.snap().clientErrorAppendFailed).toBe(false)
+    expect(h.snap().clientErrors.map((item) => item.id)).toEqual(['a', 'b'])
+    expect(h.snap().clientErrorCursor).toBeNull()
+    h.controller.dispose()
+  })
+
   test('error tabs send live_window=false when viewing a historical range', async () => {
     const h = harness()
     await h.controller.tabChanged('client-errors')

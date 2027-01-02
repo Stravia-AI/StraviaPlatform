@@ -889,5 +889,8 @@ async function refreshWindowAnchor(): Promise<void> {
     width: 100%;
     letter-spacing: -0.025em;
   }
+  .toolbar-tabs :global(.route-tabs [data-slot='badge']) {
+    margin-inline-start: 0.125rem;
+  }
 }
 </style>

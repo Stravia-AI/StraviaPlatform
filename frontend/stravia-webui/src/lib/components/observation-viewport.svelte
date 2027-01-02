@@ -154,7 +154,9 @@ const canvasEmpty = $derived(ws.canvasRoots.length === 0)
       {/if}
       {#if !ws.clientErrorError}
         <ObservationErrorFooter
-          loaded={ws.clientErrors.length}
+          items={ws.clientErrors}
+          active={storageReady && !hidden}
+          failed={ws.clientErrorAppendFailed}
           total={ws.clientErrorTotal}
           hasMore={ws.clientErrorCursor != null}
           loading={ws.clientErrorLoading}
@@ -193,7 +195,9 @@ const canvasEmpty = $derived(ws.canvasRoots.length === 0)
       {/if}
       {#if !ws.upstreamErrorError}
         <ObservationErrorFooter
-          loaded={ws.upstreamErrors.length}
+          items={ws.upstreamErrors}
+          active={storageReady && !hidden}
+          failed={ws.upstreamErrorAppendFailed}
           total={ws.upstreamErrorTotal}
           hasMore={ws.upstreamErrorCursor != null}
           loading={ws.upstreamErrorLoading}
