@@ -12,6 +12,7 @@ interface Props {
   href: (id: T['id']) => string
   variant?: 'inline' | 'sticky'
   keepFocus?: boolean
+  revealCurrent?: boolean
   /** 吸顶栏实际高度，供锚点和键盘聚焦避让。 */
   height?: number
   suffix?: Snippet<[T]>
@@ -25,10 +26,29 @@ let {
   href,
   variant = 'inline',
   keepFocus,
+  revealCurrent,
   height = $bindable(0),
   suffix,
   actions,
 }: Props = $props()
+
+// 只滚动导航本身，避免改变页面的纵向位置。
+function revealLink(link: HTMLAnchorElement) {
+  const nav = link.parentElement!
+  const box = link.getBoundingClientRect()
+  const viewport = nav.getBoundingClientRect()
+  if (box.left < viewport.left) nav.scrollLeft += box.left - viewport.left
+  else if (box.right > viewport.right) nav.scrollLeft += box.right - viewport.right
+}
+
+// 异步计数和状态标记也可能改变当前链接的位置。
+function observeCurrent(link: HTMLAnchorElement) {
+  const nav = link.parentElement!
+  const observer = new ResizeObserver(() => revealLink(link))
+  observer.observe(nav)
+  for (const item of nav.children) observer.observe(item)
+  return () => observer.disconnect()
+}
 
 // 超宽屏限宽、壁纸偏移和安全区会改变两侧留白，按实际滚动视口延伸背景。
 function measureStickyBar(bar: HTMLElement) {
@@ -56,6 +76,8 @@ function measureStickyBar(bar: HTMLElement) {
     aria-label={label}>
     {#each items as item (item.id)}
       <a
+        {@attach revealCurrent && current === item.id ? observeCurrent : undefined}
+        onfocus={revealCurrent ? (event) => revealLink(event.currentTarget) : undefined}
         data-active={current === item.id ? '' : undefined}
         aria-current={current === item.id ? 'page' : undefined}
         data-sveltekit-reset={keepFocus ? false : undefined}

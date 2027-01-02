@@ -409,7 +409,18 @@ test('keeps the provider header and tabs in place when switching to allowance de
   await page.setViewportSize({ width: 390, height: 844 })
   await allowance.click()
   await expect(details).toBeVisible()
-  expect(await tabs.evaluate((nav) => nav.scrollWidth - nav.clientWidth)).toBe(0)
+  expect(await tabs.evaluate((nav) => nav.scrollWidth - nav.clientWidth)).toBeGreaterThan(0)
+  const tops = await tabs
+    .getByRole('link')
+    .evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().top))
+  expect(new Set(tops).size).toBe(1)
+  await expect(allowance).toBeInViewport({ ratio: 1 })
+  await page.reload()
+  await expect(allowance).toHaveAttribute('aria-current', 'page')
+  await expect(allowance).toBeInViewport({ ratio: 1 })
+  const connection = tabs.getByRole('link', { name: 'Connection settings' })
+  await connection.focus()
+  await expect(connection).toBeInViewport({ ratio: 1 })
 })
 
 async function selectFilter(page: Page, label: string, option: string): Promise<void> {

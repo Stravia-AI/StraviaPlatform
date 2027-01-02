@@ -100,8 +100,7 @@
     outline-offset: -2px;
   }
 
-  /* 详情链接和凭据页签附有计数，列宽不足时按整项换行，避免把操作藏在横向滚动区。 */
-  .provider-detail .route-tab-bar nav.route-tabs,
+  /* 凭据页签附有计数，列宽不足时按整项换行，避免把操作藏在横向滚动区。 */
   .workspace-toolbar.route-tab-bar > .route-tabs[role='tablist'] {
     flex-wrap: wrap;
     row-gap: 0;

@@ -287,7 +287,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
     </Button>
   </RoutePage>
 {:else}
-  <RoutePage class="route-tabbed provider-detail">
+  <RoutePage class="route-tabbed">
     <PageHeader inlineActionsOnMobile title={provider.name.trim() || provider.id}>
       {#snippet mark()}
         <ProviderMark
@@ -342,7 +342,12 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
         retry={reading.retryTargets}
         retrying={reading.snapshot.fetching} />
     {/if}
-    <RouteTabs label={m.common_model_service_details()} items={detailTabs} current={effectiveView} href={detailHref}>
+    <RouteTabs
+      revealCurrent
+      label={m.common_model_service_details()}
+      items={detailTabs}
+      current={effectiveView}
+      href={detailHref}>
       {#snippet suffix(item: (typeof detailTabs)[number])}
         {#if item.id === 'allowance' && allowance?.summary.state === 'alert'}
           <span class="sr-only"> · {m.allowances_alerts()}</span>
@@ -353,7 +358,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
               : 'size-1.5 rounded-full bg-warning'}></span>
         {/if}
         {#if item.count}
-          <Badge variant="secondary" class="@max-[20rem]/route-page:sr-only">{item.count}</Badge>
+          <Badge variant="secondary">{item.count}</Badge>
         {/if}
       {/snippet}
     </RouteTabs>
