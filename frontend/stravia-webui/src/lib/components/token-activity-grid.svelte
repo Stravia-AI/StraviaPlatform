@@ -128,7 +128,7 @@ const colLabels = $derived.by(() => {
 }
 
 .token-activity :global(.token-activity-cell[data-intensity]) {
-  background-color: color-mix(in oklch, var(--activity-high) calc(var(--t) * 100%), var(--activity-low));
+  background-color: color-mix(in oklch, var(--chart-seq-high) calc(var(--t) * 100%), var(--chart-seq-low));
   box-shadow: inset 0 0 0 1px var(--activity-edge-active);
 }
 

@@ -178,7 +178,7 @@ const hasAvailability = $derived(
 )
 
 // 环形图按固定槽位对齐补间：同一分项在数据切换前后留在同一槽位，才能平滑变形而不是整圈重绘。
-const TOKEN_PALETTE = ['var(--brand)', 'var(--usage-mid)', 'var(--usage-soft)', 'var(--activity-low)']
+const TOKEN_PALETTE = ['var(--chart-seq-1)', 'var(--chart-seq-2)', 'var(--chart-seq-3)', 'var(--chart-seq-4)']
 const MODEL_PALETTE = [...TOKEN_PALETTE, 'var(--muted)']
 const MODEL_OTHER_SLOT = MODEL_PALETTE.length - 1
 const modelGroupByOptions = $derived<readonly SegmentedControlOption<StatsModelGroupBy>[]>([
@@ -754,21 +754,10 @@ function formatBucket(value: number | Date): string {
 </RoutePage>
 
 <style>
-/* 热力格、图例与圆环共用色阶。只混入无彩色，避免表面色改变品牌色相。 */
 :global(.usage-workspace.route-page) {
-  --usage-mid: color-mix(in oklch, var(--brand) 68%, #fff);
-  --usage-soft: color-mix(in oklch, var(--brand) 42%, #fff);
-  --activity-low: color-mix(in oklch, var(--brand) 22%, #fff);
-  --activity-high: color-mix(in oklch, var(--brand) 86%, #141414);
   --activity-edge-empty: color-mix(in oklch, var(--foreground) 8%, transparent);
   --activity-edge-active: color-mix(in oklch, var(--foreground) 10%, transparent);
   gap: 1.625rem;
-}
-:global(:root.dark .usage-workspace.route-page) {
-  --usage-mid: color-mix(in oklch, var(--brand) 70%, #1a1a1a);
-  --usage-soft: color-mix(in oklch, var(--brand) 44%, #1a1a1a);
-  --activity-low: color-mix(in oklch, var(--brand) 24%, #1a1a1a);
-  --activity-high: color-mix(in oklch, var(--brand) 86%, #f5f5f5);
 }
 :global(.usage-workspace .route-page-header) {
   flex-wrap: wrap;

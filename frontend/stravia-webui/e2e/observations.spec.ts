@@ -925,6 +925,10 @@ async function sendObservation(page: Page, name: string, data: unknown, sequence
   await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('observation-fixture', { detail })), message)
 }
 
+function timeRangeDialog(page: Page): Locator {
+  return page.getByRole('dialog', { name: 'Choose date and time range', exact: true })
+}
+
 function node(page: Page, name: string, status: string): Locator {
   return page.getByRole('button', { name: `${name}, ${statusLabels[status] ?? status}`, exact: true })
 }
@@ -1991,10 +1995,9 @@ test.describe('Interaction Observation canvas', () => {
     await page.goto('/logs')
     await expect(node(page, 'Cinder', 'running')).toBeVisible()
     await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
-    await page
-      .getByRole('dialog', { name: /^Choose date and time range:/ })
-      .getByRole('button', { name: 'Apply', exact: true })
-      .click()
+    const dialog = timeRangeDialog(page)
+    await dialog.getByRole('button', { name: 'Custom', exact: true }).click()
+    await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
     await expect(node(page, 'Cinder', 'running')).toBeVisible()
     fixture.emit({
       sequence: 11,
@@ -2990,7 +2993,7 @@ test.describe('Interaction Observation canvas', () => {
 
     // An applied fixed range keeps its exact bounds and never absorbs newer failures.
     await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
-    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    const dialog = timeRangeDialog(page)
     await setEndpoint(dialog, 'Start', localRangeValue(60_000))
     await setEndpoint(dialog, 'End', localRangeValue(180_000))
     await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
@@ -3091,7 +3094,7 @@ test.describe('Interaction Observation canvas', () => {
 
     // An applied fixed range keeps its exact bounds and never absorbs newer failures.
     await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
-    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    const dialog = timeRangeDialog(page)
     await setEndpoint(dialog, 'Start', localRangeValue(60_000))
     await setEndpoint(dialog, 'End', localRangeValue(180_000))
     await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
@@ -6188,7 +6191,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('button', { name: 'Enter fullscreen', exact: true }).click()
     await expect(inspector.getByRole('heading', { name: 'Atlas', exact: true, level: 2 })).toBeVisible()
     await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
-    const rangeDialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    const rangeDialog = timeRangeDialog(page)
     await expect(rangeDialog.getByRole('button', { name: /^Start time/ })).toBeVisible()
     await expect(rangeDialog.getByRole('slider')).toHaveCount(2)
     await page.keyboard.press('Escape')
@@ -6253,7 +6256,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.keyboard.press('Escape')
     await expect(page.getByRole('tooltip')).toBeHidden()
     await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
-    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    const dialog = timeRangeDialog(page)
     const start = localRangeValue(-DAY)
     const end = localRangeValue(0)
     await setEndpoint(dialog, 'Start', end)
@@ -6290,7 +6293,7 @@ test.describe('Interaction Observation canvas', () => {
     // Playwright also matches ordinary buttons without aria-pressed for pressed: false.
     for (const command of [older, range, newer]) await expect(command).not.toHaveAttribute('aria-pressed')
     await range.press('Enter')
-    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    const dialog = timeRangeDialog(page)
     await setEndpoint(dialog, 'Start', localRangeValue(0))
     await setEndpoint(dialog, 'End', localRangeValue(240_000))
     await dialog.getByRole('button', { name: 'Apply' }).click()
@@ -6342,7 +6345,8 @@ test.describe('Interaction Observation canvas', () => {
       .toBe(300_000)
 
     await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
-    const dialog = page.getByRole('dialog', { name: /^Choose date and time range:/ })
+    const dialog = timeRangeDialog(page)
+    await dialog.getByRole('button', { name: 'Custom', exact: true }).click()
     await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
     await expect(dialog).toBeHidden()
     const fixed = fixture.forestRequests.at(-1)!.searchParams

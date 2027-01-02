@@ -16,7 +16,7 @@ import * as m from '#lib/paraglide/messages.js'
 }
 
 .token-activity-ramp {
-  background-image: linear-gradient(in oklch to right, var(--activity-low), var(--activity-high));
+  background-image: linear-gradient(in oklch to right, var(--chart-seq-low), var(--chart-seq-high));
   box-shadow: inset 0 0 0 1px var(--activity-edge-active);
 }
 </style>
