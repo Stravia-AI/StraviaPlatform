@@ -97,25 +97,15 @@ fn project(body: &mut Value) -> Result<(), PluginError> {
     if let Some(items) = body["input"].as_array_mut() {
         for item in items {
             match item["type"].as_str() {
-                None | Some("message") => {
-                    if item["role"] == "system" {
-                        item["role"] = "developer".into();
-                    }
-                    if item["content"].as_array().is_some_and(|parts| {
-                        parts.iter().any(|part| {
-                            !matches!(
-                                part["type"].as_str(),
-                                Some("input_text" | "output_text" | "input_image" | "refusal")
-                            ) || part.get("file_id").is_some()
-                        })
-                    }) {
-                        return Err(unsupported("Unsupported message content"));
-                    }
+                // SIWC 需要完整历史，不支持服务端引用或原生压缩。
+                Some("item_reference" | "compaction" | "compaction_trigger") => {
+                    return Err(unsupported("Unsupported Responses history item"));
                 }
-                Some("function_call" | "custom_tool_call" | "reasoning") => {}
-                Some("function_call_output" | "custom_tool_call_output")
-                    if item["output"].is_string() => {}
-                _ => return Err(unsupported("Unsupported Responses history item")),
+                None | Some("message") if item["role"] == "system" => {
+                    item["role"] = "developer".into();
+                }
+                // 消息和工具结果由 Responses 编码器投影，保留媒体块及其顺序。
+                _ => {}
             }
         }
     }
@@ -320,6 +310,54 @@ mod tests {
     }
 
     #[test]
+    fn tool_outputs_preserve_responses_content_and_call_ids() {
+        let first = json!({"type":"input_image","image_url":"https://example.org/first.png"});
+        let second = json!({"type":"input_image","image_url":"https://example.org/second.png"});
+        let before = json!({"type":"input_text","text":"before"});
+        let after = json!({"type":"input_text","text":"after"});
+        let mixed = json!([before, first, second, after]);
+        for (function, custom) in [
+            (json!("ok"), json!([first])),
+            (json!([before]), json!([second])),
+            (json!([before, after]), mixed.clone()),
+            (json!([second]), json!([first])),
+            (mixed.clone(), mixed),
+        ] {
+            let input = json!([
+                {"type":"function_call","name":"lookup","arguments":"{}","call_id":"a"},
+                {"type":"custom_tool_call","name":"edit","input":"patch","call_id":"b"},
+                {"type":"function_call_output","call_id":"a","output":function},
+                {"type":"custom_tool_call_output","call_id":"b","output":custom}
+            ]);
+            let mut body = json!({"input":input,"parallel_tool_calls":true});
+            project(&mut body).unwrap();
+            assert_eq!(body["parallel_tool_calls"], true);
+            assert_eq!(body["input"], input);
+        }
+    }
+
+    #[test]
+    fn history_preserves_encoded_media_but_requires_self_contained_input() {
+        let input = json!([{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"inspect"},
+            {"type":"input_image","image_url":"https://example.org/image.png"},
+            {"type":"input_file","file_url":"https://example.org/document.pdf"},
+            {"type":"input_audio","file_id":"file-synthetic"}
+        ]}]);
+        let mut body = json!({"input":input});
+        project(&mut body).unwrap();
+        assert_eq!(body["input"], input);
+
+        for kind in ["item_reference", "compaction", "compaction_trigger"] {
+            let mut body = json!({"input":[{"type":kind}]});
+            assert!(matches!(
+                project(&mut body).unwrap_err().kind,
+                ErrorKind::Unsupported
+            ));
+        }
+    }
+
+    #[test]
     fn outbound_namespace_matches_history_and_uses_plain_parameters() {
         use stravia_protocol_codec::codec::open_responses::{
             decoder::ResponsesDecoder, encoder::ResponsesEncoder,
@@ -406,7 +444,7 @@ mod tests {
     fn outbound_whitelist_preserves_function_schema() {
         let mut body = json!({"input":[{"type":"message","role":"system","content":"instructions"}],"tools":[{"type":"function","parameters":{"properties":{"temperature":{"type":"string"},"metadata":{}}}}]});
         let schema = body["tools"].clone();
-        for key in "background client_metadata conversation max_output_tokens max_tool_calls metadata moderation multi_agent prompt prompt_cache_retention safety_identifier temperature top_logprobs top_p truncation user previous_response_id programmatic_tool_calling".split_whitespace(){body[key]=true.into();}
+        for key in "service_tier background client_metadata conversation max_output_tokens max_tool_calls metadata moderation multi_agent prompt prompt_cache_retention safety_identifier temperature top_logprobs top_p truncation user previous_response_id programmatic_tool_calling".split_whitespace(){body[key]=true.into();}
         project(&mut body).unwrap();
         assert_eq!(
             body,

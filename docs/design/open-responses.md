@@ -229,7 +229,9 @@ OpenAI direct 与 Codex OAuth 的生成可走 Vendor 上游 Responses WebSocket�
 
 含结构化 `encrypted_content` 分段的子代理消息绑定原上游。网关无法解密回放，在路由前返回 HTTP 400 `sealed_agent_message_unsupported`，请新建会话继续。普通消息不接受该分段；普通文本和工具参数不按密文前缀判断。
 
-`custom_tool_call_output.output` 中的多段 `input_text` 在 Responses 保留为数组，SIWC 与其他协议按原顺序直接拼接，不插入分隔符。
+`custom_tool_call_output.output` 仅含多段 `input_text` 时，Responses 保留数组，SIWC 与其他协议按原顺序直接拼接，不插入分隔符。
+
+SIWC 对 `function_call_output` 和 `custom_tool_call_output` 都接受 Responses 编码器生成的字符串和内容数组。纯图片和图文混排结果保留在各自的 `output` 中，不改变并行工具结果的顺序、块顺序或 `call_id`。普通函数结果的纯文本数组仍按共享解码规则拼接。
 
 ### 工具、媒体与输出控制
 

@@ -2113,9 +2113,28 @@ async fn siwc_mixed_tools_over_zstd_http() {
     provider.channel = "siwc".into();
     provider.base_url = "https://api.openai.com/v1".into();
     let schema = json!({"type":"object","properties":{"metadata":{"type":"string"},"temperature":{"type":"number"}}});
+    let history = json!([
+        {"type":"message","role":"user","content":[
+            {"type":"input_text","text":"hello"},
+            {"type":"input_file","file_url":"https://example.org/document.pdf"},
+            {"type":"input_audio","file_id":"file-synthetic"}
+        ]},
+        {"type":"function_call","name":"lookup","arguments":"{}","call_id":"call_lookup"},
+        {"type":"custom_tool_call","name":"edit","input":"patch","call_id":"call_edit"},
+        {"type":"function_call_output","call_id":"call_lookup","output":[
+            {"type":"input_text","text":"before"},
+            {"type":"input_image","image_url":"https://example.org/first.png"},
+            {"type":"input_image","image_url":"https://example.org/second.png"},
+            {"type":"input_text","text":"after"}
+        ]},
+        {"type":"custom_tool_call_output","call_id":"call_edit","output":[
+            {"type":"input_image","image_url":"https://example.org/edit.png"},
+            {"type":"input_text","text":"done"}
+        ]}
+    ]);
     let input = |choice: Value| {
         OperationInput::Infer{provider:provider.clone(),request:ResponsesDecoder.decode_request(json!({
-        "model":"fixture","input":"hello","tool_choice":choice,
+        "model":"fixture","input":history,"parallel_tool_calls":true,"tool_choice":choice,
         "tools":[{"type":"function","name":"lookup","parameters":schema},{"type":"web_search"},{"type":"custom","name":"edit","description":"edit text"}]
     })).unwrap()}
     };
@@ -2170,6 +2189,8 @@ async fn siwc_mixed_tools_over_zstd_http() {
         .await
         .unwrap();
     let body = server.await.unwrap();
+    assert_eq!(body["parallel_tool_calls"], true);
+    assert_eq!(body["input"], history);
     assert_eq!(body["tool_choice"], "auto");
     let tools = body["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
