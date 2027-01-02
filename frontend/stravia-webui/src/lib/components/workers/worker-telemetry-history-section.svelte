@@ -157,7 +157,7 @@ const hardwareSeries = $derived.by((): HardwareSeriesConfig[] => {
       list.push({
         key: 'vram',
         label: m.workers_telemetry_series_vram(),
-        color: 'var(--chart-1)',
+        color: 'var(--brand)',
         strokeWidth: 2,
         axis: 'y',
         getAvg: (p) => p.vramPercentAvg,
@@ -169,7 +169,7 @@ const hardwareSeries = $derived.by((): HardwareSeriesConfig[] => {
       list.push({
         key: 'gpuUtil',
         label: m.workers_telemetry_series_gpu_util(),
-        color: 'var(--chart-2)',
+        color: 'var(--telemetry-cyan)',
         strokeWidth: 1.75,
         axis: 'y',
         getAvg: (p) => p.gpuUtilAvg,
@@ -181,7 +181,7 @@ const hardwareSeries = $derived.by((): HardwareSeriesConfig[] => {
       list.push({
         key: 'ram',
         label: m.workers_telemetry_series_ram(),
-        color: 'var(--chart-3)',
+        color: 'var(--telemetry-ram)',
         strokeWidth: 1.6,
         dashArray: '5 3',
         axis: 'y',
@@ -194,7 +194,7 @@ const hardwareSeries = $derived.by((): HardwareSeriesConfig[] => {
       list.push({
         key: 'gpuTemp',
         label: m.workers_telemetry_series_gpu_temp(),
-        color: 'var(--chart-4)',
+        color: 'var(--telemetry-temperature)',
         strokeWidth: 1.65,
         dashArray: '2.5 3',
         axis: 'y1',
@@ -207,7 +207,7 @@ const hardwareSeries = $derived.by((): HardwareSeriesConfig[] => {
       list.push({
         key: 'cpu',
         label: m.workers_telemetry_series_cpu(),
-        color: 'var(--chart-2)',
+        color: 'var(--telemetry-cpu)',
         strokeWidth: 1.5,
         dashArray: '7 3 2 3',
         axis: 'y',
@@ -221,7 +221,7 @@ const hardwareSeries = $derived.by((): HardwareSeriesConfig[] => {
       list.push({
         key: 'ram',
         label: m.workers_telemetry_series_ram(),
-        color: 'var(--chart-1)',
+        color: 'var(--telemetry-ram)',
         strokeWidth: 2,
         axis: 'y',
         getAvg: (p) => p.ramPercentAvg,
@@ -233,7 +233,7 @@ const hardwareSeries = $derived.by((): HardwareSeriesConfig[] => {
       list.push({
         key: 'cpu',
         label: m.workers_telemetry_series_cpu(),
-        color: 'var(--chart-2)',
+        color: 'var(--telemetry-cpu)',
         strokeWidth: 1.75,
         axis: 'y',
         getAvg: (p) => p.cpuUtilAvg,
@@ -252,7 +252,7 @@ const workloadSeries = $derived.by((): WorkloadSeriesConfig[] => {
       key: 'slots',
       axis: 'y',
       label: m.workers_telemetry_series_slots(),
-      color: 'var(--chart-1)',
+      color: 'var(--brand)',
       strokeWidth: 2,
       getAvg: (p) => p.slotsUsedAvg,
       getMax: (p) => p.slotsUsedMax,
@@ -262,7 +262,7 @@ const workloadSeries = $derived.by((): WorkloadSeriesConfig[] => {
       key: 'activeTasks',
       axis: 'y',
       label: m.workers_telemetry_series_active_tasks(),
-      color: 'var(--chart-2)',
+      color: 'var(--telemetry-cyan)',
       strokeWidth: 1.75,
       dashArray: '5 3',
       getAvg: (p) => p.activeTasksAvg,
@@ -272,6 +272,7 @@ const workloadSeries = $derived.by((): WorkloadSeriesConfig[] => {
   ]
 })
 
+const seriesByKey = $derived(new Map([...hardwareSeries, ...workloadSeries].map((series) => [series.key, series])))
 const visibleHardwareSeries = $derived(hardwareSeries.filter((series) => isHardwareVisible(series.key)))
 const visibleWorkloadSeries = $derived(workloadSeries.filter((series) => isWorkloadVisible(series.key)))
 
@@ -833,9 +834,16 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
   </svg>
 {/snippet}
 
+{#snippet tooltipSwatch(key: HardwareSeriesKey | WorkloadSeriesKey)}
+  {@const series = seriesByKey.get(key)}
+  {#if series}
+    {@render seriesSwatch(series.color, series.dashArray)}
+  {/if}
+{/snippet}
+
 {#snippet telemetryTooltipContent(point: WorkerTelemetryChartPoint)}
   <div
-    class="w-max min-w-[min(18rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] font-technical text-xs whitespace-normal tabular-nums">
+    class="telemetry-palette w-max min-w-[min(18rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] font-technical text-xs whitespace-normal tabular-nums">
     <div class="mb-1.5 flex items-baseline justify-between gap-3 border-b border-border/70 pb-1">
       <div class="flex min-w-0 items-baseline gap-2">
         <span class="font-medium text-foreground">
@@ -867,7 +875,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
       <dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1">
         {#if summary?.hasGpu && (point.vramUsedBytesAvg != null || point.vramPercentAvg != null)}
           <dt class="flex items-center gap-1.5 font-sans whitespace-nowrap text-muted-foreground">
-            <span class="size-1.5 shrink-0 rounded-full bg-chart-1" aria-hidden="true"></span>
+            {@render tooltipSwatch('vram')}
             {m.workers_telemetry_tooltip_vram()}
           </dt>
           <dd class="text-right text-foreground">
@@ -889,7 +897,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
 
         {#if summary?.hasGpu && point.gpuUtilAvg != null}
           <dt class="flex items-center gap-1.5 font-sans whitespace-nowrap text-muted-foreground">
-            <span class="size-1.5 shrink-0 rounded-full bg-chart-2" aria-hidden="true"></span>
+            {@render tooltipSwatch('gpuUtil')}
             {m.workers_telemetry_tooltip_gpu_util()}
           </dt>
           <dd class="text-right whitespace-nowrap text-foreground">
@@ -904,7 +912,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
 
         {#if summary?.hasGpu && point.gpuTempAvg != null}
           <dt class="flex items-center gap-1.5 font-sans whitespace-nowrap text-muted-foreground">
-            <span class="size-1.5 shrink-0 rounded-full bg-chart-4" aria-hidden="true"></span>
+            {@render tooltipSwatch('gpuTemp')}
             {m.workers_telemetry_tooltip_gpu_temp()}
           </dt>
           <dd class="text-right whitespace-nowrap text-foreground">
@@ -919,9 +927,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
 
         {#if point.ramUsedBytesAvg != null || point.ramPercentAvg != null}
           <dt class="flex items-center gap-1.5 font-sans whitespace-nowrap text-muted-foreground">
-            <span
-              class={['size-1.5 shrink-0 rounded-full', summary?.hasGpu ? 'bg-chart-3' : 'bg-chart-1']}
-              aria-hidden="true"></span>
+            {@render tooltipSwatch('ram')}
             {m.workers_telemetry_tooltip_ram()}
           </dt>
           <dd class="text-right text-foreground">
@@ -943,7 +949,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
 
         {#if point.cpuUtilAvg != null}
           <dt class="flex items-center gap-1.5 font-sans whitespace-nowrap text-muted-foreground">
-            <span class="size-1.5 shrink-0 rounded-full bg-chart-2" aria-hidden="true"></span>
+            {@render tooltipSwatch('cpu')}
             {m.workers_telemetry_tooltip_cpu()}
           </dt>
           <dd class="text-right whitespace-nowrap text-foreground">
@@ -962,7 +968,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
 
         {#if showWorkRows && point.slotsUsedAvg != null}
           <dt class="flex items-center gap-1.5 font-sans whitespace-nowrap text-muted-foreground">
-            <span class="size-1.5 shrink-0 rounded-full bg-chart-1" aria-hidden="true"></span>
+            {@render tooltipSwatch('slots')}
             {m.workers_telemetry_tooltip_slots()}
           </dt>
           <dd class="text-right whitespace-nowrap text-foreground">
@@ -979,7 +985,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
 
         {#if showWorkRows && point.activeTasksAvg != null}
           <dt class="flex items-center gap-1.5 font-sans whitespace-nowrap text-muted-foreground">
-            <span class="size-1.5 shrink-0 rounded-full bg-chart-2" aria-hidden="true"></span>
+            {@render tooltipSwatch('activeTasks')}
             {m.workers_telemetry_tooltip_active_tasks()}
           </dt>
           <dd class="text-right whitespace-nowrap text-foreground">
@@ -1003,7 +1009,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
   </div>
 {/snippet}
 
-<section class="route-section" aria-labelledby="worker-telemetry-history-heading">
+<section class="telemetry-palette route-section" aria-labelledby="worker-telemetry-history-heading">
   <div class="route-section-header items-center gap-y-2">
     <div class="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
       <div class="flex items-center gap-1.5">
@@ -1451,3 +1457,20 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
     </div>
   {/if}
 </section>
+
+<style>
+/* LayerChart 将提示框挂到 section 外，两个根节点都需要局部色板。 */
+.telemetry-palette {
+  --telemetry-cyan: oklch(0.505 0.085 202);
+  --telemetry-ram: oklch(0.515 0.095 278);
+  --telemetry-temperature: oklch(0.54 0.075 18);
+  --telemetry-cpu: oklch(0.495 0.024 240);
+}
+
+:global(:root.dark) .telemetry-palette {
+  --telemetry-cyan: oklch(0.76 0.082 200);
+  --telemetry-ram: oklch(0.745 0.092 278);
+  --telemetry-temperature: oklch(0.76 0.075 20);
+  --telemetry-cpu: oklch(0.715 0.022 240);
+}
+</style>

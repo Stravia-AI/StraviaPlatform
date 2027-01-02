@@ -270,7 +270,7 @@ const trafficLatencySeries = $derived<TrendSeriesDef[]>([
   {
     key: 'latency',
     label: m.runtime_resources_traffic_latency(),
-    color: 'var(--signal)',
+    color: 'var(--chart-1)',
     values: trafficDataset ? trafficDataset.points.map((pt) => pt.firstTokenMs) : [],
   },
 ])
