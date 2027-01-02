@@ -2802,12 +2802,16 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('tab', { name: 'Client Errors', exact: true }).click()
     const table = page.getByRole('table', { name: 'Client Errors', exact: true })
     await expect(table.getByRole('button')).toHaveCount(30)
-    await expect(page.getByText('30 / 31', { exact: true })).toBeVisible()
+    const tab = page.getByRole('tab', { name: 'Client Errors', exact: true })
+    await expect(tab).toHaveAccessibleDescription('31')
+    await expect(page.getByRole('tablist').locator('[data-slot="badge"]')).toHaveText('31')
+    await expect(page.getByText('Showing 30 / 31', { exact: true })).toBeVisible()
     await expect(table.getByRole('button', { name: logTime(startedAt + 50_000), exact: true })).toHaveCount(1)
 
     await page.getByRole('button', { name: 'Load more', exact: true }).click()
     await expect(table.getByRole('button')).toHaveCount(31)
-    await expect(page.getByText('31 / 31', { exact: true })).toBeVisible()
+    await expect(tab).toHaveAccessibleDescription('31')
+    await expect(page.getByText('All 31 shown', { exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Load more', exact: true })).toHaveCount(0)
     const boundaryRows = table
       .getByRole('row')
@@ -2818,7 +2822,7 @@ test.describe('Interaction Observation canvas', () => {
 
     await page.getByRole('button', { name: 'Refresh and pin the latest time range' }).click()
     await expect(table.getByRole('button')).toHaveCount(30)
-    await expect(page.getByText('30 / 31', { exact: true })).toBeVisible()
+    await expect(page.getByText('Showing 30 / 31', { exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Load more', exact: true })).toBeInViewport()
   })
 
@@ -2827,6 +2831,10 @@ test.describe('Interaction Observation canvas', () => {
     await page.goto('/logs')
     await page.getByRole('tab', { name: 'Client Errors', exact: true }).click()
     await expect(page.getByText('No client errors', { exact: true })).toBeVisible()
+    const badge = page.getByRole('tablist').locator('[data-slot="badge"]')
+    const summary = page.getByRole('status').filter({ hasText: /^(All |Showing )/ })
+    await expect(badge).toHaveCount(0)
+    await expect(summary).toHaveCount(0)
     await expect(
       page.getByText('No failed or rejected requests match this time range and these filters.', { exact: true }),
     ).toBeVisible()
@@ -2855,6 +2863,8 @@ test.describe('Interaction Observation canvas', () => {
     const listError = page.getByRole('alert').filter({ hasText: 'Request failed' })
     await expect(listError).not.toContainText('Failed requests unavailable')
     await expect(listError).toBeVisible()
+    await expect(badge).toHaveCount(0)
+    await expect(summary).toHaveCount(0)
     await expect(page.getByText('No client errors', { exact: true })).toHaveCount(0)
     await listError.getByRole('button', { name: 'Retry', exact: true }).click()
     const table = page.getByRole('table', { name: 'Client Errors', exact: true })
@@ -2865,6 +2875,8 @@ test.describe('Interaction Observation canvas', () => {
     const release = fixture.holdNextFailureRead()
     await page.getByRole('button', { name: 'Refresh and pin the latest time range' }).click()
     await expect(page.getByText('Loading client errors…', { exact: true })).toBeVisible()
+    await expect(badge).toHaveCount(0)
+    await expect(summary).toHaveCount(0)
     await expect(page.getByText('No client errors', { exact: true })).toHaveCount(0)
     await expect(table.getByRole('button')).toHaveCount(0)
     release()
@@ -2951,7 +2963,7 @@ test.describe('Interaction Observation canvas', () => {
     })
     await expect(table.getByRole('button', { name: logTime(rejectedAt), exact: true })).toBeVisible()
     await expect(rowByTime(rejectedAt)).toContainText('Fresh rejection between two clock ticks')
-    await expect(page.getByText('2 / 2', { exact: true })).toBeVisible()
+    await expect(page.getByText('All 2 shown', { exact: true })).toBeVisible()
 
     // An applied fixed range keeps its exact bounds and never absorbs newer failures.
     await page.getByRole('button', { name: /^Choose date and time range:/ }).click()
@@ -3031,7 +3043,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('tab', { name: 'Client Errors', exact: true }).click()
     const table = page.getByRole('table', { name: 'Client Errors', exact: true })
     await expect(table.getByRole('button', { name: logTime(rejectedAt), exact: true })).toBeVisible()
-    await expect(page.getByText('2 / 2', { exact: true })).toBeVisible()
+    await expect(page.getByText('All 2 shown', { exact: true })).toBeVisible()
     expect(Number(fixture.failureRequests[0].searchParams.get('end_at'))).toBeGreaterThan(rejectedAt)
 
     // Re-applying filters re-queries from the same advanced clock, not the stale window end.
@@ -3050,7 +3062,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('button', { name: 'Filters' }).click()
     await page.getByRole('button', { name: 'Apply filters' }).click()
     await expect(table.getByRole('button', { name: logTime(filteredAt), exact: true })).toBeVisible()
-    await expect(page.getByText('3 / 3', { exact: true })).toBeVisible()
+    await expect(page.getByText('All 3 shown', { exact: true })).toBeVisible()
     // Freshness is proven with timers paused; let the filter sheet finish closing.
     await page.clock.resume()
 
@@ -6810,10 +6822,13 @@ test.describe('Interaction Observation canvas', () => {
       observation_gap: false,
     }))
     await page.route('**/api/v1/observations/upstream-errors**', async (route) => {
-      await route.fulfill({ json: { data: { items, total: items.length, next_cursor: null, snapshot_sequence: 10 } } })
+      await route.fulfill({ json: { data: { items, total: 1234, next_cursor: 'more', snapshot_sequence: 10 } } })
     })
     await page.goto('/logs')
-    await page.getByRole('tab', { name: 'Upstream Errors', exact: true }).click()
+    const tab = page.getByRole('tab', { name: 'Upstream Errors', exact: true })
+    await tab.click()
+    await expect(tab).toHaveAccessibleDescription('1,234')
+    await expect(page.getByText('Showing 60 / 1,234', { exact: true })).toBeInViewport()
     const table = page.getByRole('table', { name: 'Upstream Errors', exact: true })
     await expect(table.getByRole('row')).toHaveCount(items.length + 1)
 
@@ -6899,7 +6914,9 @@ test.describe('Interaction Observation canvas', () => {
     await expect(table.getByRole('columnheader')).toHaveText(['Saved at', 'Operation', 'Subject', 'Summary'])
     await expect(table).toContainText('web_search')
     await expect(table).toContainText('upstream MCP search failed')
-    await expect(page.getByRole('status').filter({ hasText: '1 / 1' })).toBeVisible()
+    const platformTab = page.getByRole('tab', { name: 'Platform errors', exact: true })
+    await expect(platformTab).toHaveAccessibleDescription('1')
+    await expect(page.getByRole('status').filter({ hasText: 'All 1 shown' })).toBeVisible()
     expect(queries[0].get('domain')).toBe('mcp')
     expect(queries[0].get('subject_id')).toBe('web_search')
 
@@ -6910,7 +6927,9 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('option', { name: 'Allowance sampling' }).click()
     expect(queries).toHaveLength(1)
     await page.getByRole('button', { name: 'Apply filters' }).click()
-    await expect(page.getByRole('status').filter({ hasText: '0 / 0' })).toBeVisible()
+    await expect(page.getByText('No platform errors', { exact: true })).toBeVisible()
+    await expect(platformTab.locator('[data-slot="badge"]')).toHaveCount(0)
+    await expect(page.getByRole('status').filter({ hasText: /^(All |Showing )/ })).toHaveCount(0)
     await expect.poll(() => queries.at(-1)?.get('domain')).toBe('provider_allowance')
     expect(queries.at(-1)?.has('subject_id')).toBe(false)
     await page.getByRole('button', { name: /Filters.*1/ }).click()
@@ -6975,12 +6994,12 @@ test.describe('Interaction Observation canvas', () => {
     await expect.poll(() => requests.at(-1)?.searchParams.has('end_at')).toBe(true)
     await page.getByRole('button', { name: 'Load more', exact: true }).click()
     await expect(page.getByRole('table', { name: 'Platform errors' })).toContainText('earlier failure')
-    await expect(page.getByRole('status').filter({ hasText: '2 / 2' })).toBeVisible()
+    await expect(page.getByRole('status').filter({ hasText: 'All 2 shown' })).toBeVisible()
     const range = requests.at(-1)!.searchParams
     await page.getByRole('button', { name: 'Enter fullscreen' }).click()
     await page.getByRole('button', { name: 'More actions' }).click()
     await page.getByRole('menuitem', { name: 'Refresh platform errors' }).click()
-    await expect(page.getByRole('status').filter({ hasText: '1 / 3' })).toBeVisible()
+    await expect(page.getByRole('status').filter({ hasText: 'Showing 1 / 3' })).toBeVisible()
     const refreshed = requests.at(-1)!.searchParams
     expect(refreshed.has('cursor')).toBe(false)
     expect(refreshed.get('start_at')).toBe(range.get('start_at'))

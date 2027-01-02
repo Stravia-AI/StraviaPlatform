@@ -35,6 +35,7 @@ import {
   type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
+import ObservationErrorFooter from '#lib/components/observation-error-footer.svelte'
 import ObservationErrorSummary from '#lib/components/observation-error-summary.svelte'
 import ObservationInspectorFrame from '#lib/components/observation-inspector-frame.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
@@ -151,7 +152,7 @@ export const results = {
     return visibleItems.length
   },
   get total() {
-    return latestPage?.total ?? 0
+    return visible && listQuery.isSuccess ? (latestPage?.total ?? 0) : 0
   },
   get refreshing() {
     return listQuery.isFetching
@@ -377,13 +378,12 @@ const columns = helper.columns([
           </li>
         {/each}
       </ul>
-      {#if nextCursor}
-        <div class="shrink-0 border-t p-3 text-center">
-          <Button variant="outline" disabled={loadingMore} aria-busy={loadingMore} onclick={() => void loadMore()}>
-            {loadingMore ? m.observation_loading_more() : m.observation_platform_error_load_more()}
-          </Button>
-        </div>
-      {/if}
+      <ObservationErrorFooter
+        loaded={results.loaded}
+        total={results.total}
+        hasMore={nextCursor != null}
+        loading={loadingMore}
+        onloadmore={() => void loadMore()} />
     </div>
   {/if}
 </div>

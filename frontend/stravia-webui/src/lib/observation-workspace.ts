@@ -261,8 +261,10 @@ class ObservationErrorList<T, D> {
     return this.#detailVersion
   }
 
-  /** 作废在途请求，保留已显示的行；替换查询会在结果到达后覆盖它们。 */
+  /** 替换查询可保留旧行，但不能沿用旧范围的总数和游标。 */
   invalidate(): void {
+    this.total = 0
+    this.cursor = undefined
     this.scope += 1
     this.requestVersion += 1
     this.pending = 0
@@ -274,8 +276,6 @@ class ObservationErrorList<T, D> {
   /** 在途请求已作废。保留选中目标，恢复时重新授权并读取详情。 */
   clearRows(): void {
     this.items = []
-    this.total = 0
-    this.cursor = undefined
     this.loading = false
     this.error = undefined
     this.sequence = 0
@@ -1592,8 +1592,6 @@ export class ObservationWorkspaceController {
     this.#rootBatchRequest = undefined
     this.#nextCursor = null
     this.#loadingMore = false
-    this.#clientErrorList.cursor = undefined
-    this.#upstreamErrorList.cursor = undefined
     this.#appliedSequence = 0
     this.#snapshotSequence = 0
     this.#rootSequences.clear()
@@ -1660,16 +1658,8 @@ export class ObservationWorkspaceController {
       const version = this.#rangeVersion
       this.#resetRefreshState(false, true)
       // 隐藏页签在重置期间不会被重查：清空其旧行，避免清空历史后残留过期 DOM（保留当前选中详情待下方校验）。
-      if (this.#activeTab !== 'client-errors') {
-        this.#clientErrorList.items = []
-        this.#clientErrorList.total = 0
-        this.#clientErrorList.cursor = undefined
-      }
-      if (this.#activeTab !== 'upstream-errors') {
-        this.#upstreamErrorList.items = []
-        this.#upstreamErrorList.total = 0
-        this.#upstreamErrorList.cursor = undefined
-      }
+      if (this.#activeTab !== 'client-errors') this.#clientErrorList.items = []
+      if (this.#activeTab !== 'upstream-errors') this.#upstreamErrorList.items = []
       this.#resetRecoveryPending = true
       this.#closeLiveScope()
       const selection = this.#selectionVersion

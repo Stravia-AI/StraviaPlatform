@@ -1703,6 +1703,32 @@ describe('bounded refresh orchestration', () => {
     h.controller.dispose()
   })
 
+  test('filter changes invalidate the error count even when old rows remain during a failed replacement', async () => {
+    const replacement = deferred<ClientErrorPage>()
+    const h = harness({
+      clientErrors: (query) =>
+        query.model
+          ? replacement.promise
+          : Promise.resolve({
+              items: [clientErrorSummary('old')],
+              total: 42,
+              next_cursor: 'more',
+              snapshot_sequence: 10,
+            }),
+    })
+    await h.controller.start()
+    await h.controller.tabChanged('client-errors')
+    expect(h.snap().clientErrorTotal).toBe(42)
+    const pending = h.controller.applyFilters({ modelFilter: 'new' })
+    expect(h.snap().clientErrorTotal).toBe(0)
+    expect(h.snap().clientErrorCursor).toBeUndefined()
+    replacement.reject(new Error('list unavailable'))
+    await pending
+    expect(h.snap().clientErrorError).toBeDefined()
+    expect(h.snap().clientErrorTotal).toBe(0)
+    h.controller.dispose()
+  })
+
   test('failures tab merges terminal notifications without querying hidden canvas roots', async () => {
     const first = deferred<import('../src/lib/types/observation').ClientErrorPage>()
     let failures = 0
@@ -1836,6 +1862,7 @@ describe('bounded refresh orchestration', () => {
     await h.emit(streamEvent(11, 'i1', 999_500))
     const more = h.controller.loadClientErrors(false)
     expect(failures).toBe(2)
+    expect(h.snap().clientErrorTotal).toBe(3)
     refresh.resolve({
       items: [clientErrorSummary('f0'), clientErrorSummary('f1')],
       total: 3,
@@ -1875,6 +1902,7 @@ describe('bounded refresh orchestration', () => {
     await h.controller.start()
     await h.controller.tabChanged('client-errors')
     const pending = h.controller.loadClientErrors(false)
+    expect(h.snap().clientErrorTotal).toBe(2)
     await h.emit(streamEvent(11, 'i1', 999_500))
     expect(failures).toBe(2)
     more.resolve({ items: [clientErrorSummary('f2')], total: 2, next_cursor: null, snapshot_sequence: 10 })

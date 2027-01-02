@@ -13,6 +13,7 @@ import type { InteractionSummary, ClientErrorSummary, UpstreamErrorSummary } fro
 import InteractionCanvas from '#lib/components/interaction-canvas.svelte'
 import ClientErrorTable from '#lib/components/client-error-table.svelte'
 import UpstreamErrorTable from '#lib/components/upstream-error-table.svelte'
+import ObservationErrorFooter from '#lib/components/observation-error-footer.svelte'
 import PlatformErrorsPanel from '#lib/components/platform-errors-panel.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -151,11 +152,14 @@ const canvasEmpty = $derived(ws.canvasRoots.length === 0)
           loading={ws.clientErrorLoading}
           onselect={(clientError: ClientErrorSummary) => void ws.selectClientError(clientError)} />
       {/if}
-      {#if ws.clientErrorCursor}<div class="border-t p-3 text-center">
-          <Button variant="outline" disabled={ws.clientErrorLoading} onclick={() => void ws.loadClientErrors(false)}>
-            {ws.clientErrorLoading ? m.observation_loading_more() : m.observation_load_more()}
-          </Button>
-        </div>{/if}
+      {#if !ws.clientErrorError}
+        <ObservationErrorFooter
+          loaded={ws.clientErrors.length}
+          total={ws.clientErrorTotal}
+          hasMore={ws.clientErrorCursor != null}
+          loading={ws.clientErrorLoading}
+          onloadmore={() => void ws.loadClientErrors(false)} />
+      {/if}
     </div>
     {#if !hidden}{@render detail()}{/if}
   </div>
@@ -187,14 +191,14 @@ const canvasEmpty = $derived(ws.canvasRoots.length === 0)
           loading={ws.upstreamErrorLoading}
           onselect={(upstreamError: UpstreamErrorSummary) => void ws.selectUpstreamError(upstreamError)} />
       {/if}
-      {#if ws.upstreamErrorCursor}<div class="border-t p-3 text-center">
-          <Button
-            variant="outline"
-            disabled={ws.upstreamErrorLoading}
-            onclick={() => void ws.loadUpstreamErrors(false)}>
-            {ws.upstreamErrorLoading ? m.observation_loading_more() : m.observation_load_more()}
-          </Button>
-        </div>{/if}
+      {#if !ws.upstreamErrorError}
+        <ObservationErrorFooter
+          loaded={ws.upstreamErrors.length}
+          total={ws.upstreamErrorTotal}
+          hasMore={ws.upstreamErrorCursor != null}
+          loading={ws.upstreamErrorLoading}
+          onloadmore={() => void ws.loadUpstreamErrors(false)} />
+      {/if}
     </div>
     {#if !hidden}{@render detail()}{/if}
   </div>
@@ -308,9 +312,6 @@ const canvasEmpty = $derived(ws.canvasRoots.length === 0)
 }
 .error-list-view :global(:is(li, tr):has(button[aria-current='true'][data-observation-key])) {
   background: var(--accent);
-}
-.error-results > .border-t {
-  flex-shrink: 0;
 }
 .error-results > .stage-state {
   flex: 1;

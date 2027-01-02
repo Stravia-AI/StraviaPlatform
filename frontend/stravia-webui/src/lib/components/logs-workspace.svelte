@@ -4,7 +4,7 @@ import { onMount, tick, untrack } from 'svelte'
 import { afterNavigate, beforeNavigate, snapshot } from '$app/navigation'
 import { page } from '$app/state'
 import InteractionChainName from './interaction-chain-name.svelte'
-import { formatLogTime } from '#lib/format.js'
+import { formatLogTime, formatNumber } from '#lib/format.js'
 import { interactionDisplayStatus, navigationOrder } from '#lib/observation-chain-visibility.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import MaximizeIcon from '@lucide/svelte/icons/maximize'
@@ -60,6 +60,7 @@ import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import { localDateTime } from '#lib/local-date-time.js'
 import type { StatsRangeValue } from '@dawnroof/ui/utils/stats-window'
 import * as Select from '#lib/components/ui/select/index.js'
+import { Badge } from '#lib/components/ui/badge/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 
 // The project route keys this component by ID. Capture the scope for the lifetime of
@@ -201,6 +202,7 @@ function applyFilters(filters: AppliedFilters): void {
 const session = createObservationSession(projectId, () => viewport?.view)
 const { ws } = session
 const platformPanel = $derived(viewport?.view.platformPanel)
+const countId = $props.id()
 const platformActive = $derived(ws.activeTab === 'platform-errors')
 const initialDomain = $derived(parseEnumParam(page.url.searchParams, 'domain', PLATFORM_ERROR_DOMAINS, 'all'))
 const initialSubject = $derived(page.url.searchParams.get('subject_id'))
@@ -593,6 +595,18 @@ async function refreshWindowAnchor(): Promise<void> {
     }
   }} />
 
+{#snippet errorTab(value: string, label: string, total: number)}
+  {@const showCount = ws.activeTab === value && total > 0}
+  <Tabs.Trigger {value} aria-label={label} aria-describedby={showCount ? countId : undefined}>
+    {label}
+    {#if showCount}
+      <Badge id={countId} variant="brand" size="compact" class="font-technical tabular-nums">
+        {formatNumber(total)}
+      </Badge>
+    {/if}
+  </Tabs.Trigger>
+{/snippet}
+
 {#snippet liveMeta()}
   <StatusIndicator
     compact
@@ -720,24 +734,13 @@ async function refreshWindowAnchor(): Promise<void> {
         <Tabs.Root class="min-w-0" value={ws.activeTab} onValueChange={handleTabChange}>
           <Tabs.List variant="line" class="route-tabs">
             <Tabs.Trigger value="interactions">{m.observation_interaction_chains()}</Tabs.Trigger>
-            <Tabs.Trigger value="client-errors">{m.observation_client_errors()}</Tabs.Trigger>
-            <Tabs.Trigger value="upstream-errors">{m.observation_upstream_errors()}</Tabs.Trigger>
+            {@render errorTab('client-errors', m.observation_client_errors(), ws.clientErrorTotal)}
+            {@render errorTab('upstream-errors', m.observation_upstream_errors(), ws.upstreamErrorTotal)}
             {#if !projectId}
-              <Tabs.Trigger value="platform-errors">{m.observation_platform_errors()}</Tabs.Trigger>
+              {@render errorTab('platform-errors', m.observation_platform_errors(), platformPanel?.results.total ?? 0)}
             {/if}
           </Tabs.List>
         </Tabs.Root>
-        {#if ws.activeTab !== 'interactions'}
-          <span class="font-technical text-xs tabular-nums whitespace-nowrap text-muted-foreground" role="status">
-            {#if ws.activeTab === 'client-errors'}
-              {ws.clientErrors.length} / {ws.clientErrorTotal}
-            {:else if ws.activeTab === 'upstream-errors'}
-              {ws.upstreamErrors.length} / {ws.upstreamErrorTotal}
-            {:else if platformPanel}
-              {platformPanel.results.loaded} / {platformPanel.results.total}
-            {/if}
-          </span>
-        {/if}
         {#if fullscreen && platformActive}{@render filterActions()}{/if}
       </div>
       <TimeWindowPicker
