@@ -245,7 +245,7 @@ async fn handle_patch_applies_before_framing_and_rejects_reuse() {
 }
 
 #[tokio::test]
-#[ignore = "requires stravia-build-vendors --all"]
+#[ignore = "vendor-wasm"]
 async fn bundled_components_opt_in_to_inference_explicitly() {
     assert_eq!(
         LoadedPlugin::minimum_host_for_wit("stravia:inference", "1.0.0"),
