@@ -42,6 +42,7 @@ import {
   canonicalLayout,
   capsuleHeight,
   contextViewport,
+  resolveViewportTurn,
   zoomTier,
   type ZoomTier,
   compensateViewport,
@@ -198,6 +199,42 @@ const activeItems = $derived(
 const graph = $derived(turnGraph(roots.flatMap((root) => root.interactions)))
 const endpoint = $derived(graph.turns.get(selectedId ?? '') ?? graph.endpoint)
 const path = $derived(turnPath(endpoint))
+let canvasSize = $state<DOMRectReadOnly>()
+let viewportCurrent = $state<string>()
+let turnFrame: number | undefined
+const railCurrent = $derived(
+  path.some(({ item }) => item.id === selectedId)
+    ? selectedId
+    : path.some(({ item }) => item.id === activeTarget)
+      ? activeTarget
+      : viewportCurrent,
+)
+
+function syncViewportTurn() {
+  if (turnFrame !== undefined) return
+  turnFrame = requestAnimationFrame(() => {
+    turnFrame = undefined
+    if (!canvasSize) return
+    const { width, height } = canvasSize
+    const next = resolveViewportTurn(
+      path,
+      projection.hidden,
+      positions,
+      { ...getViewport(), width, height },
+      viewportCurrent,
+    )
+    if (next !== viewportCurrent) viewportCurrent = next
+  })
+}
+
+// 布局提交、路径切换和尺寸变化也可能改变命中项，不订阅相机或节点正文。
+$effect(() => {
+  void path
+  void projection.hidden
+  void positions
+  void canvasSize
+  syncViewportTurn()
+})
 // 会话记忆只在提交投影时追加；显式展开/收起通过替换会话触发布局。
 let session = $derived(spineSession(epoch))
 const plan = $derived.by(() => {
@@ -493,6 +530,7 @@ onMount(() => {
   requestLayout()
   return () => {
     cameraSeq++
+    if (turnFrame !== undefined) cancelAnimationFrame(turnFrame)
     worker?.terminate()
     resolveLayout?.()
   }
@@ -600,12 +638,14 @@ function handleMoveStart(event: MouseEvent | TouchEvent | null): void {
   if (!event) return
   cameraSeq++
   keyboardOrder = null
+  activeTarget = undefined
   panning = true
   hasFramedViewport = true
   onmanualmove()
 }
 
 function handleMoveEnd(event: MouseEvent | TouchEvent | null): void {
+  syncViewportTurn()
   if (event?.type === 'mouseup') blockStationaryHover = true
   panning = false
   // 程序定位没有源事件；结束回调可能晚于定位 Promise，不能依赖临时布尔标记。
@@ -738,6 +778,26 @@ function jump(id: string) {
   activeOpen = false
   void focusNode(id)
 }
+let activeToggle: HTMLButtonElement
+let activeList = $state<HTMLDivElement>()
+async function navigateActive(event: KeyboardEvent) {
+  if (event.key === 'Escape' && activeOpen) {
+    event.preventDefault()
+    activeOpen = false
+    activeToggle.focus()
+    return
+  }
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+  event.preventDefault()
+  activeOpen = true
+  await tick()
+  if (!activeList) return
+  const buttons = Array.from(activeList.querySelectorAll('button'))
+  const index = buttons.findIndex((button) => button === event.target)
+  const next = event.key === 'ArrowDown' ? index + 1 : index <= 0 ? buttons.length - 1 : index - 1
+  buttons[next % buttons.length]?.focus()
+}
+
 function shortcuts(event: KeyboardEvent) {
   if (
     event.defaultPrevented ||
@@ -766,7 +826,7 @@ function shortcuts(event: KeyboardEvent) {
   }
   if (!['[', ']', 'e', 'f'].includes(key) || !path.length) return
   event.preventDefault()
-  const target = shortcutTarget(path, activeTarget ?? endpoint?.item.id, key, event.shiftKey)
+  const target = shortcutTarget(path, railCurrent ?? endpoint?.item.id, key, event.shiftKey)
   if (target) jump(target)
 }
 
@@ -778,15 +838,18 @@ export async function focusLatest(): Promise<void> {
 }
 </script>
 
-<svelte:window onkeydown={shortcuts} />
+<svelte:window
+  onkeydown={shortcuts}
+  onpointerdowncapture={(event: PointerEvent) => {
+    if (activeOpen && event.target instanceof Element && !activeToggle.parentElement?.contains(event.target))
+      activeOpen = false
+  }} />
 <div
+  bind:contentRect={canvasSize}
   bind:this={canvasElement}
   class="observation-canvas"
   data-zoom-tier={tier}
   data-panning={panning ? '' : undefined}
-  onpointerdowncapture={(event) => {
-    if (event.target instanceof Element && !event.target.closest('.canvas-progress')) activeOpen = false
-  }}
   onpointermovecapture={(event) => {
     // 首次移入时浏览器可能没有上一个坐标，movementX/Y 均为零。布局引起的 pointerenter 不会触发此处理器。
     if (!event.buttons) blockStationaryHover = false
@@ -837,6 +900,7 @@ export async function focusLatest(): Promise<void> {
     }}
     onmove={(_, viewport) => {
       tier = zoomTier(viewport.zoom, tier)
+      if (!activeTarget) syncViewportTurn()
     }}
     onmovestart={handleMoveStart}
     onmoveend={handleMoveEnd}
@@ -854,35 +918,51 @@ export async function focusLatest(): Promise<void> {
         maskColor="color-mix(in oklab, var(--background) 70%, transparent)" />
     {/if}
     <Panel position="top-left" class="canvas-progress">
-      <button
-        class="active-toggle"
-        aria-expanded={activeOpen && activeItems.length > 0}
-        disabled={!activeItems.length}
-        onclick={() => (activeOpen = !activeOpen)}>
-        {m.observation_running_count({ count: activeItems.length })}<ChevronDownIcon size={14} />
-      </button>
-      {#if activeOpen && activeItems.length}
-        <div class="active-list">
-          {#each activeItems as item (item.id)}
-            <button
-              onclick={() => {
-                activeOpen = false
-                activeTarget = item.id
-                void onactive(item)
-              }}>
-              <span class="active-name">
-                <span class="truncate">{item.first_model_display_name || item.first_route_id}</span>
-                <InteractionChainName {item} name={chainNames.get(item.root_id)} />
-              </span>
-              <span>{observationStatusLabel(interactionDisplayStatus(item))}</span>
-              <span>{formatLogTime(item.started_at)}</span>
-            </button>
-          {/each}
+      <div class="active-control" data-no-shortcut>
+        <button
+          bind:this={activeToggle}
+          type="button"
+          aria-haspopup="dialog"
+          onkeydown={navigateActive}
+          class="active-toggle"
+          aria-expanded={activeOpen && activeItems.length > 0}
+          disabled={!activeItems.length}
+          onclick={() => (activeOpen = !activeOpen)}>
+          {m.observation_running_count({ count: activeItems.length })}<ChevronDownIcon size={14} />
+        </button>
+        {#if activeOpen && activeItems.length}
+          <div
+            bind:this={activeList}
+            class="active-list"
+            role="dialog"
+            aria-label={m.observation_running_count({ count: activeItems.length })}>
+            {#each activeItems as item (item.id)}
+              <button
+                type="button"
+                onkeydown={navigateActive}
+                onclick={() => {
+                  activeOpen = false
+                  activeTarget = item.id
+                  void onactive(item)
+                }}>
+                <span class="active-name">
+                  <span class="truncate">{item.first_model_display_name || item.first_route_id}</span>
+                  <InteractionChainName {item} name={chainNames.get(item.root_id)} />
+                </span>
+                <span>{observationStatusLabel(interactionDisplayStatus(item))}</span>
+                <span>{formatLogTime(item.started_at)}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+      {#if loadingMore || fitProgress != null}
+        <div class="canvas-loading-status">
+          {#if loadingMore}<span>{m.observation_loading_more()}</span>{/if}
+          {#if fitProgress != null}
+            <Progress value={fitProgress} max={100} class="h-1.5 w-20" aria-label={m.observation_loading_all_roots()} />
+          {/if}
         </div>
-      {/if}
-      {#if loadingMore}<span>{m.observation_loading_more()}</span>{/if}
-      {#if fitProgress != null}
-        <Progress value={fitProgress} max={100} class="h-1.5 w-20" aria-label={m.observation_loading_all_roots()} />
       {/if}
     </Panel>
     {#if projection.canCollapse}
@@ -954,11 +1034,7 @@ export async function focusLatest(): Promise<void> {
       </Panel>
     {/if}
   </SvelteFlow>
-  {#if !minimapOpen}<InteractionTurnRail
-      {path}
-      hidden={projection.hidden}
-      current={activeTarget ?? endpoint?.item.id}
-      {jump} />{/if}
+  {#if !minimapOpen}<InteractionTurnRail {path} hidden={projection.hidden} current={railCurrent} {jump} />{/if}
 </div>
 
 <style>
@@ -1016,24 +1092,37 @@ export async function focusLatest(): Promise<void> {
 }
 .observation-canvas :global(.canvas-progress) {
   display: flex;
-  min-width: 11rem;
   align-items: center;
   gap: 0.65rem;
   font-variant-numeric: tabular-nums;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: color-mix(in oklab, var(--background) 96%, transparent);
-  padding: 0.45rem 0.65rem;
   color: var(--muted-foreground);
   font-family: var(--font-technical);
   font-size: 0.7rem;
 }
+.active-control {
+  position: relative;
+  flex: none;
+}
+.active-toggle,
+.canvas-loading-status {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in oklab, var(--background) 96%, transparent);
+  padding: 0.45rem 0.65rem;
+}
+.canvas-loading-status,
 .active-toggle,
 .active-list button {
   display: flex;
   align-items: center;
   gap: 0.65rem;
+}
+.active-toggle,
+.active-list button {
   cursor: pointer;
+}
+.active-toggle:enabled:hover {
+  background: var(--accent);
 }
 .active-toggle:disabled {
   cursor: default;
@@ -1045,6 +1134,7 @@ export async function focusLatest(): Promise<void> {
   position: absolute;
   top: calc(100% + 0.35rem);
   left: 0;
+  overscroll-behavior: contain;
   max-height: min(45vh, 18rem);
   overflow: auto;
   background: var(--popover);
@@ -1076,8 +1166,8 @@ export async function focusLatest(): Promise<void> {
   .observation-canvas :global(.canvas-progress) {
     margin: 0.375rem;
   }
-  .observation-canvas :global(.canvas-progress) {
-    min-width: 0;
+  .active-toggle,
+  .canvas-loading-status {
     padding: 0.25rem 0.5rem;
   }
 }

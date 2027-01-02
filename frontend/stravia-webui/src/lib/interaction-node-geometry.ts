@@ -1,3 +1,4 @@
+import type { Turn, Capsule } from './interaction-spine-collapse'
 import type { LayoutRequest, LayoutRoot } from './interaction-layout'
 
 export const interactionNodeWidth = 288
@@ -25,6 +26,41 @@ export function zoomTier(zoom: number, previous?: ZoomTier): ZoomTier {
 
 type Point = { x: number; y: number; height?: number }
 const centerY = (p: Point) => p.y + (p.height ?? interactionNodeHeight) / 2
+
+/** 只在轨道所属路径中找最靠近视口中心的可见刻度，距离与交集均按屏幕像素计算。 */
+export function resolveViewportTurn(
+  path: readonly Turn[],
+  hidden: ReadonlyMap<string, Capsule>,
+  positions: ReadonlyMap<string, Required<Point>>,
+  { x, y, zoom, width, height }: { x: number; y: number; zoom: number; width: number; height: number },
+  previousId?: string,
+): string | undefined {
+  if (zoom <= 0 || width <= 0 || height <= 0) return
+  const w = interactionNodeWidth * zoom
+  let bestId: string | undefined
+  let bestDistance = Infinity
+  let previousDistance = Infinity
+  const previousMark = previousId && (hidden.get(previousId)?.members[0].item.id ?? previousId)
+  for (const { item } of path) {
+    const capsule = hidden.get(item.id)
+    if (capsule && capsule.members[0].item.id !== item.id) continue
+    const pos = positions.get(capsule?.id ?? item.id)
+    if (!pos) continue
+    const left = x + pos.x * zoom
+    const top = y + pos.y * zoom
+    const h = pos.height * zoom
+    if (Math.min(width, left + w) - Math.max(0, left) < 12 || Math.min(height, top + h) - Math.max(0, top) < 12)
+      continue
+    const distance = Math.hypot(left + w / 2 - width / 2, top + h / 2 - height / 2)
+    if (item.id === previousMark) previousDistance = distance
+    if (distance < bestDistance) {
+      bestDistance = distance
+      bestId = item.id
+    }
+  }
+  // 上一刻度仍可见时，新刻度至少再近 24px 才切换。
+  return bestId && previousDistance <= bestDistance + 24 ? previousMark : bestId
+}
 
 export function contextViewport(target: Point, previous: Point[], width: number, height: number, inset: number) {
   const left = Math.min(target.x, ...previous.map((p) => p.x))

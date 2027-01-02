@@ -10,7 +10,12 @@ import {
   shortcutTarget,
   updateVisiblePins,
 } from '../src/lib/interaction-spine-collapse'
-import { zoomTier, contextViewport, compensateViewport } from '../src/lib/interaction-node-geometry'
+import {
+  zoomTier,
+  contextViewport,
+  compensateViewport,
+  resolveViewportTurn,
+} from '../src/lib/interaction-node-geometry'
 import { layoutForest } from '../src/lib/interaction-layout'
 import type { InteractionSummary } from '../src/lib/types/observation'
 
@@ -45,6 +50,33 @@ function chain(length: number): InteractionSummary[] {
   }))
 }
 const options = { revealed: new Set<string>(), filtering: false, pins: new Set<string>(), expandAll: false }
+test('viewport tracks only visible rail turns and maps a folded segment to its first turn', () => {
+  const graph = turnGraph(chain(90))
+  const path = turnPath(graph.endpoint)
+  const { hidden } = projectSpines(graph, { ...options, pins: new Set(['a5', 'a43', 'a44']) })
+  const positions = new Map([
+    ['a0', { x: 0, y: 0, height: 256 }],
+    ['collapse:a6', { x: 0, y: 320, height: 76 }],
+    ['a44', { x: 0, y: 460, height: 312 }],
+    ['a89', { x: 0, y: 836, height: 256 }],
+  ])
+  const at = (cy: number, x = 0, previous?: string) =>
+    resolveViewportTurn(path, hidden, positions, { x, y: 150 - cy / 2, zoom: 0.5, width: 144, height: 300 }, previous)
+  expect(at(128)).toBe('a0')
+  expect(at(358)).toBe('a6')
+  expect(at(486)).toBe('a6')
+  expect(at(488)).toBe('a44')
+  expect(at(964)).toBe('a89')
+  expect(at(964, 200, 'a89')).toBeUndefined()
+  expect(at(128, 133)).toBeUndefined()
+  expect(at(128, 132)).toBe('a0')
+  expect(at(-277)).toBeUndefined()
+  expect(at(-276)).toBe('a0')
+  // 0.5 倍缩放下，越过两中心的中点 24 个世界单位，距离差恰为 24 屏幕像素。
+  expect(at(511, 0, 'a6')).toBe('a6')
+  expect(at(512, 0, 'a6')).toBe('a44')
+})
+
 test('short heartbeats do not replace a usable active path or a deeper completed path', () => {
   const items = chain(6)
   const short = { ...items[0], id: 'b', root_id: 'b', status: 'running' as const, last_active_at: 99 }

@@ -31,8 +31,12 @@ function tooltip(turn: Turn) {
 function showCurrent(element: HTMLElement) {
   // 展开改变前置刻度数量，即使当前轮次未变也要重新露出它。
   void marks.length
-  if (element.parentElement)
-    element.parentElement.scrollTop = element.offsetTop - element.parentElement.clientHeight / 2
+  const rail = element.parentElement
+  if (!rail || rail.matches(':hover')) return
+  const top = element.offsetTop
+  const bottom = top + element.offsetHeight
+  if (top < rail.scrollTop) rail.scrollTop = top
+  else if (bottom > rail.scrollTop + rail.clientHeight) rail.scrollTop = bottom - rail.clientHeight
 }
 </script>
 

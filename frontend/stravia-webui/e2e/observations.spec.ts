@@ -5616,6 +5616,125 @@ test.describe('Interaction Observation canvas', () => {
     await expect(controls).toHaveText(['Expand all'])
   })
 
+  for (const width of [1440, 390]) {
+    test(`active control has one clickable frame and isolates keyboard navigation at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
+      await installObservationFixture(page)
+      await page.goto('/logs')
+      const toggle = page.getByRole('button', { name: '2 active', exact: true })
+      const panel = page.locator('.canvas-progress')
+      const items = page.locator('.active-list button')
+      await expect(toggle).toBeVisible()
+      await expect(panel).toHaveCSS('border-top-width', '0px')
+      await expect(toggle).toHaveCSS('border-top-width', '1px')
+      const box = (await toggle.boundingBox())!
+      expect((await panel.boundingBox())!.width).toBeCloseTo(box.width, 0)
+      await page.mouse.click(box.x + box.width - 2, box.y + box.height / 2)
+      await expect(items).toHaveCount(2)
+      await page.mouse.click(box.x + box.width / 2, box.y + 2)
+      await expect(items).toHaveCount(0)
+      await toggle.press('ArrowDown')
+      await expect(items.first()).toBeFocused()
+      await page.keyboard.press('ArrowDown')
+      await expect(items.last()).toBeFocused()
+      await page.keyboard.press('ArrowUp')
+      await expect(items.first()).toBeFocused()
+      await page.keyboard.press('[')
+      await expect(items.first()).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(items).toHaveCount(0)
+      await expect(toggle).toBeFocused()
+      await expect(toggle).toHaveCSS('outline-style', 'solid')
+      await toggle.click()
+      await page.mouse.click(width / 2, 10)
+      await expect(items).toHaveCount(0)
+      await page.getByRole('button', { name: 'Enter fullscreen', exact: true }).click()
+      await toggle.click()
+      await expect(items).toHaveCount(2)
+      await page.keyboard.press('Escape')
+      await expect(toggle).toBeFocused()
+      await expect(items).toHaveCount(0)
+      await expect(page.getByRole('button', { name: 'Exit fullscreen', exact: true })).toBeVisible()
+    })
+  }
+
+  test('long canvas tracks the viewport beyond the active shelf and respects selection and rail hover', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1600, height: 1000 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const roots = Array.from({ length: 12 }, (_, i) => {
+      const id = `short-${i}`
+      const item = interaction(id, id, null, `Short ${i}`, routeIds.cinder, i < 7 ? 'running' : 'completed', i * 100)
+      if (i < 7) item.last_active_at += 120000
+      return { id, interactions: [item], last_active_at: item.last_active_at }
+    })
+    const interactions = Array.from({ length: 90 }, (_, i) => {
+      const n = i + 1
+      const item = interaction(
+        `turn-${n}`,
+        'turn-1',
+        i ? `turn-${i}` : null,
+        `Code ${n}`,
+        routeIds.cinder,
+        'completed',
+        2000 + i * 1000,
+      )
+      item.failed_request = [6, 44, 46, 89].includes(n)
+      return item
+    })
+    roots.push({ id: 'turn-1', interactions, last_active_at: interactions.at(-1)!.last_active_at })
+    await installObservationFixture(page, false, false, false, undefined, startedAt, roots)
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains' }).click()
+    const rail = page.locator('.turn-rail')
+    const current = rail.locator('[aria-current="step"]')
+    await expect(rail).toBeVisible()
+    await page.getByRole('button', { name: 'Back to latest', exact: true }).click()
+    await expect(page.locator('[data-id="short-6"]')).toBeInViewport()
+    await expect(page.locator('[data-id="turn-1"]')).not.toBeInViewport()
+    await expect(rail.locator('button').last()).toHaveText('·T90')
+    await expect(current).toHaveCount(0)
+    const pan = async () => {
+      const pane = (await page.locator('.svelte-flow__pane').boundingBox())!
+      const x = pane.x + pane.width / 2 + 210
+      const y = pane.y + pane.height * 0.8
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await page.mouse.move(x, y - 332, { steps: 8 })
+      await page.mouse.up()
+    }
+    await rail.getByText('·T1', { exact: true }).click()
+    await expect(current).toHaveText('·T1')
+    await pan()
+    await expect(current).toHaveText('⋮T2–5')
+    await rail.getByText('·T6', { exact: true }).click()
+    await pan()
+    await expect(current).toHaveText('⋮T7–43')
+    await rail.getByText('T7–43').click()
+    await expect(current).toHaveText('·T7')
+    await rail.getByText('·T44', { exact: true }).click()
+    await expect(current).toHaveText('·T44')
+    await pan()
+    await expect(current).toHaveText('·T45')
+    await page.locator('[data-id="turn-45"] .turn').click()
+    const details = page.getByRole('complementary', { name: 'Observation details' })
+    await expect(details).toBeVisible()
+    await pan()
+    await expect(current).toHaveText('·T45')
+    await details.getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(current).toHaveText('·T46')
+    await rail.hover()
+    await page.mouse.wheel(0, -2000)
+    await expect.poll(() => rail.evaluate((el) => el.scrollTop)).toBe(0)
+    await page.keyboard.press('e')
+    await expect(current).toHaveText('·T89')
+    expect(await rail.evaluate((el) => el.scrollTop)).toBe(0)
+    await pan()
+    await expect(current).toHaveText('·T90')
+    await expect(current).toBeInViewport()
+  })
+
   test('long canvas keeps the active rail when a shorter chain has the newest heartbeat', async ({ page }) => {
     await page.setViewportSize({ width: 1600, height: 1000 })
     await page.emulateMedia({ reducedMotion: 'reduce' })
