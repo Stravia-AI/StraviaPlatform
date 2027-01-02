@@ -791,7 +791,7 @@ async function showRunInDiagnostics(runId: string) {
 {:else}
   <Tabs.Root class="flex min-h-0 flex-1 flex-col" bind:value={activeTab}>
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2">
-      <Tabs.List class="h-auto flex-wrap">
+      <Tabs.List>
         <Tabs.Trigger value="timeline">{m.observation_conversation()}</Tabs.Trigger>
         <Tabs.Trigger value="diagnostics">{m.observation_diagnostics()}</Tabs.Trigger>
       </Tabs.List>

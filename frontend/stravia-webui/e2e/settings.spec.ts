@@ -2832,13 +2832,11 @@ for (const locale of ['en-US', 'zh-CN']) {
     ).toHaveCount(0)
     for (const width of [500, 320]) {
       await page.setViewportSize({ width, height: 900 })
-      await expect
-        .poll(() =>
-          tabBar.evaluate(
-            (element) => element.scrollHeight <= element.clientHeight && element.scrollWidth <= element.clientWidth,
-          ),
-        )
-        .toBe(true)
+      await expect.poll(() => tabBar.evaluate((el) => el.scrollHeight <= el.clientHeight)).toBe(true)
+      const overflow = await tabBar.evaluate((el) => el.scrollWidth - el.clientWidth)
+      if (!zh && width === 320) expect(overflow).toBeGreaterThan(0)
+      else expect(overflow).toBe(0)
+      await expect(tabBar.getByRole('tab', { selected: true })).toBeInViewport({ ratio: 1 })
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
     }
   })

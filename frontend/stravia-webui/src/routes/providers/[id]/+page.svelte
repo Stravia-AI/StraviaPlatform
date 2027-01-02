@@ -342,12 +342,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
         retry={reading.retryTargets}
         retrying={reading.snapshot.fetching} />
     {/if}
-    <RouteTabs
-      revealCurrent
-      label={m.common_model_service_details()}
-      items={detailTabs}
-      current={effectiveView}
-      href={detailHref}>
+    <RouteTabs label={m.common_model_service_details()} items={detailTabs} current={effectiveView} href={detailHref}>
       {#snippet suffix(item: (typeof detailTabs)[number])}
         {#if item.id === 'allowance' && allowance?.summary.state === 'alert'}
           <span class="sr-only"> · {m.allowances_alerts()}</span>

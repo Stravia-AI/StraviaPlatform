@@ -1632,6 +1632,24 @@ test.describe('rules workspace', () => {
     })
   }
 
+  test('reveals the selected credential tab and keyboard focus in one scrollable row', async ({ page }) => {
+    await mockRedaction(page)
+    await page.setViewportSize({ width: 320, height: 800 })
+    await page.goto('/reversible-redaction?tab=test')
+    const list = page.getByRole('tablist')
+    const tabs = list.getByRole('tab')
+    await expect(tabs.nth(1)).toContainText('35')
+    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
+    expect(await tabs.evaluateAll((items) => new Set(items.map((tab) => tab.getBoundingClientRect().top)).size)).toBe(1)
+    expect(await list.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0)
+    await expect(tabs.last()).toBeInViewport({ ratio: 1 })
+    await tabs.last().focus()
+    await page.keyboard.press('Home')
+    await expect(tabs.first()).toBeFocused()
+    await expect(tabs.first()).toBeInViewport({ ratio: 1 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+  })
+
   test('keeps a valid page after filtering and searching from the last page', async ({ page }) => {
     await mockRedaction(page, { custom: [savedRule] })
     await page.setViewportSize({ width: 1440, height: 900 })

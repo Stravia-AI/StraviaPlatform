@@ -301,7 +301,7 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
   aria-label={m.workers_tab_models()}>
   <Tabs.Root bind:value={activeTab}>
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <Tabs.List aria-label={m.workers_tab_models()} class="h-auto max-w-full flex-wrap">
+      <Tabs.List aria-label={m.workers_tab_models()}>
         <Tabs.Trigger value="installed" data-models-tab="installed">
           <span>{m.workers_models_tab_installed()}</span>
           {#if installedModels.length > 0}

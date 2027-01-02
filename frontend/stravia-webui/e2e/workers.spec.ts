@@ -707,6 +707,21 @@ test('registration slot release verifies committed disable without replaying it'
   expect(disables).toBe(1)
 })
 
+test('worker model tabs scroll in one row and reveal the active download tab on a phone', async ({ page }) => {
+  await openWorkers(page)
+  await page.setViewportSize({ width: 320, height: 800 })
+  await page.goto('/admin/workers/edge-a?view=models&tab=downloads')
+  const list = page.getByRole('tablist')
+  const tabs = list.getByRole('tab')
+  await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
+  expect(await tabs.evaluateAll((items) => new Set(items.map((tab) => tab.getBoundingClientRect().top)).size)).toBe(1)
+  expect(await list.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0)
+  await expect(tabs.last()).toBeInViewport({ ratio: 1 })
+  await tabs.first().focus()
+  await expect(tabs.first()).toBeInViewport({ ratio: 1 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+})
+
 async function capture(page: Page, name: string) {
   if (!process.env.RESOURCE_SCREENSHOTS) return
   await page.evaluate(() => document.fonts.ready)

@@ -1029,6 +1029,11 @@ function selectMatch(match: CredentialMatch): void {
   .workspace-toolbar.route-tab-bar {
     align-items: stretch;
     flex-direction: column;
+    border-bottom: 0;
+  }
+  .workspace-toolbar :global(.route-tabs) {
+    width: 100%;
+    border-bottom: 1px solid var(--border);
   }
   .toolbar-actions {
     flex-direction: column;

@@ -83,12 +83,31 @@
 }
 
 @layer utilities {
-  /* Tabs.List 的通用换行、内距和指示条偏移也是 utilities，日志工具栏还会嵌套 Tabs.Root。 */
-  .route-tab-bar .route-tabs[role='tablist'] {
+  /* 保留 Dawnroof 的纵向布局；横向页签在自己的视口内滚动。 */
+  [data-slot='tabs'][data-orientation='horizontal'],
+  [data-slot='tabs-list'][data-orientation='horizontal'] {
+    min-width: 0;
+  }
+
+  [data-slot='tabs-list'][data-orientation='horizontal'] {
     flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  [data-slot='tabs-list'][data-orientation='horizontal']::-webkit-scrollbar {
+    display: none;
+  }
+
+  [data-slot='tabs-list'][data-orientation='horizontal'] > [role='tab'] {
+    max-width: none;
+    white-space: nowrap;
+  }
+
+  .route-tab-bar .route-tabs[role='tablist'] {
     gap: 1.5rem;
     padding: 0;
-    overflow-x: auto;
   }
 
   .route-tab-bar .route-tabs > [role='tab'] {
@@ -96,14 +115,7 @@
     border: 0;
     border-radius: 0;
     padding: 0;
-    white-space: nowrap;
     outline-offset: -2px;
-  }
-
-  /* 凭据页签附有计数，列宽不足时按整项换行，避免把操作藏在横向滚动区。 */
-  .workspace-toolbar.route-tab-bar > .route-tabs[role='tablist'] {
-    flex-wrap: wrap;
-    row-gap: 0;
   }
 
   .route-tab-bar .route-tabs > [role='tab']:focus-visible {
